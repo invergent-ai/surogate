@@ -27,6 +27,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -2413,8 +2414,11 @@ int test_media_cancelled_waiter_does_not_drain_another_request() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const FrontendResources owned = resources();
+    if (argc == 2 && std::string_view(argv[1]) == "--bounded-stream") {
+        return test_budgeted_stream(FrontendFactory::create_component(owned, false));
+    }
     const Frontend frontend       = FrontendFactory::create_component(owned);
     int failures                  = 0;
     failures += test_lfm2_image_preparation();
