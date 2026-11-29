@@ -1002,6 +1002,10 @@ sinfer_add_test(sinfer_thought_budget_test
   SOURCES test_thought_budget.cpp
   LIBRARIES sinfer_engine)
 target_compile_options(sinfer_thought_budget_test PRIVATE -UNDEBUG)
+sinfer_add_test(sinfer_tenant_prefix_scope_test
+  SOURCES test_tenant_prefix_scope.cpp
+  LIBRARIES sinfer_engine)
+target_compile_options(sinfer_tenant_prefix_scope_test PRIVATE -UNDEBUG)
 
 sinfer_add_test(sinfer_json_constraint_test
   SOURCES test_json_constraint.cpp

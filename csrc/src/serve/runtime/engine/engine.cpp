@@ -523,6 +523,10 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
 
     const auto thinking_budget = options.execution.thinking_token_budget;
+    if (!options.execution.prefix_cache_scope.empty()) {
+        family::PreparedPromptAccess::set_prefix_cache_scope(prompt.impl_->value,
+                                                              std::move(options.execution.prefix_cache_scope));
+    }
     const std::string json_schema = options.execution.json_schema;
     // The answer's schema waits for the end of the reasoning the prompt opened (ExecutionOptions).
     const bool json_after_reasoning = options.execution.json_after_reasoning &&

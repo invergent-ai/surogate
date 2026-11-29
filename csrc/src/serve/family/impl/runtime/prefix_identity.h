@@ -32,6 +32,7 @@ public:
     [[nodiscard]] bool is_prefix_of(const ResidentPrefixIdentity& longer) const;
     [[nodiscard]] std::int32_t lora_slot() const noexcept { return lora_slot_; }
     [[nodiscard]] std::uint64_t lora_generation() const noexcept { return lora_generation_; }
+    [[nodiscard]] const std::string& prefix_cache_scope() const noexcept { return prefix_cache_scope_; }
     /// Text tokens only, at their plain positions' token types: no media items.
     [[nodiscard]] bool text_only() const noexcept {
         return vision_items_.empty() &&
@@ -39,6 +40,7 @@ public:
     }
 
 private:
+    std::string prefix_cache_scope_;
     // The adapter the resident values were computed under (-1 for the base
     // model). KV computed with adapter deltas in q/k/v is that adapter's KV, so
     // token identity alone is not license to reuse it -- vLLM keys its prefix

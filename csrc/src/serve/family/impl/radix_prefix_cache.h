@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -56,7 +57,7 @@ public:
         values_.erase(oldest);
         ++revision_;
         ++evictions_;
-        prune(root_);
+        prune_roots();
         return true;
     }
 
@@ -75,13 +76,13 @@ public:
         }
         if (erased != 0) {
             ++revision_;
-            prune(root_);
+            prune_roots();
         }
         return erased;
     }
 
     bool insert(std::span<const std::int32_t> tokens, std::span<const std::uint32_t> boundaries,
-                Pointer value, std::size_t bytes) {
+                Pointer value, std::size_t bytes, const std::string& scope = {}) {
         if (!value || !bytes || bytes > capacity_ || boundaries.empty()) { return false; }
         for (auto end : boundaries) {
             if (end == 0 || end > tokens.size()) { return false; }
@@ -91,7 +92,8 @@ public:
         values_.emplace(id, Entry{std::move(value), bytes, id});
         used_ += bytes;
         try {
-            for (auto end : boundaries) { insert_node(tokens.first(end), id); }
+            Node& root = roots_[scope];
+            for (auto end : boundaries) { insert_node(root, tokens.first(end), id); }
         } catch (...) {
             // A failed edge split must not leave an empty or unreachable node.
             // Request plans keep any already leased snapshots alive.
@@ -105,7 +107,9 @@ public:
     // The caller verifies non-token identity (adapter, positions, and media) and
     // returns the usable frontier. A deeper token match alone is insufficient.
     template<class Match> Pointer match(std::span<const std::int32_t> key, Match&& validate,
-                                        bool partial = false) {
+                                        bool partial = false, const std::string& scope = {}) {
+        const auto root = roots_.find(scope);
+        if (root == roots_.end()) { return {}; }
         std::uint32_t best = 0;
         std::uint64_t selected = 0, newest = 0;
         const auto visit = [&](const auto& self, const Node& node, std::size_t matched,
@@ -131,14 +135,14 @@ public:
         // Hybrid models require a complete stored state boundary. Pure attention
         // may also use KV from a longer image when a query ends or branches inside
         // a compressed edge, as in SGLang's ordinary radix cache.
-        visit(visit, root_, 0, false);
+        visit(visit, root->second, 0, false);
         if (!selected) { return {}; }
         auto& entry = values_.at(selected);
         entry.access = ++clock_;
         return entry.value;
     }
 
-    void clear() { values_.clear(); root_ = {}; used_ = 0; ++revision_; }
+    void clear() { values_.clear(); roots_.clear(); used_ = 0; ++revision_; }
     [[nodiscard]] bool empty() const noexcept { return values_.empty(); }
     [[nodiscard]] std::size_t bytes() const noexcept { return used_; }
     [[nodiscard]] std::uint64_t revision() const noexcept { return revision_; }
@@ -160,8 +164,8 @@ private:
         while (count < std::min(a.size(), b.size()) && a[count] == b[count]) { ++count; }
         return count;
     }
-    void insert_node(std::span<const std::int32_t> key, std::uint64_t id) {
-        Node* node = &root_;
+    void insert_node(Node& root, std::span<const std::int32_t> key, std::uint64_t id) {
+        Node* node = &root;
         while (!key.empty()) {
             auto& child = node->children[key.front()];
             if (!child) {
@@ -205,7 +209,14 @@ private:
             }
         }
     }
-    Node root_;
+    void prune_roots() {
+        for (auto it = roots_.begin(); it != roots_.end();) {
+            prune(it->second);
+            if (it->second.children.empty()) { it = roots_.erase(it); }
+            else { ++it; }
+        }
+    }
+    std::unordered_map<std::string, Node> roots_;
     std::unordered_map<std::uint64_t, Entry> values_;
     std::size_t capacity_, max_entries_, used_ = 0;
     std::uint64_t clock_ = 0, revision_ = 0, evictions_ = 0;

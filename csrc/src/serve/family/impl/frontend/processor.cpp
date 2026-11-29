@@ -597,17 +597,18 @@ std::span<const std::int32_t> ProcessedInput::position_axis(int axis) const {
         static_cast<std::size_t>(axis) * input_ids.size(), input_ids.size());
 }
 
-EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered) {
+EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
+                                 std::string_view scope) {
     // A conversation's turns share their opening, so both encodes reuse the ids of earlier
     // prompts and encode only the bytes after the shared part (Tokenizer::encode_reusing_prefix).
     EncodedChat encoded;
-    encoded.input_ids = tokenizer.encode_reusing_prefix(rendered.text);
+    encoded.input_ids = tokenizer.encode_reusing_prefix(rendered.text, scope);
     if (!rendered.rewrite_checkpoint) { return encoded; }
     if (rendered.rewrite_checkpoint->offset > rendered.text.size()) {
         throw std::logic_error("rewrite checkpoint byte offset exceeds rendered chat");
     }
     const std::vector<int> prefix = tokenizer.encode_reusing_prefix(
-        std::string_view(rendered.text).substr(0, rendered.rewrite_checkpoint->offset));
+        std::string_view(rendered.text).substr(0, rendered.rewrite_checkpoint->offset), scope);
     const auto shared = static_cast<std::size_t>(std::mismatch(
         prefix.begin(), prefix.end(), encoded.input_ids.begin(), encoded.input_ids.end()).first - prefix.begin());
     if (rendered.rewrite_checkpoint->require_exact_tokens &&
@@ -809,7 +810,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     check_preparation_control(control);
     rendered                    = expand_placeholders(std::move(rendered), items);
     const auto tokenize_started = Clock::now();
-    EncodedChat encoded         = encode_rendered_chat(tokenizer_, rendered);
+    EncodedChat encoded         = encode_rendered_chat(tokenizer_, rendered, control.prefix_cache_scope);
     stats.tokenize_seconds = std::chrono::duration<double>(Clock::now() - tokenize_started).count();
     check_preparation_control(control, "tokenization");
     output.input_ids          = std::move(encoded.input_ids);

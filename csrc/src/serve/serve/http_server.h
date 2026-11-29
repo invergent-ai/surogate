@@ -157,6 +157,7 @@ private:
     void stop_stats_reporter();
     /// --thinking-retention: give the request's assistant turns their stored reasoning back (before it is routed,
     /// so the routing key sees the prompt the replica will render). The tenant is the key the request presented.
+    std::string prefix_cache_scope(const httplib::Request& http) const;
     void restore_retained_thinking(const httplib::Request& http, GenerationRequest& request);
     /// Whether the model a chat body names renders its prompt from the body itself (Inkling-2): its conversation
     /// fields are then left to that renderer (RequestLimits::raw_chat) and the body travels with the request.

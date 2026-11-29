@@ -1682,7 +1682,7 @@ PreparedPrompt PreparedPrompt::with_suffix(std::span<const TokenId> suffix) cons
         }
     }
     // Chat rewrite checkpoints describe the original rendering, not this raw continuation.
-    result->identity = {.reusable = false};
+    result->identity = {.reusable = false, .prefix_cache_scope = data_->identity.prefix_cache_scope};
     return PreparedPrompt(std::move(result));
 }
 
@@ -1959,6 +1959,15 @@ const PreparedPromptData& PreparedPromptAccess::view(const PreparedPrompt& promp
     return *prompt.data_;
 }
 
+void PreparedPromptAccess::set_prefix_cache_scope(PreparedPrompt& prompt, std::string scope) {
+    if (!prompt.data_) { throw std::invalid_argument("prepared prompt is empty"); }
+    auto& prepared = prompt.data_->identity.prefix_cache_scope;
+    if (!prepared.empty() && prepared != scope) {
+        throw std::invalid_argument("request prefix scope differs from its prepared prompt");
+    }
+    prepared = std::move(scope);
+}
+
 PreparedPromptData PreparedPromptAccess::take(PreparedPrompt&& prompt) {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     auto data = std::move(prompt.data_);
@@ -2031,6 +2040,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             result.identity.rewrite_checkpoint =
                 RewriteCheckpointSpec{.kind = RewriteCheckpointKind::TurnClosure, .frontier = inkling.turn_closure};
         }
+        result.identity.prefix_cache_scope = control.prefix_cache_scope;
         result.identity.reusable   = true;
         // The model writes `<|message_model|><|content_thinking|>` itself: a prompt never ends in a thought.
         result.starts_in_reasoning = false;
@@ -2136,7 +2146,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         }
         result.prompt_characters    = utf8_code_points(rendered.text);
         const auto tokenize_started = Clock::now();
-        fi::EncodedChat encoded     = fi::encode_rendered_chat(*impl_->tokenizer, rendered);
+        fi::EncodedChat encoded     = fi::encode_rendered_chat(*impl_->tokenizer, rendered, control.prefix_cache_scope);
         result.prepare.tokenize_seconds =
             std::chrono::duration<double>(Clock::now() - tokenize_started).count();
         fi::check_preparation_control(control, "tokenization");
@@ -2145,6 +2155,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         assign_text_positions(result);
     }
     (void)checked_token_count(result.token_ids.size());
+    result.identity.prefix_cache_scope = control.prefix_cache_scope;
     result.identity.reusable   = true;
     result.starts_in_reasoning = opens_reasoning;
     result.prepare.seconds     = std::chrono::duration<double>(Clock::now() - start).count();

@@ -260,9 +260,11 @@ std::size_t ReplicaRouter::reserved(std::size_t replica) const {
 RoutingKey conversation_routing_key(const GenerationRequest& request) {
     RoutingKey key;
     PrefixHasher hasher;
+    if (!request.prefix_cache_scope.empty()) { hasher.text(request.prefix_cache_scope); }
+    const auto scope_bytes = hasher.fed();
     const auto mark = [&] {
         key.prefixes.push_back(hasher.mark());
-        key.bytes.push_back(hasher.fed());
+        key.bytes.push_back(hasher.fed() - scope_bytes);
     };
     if (!request.messages.empty()) {
         // The tools render into the head of the prompt, so they belong to the first boundary.

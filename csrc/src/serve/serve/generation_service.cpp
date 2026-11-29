@@ -815,6 +815,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
         throw ApiException(ApiError{.status = 400, .message = "thinking_token_budget requires a reasoning parser",
                                     .param = "thinking_token_budget"});
     }
+    request_options.execution.prefix_cache_scope = request.prefix_cache_scope;
     request_options.execution.prompt_logprobs = request.prompt_logprobs;
     request_options.execution.top_logprobs = request.want_logprobs ? request.top_logprobs : -1;
     validate_routing_request(request);
@@ -916,6 +917,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
         const PreparationControl control{
             .deadline     = prepared.lifetime->deadline,
             .cancellation = CancellationView(is_cancelled),
+            .prefix_cache_scope = request.prefix_cache_scope,
         };
         // Ids given by the client win over anything the template would render: that
         // is the whole point of the token-in endpoint, and the messages are still
@@ -1196,6 +1198,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
         const PreparationControl control{
             .deadline     = deadline,
             .cancellation = CancellationView(is_cancelled),
+            .prefix_cache_scope = request.prefix_cache_scope,
         };
         const int prompt_tokens =
             static_cast<int>(engine_->count_tokens(std::move(input), control));
@@ -2391,7 +2394,8 @@ std::vector<sinfer::TokenId> GenerationService::tokenize(const GenerationRequest
                 return acquire_media(part, lifetime->deadline, is_cancelled, remaining_media_bytes);
             });
             ids = engine_->prepare(std::move(input), PreparationControl{
-                .deadline = lifetime->deadline, .cancellation = CancellationView(is_cancelled)}).token_ids();
+                .deadline = lifetime->deadline, .cancellation = CancellationView(is_cancelled),
+                .prefix_cache_scope = request.prefix_cache_scope}).token_ids();
         }
         check_preparation_control(lifetime->deadline, is_cancelled);
         return ids;

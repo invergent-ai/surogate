@@ -61,6 +61,7 @@ void ResidentPrefixIdentity::reserve(std::size_t tokens) {
 }
 
 void ResidentPrefixIdentity::clear() noexcept {
+    prefix_cache_scope_.clear();
     lora_slot_ = -1;
     lora_generation_ = 0;
     token_types_.clear();
@@ -70,6 +71,7 @@ void ResidentPrefixIdentity::clear() noexcept {
 
 void ResidentPrefixIdentity::assign(const PreparedPromptData& prompt, std::int32_t lora_slot,
                                     std::uint64_t lora_generation) {
+    prefix_cache_scope_ = prompt.identity.prefix_cache_scope;
     lora_slot_       = lora_slot;
     lora_generation_ = lora_generation;
     const std::size_t tokens = prompt.token_ids.size();
@@ -122,7 +124,8 @@ bool ResidentPrefixIdentity::matches(const PreparedPromptData& prompt, std::size
                                      std::uint64_t requester_lora_generation) const {
     // Reusing zero tokens asserts nothing about whose values they were.
     if (count != 0 &&
-        (requester_lora_slot != lora_slot_ || requester_lora_generation != lora_generation_)) {
+        (prompt.identity.prefix_cache_scope != prefix_cache_scope_ || requester_lora_slot != lora_slot_ ||
+         requester_lora_generation != lora_generation_)) {
         return false;
     }
     const std::size_t prompt_tokens = prompt.token_ids.size();
@@ -159,7 +162,7 @@ bool ResidentPrefixIdentity::matches(const PreparedPromptData& prompt, std::size
 
 bool ResidentPrefixIdentity::is_prefix_of(const ResidentPrefixIdentity& longer) const {
     const std::size_t count = size();
-    if (lora_slot_ != longer.lora_slot_ || lora_generation_ != longer.lora_generation_ ||
+    if (prefix_cache_scope_ != longer.prefix_cache_scope_ || lora_slot_ != longer.lora_slot_ || lora_generation_ != longer.lora_generation_ ||
         count > longer.size()) {
         return false;
     }
@@ -182,6 +185,7 @@ bool ResidentPrefixIdentity::is_prefix_of(const ResidentPrefixIdentity& longer) 
 bool prefix_matches(const PreparedPromptData& prompt, const std::vector<TokenId>& resident_tokens,
                     const ResidentPrefixIdentity& resident_identity, std::size_t count,
                     std::int32_t requester_lora_slot, std::uint64_t requester_lora_generation) {
+    if (count != 0 && prompt.identity.prefix_cache_scope != resident_identity.prefix_cache_scope()) { return false; }
     if (count > prompt.token_ids.size() || count > resident_tokens.size()) { return false; }
     return std::equal(prompt.token_ids.begin(),
                       prompt.token_ids.begin() + static_cast<std::ptrdiff_t>(count),

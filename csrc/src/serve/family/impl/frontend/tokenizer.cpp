@@ -752,6 +752,7 @@ bool describes_sentencepiece(const Json& root) {
 
 struct Tokenizer::PrefixCache {
     struct Entry {
+        std::string scope;
         std::string text;
         std::vector<int> ids;                    // without the automatic BOS
         std::vector<std::uint32_t> added_bytes;  // where each added token starts in `text`
@@ -1096,7 +1097,7 @@ void Tokenizer::append_ids_with_added_tokens(std::string_view text, std::vector<
     }
 }
 
-std::vector<int> Tokenizer::encode_reusing_prefix(std::string_view text) const {
+std::vector<int> Tokenizer::encode_reusing_prefix(std::string_view text, std::string_view scope) const {
     // SUROGATE_SERVE_PROMPT_TOKEN_REUSE=0 encodes every prompt whole; "verify" also does, and
     // throws if the reused ids differ.
     static const int mode = [] {
@@ -1121,6 +1122,7 @@ std::vector<int> Tokenizer::encode_reusing_prefix(std::string_view text) const {
     std::size_t reuse_ids   = 0;
     std::size_t source_shared = 0;
     for (const auto& entry : entries) {
+        if (entry->scope != scope) { continue; }
         const std::size_t limit = std::min(text.size(), entry->text.size());
         const std::size_t shared = static_cast<std::size_t>(
             std::mismatch(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(limit),
@@ -1138,6 +1140,7 @@ std::vector<int> Tokenizer::encode_reusing_prefix(std::string_view text) const {
         }
     }
     auto fresh = std::make_shared<PrefixCache::Entry>();
+    fresh->scope.assign(scope);
     fresh->text.assign(text);
     if (source) {
         const auto kept = std::lower_bound(source->added_bytes.begin(), source->added_bytes.end(),

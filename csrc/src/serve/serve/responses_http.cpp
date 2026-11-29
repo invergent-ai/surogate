@@ -128,6 +128,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         RequestLimits limits;
         limits.default_max_tokens = options_.default_max_tokens;
         request                   = parse_responses_request(parse_json_body(req), limits);
+        request.generation.prefix_cache_scope = prefix_cache_scope(req);
         request.generation.client_request_id =
             client_request_id(req.get_header_value(std::string(kClientRequestIdHeader)));
         t_routed_service = nullptr;
@@ -293,6 +294,7 @@ void HttpServer::handle_response_input_tokens(const httplib::Request& req, httpl
         limits.default_max_tokens = options_.default_max_tokens;
         ResponsesRequest request =
             parse_response_input_tokens_request(parse_json_body(req), limits);
+        request.generation.prefix_cache_scope = prefix_cache_scope(req);
         t_routed_service = nullptr;
         t_route_reservation.reset();
         if (request.generation.model != public_model_id_) {

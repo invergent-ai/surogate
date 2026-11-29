@@ -296,7 +296,7 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
     RenderedChat rendered{tokenizer.render_chat_template_json(
         structured.dump(), render_options.tool_jsons, render_options.add_generation_prompt,
         render_options.template_variables)};
-    out.input_ids = encode_rendered_chat(tokenizer, rendered).input_ids;
+    out.input_ids = encode_rendered_chat(tokenizer, rendered, control.prefix_cache_scope).input_ids;
     out.token_types.resize(out.input_ids.size(), 0);
     std::size_t cursor = 0;
     for (auto& item : out.vision_items) {

@@ -282,7 +282,8 @@ void ProgramImplCore::archive_sequence(const SequenceState& sequence) {
         if (!image->storage.pinned) { CUDA_CHECK(cudaStreamSynchronize(device.stream)); }
         admit_trace_step("archive: copy image", sequence.lane, step_started);
         step_started = std::chrono::steady_clock::now();
-        if (archived_prefixes.insert(image->state.ledger, boundaries, image, bytes)) { ++host_archived; }
+        if (archived_prefixes.insert(image->state.ledger, boundaries, image, bytes,
+                                     image->state.prefix_identity.prefix_cache_scope())) { ++host_archived; }
         else { ++host_refused; }
         admit_trace_step("archive: index image", sequence.lane, step_started);
     } catch (const std::bad_alloc&) {
@@ -420,6 +421,10 @@ ProgramImplCore::shared_prefix_hashes(const PreparedPromptData& prompt, std::int
     // Chained, so a page's hash names the whole prefix through it; seeded by the adapter,
     // whose KV is its own. A collision costs at most a capture: lookups compare the tokens.
     std::uint64_t h = 0xcbf29ce484222325ULL ^ (static_cast<std::uint64_t>(lora_slot + 2) << 32);
+    for (unsigned char byte : prompt.identity.prefix_cache_scope) {
+        h ^= byte;
+        h *= 0x100000001b3ULL;
+    }
     for (std::size_t p = 0; p < pages; ++p) {
         for (std::size_t i = 0; i < page; ++i) {
             h ^= static_cast<std::uint32_t>(prompt.token_ids[p * page + i]);

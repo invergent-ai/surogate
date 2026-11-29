@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 
 namespace sinfer::family::frontend_internal {
@@ -14,6 +15,7 @@ namespace sinfer::family::frontend_internal {
 struct MediaCacheKey {
     std::array<std::uint8_t, 32> digest{};
     Modality modality = Modality::Image;
+    std::string scope;
 
     [[nodiscard]] bool operator==(const MediaCacheKey&) const noexcept = default;
 };
