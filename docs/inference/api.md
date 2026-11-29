@@ -105,6 +105,7 @@ status 1, so a supervisor such as systemd can restart it and health checks stop 
 | `messages` | Roles `system`, `user`, `assistant`, `tool` |
 | `stream`, `stream_options.include_usage` | SSE; with `include_usage` a dedicated usage chunk precedes `[DONE]` |
 | `max_completion_tokens`, `max_tokens` | `max_completion_tokens` wins; without one, `--default-max-tokens` capped to the rest of the context, or the whole rest when that flag is not given (vLLM on a checkpoint without a generation-config `max_new_tokens`). `/v1/completions` without `max_tokens` (or with `null`) asks for 16, as vLLM does. As in vLLM, a given value larger than the context, or one that does not fit next to the prompt, is HTTP 400 before generation (`--overlong-max-tokens`) |
+| `thinking_token_budget` | Cumulative maximum reasoning tokens for a rendered chat with a single-token thought opener and closer. The model may finish early. |
 | `temperature`, `top_p`, `top_k`, `min_p` | Request values override sampling defaults; `top_k: -1` or `0` disables the request's top-k limit |
 | `repetition_penalty` | Multiplicative penalty; must be positive; `1` disables it |
 | `presence_penalty`, `frequency_penalty` | Adjust repetition penalties for previously used tokens |
@@ -237,6 +238,10 @@ closes a thought that loops, or that would leave no room for the answer, instead
   solution based on the thinking directly now."
 - The answer follows in the same response, and `usage` and `finish_reason` describe the whole reply.
 - Nothing changes for a request whose thought ends by itself.
+
+Set `thinking_token_budget` to a nonnegative integer to cap the thought spans in one completion. The closing control token counts toward the cap. A later span draws on the same budget. When one reasoning token remains, the sampler allows the tokenizer's closing control and then continues sampling the answer. Zero requests a closed thinking prompt. `max_completion_tokens`, stop conditions, and context capacity still bound the whole reply. Allow enough output tokens for a visible answer.
+
+The extension uses the parsed tokenizer controls, including during speculative verification. It requires a supported thought-span tokenizer, an enabled reasoning parser, and a chat rendered by the server. Parallel field decoding and token-ID inputs use other execution paths. Normal responses and streamed usage report the final accepted count in `completion_tokens_details.reasoning_tokens`. A per-request cap takes precedence over the server's loop-guard continuation for that request.
 
 ### Not supported
 

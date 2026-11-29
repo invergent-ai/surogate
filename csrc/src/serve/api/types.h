@@ -505,6 +505,8 @@ public:
 };
 
 struct ExecutionOptions {
+    /// Cumulative maximum across single-token reasoning spans, including their closing tokens.
+    std::optional<std::uint32_t> thinking_token_budget;
     /// Empty means unconstrained output; otherwise a JSON Schema for the generated text.
     std::string json_schema;
     /// With json_schema and a prompt that opened a reasoning region: the reasoning stays the model's own, the
@@ -553,6 +555,8 @@ struct OutputOptions {
     /// Each round also publishes the token ids it accepted (OutputDelta::token_ids), for a reader that parses the
     /// stream from ids (Inkling-2 streaming). Off for every other request: their deltas are unchanged.
     bool report_token_ids = false;
+    /// Atomic open/close controls used by a per-request reasoning constraint.
+    std::optional<std::array<TokenId, 2>> reasoning_delimiters;
 };
 
 struct RequestOptions {

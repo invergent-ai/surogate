@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "core/device_footprint.h"
 #include "runtime/contract/sampling.h"
+#include "runtime/contract/thought_budget.h"
 #include "runtime/contract/reply_phase.h"
 #include "core/limits.h"
 #include "runtime/contract/types.h"
@@ -521,6 +522,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
 
+    const auto thinking_budget = options.execution.thinking_token_budget;
     const std::string json_schema = options.execution.json_schema;
     // The answer's schema waits for the end of the reasoning the prompt opened (ExecutionOptions).
     const bool json_after_reasoning = options.execution.json_after_reasoning &&
@@ -553,6 +555,28 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         resolved_options.execution.constraint = std::visit([&](const auto& target) {
             return target->loaded->frontend.compile_tool_constraint(tool_tag);
         }, impl_->active);
+    }
+    if (thinking_budget) {
+        const auto vocabulary = std::visit([](const auto& target) {
+            return target->loaded->frontend.reply_phase_vocabulary();
+        }, impl_->active);
+        if (!vocabulary.open || !vocabulary.close || *vocabulary.open == *vocabulary.close ||
+            *vocabulary.open < 0 || *vocabulary.close < 0 || vocabulary.model_opens || resolved_options.output.raw) {
+            throw std::invalid_argument("thinking_token_budget requires a parsed, single-token thought span");
+        }
+        const auto& view = family::PreparedPromptAccess::view(prompt.impl_->value);
+        const auto inside = view.starts_in_reasoning && !resolved_options.output.structured;
+        if (*thinking_budget == 0 && inside) {
+            throw std::invalid_argument("zero thinking_token_budget requires a prompt with thinking disabled");
+        }
+        // JSON constrained from token one has no thought spans. Otherwise the sampler and
+        // output reader follow exactly the same control ids, including any later opener.
+        if (!resolved_options.output.structured) {
+            resolved_options.output.reasoning_delimiters = std::array{*vocabulary.open, *vocabulary.close};
+        }
+        resolved_options.execution.constraint = std::make_shared<ThoughtBudget>(
+            resolved_options.execution.constraint, *vocabulary.open, *vocabulary.close,
+            resolved_options.output.structured ? 0U : *thinking_budget, inside);
     }
     // Reply-phase sampler (SamplingOverrides::reply_*), after the constraints: runtime::plan_reply_phase decides. An
     // output that is answer from its first token -- structured from it, or the answer after a closed thought -- is
