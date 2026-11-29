@@ -859,6 +859,7 @@ struct DecoderState {
     std::array<std::string, 3> stop_pending;
     std::optional<std::uint32_t> matched_stop_index;
     bool in_reasoning              = false;
+    bool has_closed_reasoning      = false;
     bool strip_content_leading     = false;
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
@@ -1836,15 +1837,23 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
             impl_->tokenizer->decode_token_bytes(token, !impl_->preserve_special && !marker);
         auto& state = impl_->preview_state;
         const auto& delimiters = state.reasoning_delimiters;
-        if (delimiters && token == (*delimiters)[state.in_reasoning ? 1 : 0]) {
+        const bool expected_delimiter = delimiters && token == (*delimiters)[state.in_reasoning ? 1 : 0];
+        // A bounded chat can receive a second, dedicated close after the first span closed.
+        // Consume it without switching channels. Ordinary pieces still publish literal markup.
+        const bool repeated_close = delimiters && !state.in_reasoning && state.has_closed_reasoning &&
+                                    token == (*delimiters)[1];
+        if (expected_delimiter || repeated_close) {
             if (!state.utf8_pending.empty()) {
                 state.utf8_pending.clear();
                 feed_decoded_text(state, "\xef\xbf\xbd", impl_->policy, impl_->preview_output, count, &match);
             }
-            close_channel(state, state.in_reasoning ? OutputChannel::Reasoning : OutputChannel::Content,
-                          impl_->preview_output);
-            state.strip_content_leading = state.in_reasoning;
-            state.in_reasoning = !state.in_reasoning;
+            if (expected_delimiter) {
+                close_channel(state, state.in_reasoning ? OutputChannel::Reasoning : OutputChannel::Content,
+                              impl_->preview_output);
+                state.has_closed_reasoning |= state.in_reasoning;
+                state.strip_content_leading = state.in_reasoning;
+                state.in_reasoning = !state.in_reasoning;
+            }
         } else {
             feed_token_bytes(state, bytes, impl_->policy, impl_->preview_output, count, &match);
         }

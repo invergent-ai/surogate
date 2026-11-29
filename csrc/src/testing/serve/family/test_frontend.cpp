@@ -1708,6 +1708,32 @@ int test_budgeted_stream(const Frontend& frontend) {
                           "a spelled delimiter switched channels or a second control span leaked");
         failures += check(session.reasoning_tokens() == 5, "usage disagreed with the capped token spans");
     }
+    // A redundant control in the answer must not erase a literal assembled from ordinary pieces.
+    const std::array<sinfer::TokenId, 10> repeated{0, close, 0, close, 3, 4, open, 0, close, 0};
+    for (std::size_t width : {1U, 2U, 3U, 10U}) {
+        sinfer::OutputOptions options;
+        options.reasoning_delimiters = std::array{open, close};
+        auto session = frontend.make_output_session(prompt, {}, options);
+        std::string thought, answer;
+        for (std::size_t pos = 0; pos < repeated.size();) {
+            const auto count = std::min(width, repeated.size() - pos);
+            const auto remaining = static_cast<std::uint32_t>(repeated.size() - pos);
+            const auto decision = session.preview(std::span(repeated).subspan(pos, count), remaining,
+                                                  sinfer::FinishReason::OutputLimit);
+            failures += check(decision.accepted_tokens == count, "redundant close changed token acceptance");
+            const auto published = session.commit_preview();
+            thought += channel_text(published, sinfer::OutputChannel::Reasoning);
+            answer += channel_text(published, sinfer::OutputChannel::Content);
+            pos += count;
+        }
+        failures += check(thought == "xx" && answer == "xthought</think>\n\nanswerx",
+                          "redundant dedicated closer published or literal markup changed");
+        failures += check(session.reasoning_tokens() == 4, "redundant closer changed reasoning usage");
+    }
+    auto raw = frontend.make_output_session(frontend.prepare_tokens({0}), {});
+    (void)raw.preview(std::array<sinfer::TokenId, 3>{0, close, close}, 3, sinfer::FinishReason::OutputLimit);
+    failures += check(channel_text(raw.commit_preview(), sinfer::OutputChannel::Content) == "x</think></think>",
+                      "raw completion lost literal closers");
     return failures;
 }
 
