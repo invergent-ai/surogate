@@ -49,6 +49,9 @@ struct ExecutionCore {
     NgramPleStatePool* ple = nullptr; ///< the layer prologue's per-slot state, when the target has one
     StageSpan stage{};                 ///< pipeline stage (whole model by default)
     SpeculativeConstraintRound* constraints = nullptr;
+    /// The head the DFlash drafter projects its proposals through when it is not the target's
+    /// own (family/draft_head.h); null for the output head.
+    const Weight* draft_head = nullptr;
 };
 
 struct PrefillContext {
@@ -112,6 +115,15 @@ struct MtpBatchContext {
     MixedTargetForward mixed_target;
 };
 
+/// Which part of a DFlash round a body records. Whole is the round as one graph. A split round
+/// (SUROGATE_SERVE_DFLASH_SPLIT) runs Propose at the configured window -- ingress, context append,
+/// the proposal, and the drafts' confidence to the host -- then the host picks a verify width
+/// from that confidence and runs Verify at it: ingress again (the width's extents and RoPE
+/// positions), the verify ids from the proposed drafts' prefix, the target verify, the accept and
+/// the egress. Verify reads the drafts Propose left in the frame; one lane only, since the frame's
+/// [width, lanes] views put a second lane's drafts at a different offset at each width.
+enum class DFlashRoundPhase : std::uint8_t { Whole, Propose, Verify };
+
 struct DFlashBatchContext {
     ExecutionCore execution;
     const family::PagedKVCache& text_cache;
@@ -121,6 +133,7 @@ struct DFlashBatchContext {
     family::DFlashDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
     MixedTargetForward mixed_target;
+    DFlashRoundPhase phase = DFlashRoundPhase::Whole;
 };
 
 struct DFlashAppendContext {

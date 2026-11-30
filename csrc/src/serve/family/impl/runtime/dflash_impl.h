@@ -411,9 +411,11 @@ void propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             const auto domain = full ? state.execution.model.geometry.token_domain
                                      : state.execution.model.geometry.draft_vocab;
             Tensor logits = state.execution.work.alloc(DType::BF16, {rows, proposals});
+            const Weight& full_head = state.execution.draft_head != nullptr
+                                          ? *state.execution.draft_head
+                                          : state.execution.model.output_head;
             ops::linear(proposal_hidden,
-                        full ? state.execution.model.output_head
-                             : state.execution.model.optimized_proposal->head,
+                        full ? full_head : state.execution.model.optimized_proposal->head,
                         logits, state.execution.device.stream);
             auto selector = workspace_recipe::dflash_selector(state.execution.work, proposals, config);
             ops::dflash_select_top_k(logits, domain, selector.ids, selector.values,
@@ -438,8 +440,10 @@ void propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             Tensor logits = state.execution.work.alloc(
                 DType::BF16, {state.execution.model.geometry.output_rows,
                               static_cast<std::int32_t>(k) * batch_size});
-            ops::linear(proposal_hidden, state.execution.model.output_head, logits,
-                        state.execution.device.stream);
+            ops::linear(proposal_hidden,
+                        state.execution.draft_head != nullptr ? *state.execution.draft_head
+                                                              : state.execution.model.output_head,
+                        logits, state.execution.device.stream);
             ops::argmax(logits, flat_drafts, state.execution.model.geometry.token_domain,
                         state.execution.device.stream);
         } else {
@@ -502,7 +506,13 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         // target (and DSpark on one card) appends as before.
         const bool dspark_split =
             family::dspark_drafter<Variant>(state.execution.model.geometry) && stage.features != nullptr;
-        if (!dspark_split) {
+        const DFlashRoundPhase phase = state.phase;
+        if (phase != DFlashRoundPhase::Whole &&
+            (dspark_split || stage.features != nullptr || (phase == DFlashRoundPhase::Verify && batch_size != 1) ||
+             (phase == DFlashRoundPhase::Propose && k == 0))) {
+            throw std::logic_error("a split DFlash round runs one lane on one card, proposing at least one draft");
+        }
+        if (!dspark_split && phase != DFlashRoundPhase::Verify) {
             Tensor compact_features = state.execution.work.alloc(
                 DType::BF16, {state.execution.model.geometry.dflash.feature_rows,
                               frame.append_positions.ne[0], batch_size});
@@ -530,6 +540,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                              verify_ids.nb[1], k * sizeof(std::int32_t), batch_size,
                                              cudaMemcpyDeviceToDevice, stream));
             }
+        } else if (phase == DFlashRoundPhase::Verify && k > 0) {
+            // The drafts are the Propose phase's; at one lane this width's [k, 1] view is their prefix.
+            ops::speculative_prepare_verify_ids(anchors, drafts, extents, verify_ids, stream, frame.sampling);
         } else if (k == 0) {
             CUDA_CHECK(cudaMemcpyAsync(verify_ids.data, anchors.data, anchors.bytes(),
                                        cudaMemcpyDeviceToDevice, stream));
@@ -553,6 +566,13 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                          cudaMemcpyDeviceToDevice, stream));
         } else {
             propose_batch_impl<Variant>(state, frame, batch_size, k, envelopes);
+            if (phase == DFlashRoundPhase::Propose) {
+                CUDA_CHECK(cudaMemcpyAsync(state.host_egress.draft_confidence.data(), frame.draft_confidence.data,
+                                           static_cast<std::size_t>(k) * static_cast<std::size_t>(batch_size) *
+                                               sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream));
+                return;
+            }
             // frame.sampling: the reply-phase draft cut (speculative_prepare_verify_ids).
             ops::speculative_prepare_verify_ids(anchors, drafts, extents, verify_ids, stream, frame.sampling);
         }
