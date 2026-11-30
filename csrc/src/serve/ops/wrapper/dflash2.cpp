@@ -81,7 +81,8 @@ void dflash_select_top_k(const Tensor& logits, std::int32_t domain, Tensor& ids,
 
 void dflash_select_walk(const Tensor& anchors, const Tensor& ids, const Tensor& values,
                         const Tensor& hidden, const Tensor& predecessor, const Tensor& successor,
-                        std::int32_t positions, Tensor& drafts, cudaStream_t stream) {
+                        std::int32_t positions, Tensor& drafts, cudaStream_t stream,
+                        Tensor* confidence) {
     constexpr const char* op = "dflash_select_walk";
     const std::int32_t k       = ids.ne[0];
     const std::int32_t columns = ids.ne[1];
@@ -102,8 +103,12 @@ void dflash_select_walk(const Tensor& anchors, const Tensor& ids, const Tensor& 
     require(drafts.data != nullptr && drafts.dtype == DType::I32 && drafts.ne[0] == columns &&
                 drafts.ne[1] == 1 && drafts.is_contiguous(), op,
             "drafts must be a contiguous I32 [P*B] vector");
+    require(confidence == nullptr ||
+                (confidence->data != nullptr && confidence->dtype == DType::FP32 &&
+                 confidence->ne[0] == columns && confidence->ne[1] == 1 && confidence->is_contiguous()),
+            op, "confidence must be a contiguous F32 [P*B] vector");
     detail::dflash_select_walk_launch(anchors, ids, values, hidden, predecessor, successor,
-                                      positions, drafts, stream);
+                                      positions, drafts, confidence, stream);
 }
 
 } // namespace sinfer::ops

@@ -428,11 +428,12 @@ void propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             }
             ops::linear(proposal_hidden, state.execution.model.dflash->selector_projection,
                         selector.hidden, state.execution.device.stream);
+            Tensor confidence = frame.draft_confidence.view({proposals});
             ops::dflash_select_walk(anchors, selector.ids, selector.values, selector.hidden,
                                     state.execution.model.dflash->predecessor_codebook,
                                     state.execution.model.dflash->successor_codebook,
                                     static_cast<std::int32_t>(k), flat_drafts,
-                                    state.execution.device.stream);
+                                    state.execution.device.stream, &confidence);
         } else if (state.execution.proposal_head == ProposalHead::Full) {
             Tensor logits = state.execution.work.alloc(
                 DType::BF16, {state.execution.model.geometry.output_rows,

@@ -5556,6 +5556,21 @@ runtime::BatchedGeneratedRound ProgramImplCore::consume_dflash_round(runtime::Ro
                                                           row * width,
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
+            // SUROGATE_SERVE_DFLASH_CONF_LOG=<file>: one line per lane and round -- the batch size, the
+            // drafts k, the accepted drafts, the round seconds and the selector's k confidences (the
+            // offline study of a confidence-gated verify width).
+            static std::FILE* const conf_log = [] {
+                const char* path = std::getenv("SUROGATE_SERVE_DFLASH_CONF_LOG");
+                return path && *path ? std::fopen(path, "a") : nullptr;
+            }();
+            if (conf_log && active_dflash_window > 0) {
+                std::fprintf(conf_log, "%zu %u %d %.6f", lanes.size(), active_dflash_window, accepted_i, seconds);
+                for (std::uint32_t j = 0; j < active_dflash_window; ++j) {
+                    std::fprintf(conf_log, " %.5f", dflash_host_egress->draft_confidence[row * active_dflash_window + j]);
+                }
+                std::fputc('\n', conf_log);
+                std::fflush(conf_log);
+            }
             for (int col = 0; col < count_i; ++col) {
                 append_completion_score(lanes[row], dflash_host_egress->scores[row * width + col]);
             }

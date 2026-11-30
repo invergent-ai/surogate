@@ -191,7 +191,8 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
                                    const __nv_bfloat16* __restrict__ hidden,
                                    const __nv_bfloat16* __restrict__ predecessor,
                                    const __nv_bfloat16* __restrict__ successor, int k, int positions,
-                                   int dims, int vocab, std::int32_t* __restrict__ drafts) {
+                                   int dims, int vocab, std::int32_t* __restrict__ drafts,
+                                   float* __restrict__ confidence) {
     __shared__ float scores[32];
     __shared__ int previous;
     const int lane_index = static_cast<int>(blockIdx.x);
@@ -225,6 +226,12 @@ __global__ void dflash_walk_kernel(const std::int32_t* __restrict__ anchors,
             const int token  = ids[static_cast<long long>(column) * k + best];
             drafts[column]   = token;
             previous         = token;
+            if (confidence != nullptr) {
+                // The walk's own probability of its pick: softmax over the K pair scores.
+                float mass = 0.0F;
+                for (int j = 0; j < k; ++j) { mass += __expf(scores[j] - scores[best]); }
+                confidence[column] = 1.0F / mass;
+            }
         }
         __syncthreads();
     }

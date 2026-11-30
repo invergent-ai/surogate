@@ -40,7 +40,7 @@ void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tenso
 void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const Tensor& values,
                                const Tensor& hidden, const Tensor& predecessor,
                                const Tensor& successor, std::int32_t positions, Tensor& drafts,
-                               cudaStream_t stream) {
+                               Tensor* confidence, cudaStream_t stream) {
     const std::int32_t k     = ids.ne[0];
     const std::int32_t lanes = ids.ne[1] / positions;
     dflash_walk_kernel<<<lanes, 32 * k, 0, stream>>>(
@@ -48,7 +48,8 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
         static_cast<const float*>(values.data), static_cast<const __nv_bfloat16*>(hidden.data),
         static_cast<const __nv_bfloat16*>(predecessor.data),
         static_cast<const __nv_bfloat16*>(successor.data), k, positions, hidden.ne[0],
-        predecessor.ne[1], static_cast<std::int32_t*>(drafts.data));
+        predecessor.ne[1], static_cast<std::int32_t*>(drafts.data),
+        confidence != nullptr ? static_cast<float*>(confidence->data) : nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 

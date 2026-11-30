@@ -331,6 +331,8 @@ void DFlashDecodeState::set_width(std::uint32_t width) {
     matrix(verify_ids);
     matrix(target_argmax);
     draft_tokens = Tensor(draft_tokens.data, draft_tokens.dtype, {std::max(1, w - 1), batch});
+    draft_confidence =
+        Tensor(draft_confidence.data, draft_confidence.dtype, {std::max(1, w - 1), batch});
     target_logits =
         Tensor(target_logits.data, target_logits.dtype, {target_logits.ne[0], w, batch});
     target_hidden =
@@ -386,6 +388,8 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
         egress_tensor(offsetof(DFlashDecodeEgress, licensed_counts), DType::I32, {batch});
     accepted_drafts =
         egress_tensor(offsetof(DFlashDecodeEgress, accepted_drafts), DType::I32, {batch});
+    draft_confidence = egress_tensor(offsetof(DFlashDecodeEgress, draft_confidence), DType::FP32,
+                                     {std::max(1, drafts), batch});
     proposal_ids               = layout.proposal_ids.bind(backing);
     proposal_positions         = layout.proposal_positions.bind(backing);
     append_positions           = layout.append_positions.bind(backing);
