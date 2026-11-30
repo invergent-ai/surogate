@@ -2,6 +2,7 @@
 #include "core/device_footprint.h"
 #include "core/memory_trace.h"
 #include "core/sleep.h"
+#include "ops/linear/w8/w8_q4.h"
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8a8/w4fp4_plane.h"
 #include "ops/linear/w8a8/w8fp8_plane.h"
@@ -653,6 +654,27 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         model.dflash && family::draft_head_w8_requested()) {
         draft_head_w8_ = family::prepare_draft_head_w8(model.output_head, device.stream);
         trace_memory_phase("DFlash draft head prepared");
+    }
+    // SUROGATE_SERVE_DFLASH_Q4=1: the drafter's W8 linears get 4-bit copies its decode-width calls read
+    // (ops/linear/w8/w8_q4.h); the drafter only proposes, so this moves acceptance, never the output.
+    if (speculative_backend == SpeculativeBackend::DFlash && model.dflash && ops::w8_q4_enabled()) {
+        int copies     = 0;
+        const auto add = [&](const Weight& w) { copies += ops::w8_q4_prepare(w, device.stream) ? 1 : 0; };
+        add(model.dflash->feature_projection);
+        add(model.dflash->selector_projection);
+        for (const auto& L : model.dflash->layers) {
+            add(L.query_key_value);
+            add(L.context_key);
+            add(L.context_value);
+            add(L.attention_output);
+            add(L.gate_up);
+            add(L.down);
+            add(L.attention_conv_projection);
+            add(L.mlp_conv_projection);
+        }
+        std::fprintf(stderr, "engine: the DFlash drafter reads 4-bit copies of %d W8 linears at decode widths (%.1f MiB)\n",
+                     copies, static_cast<double>(ops::w8_q4_bytes()) / (1024.0 * 1024.0));
+        trace_memory_phase("DFlash drafter 4-bit linears prepared");
     }
     // Adapters are bound by now (the target binds them with its frontend), so this is the
     // engine's answer for its whole life: which flavors its rounds take and, below, which

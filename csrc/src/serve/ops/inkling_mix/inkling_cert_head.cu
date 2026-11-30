@@ -6,6 +6,7 @@
 #include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/inkling_mix/inkling_pack12.h"
+#include "ops/inkling_mix/q4_tile.cuh"
 
 #include <cuda_bf16.h>
 #include <math_constants.h>
@@ -38,13 +39,8 @@ ScopedHeadCertificate::~ScopedHeadCertificate() { g_certificate = previous_; }
 
 namespace {
 
-// The proxy: 16-row x 64-column tiles, row blocks outer, k tiles inner (pack12's order). A tile is 512 bytes of int4
-// codes in m16n8k16 A-fragment order -- lane L's 16 bytes [16 L, 16 L + 16), word s (the k16 step) holding fragment
-// register r's two values at bits 4 r (element 0) and 16 + 4 r (element 1), code = q + 8, q in [-7, 7] -- then 64
-// scale bytes, [row][k16 step]. A scale byte c is 0 (scale 0) or (1 + (c & 7) / 8) * 2^((c >> 3) + ebias): four
-// significant bits, so q * scale has at most seven and the decoded weight is exact in BF16.
-constexpr int kTile      = 576;
-constexpr int kCodeBytes = 512;
+using q4::kTile;
+using q4::kCodeBytes;
 constexpr float kDelta   = 1e-3F; // softcap-space margin, far above the softcap's rounding (~1.2e-5)
 
 struct Proxy {
@@ -72,24 +68,6 @@ constexpr std::size_t align_up(std::size_t v) { return (v + 255) / 256 * 256; }
 
 __device__ __forceinline__ float bf16_value(std::uint16_t bits) { return __uint_as_float(static_cast<unsigned>(bits) << 16); }
 
-/// The smallest scale code whose value is >= v (v > 0), clamped to the code range.
-__device__ __forceinline__ int scale_code_up(float v, int ebias) {
-    if (!(v > 0.0F)) { return 0; }
-    int x        = 0;
-    const float f = frexpf(v, &x); // v = f 2^x, f in [0.5, 1)
-    int m        = static_cast<int>(ceilf((2.0F * f - 1.0F) * 8.0F));
-    int e        = x - 1;
-    if (m >= 8) { m = 0; e += 1; }
-    int code_e = e - ebias;
-    if (code_e < 1) { return 1 << 3; } // the smallest scale, still >= v
-    if (code_e > 31) { code_e = 31; m = 7; }
-    return (code_e << 3) | m;
-}
-
-__device__ __forceinline__ float scale_value(int code, int ebias) {
-    return code == 0 ? 0.0F : ldexpf(static_cast<float>(8 + (code & 7)), (code >> 3) + ebias - 3);
-}
-
 /// floor(log2(amax / 7)) over every group of 16, maximum into *emax.
 __global__ void cert_exponent_kernel(const std::uint16_t* __restrict__ w, std::int64_t groups, int* emax) {
     int best = INT_MIN;
@@ -98,11 +76,7 @@ __global__ void cert_exponent_kernel(const std::uint16_t* __restrict__ w, std::i
         float amax = 0.0F;
 #pragma unroll
         for (int j = 0; j < 16; ++j) { amax = fmaxf(amax, fabsf(bf16_value(w[i * 16 + j]))); }
-        if (amax > 0.0F) {
-            int x = 0;
-            (void)frexpf(amax / 7.0F, &x);
-            best = max(best, x - 1);
-        }
+        if (amax > 0.0F) { best = max(best, q4::group_exponent(amax)); }
     }
     for (int o = 16; o > 0; o >>= 1) { best = max(best, __shfl_xor_sync(0xffffffffU, best, o)); }
     if ((threadIdx.x & 31) == 0 && best != INT_MIN) { atomicMax(emax, best); }
@@ -126,51 +100,15 @@ __global__ void cert_quant_kernel(const std::uint16_t* __restrict__ w, std::int3
     for (int h = 0; h < 2; ++h) {
         const int row = rb * 16 + ri + 8 * h;
         float v[16];
-        float amax = 0.0F;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            v[j] = bf16_value(w[static_cast<std::int64_t>(row) * k + g * 16 + j]);
-            amax = fmaxf(amax, fabsf(v[j]));
-        }
-        int best_code    = 0;
-        double best_err  = 0.0;
-        bool have        = false;
-        const float tries[5] = {1.0F, 0.95F, 0.9F, 0.85F, 0.8F};
-        for (int f = 0; f < 5 && amax > 0.0F; ++f) {
-            const int code = scale_code_up(amax / 7.0F * tries[f], ebias);
-            const float sv = scale_value(code, ebias);
-            double err     = 0.0;
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const float q = fminf(7.0F, fmaxf(-7.0F, rintf(v[j] / sv)));
-                const double d = static_cast<double>(v[j]) - static_cast<double>(q) * sv;
-                err += d * d;
-            }
-            if (!have || err < best_err) { have = true; best_err = err; best_code = code; }
-        }
-        const float sv = scale_value(best_code, ebias);
-        double d2 = 0.0, w2 = 0.0, p2 = 0.0;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const float q  = sv > 0.0F ? fminf(7.0F, fmaxf(-7.0F, rintf(v[j] / sv))) : 0.0F;
-            const double p = static_cast<double>(q) * sv;
-            const double d = static_cast<double>(v[j]) - p;
-            d2 += d * d;
-            w2 += static_cast<double>(v[j]) * v[j];
-            p2 += p * p;
-            const unsigned code = static_cast<unsigned>(static_cast<int>(q) + 8);
-            const int r = h + ((j >= 8) ? 2 : 0), e = j & 1, lane_j = (j & 7) >> 1;
-            words[lane_j] |= code << ((e ? 16 : 0) + 4 * r);
-        }
-        tile[kCodeBytes + (ri + 8 * h) * 4 + s] = static_cast<std::uint8_t>(best_code);
-        atomicAdd(&sums[row * 3 + 0], d2);
-        atomicAdd(&sums[row * 3 + 1], w2);
-        atomicAdd(&sums[row * 3 + 2], p2);
+        for (int j = 0; j < 16; ++j) { v[j] = bf16_value(w[static_cast<std::int64_t>(row) * k + g * 16 + j]); }
+        double sums_row[3] = {0.0, 0.0, 0.0};
+        q4::quantize_group(v, ebias, tile, ri + 8 * h, s, words, sums_row);
+        atomicAdd(&sums[row * 3 + 0], sums_row[0]);
+        atomicAdd(&sums[row * 3 + 1], sums_row[1]);
+        atomicAdd(&sums[row * 3 + 2], sums_row[2]);
     }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        *reinterpret_cast<unsigned*>(tile + (ri * 4 + j) * 16 + s * 4) = words[j];
-    }
+    q4::store_words(tile, ri, s, words);
 }
 
 /// bound[row] = |w - p| + 2^-10 (|w| + |p|), rounded upward with a little slack.
@@ -224,24 +162,6 @@ __global__ void __launch_bounds__(256) cert_prepare_kernel(const SamplingConfig*
     }
     __syncthreads();
     if (threadIdx.x == 0) { st->eligible = bad ? 0U : 1U; }
-}
-
-__device__ __forceinline__ unsigned word_of(const uint4& v, int i) {
-    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
-}
-
-__device__ __forceinline__ unsigned scale_pair(unsigned code, int ebias) {
-    const unsigned bits =
-        code == 0U ? 0U : ((static_cast<unsigned>((code >> 3) + ebias + 127) & 0xffU) << 7) | ((code & 7U) << 4);
-    return bits | (bits << 16);
-}
-
-__device__ __forceinline__ unsigned decode_pair(unsigned word, int r, unsigned scale) {
-    const unsigned v = ((word >> (4 * r)) & 0x000F000FU) | 0x43004300U; // bf16 128 + code, both halves
-    __nv_bfloat162 q = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&v),
-                               __halves2bfloat162(__ushort_as_bfloat16(0x4308), __ushort_as_bfloat16(0x4308)));
-    __nv_bfloat162 p = __hmul2(q, *reinterpret_cast<const __nv_bfloat162*>(&scale)); // exact: <= 7 significant bits
-    return *reinterpret_cast<const unsigned*>(&p);
 }
 
 struct ProxyArgs {
@@ -307,11 +227,11 @@ __global__ void __launch_bounds__(128) cert_proxy_kernel(const __grid_constant__
             unsigned frag[4][4];
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
-                const unsigned word = word_of(codes[j], s);
-                const unsigned lo   = scale_pair((slo[j] >> (8 * s)) & 0xffU, a.ebias);
-                const unsigned hi   = scale_pair((shi[j] >> (8 * s)) & 0xffU, a.ebias);
+                const unsigned word = q4::word_of(codes[j], s);
+                const unsigned lo   = q4::scale_pair((slo[j] >> (8 * s)) & 0xffU, a.ebias);
+                const unsigned hi   = q4::scale_pair((shi[j] >> (8 * s)) & 0xffU, a.ebias);
 #pragma unroll
-                for (int r = 0; r < 4; ++r) { frag[s][r] = decode_pair(word, r, (r & 1) ? hi : lo); }
+                for (int r = 0; r < 4; ++r) { frag[s][r] = q4::decode_pair(word, r, (r & 1) ? hi : lo); }
             }
             if (t + P < k_tiles) { load(t + P, j); }
 #pragma unroll
