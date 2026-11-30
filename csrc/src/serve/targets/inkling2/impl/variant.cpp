@@ -6,8 +6,10 @@
 #include "targets/inkling2/impl/visits.h"
 
 #include "api/ops/embedding.h"
+#include "api/ops/head_certificate.h"
 #include "api/ops/inkling_mix.h"
 #include "core/device.h"
+#include "ops/inkling_mix/inkling_cert_head.h"
 #include "family/impl/runtime/target_support.h"
 
 #include <cstdlib>
@@ -139,11 +141,28 @@ void Variant::lm_head(const ModelView& model, const Tensor& hidden, Tensor& logi
         throw std::logic_error("inkling2: the LM head writes FP32 [201024, T] logits from a [2304, T] hidden");
     }
     const std::int32_t tokens = hidden.ne[1] * hidden.ne[2];
-    // The invariant GEMM: a column's logits do not depend on how many columns share the head.
-    ops::inkling_gemm_inv(model.output_head.qdata, C::output_rows, C::hidden, hidden.data, tokens, logits.data,
-                          DType::FP32, C::output_rows, {}, nullptr, 0, stream);
+    // A greedy speculative verify reads these logits only through argmax: the certified head computes exactly the
+    // rows that can win (ops/inkling_mix/inkling_cert_head.h, opt-in); any other round runs the whole head.
+    const ops::HeadCertificate* cert = ops::head_certificate();
+    if (cert == nullptr || cert->lanes <= 0 || tokens != cert->lanes * cert->width ||
+        !ops::inkling_cert_lm_head(model.output_head.qdata, C::output_rows, C::hidden, hidden.data, tokens,
+                                   cert->lanes, static_cast<float*>(logits.data),
+                                   C::output_rows, cert->configs, cert->domain, C::logit_softcap, stream)) {
+        // The invariant GEMM: a column's logits do not depend on how many columns share the head.
+        ops::inkling_gemm_inv(model.output_head.qdata, C::output_rows, C::hidden, hidden.data, tokens, logits.data,
+                              DType::FP32, C::output_rows, {}, nullptr, 0, stream);
+    }
     ops::inkling_softcap_f32(static_cast<float*>(logits.data), C::output_rows, tokens, C::output_rows,
                              C::logit_softcap, stream);
+}
+
+bool Variant::draft_head_logits(const ModelView& model, const Tensor& hidden, Tensor& logits, cudaStream_t stream) {
+    if (!ops::inkling_draft_head_int4_requested() || logits.dtype != DType::BF16 || logits.ne[0] != C::output_rows ||
+        hidden.dtype != DType::BF16 || hidden.ne[0] != C::hidden || !hidden.is_contiguous() || !logits.is_contiguous()) {
+        return false;
+    }
+    return ops::inkling_proxy_logits(model.output_head.qdata, C::output_rows, C::hidden, hidden.data,
+                                     static_cast<std::int32_t>(hidden.ne[1]), logits.data, C::output_rows, stream);
 }
 
 void Variant::prepare_lm_head(std::int32_t) {

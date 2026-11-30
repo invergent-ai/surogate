@@ -12,10 +12,12 @@
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/inkling_mix/inkling_cert_head.h"
 #include "ops/inkling_mix/inkling_pack12.h"
 #include "ops/kernel/func_attribute.cuh"
 
 #include <cuda_bf16.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <atomic>
@@ -77,6 +79,11 @@ struct Args {
     // Packed (pack12) launches: the weight's 12-bit view, per problem in group mode.
     Pack12View p12;
     Pack12View g_p12[kMaxGroup];
+    // A certified head round (inkling_cert_head.h; pack12 FP32, one problem): 1 = warp w computes the seed block of
+    // column w; 2 = the blocks `need` marks, -inf in the others, unless the state is ineligible or fell back.
+    const InklingCertState* cert;
+    const std::uint8_t* need;
+    std::int32_t cert_mode;
 };
 
 __device__ __forceinline__ int swizzled_col(int row, int col) {
@@ -238,7 +245,21 @@ __global__ __launch_bounds__(128) void gemm_inv_p12_kernel(const __grid_constant
     const Pack12View pw = a.grouped ? a.g_p12[b] : a.p12;
     const auto* x       = a.grouped ? a.g_x[b] : a.x;
     const int rows      = a.grouped ? a.g_rows[b] : a.rows;
-    const int rb        = static_cast<int>(blockIdx.x) * 4 + warp;
+    int rb              = static_cast<int>(blockIdx.x) * 4 + warp;
+    if constexpr (kStore == Store::Fp32) {
+        if (a.cert_mode == 1) {
+            if (!a.cert->eligible || rb >= a.tokens || a.cert->seed[rb] == 0ULL) { return; }
+            rb = static_cast<int>((~static_cast<unsigned>(a.cert->seed[rb])) >> 4);
+        } else if (a.cert_mode == 2 && rb * 16 < rows && a.cert->eligible && !a.cert->fallback && !a.need[rb]) {
+            for (int i = lane; i < 16 * a.tokens; i += 32) {
+                const int row = rb * 16 + (i & 15);
+                if (row < rows) {
+                    static_cast<float*>(a.out)[static_cast<std::int64_t>(i >> 4) * a.ldc + row] = -CUDART_INF_F;
+                }
+            }
+            return;
+        }
+    }
     if (rb * 16 >= rows) { return; } // no barrier below
     const int k_tiles = a.k / 64;
     const std::uint8_t* tiles = pw.tiles + static_cast<std::int64_t>(rb) * k_tiles * 1536;
@@ -565,6 +586,29 @@ void launch_p12(const Args& a, cudaStream_t stream) {
 }
 
 } // namespace
+
+bool inkling_gemm_inv_p12_cert(const void* weight, std::int32_t n, std::int32_t k, const void* x, std::int32_t tokens,
+                               float* out, std::int32_t ldc, const InklingCertState* state, int mode,
+                               const std::uint8_t* need, cudaStream_t stream) {
+    if (tokens <= 0 || tokens > kInklingCertMaxTokens || k % kBlockK != 0 || state == nullptr ||
+        (mode == 2 && need == nullptr) || (mode != 1 && mode != 2)) {
+        return false;
+    }
+    Args a{static_cast<const __nv_bfloat16*>(weight), static_cast<const __nv_bfloat16*>(x), out, n, k, tokens, ldc,
+           k, 1, 0, 0, 0};
+    if (!inkling_pack12_get(weight, n, k, stream, a.p12)) { return false; }
+    a.cert      = state;
+    a.need      = need;
+    a.cert_mode = mode;
+    if (mode == 1) { // a warp per column's seed block
+        CUDA_CHECK(pdl::launch_dependent({dim3(static_cast<unsigned>((tokens + 3) / 4)), dim3(128), 0, stream},
+                                         gemm_inv_p12_kernel<8, Store::Fp32>, a));
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        launch_p12<Store::Fp32>(a, stream);
+    }
+    return true;
+}
 
 std::int32_t inkling_gemm_split(std::int32_t n, std::int32_t k) noexcept {
     // Small n and long k only (the controller `down`, the dynamic taps): one chain per element would leave

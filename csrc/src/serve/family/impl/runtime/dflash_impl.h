@@ -239,6 +239,17 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
     }
 }
 
+/// A target's own drafter head into BF16 [output_rows, T] logits, when it has one and takes this round.
+template <class V, class Model>
+bool draft_head_logits_if(const Model& model, const Tensor& hidden, Tensor& logits, cudaStream_t stream) {
+    if constexpr (requires { V::draft_head_logits(model, hidden, logits, stream); }) {
+        return V::draft_head_logits(model, hidden, logits, stream);
+    } else {
+        (void)model; (void)hidden; (void)logits; (void)stream;
+        return false;
+    }
+}
+
 template <class V>
 void propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& frame,
                         std::int32_t batch_size, std::uint32_t k, DFlashEnvelopes envelopes) {
@@ -414,9 +425,12 @@ void propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             const Weight& full_head = state.execution.draft_head != nullptr
                                           ? *state.execution.draft_head
                                           : state.execution.model.output_head;
-            ops::linear(proposal_hidden,
-                        full ? full_head : state.execution.model.optimized_proposal->head,
-                        logits, state.execution.device.stream);
+            if (!full || !draft_head_logits_if<V>(state.execution.model, proposal_hidden, logits,
+                                                  state.execution.device.stream)) {
+                ops::linear(proposal_hidden,
+                            full ? full_head : state.execution.model.optimized_proposal->head,
+                            logits, state.execution.device.stream);
+            }
             auto selector = workspace_recipe::dflash_selector(state.execution.work, proposals, config);
             ops::dflash_select_top_k(logits, domain, selector.ids, selector.values,
                                      state.execution.device.stream);
@@ -440,10 +454,13 @@ void propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             Tensor logits = state.execution.work.alloc(
                 DType::BF16, {state.execution.model.geometry.output_rows,
                               static_cast<std::int32_t>(k) * batch_size});
-            ops::linear(proposal_hidden,
-                        state.execution.draft_head != nullptr ? *state.execution.draft_head
-                                                              : state.execution.model.output_head,
-                        logits, state.execution.device.stream);
+            if (!draft_head_logits_if<V>(state.execution.model, proposal_hidden, logits,
+                                         state.execution.device.stream)) {
+                ops::linear(proposal_hidden,
+                            state.execution.draft_head != nullptr ? *state.execution.draft_head
+                                                                  : state.execution.model.output_head,
+                            logits, state.execution.device.stream);
+            }
             ops::argmax(logits, flat_drafts, state.execution.model.geometry.token_domain,
                         state.execution.device.stream);
         } else {

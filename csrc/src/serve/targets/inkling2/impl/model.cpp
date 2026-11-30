@@ -1,6 +1,7 @@
 // Inkling-2-Mini loaded model: the 48-visit served geometry, the ModelView whose 48 FullLayer entries
 // alias the 24 physical layers the loader binds, and the load-time query arithmetic (ARTIFACT.md 5).
 
+#include "ops/inkling_mix/inkling_cert_head.h"
 #include "ops/inkling_mix/inkling_pack12.h"
 #include "core/device.h"
 #include "targets/inkling2/impl/model.h"
@@ -208,6 +209,16 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         if (weights.globals.has_head) { pack(weights.globals.output_head, 0, C::output_rows); }
         std::fprintf(stderr, "inkling2: pack12 copies of the dense BF16 weights: %.1f MiB\n",
                      static_cast<double>(ops::inkling_pack12_bytes()) / (1024.0 * 1024.0));
+        if ((ops::inkling_cert_head_enabled() || ops::inkling_draft_head_int4_requested()) && weights.globals.has_head &&
+            weights.globals.output_head.qtype == QType::BF16_CTRL &&
+            ops::inkling_cert_head_prepare(weights.globals.output_head.qdata, C::output_rows,
+                                           weights.globals.output_head.k, nullptr)) {
+            std::fprintf(stderr, "inkling2: a 4-bit proxy of the LM head (certified greedy head %s, drafter head %s), "
+                                 "%.1f MiB\n",
+                         ops::inkling_cert_head_enabled() ? "on" : "off",
+                         ops::inkling_draft_head_int4_requested() ? "on" : "off",
+                         static_cast<double>(ops::inkling_cert_head_bytes()) / (1024.0 * 1024.0));
+        }
     }
     model.weights = &weights;
     model.queries = &queries;
