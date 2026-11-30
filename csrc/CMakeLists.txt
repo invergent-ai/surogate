@@ -1618,6 +1618,7 @@ set_source_files_properties(
 target_sources(sinfer_ops PRIVATE
   ${SERVE_ROOT}/ops/inkling_mix/inkling_mix.cu
   ${SERVE_ROOT}/ops/inkling_mix/inkling_gemm_inv.cu
+  ${SERVE_ROOT}/ops/inkling_mix/inkling_pack12.cu
   ${SERVE_ROOT}/ops/inkling_mix/inkling_head_logprob.cu
   ${SERVE_ROOT}/ops/inkling_mix/inkling_lora.cu
   ${SERVE_ROOT}/ops/inkling_mix/inkling_gemm_f32.cpp)

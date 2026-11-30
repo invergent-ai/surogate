@@ -1,6 +1,8 @@
 // Inkling-2-Mini loaded model: the 48-visit served geometry, the ModelView whose 48 FullLayer entries
 // alias the 24 physical layers the loader binds, and the load-time query arithmetic (ARTIFACT.md 5).
 
+#include "ops/inkling_mix/inkling_pack12.h"
+#include "core/device.h"
 #include "targets/inkling2/impl/model.h"
 #include "targets/inkling2/impl/visits.h"
 #include "family/impl/load/dflash.h"
@@ -180,6 +182,33 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     weights  = load::load_weights(plan.plan, backing);
     derive_attn_res_queries(weights.globals, queries);
     derive_rel_tables(weights, queries);
+    // SUROGATE_SERVE_INKLING_PACK12=1: lossless 12-bit copies of the dense BF16 projections and the LM head, which
+    // the invariant GEMM reads at decode widths (ops/inkling_mix/inkling_pack12.h).
+    if (ops::inkling_pack12_enabled()) {
+        CUDA_CHECK(cudaDeviceSynchronize()); // the loader's uploads may still be in flight on its own streams
+        ops::Pack12View view;
+        const auto pack = [&](const Weight& w, std::int32_t row_begin, std::int32_t rows) {
+            if (w.qtype == QType::BF16_CTRL && w.qdata != nullptr && w.k % 64 == 0) {
+                (void)ops::inkling_pack12_get(static_cast<const std::uint16_t*>(w.qdata) +
+                                                  static_cast<std::int64_t>(row_begin) * w.k,
+                                              rows, w.k, nullptr, view);
+            }
+        };
+        // The slices the forward hands the invariant GEMM (forward.cpp): qkvr whole and as its q-side / K / V
+        // groups, wo, the global visits' dynamic-tap projections, and the head.
+        for (const auto& L : weights.layers) {
+            pack(L.qkvr, 0, C::qkvr_rows);
+            pack(L.qkvr, 0, C::qkvr_query_end);
+            pack(L.qkvr, C::qkvr_k_begin, C::qkvr_v_begin - C::qkvr_k_begin);
+            pack(L.qkvr, C::qkvr_v_begin, C::qkvr_rows - C::qkvr_v_begin);
+            pack(L.output, 0, L.output.n);
+            if (L.k_conv_proj) { pack(*L.k_conv_proj, 0, L.k_conv_proj->n); }
+            if (L.v_conv_proj) { pack(*L.v_conv_proj, 0, L.v_conv_proj->n); }
+        }
+        if (weights.globals.has_head) { pack(weights.globals.output_head, 0, C::output_rows); }
+        std::fprintf(stderr, "inkling2: pack12 copies of the dense BF16 weights: %.1f MiB\n",
+                     static_cast<double>(ops::inkling_pack12_bytes()) / (1024.0 * 1024.0));
+    }
     model.weights = &weights;
     model.queries = &queries;
     if (weights.has_draft) {
