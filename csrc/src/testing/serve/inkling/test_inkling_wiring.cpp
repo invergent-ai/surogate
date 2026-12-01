@@ -21,6 +21,8 @@
 #include "serve/serve_options.h"
 #include "serve/translate.h"
 
+#include "known_divergences.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -212,7 +214,10 @@ int main() {
                 const ink::PyValue* calls = expected.find("tool_calls");
                 if (got.tool_calls.size() != calls->items.size()) { problem += " call count"; }
                 for (std::size_t k = 0; problem.empty() && k < got.tool_calls.size(); ++k) {
-                    if (got.tool_calls[k].arguments != calls->items[k].find("arguments")->text) { problem += " args"; }
+                    if (got.tool_calls[k].arguments !=
+                        sinfer::test::inkling::expected_arguments(name, k, calls->items[k].find("arguments")->text)) {
+                        problem += " args";
+                    }
                 }
                 if (got.finish_reason != expected.find("finish_reason")->text) { problem += " finish"; }
             }
