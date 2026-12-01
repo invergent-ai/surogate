@@ -444,7 +444,11 @@ void propose_batch_impl(DFlashBatchContext& state, family::DFlashDecodeState& fr
             }
             ops::linear(proposal_hidden, state.execution.model.dflash->selector_projection,
                         selector.hidden, state.execution.device.stream);
-            Tensor confidence = frame.draft_confidence.view({proposals});
+            // [k, lanes] for the round's lanes: a prefix of the [width - 1, maximum batch] egress rows.
+            if (frame.draft_confidence.numel() < static_cast<std::int64_t>(proposals)) {
+                throw std::logic_error("dflash: the draft confidence egress is smaller than the round");
+            }
+            Tensor confidence(frame.draft_confidence.data, DType::FP32, {proposals});
             ops::dflash_select_walk(anchors, selector.ids, selector.values, selector.hidden,
                                     state.execution.model.dflash->predecessor_codebook,
                                     state.execution.model.dflash->successor_codebook,
