@@ -2,18 +2,23 @@
 //
 // The drafter's 8 query rows sit at the block's last position, anchor + 7 (ops::dspark_block_query_positions). For a
 // lane whose frontier (the anchor) is within 8 tokens of the sequence capacity, that position is past the capacity:
-// the attention then reads the key block of logical page `capacity / 64`, i.e. entry 4,096 of a 4,096-entry
-// block-table row -- the NEXT row's first page id, or memory past the table. On an elastic KV pool that id often names
-// an unmapped page, and the engine died (FAULT_PDE, VIRT_READ) at device.cu:176.
+// the attention then reads the key block of logical page `capacity / 64`, i.e. index `capacity / 64` (0-based), one
+// past the lane's block-table row -- the NEXT row's first page id, or memory past the table. On an elastic KV pool that
+// id often names an unmapped page, and the engine died with cudaErrorIllegalAddress (FAULT_PDE, VIRT_READ).
 //
 // The fix clamps the query position to limit - 1 (dspark_block_attention's hi = min(anchor + 8, limit)). This test
 // builds a 2-row plane whose second row holds only an out-of-range page id, then checks, for a local (1,032) and a
 // global layer:
 //   1. positions: anchor + 7 when the block fits, limit - 1 when it does not;
-//   2. a block that ends past the limit (anchor = limit - 3) gives bit for bit the output of the block whose last
-//      position is the limit's (anchor = limit - 8): same keys, same query position, no read of the poisoned row.
+//   2. a block that ends past the limit (anchor = limit - 3) runs without a fault and gives bit for bit the output of
+//      the block whose last position is limit - 1 (anchor = limit - 8): same keys, same query position;
+//   3. that output matches the naive route (ops::dspark_block_attention, an independent kernel that bounds its keys
+//      by `limit` itself) over the same key set, [limit - 1032, limit) (local; the naive block at anchor limit - 8)
+//      or [0, limit) (global; the naive block at anchor limit - 3), within the attention tolerance of
+//      sinfer_dspark_test (<= 2 bf16 ulp on <= 2 % of the elements).
 // With DSPARK_CONTEXT_END_UNCLAMPED=1 it runs step 2 with the old positions (anchor + 7) instead: that read faults
 // (cudaErrorIllegalAddress) or reads the poisoned row -- the failure the fix removes.
+// The engine's call site (dspark_propose passes the planes' limit) is not exercised here.
 //
 // Usage: sinfer_dspark_context_end_test   (needs a CUDA device; exit 77 = skipped without one)
 
@@ -26,6 +31,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -166,6 +172,55 @@ std::vector<std::uint16_t> draft_attention(const Fixture& f, int window, std::in
     return result;
 }
 
+/// The naive route (ops::dspark_block_attention) for one lane at `anchor`, same q and plane, limit = kLimit.
+std::vector<std::uint16_t> naive_attention(const Fixture& f, int window, std::int32_t anchor) {
+    std::int32_t* anchors = upload(std::vector<std::int32_t>{anchor});
+    std::int32_t* rows    = upload(std::vector<std::int32_t>{0});
+    void* out             = nullptr;
+    cuda_ok(cudaMalloc(&out, static_cast<std::size_t>(128) * 24 * 8 * 2), "cudaMalloc out");
+    ops::DSparkPagedPlane plane;
+    plane.k_pages      = f.k;
+    plane.v_pages      = f.v;
+    plane.block_tables = f.tables;
+    plane.table_stride = kLogical;
+    plane.fp8          = true;
+    plane.limit        = kLimit;
+    ops::dspark_block_attention(f.q, 128 * 24, anchors, rows, 1, window, 0.08838834764831845F, plane, out, nullptr);
+    cuda_ok(cudaDeviceSynchronize(), "naive draft attention");
+    auto result = download<std::uint16_t>(out, static_cast<std::size_t>(128) * 24 * 8);
+    cudaFree(out);
+    cudaFree(rows);
+    cudaFree(anchors);
+    return result;
+}
+
+float from_bf16(std::uint16_t b) {
+    const std::uint32_t u = static_cast<std::uint32_t>(b) << 16;
+    float f = 0.0F;
+    std::memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+/// sinfer_dspark_test's attention tolerance: an element is over when |got - ref| > 2 * 2^-7 * max(|ref|, rms(ref) / 4);
+/// at most 2 % of the elements may be over, none by more than 16 ulp.
+bool close(const std::vector<std::uint16_t>& got, const std::vector<std::uint16_t>& ref, std::string& stats) {
+    double ss = 0.0;
+    for (const auto r : ref) { ss += static_cast<double>(from_bf16(r)) * from_bf16(r); }
+    const float floor = static_cast<float>(std::sqrt(ss / static_cast<double>(ref.size()))) / 4.0F;
+    std::size_t over = 0;
+    float worst      = 0.0F;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+        const float r = from_bf16(ref[i]), g = from_bf16(got[i]);
+        const float ulps = std::fabs(g - r) / (std::ldexp(1.0F, -7) * std::max(std::fabs(r), floor));
+        worst            = std::max(worst, ulps);
+        if (!(ulps <= 2.0F)) { ++over; }
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "over 2 ulp %zu of %zu, max %.2f ulp", over, ref.size(), worst);
+    stats = buf;
+    return over * 50 <= ref.size() && worst <= 16.0F;
+}
+
 } // namespace
 
 int main() {
@@ -196,11 +251,17 @@ int main() {
     }
     // 2. A block that ends past the limit reads the keys below it only: bit for bit the block whose last position is
     //    limit - 1 (same keys, same query position). The poisoned next row is never read.
+    // 3. The same output from the naive route over the same key set.
     for (const int window : {1032, 0}) {
         const std::string layer = window > 0 ? "local 1032" : "global";
         const auto reference = draft_attention(f, window, kLimit - 8, false);
         const auto end       = draft_attention(f, window, kLimit - 3, unclamped);
         check(reference == end, "draft attention (" + layer + ") at anchor limit - 3 == at limit - 8, bitwise");
+        const auto naive = naive_attention(f, window, window > 0 ? kLimit - 8 : kLimit - 3);
+        std::string stats;
+        const bool ok = close(end, naive, stats);
+        std::printf("  %s vs naive: %s\n", layer.c_str(), stats.c_str());
+        check(ok, "draft attention (" + layer + ") at anchor limit - 3 ~= naive route, same keys");
     }
     std::printf("%s\n", g_failures == 0 ? "ALL PASS" : "FAILURES");
     return g_failures == 0 ? 0 : 1;
