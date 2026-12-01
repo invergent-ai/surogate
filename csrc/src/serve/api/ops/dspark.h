@@ -108,10 +108,14 @@ void dspark_embed_block(const std::int32_t* anchors, std::int32_t batch, const v
 void dspark_block_positions(const std::int32_t* anchor_positions, std::int32_t batch, std::int32_t* positions,
                             cudaStream_t stream);
 
-/// positions[j + 8 * b] = anchor_positions[b] + 7, j < 8: the block's query positions for the Inkling draft attention
-/// (every row of a lane sits at the block's last position, so all see one key set).
-void dspark_block_query_positions(const std::int32_t* anchor_positions, std::int32_t batch, std::int32_t* positions,
-                                  cudaStream_t stream);
+/// positions[j + 8 * b] = min(anchor_positions[b] + 7, limit - 1), j < 8: the block's query positions for the Inkling
+/// draft attention (every row of a lane sits at the block's last position, so all see one key set). `limit` is the
+/// plane's sequence capacity (DSparkPagedPlane::limit): a block near the end of the context sees the keys below it,
+/// as dspark_block_attention's hi = min(anchor + 8, limit). Unclamped, a lane whose frontier is within 8 of the
+/// capacity read keys at positions >= capacity, i.e. the block-table entry one past its row: the next row's page ids,
+/// or memory past the table; on an elastic KV pool that faults with cudaErrorIllegalAddress.
+void dspark_block_query_positions(const std::int32_t* anchor_positions, std::int32_t batch, std::int32_t limit,
+                                  std::int32_t* positions, cudaStream_t stream);
 
 /// One draft-KV plane of the paged pool: [page][kv head 8][64 tokens][128] like the target's planes; FP8 e4m3
 /// unit scale (satfinite) or BF16. `block_tables` rows of `table_stride` I32 page ids.

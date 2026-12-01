@@ -219,6 +219,11 @@ sinfer_add_op_test(sinfer_inkling_wo_bench SOURCES targets/inkling2/bench_wo_nar
 # vector dir with mtp.safetensors).
 sinfer_add_op_test(sinfer_dspark_test SOURCES targets/inkling2/test_dspark.cpp
   ${SERVE_ROOT}/targets/inkling2/impl/dspark.cpp LIBRARIES sinfer_ops sinfer_inkling_attention)
+# The draft attention of a block that ends past the sequence capacity reads only keys below it (the
+# cudaErrorIllegalAddress when a sequence decodes to the capacity: query rows at anchor + 7 read the block-table entry
+# one past the row).
+sinfer_add_op_test(sinfer_dspark_context_end_test SOURCES targets/inkling2/test_dspark_context_end.cpp
+  LIBRARIES sinfer_ops sinfer_inkling_attention)
 # Inkling-2-Mini's mixture: quantisers bit-exact, SiTU, router, MoE vs a host
 # pipeline, width invariance, capture rows, expert LoRA (the mixture design, section 9).
 sinfer_add_op_test(sinfer_inkling_moe_test SOURCES ops/test_inkling_moe.cpp LIBRARIES sinfer_ops)

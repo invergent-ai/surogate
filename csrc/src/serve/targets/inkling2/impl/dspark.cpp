@@ -424,7 +424,8 @@ void dspark_propose(const load::InklingWeights& w, const DSparkDerived& d, const
     ops::dspark_block_positions(p.anchor_positions, B, pos, s);
     const bool naive = kv.naive_attention || dspark_naive_attention_forced();
     auto* qpos       = static_cast<std::int32_t*>(work.alloc_bytes(static_cast<std::size_t>(N) * 4).data);
-    if (!naive) { ops::dspark_block_query_positions(p.anchor_positions, B, qpos, s); }
+    // Clamped to the draft planes' capacity (all three planes share it): a block within 8 of the end of the context.
+    if (!naive) { ops::dspark_block_query_positions(p.anchor_positions, B, kv.planes[0].limit, qpos, s); }
     auto* x     = static_cast<std::uint16_t*>(bf16_alloc(work, static_cast<std::int64_t>(G::kHidden) * N));
     auto* resid = static_cast<std::uint16_t*>(bf16_alloc(work, static_cast<std::int64_t>(G::kHidden) * N));
     auto* h     = static_cast<std::uint16_t*>(bf16_alloc(work, static_cast<std::int64_t>(G::kHidden) * N));
