@@ -2968,11 +2968,18 @@ void ProgramImplCore::prepare_graphs() {
     // Inkling-2 pack12 copies (SUROGATE_SERVE_INKLING_PACK12=1) are weight copies too, not graph memory. They are
     // made at load (the target's, and the DSpark drafter's through dspark_pack12_prepare), before the KV pool is
     // sized; a matrix packed lazily on its first eager use, which can happen in the warm rounds inside this window,
-    // is a weight copy the KV sizing did not plan for, and is left out of the graph allowance here.
+    // is a weight copy the KV sizing did not plan for, and is left out of the graph allowance here (and reported: a
+    // load-time list that misses a key). The counter is per process: one device per engine process assumed.
+    const std::size_t pack12_window = ops::inkling_pack12_bytes() - pack12_before;
+    if (pack12_window > 0) {
+        std::fprintf(stderr,
+                     "engine: WARNING %.1f MiB of pack12 weight copies were made during graph preparation (not "
+                     "planned by the KV sizing)\n",
+                     static_cast<double>(pack12_window) / (1024.0 * 1024.0));
+    }
     const std::size_t plane_bytes = ops::detail::w8_derived_plane_bytes() +
                                     ops::detail::marlin_plane_bytes() +
-                                    ops::detail::ggml::scratch_bytes() +
-                                    (ops::inkling_pack12_bytes() - pack12_before);
+                                    ops::detail::ggml::scratch_bytes() + pack12_window;
     // KV mapped in the window is left out; KV unmapped in it would hide as much graph memory.
     const std::size_t kv_growth = elastic_after > elastic_before ? elastic_after - elastic_before : 0;
     const std::size_t kv_shrink = elastic_before > elastic_after ? elastic_before - elastic_after : 0;

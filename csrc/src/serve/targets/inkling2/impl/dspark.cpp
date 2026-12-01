@@ -416,8 +416,11 @@ std::size_t dspark_pack12_prepare(const load::InklingWeights& w, const DSparkDer
     CUDA_CHECK(cudaDeviceSynchronize());
     const std::size_t before = ops::inkling_pack12_bytes();
     // inkling_gemm_inv / inkling_gemm_inv_group pack a matrix when the call has <= 8 columns and k % 64 == 0 (the
-    // single route also needs one k chunk: every drafter shape has n > 64, so inkling_gemm_split is 1). The drafter
-    // reaches <= 8 columns at one lane (8 block rows, 7 Markov steps) and on short context appends.
+    // single route also needs batch.count == 1, true for every drafter call, and one k chunk: every drafter shape has
+    // n > 64, so inkling_gemm_split is 1). The drafter
+    // reaches <= 8 columns at one lane (8 block rows, 7 Markov steps) and on short context appends. A group GEMM
+    // reads packed copies only when every member packed; a failed allocation here (copies are made one by one) can
+    // leave its partners' copies unused, which is accepted at load.
     ops::Pack12View view;
     const auto pack = [&](const void* weight, std::int32_t n, std::int32_t k) {
         if (k % 64 == 0 && ops::inkling_gemm_split(n, k) <= 1) { (void)ops::inkling_pack12_get(weight, n, k, nullptr, view); }
