@@ -3,6 +3,7 @@
 #include "core/memory_trace.h"
 #include "core/sleep.h"
 #include "ops/linear/w8/w8_q4.h"
+#include "ops/inkling_mix/inkling_pack12.h"
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8a8/w4fp4_plane.h"
 #include "ops/linear/w8a8/w8fp8_plane.h"
@@ -2378,6 +2379,7 @@ void ProgramImplCore::prepare_graphs() {
     };
     const std::size_t elastic_before = settled_elastic_kv_bytes();
     const DeviceFootprint footprint_before = sample_device_footprint();
+    const std::size_t pack12_before        = ops::inkling_pack12_bytes();
 
     const auto clear_stable_controls = [&] {
         std::vector<Tensor> controls{
@@ -2963,9 +2965,13 @@ void ProgramImplCore::prepare_graphs() {
     // bytes this process allocated -- the registries accumulate the sizes they
     // ask for, and the measurement above is per-process wherever the driver
     // will attribute it -- so a neighbouring process cannot move either one.
+    // Inkling-2 pack12 copies (SUROGATE_SERVE_INKLING_PACK12=1) of weights the warm rounds meet first -- the DSpark
+    // drafter's BF16 linears, packed on first use -- are weight copies too, not graph memory: without this an
+    // Inkling-2-Mini engine with DSpark refused to start (723 MB "consumed" against a 336 MB allowance).
     const std::size_t plane_bytes = ops::detail::w8_derived_plane_bytes() +
                                     ops::detail::marlin_plane_bytes() +
-                                    ops::detail::ggml::scratch_bytes();
+                                    ops::detail::ggml::scratch_bytes() +
+                                    (ops::inkling_pack12_bytes() - pack12_before);
     // KV mapped in the window is left out; KV unmapped in it would hide as much graph memory.
     const std::size_t kv_growth = elastic_after > elastic_before ? elastic_after - elastic_before : 0;
     const std::size_t kv_shrink = elastic_before > elastic_after ? elastic_before - elastic_after : 0;
