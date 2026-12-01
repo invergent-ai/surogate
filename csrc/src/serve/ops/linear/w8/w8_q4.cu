@@ -236,6 +236,12 @@ bool w8_q4_prepare(const Weight& w, cudaStream_t stream) {
     return true;
 }
 
+bool w8_q4_has(const Weight& w) noexcept {
+    const std::lock_guard<std::mutex> lock(registry_mutex());
+    const auto it = registry().find(w.qdata);
+    return it != registry().end() && it->second.n == w.n && it->second.k == w.k;
+}
+
 std::size_t w8_q4_bytes() noexcept {
     const std::lock_guard<std::mutex> lock(registry_mutex());
     std::size_t total = 0;

@@ -21,6 +21,9 @@ namespace sinfer::ops {
 /// W8G32_F16S weight with 16-row blocks and k a multiple of 64, or no memory.
 bool w8_q4_prepare(const Weight& w, cudaStream_t stream);
 
+/// Whether `w` has a registered copy.
+[[nodiscard]] bool w8_q4_has(const Weight& w) noexcept;
+
 /// Bytes of every registered copy.
 [[nodiscard]] std::size_t w8_q4_bytes() noexcept;
 
