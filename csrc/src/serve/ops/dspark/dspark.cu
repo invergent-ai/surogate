@@ -187,9 +187,11 @@ __global__ void block_positions_kernel(const std::int32_t* anchor_positions, int
     if (i < batch * G::kBlock) { positions[i] = anchor_positions[i / G::kBlock] + (i % G::kBlock); }
 }
 
-__global__ void block_query_positions_kernel(const std::int32_t* anchor_positions, int batch, std::int32_t* positions) {
+__global__ void block_query_positions_kernel(const std::int32_t* anchor_positions, int batch, std::int32_t limit,
+                                             std::int32_t* positions) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < batch * G::kBlock) { positions[i] = anchor_positions[i / G::kBlock] + (G::kBlock - 1); }
+    // Never past the capacity: the keys a row reads end at its position (dspark_block_attention: hi = min(P + 8, limit)).
+    if (i < batch * G::kBlock) { positions[i] = min(anchor_positions[i / G::kBlock] + (G::kBlock - 1), limit - 1); }
 }
 
 // ------------------------------------------------------------------------------------------- paged KV write
@@ -762,12 +764,12 @@ void dspark_block_positions(const std::int32_t* anchor_positions, std::int32_t b
     CUDA_CHECK(cudaGetLastError());
 }
 
-void dspark_block_query_positions(const std::int32_t* anchor_positions, std::int32_t batch, std::int32_t* positions,
-                                  cudaStream_t stream) {
-    require(anchor_positions != nullptr && positions != nullptr && batch > 0, "dspark_block_query_positions",
-            "bad arguments");
+void dspark_block_query_positions(const std::int32_t* anchor_positions, std::int32_t batch, std::int32_t limit,
+                                  std::int32_t* positions, cudaStream_t stream) {
+    require(anchor_positions != nullptr && positions != nullptr && batch > 0 && limit > 0,
+            "dspark_block_query_positions", "bad arguments");
     block_query_positions_kernel<<<static_cast<unsigned>((batch * G::kBlock + 127) / 128), 128, 0, stream>>>(
-        anchor_positions, batch, positions);
+        anchor_positions, batch, limit, positions);
     CUDA_CHECK(cudaGetLastError());
 }
 

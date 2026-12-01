@@ -37,7 +37,10 @@ struct DSparkGeometry {
     static constexpr std::int32_t kMixRows     = kLayers + 1;         // draft layers 0-2 + the Markov head
     static constexpr std::int32_t kWindow      = 1024;                // local draft layers 0 and 2
     /// The local layers' key range as a window over the block's query position anchor + 7:
-    /// (anchor + 7) - key < 1032  <=>  key >= anchor - 1024 (block-anchored window, DESIGN-dspark.md 1).
+    /// (anchor + 7) - key < 1032  <=>  key >= anchor - 1024 (block-anchored window, DESIGN-dspark.md 1). On the fast
+    /// route a block within 8 of the sequence capacity has its query position clamped to limit - 1
+    /// (dspark_block_query_positions), so its keys are [limit - 1032, limit): up to 7 keys older than anchor - 1024
+    /// (drafts only; the verify does not depend on them).
     static constexpr std::int32_t kBlockWindow = kWindow + kBlock;
     static constexpr std::int32_t kRank        = 256;
     static constexpr std::int32_t kRnnRows     = 3 * kRank;                 // 768: [gate | cand | out]
@@ -108,10 +111,12 @@ void dspark_embed_block(const std::int32_t* anchors, std::int32_t batch, const v
 void dspark_block_positions(const std::int32_t* anchor_positions, std::int32_t batch, std::int32_t* positions,
                             cudaStream_t stream);
 
-/// positions[j + 8 * b] = anchor_positions[b] + 7, j < 8: the block's query positions for the Inkling draft attention
-/// (every row of a lane sits at the block's last position, so all see one key set).
-void dspark_block_query_positions(const std::int32_t* anchor_positions, std::int32_t batch, std::int32_t* positions,
-                                  cudaStream_t stream);
+/// positions[j + 8 * b] = min(anchor_positions[b] + 7, limit - 1), j < 8: the block's query positions for the Inkling
+/// draft attention (every row of a lane sits at the block's last position, so all see one key set). `limit` is the
+/// plane's sequence capacity (DSparkPagedPlane::limit): a block near the end of the context sees the keys below it,
+/// as dspark_block_attention's hi = min(anchor + 8, limit): no key at a position >= limit is read. `limit` > 0.
+void dspark_block_query_positions(const std::int32_t* anchor_positions, std::int32_t batch, std::int32_t limit,
+                                  std::int32_t* positions, cudaStream_t stream);
 
 /// One draft-KV plane of the paged pool: [page][kv head 8][64 tokens][128] like the target's planes; FP8 e4m3
 /// unit scale (satfinite) or BF16. `block_tables` rows of `table_stride` I32 page ids.
