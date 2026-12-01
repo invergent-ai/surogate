@@ -18,9 +18,10 @@
 
 #include "family/impl/frontend/inkling_json.h"
 #include "family/impl/frontend/inkling_parse.h"
-#include "known_divergences.h"
 #include "family/impl/frontend/inkling_render.h"
 #include "family/impl/frontend/tokenizer.h"
+
+#include "known_divergences.h"
 
 #include <algorithm>
 #include <cstdlib>

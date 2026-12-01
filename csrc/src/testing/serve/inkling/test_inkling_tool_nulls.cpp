@@ -2,7 +2,8 @@
 // (CPU only; no model or vectors needed).
 //
 // vLLM's ParserEngine._coerce_value re-reads every non-string scalar as its JSON text and lets the schema type it;
-// for a "string" parameter that kept the text, so the model's null became the STRING "null" while an integer
+// for a schema whose types include string but not null / object / array (plain string, string enum, string items,
+// anyOf with string) that kept the text, so the model's null became the STRING "null" while an integer
 // parameter of the same call kept its null (e.g. {"flight_date": "null", "seats": null}). The parser now keeps
 // nulls; a quoted "null" the model wrote is still a string; every other coercion is unchanged.
 //
@@ -43,12 +44,15 @@ ink::ParserVocabulary vocabulary() {
 }
 
 // A tool schema as clients often send it: nullable fields declared as a plain "string", one integer, a nested
-// object and an array of strings, an enum, and a field whose schema allows null explicitly.
+// object and an array of strings, an enum, anyOf integer / string, a boolean, a number, an object, and a field whose
+// schema allows null explicitly.
 constexpr const char* kBody = R"({"model": "m", "messages": [{"role": "user", "content": "book"}], "tools": [
  {"type": "function", "function": {"name": "book", "description": "d", "parameters": {"type": "object", "properties": {
   "flight_date": {"type": "string"}, "seats": {"type": "integer"}, "note": {"type": "string"},
   "meta": {"type": "object", "properties": {"code": {"type": "string"}, "n": {"type": "integer"}}},
   "tags": {"type": "array", "items": {"type": "string"}}, "cls": {"enum": ["eco", "biz"]},
+  "any": {"anyOf": [{"type": "integer"}, {"type": "string"}]}, "flag": {"type": "boolean"},
+  "price": {"type": "number"}, "extra": {"type": "object"},
   "maybe": {"type": ["string", "null"]}}}}}]})";
 
 std::string call_arguments(const std::string& args, const ink::ParserVocabulary& vocab, const ink::ChatRequest& request) {
@@ -76,6 +80,9 @@ int main() {
         {"null stays null in a nested object / array / enum",
          R"({"meta":{"code":null,"n":"3"},"tags":[null,"a"],"cls":null})",
          R"({"meta": {"code": null, "n": 3}, "tags": [null, "a"], "cls": null})"},
+        // anyOf with string (the third shape that turned null into "null"), and types that kept null before too.
+        {"null stays null for anyOf integer / string, boolean, number, object",
+         R"({"any":null,"flag":null,"price":null,"extra":null})", R"({"any":null,"flag":null,"price":null,"extra":null})"},
         // A quoted "null" the model wrote is a string: it stays the string "null" for a string field.
         {"a quoted \"null\" stays a string for a string field", R"({"note":"null","flight_date":"2026-12-01"})",
          R"({"note":"null","flight_date":"2026-12-01"})"},
