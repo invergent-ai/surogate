@@ -9,6 +9,7 @@
 
 #include "family/impl/frontend/inkling_json.h"
 #include "family/impl/frontend/inkling_parse.h"
+#include "known_divergences.h"
 #include "family/impl/frontend/inkling_render.h"
 #include "family/impl/frontend/tokenizer.h"
 
@@ -253,7 +254,8 @@ int main() {
                     } else {
                         for (std::size_t k = 0; k < got.tool_calls.size(); ++k) {
                             const std::string& wn = calls->items[k].find("name")->text;
-                            const std::string& wa = calls->items[k].find("arguments")->text;
+                            const std::string wa = sinfer::test::inkling::expected_arguments(
+                                name, k, calls->items[k].find("arguments")->text);
                             if (got.tool_calls[k].name != wn || got.tool_calls[k].arguments != wa) {
                                 problem += " call" + std::to_string(k) + " " + show_opt(got.tool_calls[k].name) + " " +
                                            show_opt(got.tool_calls[k].arguments) + " want " + show_opt(wn) + " " + show_opt(wa);

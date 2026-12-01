@@ -18,6 +18,7 @@
 
 #include "family/impl/frontend/inkling_json.h"
 #include "family/impl/frontend/inkling_parse.h"
+#include "known_divergences.h"
 #include "family/impl/frontend/inkling_render.h"
 #include "family/impl/frontend/tokenizer.h"
 
@@ -274,7 +275,9 @@ int main() {
         if (const ink::PyValue* r = expected.find("reasoning"); r && !r->is_null()) { vllm.reasoning = r->text; }
         if (const ink::PyValue* c = expected.find("content"); c && !c->is_null()) { vllm.content = c->text; }
         for (const ink::PyValue& call : expected.find("tool_calls")->items) {
-            vllm.tool_calls.push_back({call.find("name")->text, call.find("arguments")->text});
+            vllm.tool_calls.push_back({call.find("name")->text,
+                                       sinfer::test::inkling::expected_arguments(name, vllm.tool_calls.size(),
+                                                                                 call.find("arguments")->text)});
         }
 
         std::mt19937 rng(static_cast<unsigned>(n) * 2654435761u);

@@ -528,6 +528,12 @@ bool coerce_dict(PyValue& args, const PyValue& properties);
 
 // ParserEngine._coerce_value; returns whether the value changed (and changes it in place).
 bool coerce_value(PyValue& value, const PyValue& schema) {
+    // A JSON null the model wrote stays null whatever type the schema declares. vLLM's _coerce_value re-reads every
+    // non-string scalar as its JSON text, and a "string" schema keeps that text: the model's null became the STRING
+    // "null" (e.g. "flight_date": "null" for a nullable date that the tool schema spells as a plain string, while an
+    // integer field of the same call kept its null). A deliberate divergence from vLLM's reading (vector p-coerce-3).
+    // A quoted "null" the model wrote is a string and goes through the string path below as before.
+    if (value.is_null()) { return false; }
     if (value.is_string()) {
         Coerced c = coerce_to_schema_type(value.text, extract_types_from_schema(schema));
         if (c.same_object) { return false; }

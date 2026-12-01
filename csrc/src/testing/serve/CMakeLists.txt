@@ -69,13 +69,37 @@ add_executable(sinfer_inkling_frontend_test
   ${SERVE_ROOT}/../tokenizer/unicode_data.cpp)
 target_include_directories(sinfer_inkling_frontend_test PRIVATE
   ${SERVE_ROOT} ${SERVE_ROOT}/.. ${SERVE_ROOT}/../tokenizer ${SINFER_JSON_INCLUDE}
-  ${SUROGATE_VENDOR_DIR} ${SUROGATE_VENDOR_DIR}/utf8proc ${minja_SOURCE_DIR}/include ${fmt_SOURCE_DIR}/include)
+  ${SUROGATE_VENDOR_DIR} ${SUROGATE_VENDOR_DIR}/utf8proc ${minja_SOURCE_DIR}/include ${fmt_SOURCE_DIR}/include
+  ${CUDAToolkit_INCLUDE_DIRS})
 target_compile_definitions(sinfer_inkling_frontend_test PRIVATE FMT_HEADER_ONLY=1)
 target_compile_options(sinfer_inkling_frontend_test PRIVATE -UNDEBUG)
 target_link_libraries(sinfer_inkling_frontend_test PRIVATE sinfer_text Threads::Threads)
 add_test(NAME sinfer_inkling_frontend_test COMMAND sinfer_inkling_frontend_test)
 set_tests_properties(sinfer_inkling_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
 set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS sinfer_inkling_frontend_test)
+
+# The Inkling-2 tool-call parser keeps a JSON null null whatever the declared parameter type (vLLM's coercion turned
+# it into the string "null" for "string" parameters). CPU only, no vectors: built like the frontend test.
+add_executable(sinfer_inkling_tool_nulls_test
+  inkling/test_inkling_tool_nulls.cpp
+  ${SERVE_ROOT}/family/impl/frontend/inkling_json.cpp
+  ${SERVE_ROOT}/family/impl/frontend/inkling_render.cpp
+  ${SERVE_ROOT}/family/impl/frontend/inkling_parse.cpp
+  ${SERVE_ROOT}/family/impl/frontend/tokenizer.cpp
+  ${SERVE_ROOT}/../tokenizer/tokenizer.cpp
+  ${SERVE_ROOT}/../tokenizer/tok_profile.cpp
+  ${SERVE_ROOT}/../tokenizer/unicode.cpp
+  ${SERVE_ROOT}/../tokenizer/unicode_data.cpp)
+target_include_directories(sinfer_inkling_tool_nulls_test PRIVATE
+  ${SERVE_ROOT} ${SERVE_ROOT}/.. ${SERVE_ROOT}/../tokenizer ${SINFER_JSON_INCLUDE}
+  ${SUROGATE_VENDOR_DIR} ${SUROGATE_VENDOR_DIR}/utf8proc ${minja_SOURCE_DIR}/include ${fmt_SOURCE_DIR}/include
+  ${CUDAToolkit_INCLUDE_DIRS})
+target_compile_definitions(sinfer_inkling_tool_nulls_test PRIVATE FMT_HEADER_ONLY=1)
+target_compile_options(sinfer_inkling_tool_nulls_test PRIVATE -UNDEBUG)
+target_link_libraries(sinfer_inkling_tool_nulls_test PRIVATE sinfer_text Threads::Threads)
+add_test(NAME sinfer_inkling_tool_nulls_test COMMAND sinfer_inkling_tool_nulls_test)
+set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS sinfer_inkling_tool_nulls_test)
+
 # Inkling-2 image requests (renderer with images, Pillow-faithful decode, the 40 px grid, the
 # [4N, 1200] payload) against vision vectors taken from vLLM (vectors/vision). CPU only, same pattern as above plus
 # the FFmpeg decoder library. Skips (77) without INKLING_MODEL_DIR / INKLING_VECTORS.
@@ -91,7 +115,8 @@ add_executable(sinfer_inkling_vision_test
   ${SERVE_ROOT}/../tokenizer/unicode_data.cpp)
 target_include_directories(sinfer_inkling_vision_test PRIVATE
   ${SERVE_ROOT} ${SERVE_ROOT}/.. ${SERVE_ROOT}/../tokenizer ${SINFER_JSON_INCLUDE}
-  ${SUROGATE_VENDOR_DIR} ${SUROGATE_VENDOR_DIR}/utf8proc ${minja_SOURCE_DIR}/include ${fmt_SOURCE_DIR}/include)
+  ${SUROGATE_VENDOR_DIR} ${SUROGATE_VENDOR_DIR}/utf8proc ${minja_SOURCE_DIR}/include ${fmt_SOURCE_DIR}/include
+  ${CUDAToolkit_INCLUDE_DIRS})
 target_compile_definitions(sinfer_inkling_vision_test PRIVATE FMT_HEADER_ONLY=1)
 target_compile_options(sinfer_inkling_vision_test PRIVATE -UNDEBUG)
 target_link_libraries(sinfer_inkling_vision_test PRIVATE sinfer_text sinfer_media_decode Threads::Threads)
@@ -112,7 +137,8 @@ add_executable(sinfer_inkling_stream_test
   ${SERVE_ROOT}/../tokenizer/unicode_data.cpp)
 target_include_directories(sinfer_inkling_stream_test PRIVATE
   ${SERVE_ROOT} ${SERVE_ROOT}/.. ${SERVE_ROOT}/../tokenizer ${SINFER_JSON_INCLUDE}
-  ${SUROGATE_VENDOR_DIR} ${SUROGATE_VENDOR_DIR}/utf8proc ${minja_SOURCE_DIR}/include ${fmt_SOURCE_DIR}/include)
+  ${SUROGATE_VENDOR_DIR} ${SUROGATE_VENDOR_DIR}/utf8proc ${minja_SOURCE_DIR}/include ${fmt_SOURCE_DIR}/include
+  ${CUDAToolkit_INCLUDE_DIRS})
 target_compile_definitions(sinfer_inkling_stream_test PRIVATE FMT_HEADER_ONLY=1)
 target_compile_options(sinfer_inkling_stream_test PRIVATE -UNDEBUG)
 target_link_libraries(sinfer_inkling_stream_test PRIVATE sinfer_text Threads::Threads)
