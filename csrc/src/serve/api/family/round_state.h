@@ -108,6 +108,8 @@ struct DFlashDecodeEgress {
     std::array<TokenId, kMaximumBatchColumns * kDFlashDecodeMaximumWidth> licensed_tokens{};
     std::array<std::int32_t, kMaximumBatchColumns> licensed_counts{};
     std::array<std::int32_t, kMaximumBatchColumns> accepted_drafts{};
+    /// A DFlash 2 selector's probability of each draft it picked ([k, B], the walk's softmax); 0 elsewhere.
+    std::array<float, kMaximumBatchColumns * kDFlashDecodeMaximumWidth> draft_confidence{};
     std::array<RawTokenScores, kMaximumBatchColumns * kDFlashDecodeMaximumWidth> scores{};
 };
 
@@ -314,6 +316,7 @@ struct DFlashDecodeState {
     Tensor licensed_tokens;
     Tensor licensed_counts;
     Tensor accepted_drafts;
+    Tensor draft_confidence;
     Tensor proposal_ids;
     Tensor proposal_positions;
     Tensor append_positions;

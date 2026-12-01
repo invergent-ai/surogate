@@ -1,4 +1,5 @@
 #include "api/ops/lora_store.h"
+#include "ops/linear/w8/w8_q4.h"
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/marlin/marlin_nvfp4.h"
 #include "api/ops/linear.h"
@@ -19,6 +20,7 @@
 #include "ops/linear/q6/q6_dispatch.h"
 #include "ops/linear/w8/w8_dispatch.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -324,6 +326,18 @@ void linear_projections(const Tensor& x, std::span<const LinearProjection> proje
                 throw std::invalid_argument("linear projections: outputs overlap");
             }
         }
+    }
+    // Drafter projections with 4-bit copies (SUROGATE_SERVE_DFLASH_Q4=1) at a decode width: one 4-bit GEMM each.
+    if (w8_q4_enabled() && x.ne[1] <= 8 &&
+        std::all_of(projections.begin(), projections.end(), [](const LinearProjection& p) {
+            return p.row_begin == -1 && p.weight.qtype == QType::W8G32_F16S && w8_q4_has(p.weight);
+        })) {
+        for (const auto& p : projections) {
+            if (!detail::w8_q4_launch(x, p.weight, p.out, stream)) {
+                throw std::logic_error("linear projections: a 4-bit drafter copy refused its call");
+            }
+        }
+        return;
     }
     for (std::size_t i = 0; i < projections.size();) {
         const bool ggml = detail::ggml::is_ggml_qtype(projections[i].weight.qtype);

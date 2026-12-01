@@ -12,9 +12,12 @@
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/inkling_mix/inkling_cert_head.h"
+#include "ops/inkling_mix/inkling_pack12.h"
 #include "ops/kernel/func_attribute.cuh"
 
 #include <cuda_bf16.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <atomic>
@@ -73,6 +76,14 @@ struct Args {
     void* g_out[kMaxGroup];
     std::int32_t g_rows[kMaxGroup];
     std::int32_t g_ldc[kMaxGroup];
+    // Packed (pack12) launches: the weight's 12-bit view, per problem in group mode.
+    Pack12View p12;
+    Pack12View g_p12[kMaxGroup];
+    // A certified head round (inkling_cert_head.h; pack12 FP32, one problem): 1 = warp w computes the seed block of
+    // column w; 2 = the blocks `need` marks, -inf in the others, unless the state is ineligible or fell back.
+    const InklingCertState* cert;
+    const std::uint8_t* need;
+    std::int32_t cert_mode;
 };
 
 __device__ __forceinline__ int swizzled_col(int row, int col) {
@@ -206,6 +217,148 @@ __global__ __launch_bounds__(S::kThreads) void gemm_inv_kernel(const __grid_cons
             store(row0 + 8, token0 + 1, accum[mi][ni][3]);
         }
     }
+}
+
+// ---- pack12: the 16 x 8 one-warp tile from a 12-bit weight (ops/inkling_mix/inkling_pack12.h) ----
+// Each warp owns 16 rows and walks k in 64-wide tiles like the BF16 kernel's 16 x 8 tile, but a lane loads
+// its A fragments' codes straight from global (three 16-byte loads a tile, P tiles in flight in registers)
+// and decodes them; the activations' B fragments are loaded from global (L1) one tile ahead. The decoded
+// fragments are the BF16 kernel's ldmatrix results bit for bit, and the m16n8k16 chain runs in the same
+// order from zero, so the outputs are the same bits. One chunk (no split), k a multiple of 64, T <= 8.
+template <int P>
+struct P12Stage {
+    uint4 lo0[P], lo1[P], hi[P];
+    int2 span[P];
+};
+
+__device__ __forceinline__ unsigned word_of(const uint4& v, int i) {
+    return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
+}
+
+template <int P, Store kStore>
+__global__ __launch_bounds__(128) void gemm_inv_p12_kernel(const __grid_constant__ Args a) {
+    pdl::wait_for_dependencies();
+    pdl::trigger_dependents();
+    const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
+    const int gid = lane >> 2, lid = lane & 3;
+    const int b   = static_cast<int>(blockIdx.y);
+    const Pack12View pw = a.grouped ? a.g_p12[b] : a.p12;
+    const auto* x       = a.grouped ? a.g_x[b] : a.x;
+    const int rows      = a.grouped ? a.g_rows[b] : a.rows;
+    int rb              = static_cast<int>(blockIdx.x) * 4 + warp;
+    if constexpr (kStore == Store::Fp32) {
+        if (a.cert_mode == 1) {
+            if (!a.cert->eligible || rb >= a.tokens || a.cert->seed[rb] == 0ULL) { return; }
+            rb = static_cast<int>((~static_cast<unsigned>(a.cert->seed[rb])) >> 4);
+        } else if (a.cert_mode == 2 && rb * 16 < rows && a.cert->eligible && !a.cert->fallback && !a.need[rb]) {
+            for (int i = lane; i < 16 * a.tokens; i += 32) {
+                const int row = rb * 16 + (i & 15);
+                if (row < rows) {
+                    static_cast<float*>(a.out)[static_cast<std::int64_t>(i >> 4) * a.ldc + row] = -CUDART_INF_F;
+                }
+            }
+            return;
+        }
+    }
+    if (rb * 16 >= rows) { return; } // no barrier below
+    const int k_tiles = a.k / 64;
+    const std::uint8_t* tiles = pw.tiles + static_cast<std::int64_t>(rb) * k_tiles * 1536;
+    const std::int32_t* tile_ptr = pw.tile_ptr + static_cast<std::int64_t>(rb) * k_tiles;
+    const unsigned base_lo = static_cast<unsigned>(pw.base[rb * 16 + gid]) - 15U;
+    const unsigned base_hi = static_cast<unsigned>(pw.base[rb * 16 + gid + 8]) - 15U;
+    const bool x_valid     = gid < a.tokens;
+    const auto* x_row      = reinterpret_cast<const unsigned*>(x + static_cast<std::int64_t>(x_valid ? gid : 0) * a.k);
+
+    P12Stage<P> st;
+    const auto load = [&](int t, int slot) {
+        const std::uint8_t* tile = tiles + static_cast<std::int64_t>(t) * 1536;
+        st.lo0[slot]  = __ldg(reinterpret_cast<const uint4*>(tile + lane * 32));
+        st.lo1[slot]  = __ldg(reinterpret_cast<const uint4*>(tile + lane * 32 + 16));
+        st.hi[slot]   = __ldg(reinterpret_cast<const uint4*>(tile + 1024 + lane * 16));
+        st.span[slot] = make_int2(__ldg(tile_ptr + t), __ldg(tile_ptr + t + 1));
+    };
+    unsigned xb[2][8];
+    const auto load_x = [&](int t, unsigned (&dst)[8]) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int k0 = t * 64 + s * 16 + 2 * lid; // element index, even
+            dst[2 * s]     = x_valid ? x_row[k0 / 2] : 0U;
+            dst[2 * s + 1] = x_valid ? x_row[(k0 + 8) / 2] : 0U;
+        }
+    };
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        if (j < k_tiles) { load(j, j); }
+    }
+    load_x(0, xb[0]);
+    float c0 = 0.0F, c1 = 0.0F, c2 = 0.0F, c3 = 0.0F;
+#pragma unroll 1
+    for (int t0 = 0; t0 < k_tiles; t0 += P) {
+#pragma unroll
+        for (int j = 0; j < P; ++j) {
+            const int t = t0 + j;
+            if (t >= k_tiles) { break; }
+            const int xs = j & 1; // P is even: the activation buffer alternates with t
+            if (t + 1 < k_tiles) { load_x(t + 1, xb[xs ^ 1]); }
+            // Decode: fragment register (s, r) of value pair i = s * 4 + r holds code bytes 2i, 2i + 1 and nibble byte i.
+            unsigned frag[4][4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int i         = s * 4 + r;
+                    const unsigned word = word_of(i < 8 ? st.lo0[j] : st.lo1[j], (i & 7) >> 1);
+                    const unsigned pair = (i & 1) ? (word >> 16) : (word & 0xffffU);       // bytes 2i, 2i + 1
+                    const unsigned nib  = (word_of(st.hi[j], i >> 2) >> (8 * (i & 3))) & 0xffU;
+                    const unsigned base = (r & 1) ? base_hi : base_lo;
+                    const unsigned e0 = nib & 15U, e1 = nib >> 4;
+                    const unsigned x0 = e0 ? base + e0 : 0U, x1 = e1 ? base + e1 : 0U;
+                    const unsigned v0 = ((pair & 0x80U) << 8) | (x0 << 7) | (pair & 0x7fU);
+                    const unsigned v1 = ((pair & 0x8000U) << 0) | (x1 << 7) | ((pair >> 8) & 0x7fU);
+                    frag[s][r] = v0 | (v1 << 16);
+                }
+            }
+            for (int o = st.span[j].x; o < st.span[j].y; ++o) { // outliers: rare, warp-uniform
+                const unsigned entry = __ldg(pw.outliers + o);
+                if (static_cast<int>((entry >> 5) & 31U) == lane) {
+                    const int s = (entry >> 3) & 3, r = (entry >> 1) & 3, e = entry & 1;
+                    const unsigned bits = entry >> 16;
+#pragma unroll
+                    for (int ss = 0; ss < 4; ++ss) {
+#pragma unroll
+                        for (int rr = 0; rr < 4; ++rr) {
+                            if (ss == s && rr == r) {
+                                frag[ss][rr] = e ? ((frag[ss][rr] & 0xffffU) | (bits << 16))
+                                                 : ((frag[ss][rr] & 0xffff0000U) | bits);
+                            }
+                        }
+                    }
+                }
+            }
+            if (t + P < k_tiles) { load(t + P, j); }
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                mma_bf16(c0, c1, c2, c3, frag[s][0], frag[s][1], frag[s][2], frag[s][3], xb[xs][2 * s],
+                         xb[xs][2 * s + 1]);
+            }
+        }
+    }
+
+    const auto store = [&](int row, int token, float value) {
+        if (row >= rows || token >= a.tokens) { return; }
+        void* base_out        = a.grouped ? a.g_out[b] : a.out;
+        const std::int64_t at = static_cast<std::int64_t>(token) * (a.grouped ? a.g_ldc[b] : a.ldc) + row;
+        if constexpr (kStore == Store::Fp32) {
+            static_cast<float*>(base_out)[at] = value;
+        } else {
+            static_cast<__nv_bfloat16*>(base_out)[at] = __float2bfloat16_rn(value);
+        }
+    };
+    const int row0 = rb * 16 + gid, token0 = 2 * lid;
+    store(row0, token0, c0);
+    store(row0, token0 + 1, c1);
+    store(row0 + 8, token0, c2);
+    store(row0 + 8, token0 + 1, c3);
 }
 
 /// out = p[0] + p[1] + ... + p[splits - 1], added in that order, one thread per output element. The partials are read
@@ -410,7 +563,52 @@ void dispatch(const Args& a, std::int32_t splits, cudaStream_t stream) {
     }
 }
 
+/// A pack12 launch of `a` (p12 / g_p12 set): four warps a CTA, deeper in flight when the warps are few.
+template <Store kStore>
+void launch_p12(const Args& a, cudaStream_t stream) {
+    static const int sms = [] {
+        int device = 0, count = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+            return 0;
+        }
+        return count;
+    }();
+    const int blocks_of_rows = (a.rows + 15) / 16;
+    const dim3 grid(static_cast<unsigned>((blocks_of_rows + 3) / 4), static_cast<unsigned>(a.grouped ? a.batch : 1), 1);
+    const std::int64_t warps = static_cast<std::int64_t>(blocks_of_rows) * grid.y;
+    if (warps < 8LL * sms) {
+        CUDA_CHECK(pdl::launch_dependent({grid, dim3(128), 0, stream}, gemm_inv_p12_kernel<8, kStore>, a));
+    } else {
+        CUDA_CHECK(pdl::launch_dependent({grid, dim3(128), 0, stream}, gemm_inv_p12_kernel<4, kStore>, a));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
+
+bool inkling_gemm_inv_p12_cert(const void* weight, std::int32_t n, std::int32_t k, const void* x, std::int32_t tokens,
+                               float* out, std::int32_t ldc, const InklingCertState* state, int mode,
+                               const std::uint8_t* need, cudaStream_t stream) {
+    if (tokens <= 0 || tokens > kInklingCertMaxTokens || k % kBlockK != 0 || state == nullptr ||
+        (mode == 2 && need == nullptr) || (mode != 1 && mode != 2)) {
+        return false;
+    }
+    Args a{static_cast<const __nv_bfloat16*>(weight), static_cast<const __nv_bfloat16*>(x), out, n, k, tokens, ldc,
+           k, 1, 0, 0, 0};
+    if (!inkling_pack12_get(weight, n, k, stream, a.p12)) { return false; }
+    a.cert      = state;
+    a.need      = need;
+    a.cert_mode = mode;
+    if (mode == 1) { // a warp per column's seed block
+        CUDA_CHECK(pdl::launch_dependent({dim3(static_cast<unsigned>((tokens + 3) / 4)), dim3(128), 0, stream},
+                                         gemm_inv_p12_kernel<8, Store::Fp32>, a));
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        launch_p12<Store::Fp32>(a, stream);
+    }
+    return true;
+}
 
 std::int32_t inkling_gemm_split(std::int32_t n, std::int32_t k) noexcept {
     // Small n and long k only (the controller `down`, the dynamic taps): one chain per element would leave
@@ -442,6 +640,15 @@ void inkling_gemm_inv(const void* weight, std::int32_t n, std::int32_t k, const 
            splits > 1 ? kSplitChunk : k, batch.count, batch.weight_stride, batch.x_stride, batch.out_stride};
     if (splits <= 1) {
         a.chunk = ((k + kBlockK - 1) / kBlockK) * kBlockK; // one chunk: the whole (padded) k
+        if (inkling_pack12_enabled() && tokens <= 8 && k % kBlockK == 0 && batch.count == 1 &&
+            inkling_pack12_get(weight, n, k, stream, a.p12)) {
+            if (out_dtype == DType::FP32) {
+                launch_p12<Store::Fp32>(a, stream);
+            } else {
+                launch_p12<Store::Bf16>(a, stream);
+            }
+            return;
+        }
         if (out_dtype == DType::FP32) {
             dispatch<Store::Fp32>(a, 1, stream);
         } else if (use_wo_narrow() && wo_narrow_shape(n, k, tokens, batch.count)) {
@@ -521,6 +728,20 @@ void inkling_gemm_inv_group(std::span<const InklingGemmProblem> problems, std::i
         a.g_rows[i]   = p.n;
         a.g_ldc[i]    = p.ldc;
         a.rows        = std::max(a.rows, p.n); // the grid covers the largest problem
+    }
+    if (inkling_pack12_enabled() && tokens <= 8 && k % kBlockK == 0) {
+        bool packed = true;
+        for (std::size_t i = 0; i < problems.size() && packed; ++i) {
+            packed = inkling_pack12_get(problems[i].weight, problems[i].n, k, stream, a.g_p12[i]);
+        }
+        if (packed) {
+            if (out_dtype == DType::FP32) {
+                launch_p12<Store::Fp32>(a, stream);
+            } else {
+                launch_p12<Store::Bf16>(a, stream);
+            }
+            return;
+        }
     }
     if (out_dtype == DType::FP32) {
         dispatch<Store::Fp32>(a, 1, stream);

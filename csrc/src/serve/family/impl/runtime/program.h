@@ -30,6 +30,7 @@
 #include "family/impl/runtime/text_context.h"
 #include "family/impl/runtime/vision_context.h"
 #include "family/impl/runtime/vision_prefill.h"
+#include "family/draft_head.h"
 #include "family/vision_fp8.h"
 
 #include <cstddef>
@@ -696,6 +697,11 @@ public:
     }
     /// The pipeline chooses one draft count and applies it to every stage of the flight.
     [[nodiscard]] std::uint32_t select_dflash_draft_window(std::span<const std::uint32_t> lanes);
+    /// A split round's verify window from its proposal's confidences: the window w in
+    /// [1, max(1, extent)] that maximises E[w] - rate * cost[w + 1], E[w] = 1 + sum over i <= w of
+    /// the product of the first i confidences ** gamma.
+    [[nodiscard]] std::uint32_t choose_split_window(const float* confidence, std::uint32_t extent) const;
+    void configure_dflash_split();
     /// DSpark on a pipeline: the stage with the head holds the drafter and proposes each round's drafts before the
     /// round's first stage launches (prepare_pipeline_drafts); the first stage takes them through its draft import.
     /// False for every other target and for a whole-model program.
@@ -983,6 +989,21 @@ public:
     /// The narrow round's graphs, captured only when a width limit makes them reachable.
     DecodeGraphFlavors mtp_narrow_graphs;
     std::array<DecodeGraphFlavors, 16> dflash_graphs;
+    /// SUROGATE_SERVE_DFLASH_SPLIT (schedule::DFlashRoundPhase): a one-lane round proposes at the
+    /// configured window through dflash_propose_graphs, then verifies at the window its drafts'
+    /// confidence picks through dflash_verify_graphs[window].
+    DecodeGraphFlavors dflash_propose_graphs;
+    std::array<DecodeGraphFlavors, 16> dflash_verify_graphs;
+    struct DFlashSplitPolicy {
+        bool enabled = false;
+        /// A round's milliseconds by verify width (index = width), one lane.
+        std::array<double, 17> cost_ms{};
+        /// Tokens a millisecond is worth: a window is taken when its expected extra tokens
+        /// outweigh rate * its extra milliseconds.
+        double rate  = 0.095;
+        /// The drafts' confidences are raised to this before they multiply (they run high).
+        double gamma = 3.0;
+    } dflash_split;
     /// Whether this program runs base rounds (ops::ScopedLoraBaseRound): it carries adapters,
     /// so a round that selects none has a cheaper flavor to take. Decided once, before the
     /// graphs are captured, because it decides which graphs exist -- by the sequence plan
@@ -998,6 +1019,11 @@ public:
     /// --vision-fp8: the MXFP8 copies of the vision tower's block projections, held for the
     /// program's life (VisionContext finds them through family::find_vision_fp8).
     std::shared_ptr<const family::VisionFp8Weights> vision_fp8_;
+    /// SUROGATE_SERVE_DFLASH_DRAFT_HEAD=w8: the drafter's copy of the output head.
+    std::shared_ptr<const family::DraftHeadW8> draft_head_w8_;
+    [[nodiscard]] const Weight* draft_head() const noexcept {
+        return draft_head_w8_ ? &draft_head_w8_->weight : nullptr;
+    }
     /// Whether a round over these lanes is a base round: none of their requests selects an
     /// adapter. `more` is a mixed round's other half (its staged prompts beside its decoders).
     [[nodiscard]] bool base_round_for(std::span<const std::uint32_t> lanes,

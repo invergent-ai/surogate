@@ -1,4 +1,5 @@
 #include "ops/linear/w8/w8_dispatch.h"
+#include "ops/linear/w8/w8_q4.h"
 
 #include "ops/linear/w8/w8_rowsplit_wgmma_sm90.h"
 
@@ -416,6 +417,8 @@ W8Launch select_w8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
 
 void w8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
+    // A drafter linear with a 4-bit copy (SUROGATE_SERVE_DFLASH_Q4=1) at a decode width.
+    if (x.ne[1] <= 8 && w8_q4_launch(x, w, out, stream)) { return; }
     W8Launch launch = select_w8_launch(w.n, w.k, x.ne[1], policy);
     // A padded weight keeps SIMT wherever the generic routes would have taken it elsewhere.
     if (w.padded_shape[1] != w.k && measured_w8_a16_launch(w.n, w.k, 1) == nullptr) {

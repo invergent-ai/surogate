@@ -1,6 +1,7 @@
 #include "family/impl/runtime/instance.h"
 #include "family/impl/runtime/schedule.h"
 
+#include "api/ops/head_certificate.h"
 #include "api/ops/scatter.h"
 #include "api/ops/lora_store.h"
 #include "api/ops/speculative_round.h"
@@ -21,6 +22,10 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
     }
     {
         ops::ScopedLoraColumns adapter(frame.lora_columns);
+        // The verify's rows, for a head that computes only what an argmax-only round reads (inkling2, opt-in).
+        ops::ScopedHeadCertificate head_rows(frame.sampling, execution.model.geometry.token_domain,
+                                             static_cast<std::int32_t>(frame.ids.ne[1]),
+                                             static_cast<std::int32_t>(frame.ids.ne[0]));
         if (mixed_target) {
             mixed_target(card, frame, envelope);
         } else if (frame.feature_sink != nullptr) {

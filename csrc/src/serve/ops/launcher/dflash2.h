@@ -18,6 +18,6 @@ void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tenso
 void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const Tensor& values,
                                const Tensor& hidden, const Tensor& predecessor,
                                const Tensor& successor, std::int32_t positions, Tensor& drafts,
-                               cudaStream_t stream);
+                               Tensor* confidence, cudaStream_t stream);
 
 } // namespace sinfer::ops::detail

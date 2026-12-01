@@ -51,9 +51,13 @@ void dflash_select_top_k(const Tensor& logits, std::int32_t domain, Tensor& ids,
  * hold token ids in [0, V); values are F32 [K, P*B]; hidden is BF16 [D, P*B]; the codebooks
  * are BF16 [D, V] (a token's D values contiguous). drafts is I32 [P*B]. Sums are fp32.
  * D is a multiple of 32 up to 1024; K is 1..32.
+ *
+ * confidence, when given (F32 [P*B]), receives the walk's probability of each pick: the softmax over
+ * the K scores `values[j] + edge[j]` at that position, evaluated at the chosen j.
  */
 void dflash_select_walk(const Tensor& anchors, const Tensor& ids, const Tensor& values,
                         const Tensor& hidden, const Tensor& predecessor, const Tensor& successor,
-                        std::int32_t positions, Tensor& drafts, cudaStream_t stream);
+                        std::int32_t positions, Tensor& drafts, cudaStream_t stream,
+                        Tensor* confidence = nullptr);
 
 } // namespace sinfer::ops

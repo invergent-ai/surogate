@@ -121,6 +121,9 @@ struct Variant {
     /// logits FP32 [output_rows, T] = softcap30(hidden . unembed^T) in fp32 (`inkling_lm_head`).
     static void lm_head(const ModelView& model, const Tensor& hidden, Tensor& logits, cudaStream_t stream);
     static void prepare_lm_head(std::int32_t max_columns);
+    /// The DFlash drafter's full-vocabulary head through the LM head's 4-bit proxy (BF16 [output_rows, T], before
+    /// the softcap, as ops::linear writes it): SUROGATE_SERVE_DFLASH_DRAFT_HEAD=int4. False: the caller's linear.
+    static bool draft_head_logits(const ModelView& model, const Tensor& hidden, Tensor& logits, cudaStream_t stream);
 
     // ---- closed leaves the runtime template names; each refuses (no family layer loop runs) ----
     static void attention_projection(const Tensor& hidden, const FullAttentionProjectionWeights& weights,

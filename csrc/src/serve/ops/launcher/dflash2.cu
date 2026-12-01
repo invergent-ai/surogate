@@ -27,6 +27,19 @@ void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tenso
     const auto* source         = static_cast<const __nv_bfloat16*>(logits.data);
     auto* id_out               = static_cast<int*>(ids.data);
     auto* value_out            = static_cast<float*>(values.data);
+    // A few columns over a large vocabulary: one block per column would leave most SMs idle.
+    if (columns <= 32 && domain >= 32768) {
+        const dim3 grid(dflash2::kTopKChunks, static_cast<unsigned>(columns));
+        if (k <= 16) {
+            dflash_top_k_split_kernel<16><<<grid, 256, 0, stream>>>(source, logits.ne[0], domain, k, id_out,
+                                                                    value_out);
+        } else {
+            dflash_top_k_split_kernel<32><<<grid, 256, 0, stream>>>(source, logits.ne[0], domain, k, id_out,
+                                                                    value_out);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (k <= 16) {
         dflash_top_k_kernel<16><<<columns, 256, 0, stream>>>(source, logits.ne[0], domain, k,
                                                              id_out, value_out);
@@ -40,7 +53,7 @@ void dflash_select_top_k_launch(const Tensor& logits, std::int32_t domain, Tenso
 void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const Tensor& values,
                                const Tensor& hidden, const Tensor& predecessor,
                                const Tensor& successor, std::int32_t positions, Tensor& drafts,
-                               cudaStream_t stream) {
+                               Tensor* confidence, cudaStream_t stream) {
     const std::int32_t k     = ids.ne[0];
     const std::int32_t lanes = ids.ne[1] / positions;
     dflash_walk_kernel<<<lanes, 32 * k, 0, stream>>>(
@@ -48,7 +61,8 @@ void dflash_select_walk_launch(const Tensor& anchors, const Tensor& ids, const T
         static_cast<const float*>(values.data), static_cast<const __nv_bfloat16*>(hidden.data),
         static_cast<const __nv_bfloat16*>(predecessor.data),
         static_cast<const __nv_bfloat16*>(successor.data), k, positions, hidden.ne[0],
-        predecessor.ne[1], static_cast<std::int32_t*>(drafts.data));
+        predecessor.ne[1], static_cast<std::int32_t*>(drafts.data),
+        confidence != nullptr ? static_cast<float*>(confidence->data) : nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 

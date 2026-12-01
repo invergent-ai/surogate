@@ -2,6 +2,7 @@
 #include "core/device_footprint.h"
 #include "core/memory_trace.h"
 #include "core/sleep.h"
+#include "ops/linear/w8/w8_q4.h"
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8a8/w4fp4_plane.h"
 #include "ops/linear/w8a8/w8fp8_plane.h"
@@ -646,6 +647,34 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
         ops::detail::mxfp8_cublaslt_prewarm();
         vision_fp8_ = family::prepare_vision_fp8(*model.vision, model.vision_geometry, device.stream);
         trace_memory_phase("vision MXFP8 projections prepared");
+    }
+    // SUROGATE_SERVE_DFLASH_DRAFT_HEAD=w8: the DFlash drafter proposes through an 8-bit copy of
+    // the output head (family/draft_head.h); verification still reads the BF16 one.
+    if (speculative_backend == SpeculativeBackend::DFlash && proposal_head == ProposalHead::Full &&
+        model.dflash && family::draft_head_w8_requested()) {
+        draft_head_w8_ = family::prepare_draft_head_w8(model.output_head, device.stream);
+        trace_memory_phase("DFlash draft head prepared");
+    }
+    // SUROGATE_SERVE_DFLASH_Q4=1: the drafter's W8 linears get 4-bit copies its decode-width calls read
+    // (ops/linear/w8/w8_q4.h); the drafter only proposes, so this moves acceptance, never the output.
+    if (speculative_backend == SpeculativeBackend::DFlash && model.dflash && ops::w8_q4_enabled()) {
+        int copies     = 0;
+        const auto add = [&](const Weight& w) { copies += ops::w8_q4_prepare(w, device.stream) ? 1 : 0; };
+        add(model.dflash->feature_projection);
+        add(model.dflash->selector_projection);
+        for (const auto& L : model.dflash->layers) {
+            add(L.query_key_value);
+            add(L.context_key);
+            add(L.context_value);
+            add(L.attention_output);
+            add(L.gate_up);
+            add(L.down);
+            add(L.attention_conv_projection);
+            add(L.mlp_conv_projection);
+        }
+        std::fprintf(stderr, "engine: the DFlash drafter reads 4-bit copies of %d W8 linears at decode widths (%.1f MiB)\n",
+                     copies, static_cast<double>(ops::w8_q4_bytes()) / (1024.0 * 1024.0));
+        trace_memory_phase("DFlash drafter 4-bit linears prepared");
     }
     // Adapters are bound by now (the target binds them with its frontend), so this is the
     // engine's answer for its whole life: which flavors its rounds take and, below, which
@@ -2226,8 +2255,68 @@ void ProgramImplCore::ordered_reset(SequenceState& sequence) {
     sequence.dflash_context_frontier = 0;
 }
 
+void ProgramImplCore::configure_dflash_split() {
+    const char* raw = std::getenv("SUROGATE_SERVE_DFLASH_SPLIT");
+    if (raw == nullptr || raw[0] != '1') { return; }
+    const auto skip = [](const char* why) {
+        std::fprintf(stderr, "engine: SUROGATE_SERVE_DFLASH_SPLIT has no effect: %s\n", why);
+    };
+    if (speculative_backend != SpeculativeBackend::DFlash || !io.dflash_decode || !dflash) {
+        return skip("the engine does not speculate with DFlash");
+    }
+    if (adaptive_dflash || family::dspark_drafter<Variant>(cfg)) {
+        return skip("the draft window is already adaptive");
+    }
+    if (pipeline_stage()) { return skip("a pipeline stage verifies what another stage proposed"); }
+    if (draft_window < 2 || draft_window + 1 >= dflash_split.cost_ms.size()) {
+        return skip("the draft window leaves no width to choose");
+    }
+    // Inkling-2-Mini on one DGX Spark (2026-11-30, speedbench quick, one lane): ms a round by
+    // verify width 1..8. Widths 2-6 and 8 measured, 7 interpolated, 1 extrapolated.
+    std::vector<double> costs{38.8, 41.9, 45.1, 48.7, 51.9, 54.6, 57.0, 59.5};
+    if (const char* text = std::getenv("SUROGATE_SERVE_DFLASH_SPLIT_COSTS")) {
+        costs.clear();
+        for (const char* cursor = text; *cursor != '\0';) {
+            char* end         = nullptr;
+            const double cost = std::strtod(cursor, &end);
+            if (end == cursor) { break; }
+            costs.push_back(cost);
+            cursor = *end == ',' ? end + 1 : end;
+        }
+    }
+    if (costs.size() < draft_window + 1) {
+        return skip("SUROGATE_SERVE_DFLASH_SPLIT_COSTS names fewer widths than the draft window verifies");
+    }
+    for (std::size_t width = 1; width <= draft_window + 1; ++width) { dflash_split.cost_ms[width] = costs[width - 1]; }
+    if (const char* text = std::getenv("SUROGATE_SERVE_DFLASH_SPLIT_RATE")) { dflash_split.rate = std::strtod(text, nullptr); }
+    if (const char* text = std::getenv("SUROGATE_SERVE_DFLASH_SPLIT_GAMMA")) { dflash_split.gamma = std::strtod(text, nullptr); }
+    dflash_split.enabled = true;
+    std::fprintf(stderr, "engine: one-lane DFlash rounds propose %u drafts and verify a width their confidence picks "
+                         "(rate %.3f tokens/ms, gamma %.2f)\n",
+                 draft_window, dflash_split.rate, dflash_split.gamma);
+}
+
+std::uint32_t ProgramImplCore::choose_split_window(const float* confidence, std::uint32_t extent) const {
+    const std::uint32_t last = std::max(1U, std::min(extent, draft_window));
+    std::uint32_t best       = 1;
+    double best_score        = -std::numeric_limits<double>::infinity();
+    double expected = 1.0, run = 1.0;
+    for (std::uint32_t window = 1; window <= last; ++window) {
+        const double c = std::clamp(static_cast<double>(confidence[window - 1]), 0.0, 1.0);
+        run *= std::pow(c, dflash_split.gamma);
+        expected += run;
+        const double score = expected - dflash_split.rate * dflash_split.cost_ms[window + 1];
+        if (score > best_score) {
+            best_score = score;
+            best       = window;
+        }
+    }
+    return best;
+}
+
 void ProgramImplCore::prepare_graphs() {
     if (!use_cuda_graph) { return; }
+    configure_dflash_split();
     SequenceState& sequence = sequences[0];
 
     std::vector<PagedKVAllocation> text_capture_allocations;
@@ -2435,7 +2524,8 @@ void ProgramImplCore::prepare_graphs() {
                                        io,
                                        prefill_hidden,
                                        prefill_chunk,
-                                       proposal_head, &decoder->ple, stage};
+                                       proposal_head, &decoder->ple, stage, nullptr,
+                                       draft_head()};
     };
 
     // An engine whose rounds can be base rounds (ops::ScopedLoraBaseRound) captures every
@@ -2714,6 +2804,59 @@ void ProgramImplCore::prepare_graphs() {
                 }
             }
         }
+        // A split round's graphs: one lane, the proposal at the configured window, and a verify
+        // at every window it can pick. Each verify window runs once whole and eagerly first, so
+        // its width's routes are warm before anything at that width is captured.
+        const auto capture_split = [&](DecodeGraphFlavors& flavors, std::uint32_t window,
+                                       schedule::DFlashRoundPhase phase) {
+            bind_dflash_window(window);
+            const auto planned_profiles = dflash_graph_profiles(capacity, window, 1);
+            validate_graph_profiles(planned_profiles, capacity - 1, "DFlash split");
+            schedule::DFlashBatchContext split_state{
+                execution_core(),     decoder->text_kv,    *dflash,          *io.dflash_decode,
+                *dflash_host_ingress, *dflash_host_egress, tail_hidden_store};
+            split_state.execution.constraints = speculative_constraints.get();
+            const GraphExecutionProfile code_warm = planned_profiles.front();
+            const auto warm = [&] {
+                prepare_representative(code_warm.min, 1);
+                device.synchronize();
+                split_state.phase = schedule::DFlashRoundPhase::Whole;
+                schedule::dflash_decode_batch(
+                    split_state, 1, window, dflash_envelopes(code_warm.min, code_warm.max, window),
+                    {1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                            capacity, static_cast<std::uint64_t>(code_warm.max) + window + 1ULL))},
+                    nullptr);
+                device.synchronize();
+            };
+            warm_base_rounds(warm);
+            for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
+                const bool base_round = kRoundFlavors[flavor];
+                ops::ScopedLoraBaseRound flavor_scope(base_round);
+                warm();
+                split_state.phase         = phase;
+                DecodeGraphFamily& graphs = flavors.of(base_round);
+                graphs.profiles.reserve(planned_profiles.size());
+                for (const GraphExecutionProfile planned : planned_profiles) {
+                    graphs.profiles.emplace_back();
+                    DecodeGraphProfile& profile    = graphs.profiles.back();
+                    profile.batch_size             = 1;
+                    profile.min_execution_frontier = planned.min;
+                    profile.max_execution_frontier = planned.max;
+                    profile.topology_class         = planned.topology_class * batch_capacity;
+                    schedule::capture_dflash_decode_batch(
+                        split_state, 1, window, dflash_envelopes(planned.min, planned.max, window),
+                        {1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                                capacity, static_cast<std::uint64_t>(planned.max) + window + 1ULL))},
+                        profile.definition);
+                }
+            }
+        };
+        if (dflash_split.enabled) {
+            capture_split(dflash_propose_graphs, draft_window, schedule::DFlashRoundPhase::Propose);
+            for (std::uint32_t window = 1; window <= draft_window; ++window) {
+                capture_split(dflash_verify_graphs[window], window, schedule::DFlashRoundPhase::Verify);
+            }
+        }
     }
 
     for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
@@ -2760,6 +2903,24 @@ void ProgramImplCore::prepare_graphs() {
                 instantiate_graph_family(dflash_graphs[window].of(kRoundFlavors[flavor]),
                                          flavor == 0 ? "DFlash" : "DFlash base", device,
                                          prepare_representative);
+            }
+        }
+        if (dflash_split.enabled) {
+            // The proposal first: a verify's instantiation launches it once, and it reads the
+            // drafts a proposal left in the frame.
+            bind_dflash_window(draft_window);
+            for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
+                instantiate_graph_family(dflash_propose_graphs.of(kRoundFlavors[flavor]),
+                                         flavor == 0 ? "DFlash propose" : "DFlash propose base", device,
+                                         prepare_representative);
+            }
+            for (std::uint32_t window = 1; window <= draft_window; ++window) {
+                bind_dflash_window(window);
+                for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
+                    instantiate_graph_family(dflash_verify_graphs[window].of(kRoundFlavors[flavor]),
+                                             flavor == 0 ? "DFlash verify" : "DFlash verify base", device,
+                                             prepare_representative);
+                }
             }
         }
         bind_dflash_window(draft_window);
@@ -3134,7 +3295,7 @@ void ProgramImplCore::enqueue_dflash_context_append(std::span<const std::uint32_
     schedule::DFlashAppendContext state{{device, model, work, decoder->linear_attention,
                                          replay_records ? &*replay_records : nullptr, io,
                                          prefill_hidden, prefill_chunk, proposal_head,
-                                         &decoder->ple, stage},
+                                         &decoder->ple, stage, nullptr, draft_head()},
                                         *dflash};
     mark_workspace_usage(workspace_plan.dflash_context);
     schedule::dflash_append_context(state, features, positions, device_counts, lane_tensor,
@@ -3190,7 +3351,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
         schedule::PrefillContext schedule_state{
             {device, model, work, decoder->linear_attention,
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, &decoder->ple, stage},
+             proposal_head, &decoder->ple, stage, nullptr, draft_head()},
             text_kv_view(sequence),
             mtp_kv_view(sequence),
             decoder->text_kv,
@@ -3651,7 +3812,7 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
         schedule::OrdinaryBatchContext schedule_state{
             {device, model, work, decoder->linear_attention,
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, &decoder->ple, stage},
+             proposal_head, &decoder->ple, stage, nullptr, draft_head()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -4649,7 +4810,7 @@ runtime::MixedRoundResult ProgramImplCore::consume_mixed_round(runtime::RoundHan
                     set_device_i32(row, draft_kv_row(cfg, sequence));
                     schedule::DFlashAppendContext context{{device, model, work, decoder->linear_attention,
                         replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-                        proposal_head, &decoder->ple, stage}, *dflash};
+                        proposal_head, &decoder->ple, stage, nullptr, draft_head()}, *dflash};
                     const auto append = [&](std::uint32_t offset, std::uint32_t length) {
                         set_device_i32(count, static_cast<std::int32_t>(length));
                         work.reset();
@@ -4876,7 +5037,7 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
         schedule::MtpBatchContext schedule_state{{device, model, work, decoder->linear_attention,
                                                   replay_records ? &*replay_records : nullptr, io,
                                                   prefill_hidden, prefill_chunk, proposal_head,
-                                                  &decoder->ple, stage},
+                                                  &decoder->ple, stage, nullptr, draft_head()},
                                                  decoder->text_kv,
                                                  *decoder->mtp_cache(),
                                                  *io.mtp_decode,
@@ -5143,7 +5304,7 @@ void ProgramImplCore::adopt_pipeline_prefill_features(std::uint32_t lane,
     set_device_i32(row, draft_kv_row(cfg, sequence));
     schedule::DFlashAppendContext state{{device, model, work, decoder->linear_attention,
         replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-        proposal_head, &decoder->ple, stage}, *dflash};
+        proposal_head, &decoder->ple, stage, nullptr, draft_head()}, *dflash};
     work.reset();
     Tensor features = dflash->prefill_features.slice(1, 0, tokens).view(
         {model.geometry.dflash.feature_rows, static_cast<std::int32_t>(tokens), 1});
@@ -5277,8 +5438,13 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         throw std::invalid_argument("DFlash batch membership is invalid");
     }
 
+    // A split round (configure_dflash_split): one lane, on its graphs, proposes at the whole
+    // window and verifies at the window its drafts' confidence picks.
+    const bool split = dflash_split.enabled && !pipeline_dflash_window && lanes.size() == 1 &&
+                       prefill_lanes.empty() && use_cuda_graph;
     const auto selected_window =
-        pipeline_dflash_window ? *pipeline_dflash_window : select_dflash_draft_window(lanes);
+        split ? draft_window
+              : (pipeline_dflash_window ? *pipeline_dflash_window : select_dflash_draft_window(lanes));
     pipeline_dflash_window.reset();
     bind_dflash_window(selected_window);
     const std::uint32_t width           = active_dflash_window + 1U;
@@ -5317,7 +5483,8 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
             dflash_envelopes(0, maximum_frontier, active_dflash_window);
         ops::GqaExecutionEnvelope target_envelope{1, maximum_target_tokens};
         if (use_cuda_graph && prefill_lanes.empty()) {
-            DecodeGraphFamily& graphs = dflash_graphs[active_dflash_window].of(base_round);
+            DecodeGraphFamily& graphs = split ? dflash_propose_graphs.of(base_round)
+                                              : dflash_graphs[active_dflash_window].of(base_round);
             DecodeGraphProfile& profile = select_graph_profile(
                 graphs, static_cast<std::uint32_t>(lanes.size()),
                 maximum_frontier, "DFlash batch");
@@ -5379,7 +5546,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         schedule::DFlashBatchContext schedule_state{{device, model, work, decoder->linear_attention,
                                                      replay_records ? &*replay_records : nullptr,
                                                      io, prefill_hidden, prefill_chunk,
-                                                     proposal_head, &decoder->ple, stage},
+                                                     proposal_head, &decoder->ple, stage, nullptr, draft_head()},
                                                     decoder->text_kv,
                                                     *dflash,
                                                     *io.dflash_decode,
@@ -5395,8 +5562,41 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         }
 
         mark_workspace_usage(workspace_plan.dflash_round);
-        schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                      active_dflash_window, envelopes, target_envelope, executable);
+        if (split) {
+            schedule_state.phase = schedule::DFlashRoundPhase::Propose;
+            schedule::dflash_decode_batch(schedule_state, 1, active_dflash_window, envelopes,
+                                          target_envelope, executable);
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            const auto extent = static_cast<std::uint32_t>(dflash_host_ingress->proposal_extents[0]);
+            const std::uint32_t window =
+                choose_split_window(dflash_host_egress->draft_confidence.data(), extent);
+            bind_dflash_window(window);
+            // The ingress at the verify's width: the lane's extent, valid columns and RoPE
+            // positions, and its constraint mask rows.
+            const std::uint32_t narrowed = std::min(extent, window);
+            const SequenceState& sequence = sequences[lanes[0]];
+            dflash_host_ingress->proposal_extents[0]     = static_cast<std::int32_t>(narrowed);
+            dflash_host_ingress->target_valid_columns[0] = static_cast<std::int32_t>(narrowed + 1U);
+            for (std::uint32_t j = 0; j <= window; ++j) {
+                dflash_host_ingress->target_rope_positions[j] =
+                    checked_i32(sequence.execution_frontier + std::min(j, narrowed), "DFlash batch RoPE position") +
+                    sequence.rope_delta;
+            }
+            speculative_constraints->stage(0, requests[lanes[0]].constraint.get(), dflash_host_ingress->sampling[0]);
+            DecodeGraphFamily& graphs   = dflash_verify_graphs[window].of(base_round);
+            DecodeGraphProfile& profile = select_graph_profile(graphs, 1, maximum_frontier, "DFlash verify");
+            DecodeGraphExecutable& verify = install_graph_profile(graphs, profile, "DFlash verify", device.stream);
+            schedule_state.phase = schedule::DFlashRoundPhase::Verify;
+            schedule::dflash_decode_batch(
+                schedule_state, 1, window,
+                dflash_envelopes(profile.min_execution_frontier, profile.max_execution_frontier, window),
+                {1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        capacity, static_cast<std::uint64_t>(profile.max_execution_frontier) + window + 1ULL))},
+                &verify);
+        } else {
+            schedule::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
+                                          active_dflash_window, envelopes, target_envelope, executable);
+        }
         in_flight_ = InFlightRound{.id = ++in_flight_counter_,
                                     .rows = static_cast<std::uint32_t>(lanes.size()),
                                     .start = started};
@@ -5478,7 +5678,7 @@ std::span<const std::byte> ProgramImplCore::prepare_pipeline_drafts(std::span<co
     schedule::DFlashBatchContext schedule_state{{device, model, work, decoder->linear_attention,
                                                  replay_records ? &*replay_records : nullptr,
                                                  io, prefill_hidden, prefill_chunk,
-                                                 proposal_head, &decoder->ple, stage},
+                                                 proposal_head, &decoder->ple, stage, nullptr, draft_head()},
                                                 decoder->text_kv,
                                                 *dflash,
                                                 *io.dflash_decode,
@@ -5556,6 +5756,21 @@ runtime::BatchedGeneratedRound ProgramImplCore::consume_dflash_round(runtime::Ro
                                                           row * width,
                                                       static_cast<std::size_t>(count_i));
             validate_licensed_tokens(row_tokens);
+            // SUROGATE_SERVE_DFLASH_CONF_LOG=<file>: one line per lane and round -- the batch size, the
+            // drafts k, the accepted drafts, the round seconds and the selector's k confidences (the
+            // offline study of a confidence-gated verify width).
+            static std::FILE* const conf_log = [] {
+                const char* path = std::getenv("SUROGATE_SERVE_DFLASH_CONF_LOG");
+                return path && *path ? std::fopen(path, "a") : nullptr;
+            }();
+            if (conf_log && active_dflash_window > 0) {
+                std::fprintf(conf_log, "%zu %u %d %.6f", lanes.size(), active_dflash_window, accepted_i, seconds);
+                for (std::uint32_t j = 0; j < active_dflash_window; ++j) {
+                    std::fprintf(conf_log, " %.5f", dflash_host_egress->draft_confidence[row * (dflash_split.enabled ? draft_window : active_dflash_window) + j]);
+                }
+                std::fputc('\n', conf_log);
+                std::fflush(conf_log);
+            }
             for (int col = 0; col < count_i; ++col) {
                 append_completion_score(lanes[row], dflash_host_egress->scores[row * width + col]);
             }

@@ -13,6 +13,7 @@
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
+#include "ops/linear/w8/w8_q4.h"
 #include "ops/linear_swiglu/w8/w8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/w8/w8_linear_swiglu_kernels.h"
 #include "ops/linear_swiglu/w8a8/w8a8_linear_swiglu.h"
@@ -205,6 +206,8 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
             !aligned_to(w.qdata, 16) || !aligned_to(w.scales, 2)) {
             throw std::invalid_argument("linear_swiglu: invalid W8 input or row-split weight");
         }
+        // A drafter parent with a 4-bit copy (SUROGATE_SERVE_DFLASH_Q4=1) at a decode width.
+        if (t <= 8 && detail::w8_q4_swiglu_launch(x, w, out, stream)) { return; }
         if (detail::w8_linear_swiglu_runtime_mma(x, w, out, stream)) { return; }
         detail::w8_linear_swiglu_generic_launch(x, w, out, stream);
         return;

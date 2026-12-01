@@ -1501,6 +1501,8 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/linear/w8/w8_small_t.cu
   ${SERVE_ROOT}/ops/linear/w8/w8_rowsplit_gemm_splitk.cu
   ${SERVE_ROOT}/ops/linear/w8/w8_dispatch.cpp
+  ${SERVE_ROOT}/ops/linear/w8/w8_quantize.cu
+  ${SERVE_ROOT}/ops/linear/w8/w8_q4.cu
   ${SERVE_ROOT}/ops/linear_pair/w8/w8_pair_decode.cu
   ${SERVE_ROOT}/ops/linear_pair/w8/w8_pair_gemm_concat.cu
   ${SERVE_ROOT}/ops/linear_pair/w8/w8_pair_gemm_mma.cu
@@ -1617,10 +1619,15 @@ set_source_files_properties(
 target_sources(sinfer_ops PRIVATE
   ${SERVE_ROOT}/ops/inkling_mix/inkling_mix.cu
   ${SERVE_ROOT}/ops/inkling_mix/inkling_gemm_inv.cu
+  ${SERVE_ROOT}/ops/inkling_mix/inkling_pack12.cu
+  ${SERVE_ROOT}/ops/inkling_mix/inkling_cert_head.cu
   ${SERVE_ROOT}/ops/inkling_mix/inkling_head_logprob.cu
   ${SERVE_ROOT}/ops/inkling_mix/inkling_lora.cu
   ${SERVE_ROOT}/ops/inkling_mix/inkling_gemm_f32.cpp)
 set_source_files_properties(${SERVE_ROOT}/ops/inkling_mix/inkling_mix.cu
+  PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
+# The certified head's cutoff evaluates the softcap exactly as inkling_mix.cu does: the same flags.
+set_source_files_properties(${SERVE_ROOT}/ops/inkling_mix/inkling_cert_head.cu
   PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
 set_source_files_properties(${SERVE_ROOT}/ops/inkling_mix/inkling_lora.cu
   PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
