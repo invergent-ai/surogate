@@ -6,6 +6,7 @@
 
 #include "api/ops/inkling_mix.h"
 #include "api/ops/inkling_attention.h"
+#include "ops/inkling_mix/inkling_pack12.h"
 #include "core/device.h"
 
 #include <cuda_runtime.h>
@@ -408,6 +409,38 @@ void dspark_append(const load::InklingWeights& w, const DSparkDerived& d, const 
         }
         if (a.batch > 1) { break; }
     }
+}
+
+std::size_t dspark_pack12_prepare(const load::InklingWeights& w, const DSparkDerived& d) {
+    if (!ops::inkling_pack12_enabled() || !w.has_draft) { return 0; }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const std::size_t before = ops::inkling_pack12_bytes();
+    // inkling_gemm_inv / inkling_gemm_inv_group pack a matrix when the call has <= 8 columns and k % 64 == 0 (the
+    // single route also needs one k chunk: every drafter shape has n > 64, so inkling_gemm_split is 1). The drafter
+    // reaches <= 8 columns at one lane (8 block rows, 7 Markov steps) and on short context appends.
+    ops::Pack12View view;
+    const auto pack = [&](const void* weight, std::int32_t n, std::int32_t k) {
+        if (k % 64 == 0 && ops::inkling_gemm_split(n, k) <= 1) { (void)ops::inkling_pack12_get(weight, n, k, nullptr, view); }
+    };
+    if (!d.fp8) { // the FP8 route runs dspark_gemm_w8 instead
+        for (const load::InklingDraftLayerWeights& L : w.draft.layers) {
+            pack(bf16_weight(L.k_ctx, G::kKvRows, G::kHidden, "k_ctx"), G::kKvRows, G::kHidden);
+            pack(bf16_weight(L.v_ctx, G::kKvRows, G::kHidden, "v_ctx"), G::kKvRows, G::kHidden);
+            pack(bf16_weight(L.q, G::kQRows, G::kHidden, "q"), G::kQRows, G::kHidden);
+            pack(bf16_weight(L.k, G::kKvRows, G::kHidden, "k"), G::kKvRows, G::kHidden);
+            pack(bf16_weight(L.v, G::kKvRows, G::kHidden, "v"), G::kKvRows, G::kHidden);
+            pack(bf16_weight(L.o, G::kHidden, G::kQRows, "o"), G::kHidden, G::kQRows);
+            pack(bf16_weight(L.gate, G::kIntermediate, G::kHidden, "gate"), G::kIntermediate, G::kHidden);
+            pack(bf16_weight(L.up, G::kIntermediate, G::kHidden, "up"), G::kIntermediate, G::kHidden);
+            pack(bf16_weight(L.down, G::kHidden, G::kIntermediate, "down"), G::kHidden, G::kIntermediate);
+        }
+    }
+    if (w.globals.output_head.qtype == QType::BF16_CTRL && w.globals.output_head.qdata != nullptr) {
+        pack(bf16_weight(w.globals.output_head, G::kVocabPadded, G::kHidden, "unembed"), G::kVocabPadded, G::kHidden);
+    }
+    if (d.w_hf != nullptr) { pack(d.w_hf, G::kRnnRows, G::kRnnContextCols); }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    return ops::inkling_pack12_bytes() - before;
 }
 
 void dspark_propose(const load::InklingWeights& w, const DSparkDerived& d, const DSparkKv& kv, const DSparkPropose& p,

@@ -226,6 +226,12 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         // DSpark: the fold and the drafter's derived weights; the runtime's DFlash guards need a payload.
         derive_dspark(weights, dspark, plan.plan.options.draft_linears_host, dspark_fp8_fold_requested());
         model.dspark = &dspark;
+        // PACK12: the drafter's 12-bit copies now, so the KV sizing sees them (made on first use they would land
+        // after it, in the graph warm rounds).
+        if (const std::size_t packed = dspark_pack12_prepare(weights, dspark); packed > 0) {
+            std::fprintf(stderr, "inkling2: pack12 copies of the DSpark drafter's BF16 weights: %.1f MiB\n",
+                         static_cast<double>(packed) / (1024.0 * 1024.0));
+        }
         // The host bank holds the drafter's BF16 dense linears (~0.49 GiB pinned), read once above to quantise them;
         // the FP8 drafter never reads them again (dspark.cpp dense()). Release it (M7 review) -- only if EVERY banked
         // object is one of the 27 draft linears (mtp/layers/<l>/{attn/q,k,v,o,k_ctx,v_ctx; mlp/gate,up,down}; M8b

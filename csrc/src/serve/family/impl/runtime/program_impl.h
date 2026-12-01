@@ -3,10 +3,10 @@
 #include "core/memory_trace.h"
 #include "core/sleep.h"
 #include "ops/linear/w8/w8_q4.h"
-#include "ops/inkling_mix/inkling_pack12.h"
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8a8/w4fp4_plane.h"
 #include "ops/linear/w8a8/w8fp8_plane.h"
+#include "ops/inkling_mix/inkling_pack12.h"
 #include "family/impl/runtime/instance.h"
 #include "family/impl/runtime/program.h"
 #include <cstdio>
@@ -2965,9 +2965,10 @@ void ProgramImplCore::prepare_graphs() {
     // bytes this process allocated -- the registries accumulate the sizes they
     // ask for, and the measurement above is per-process wherever the driver
     // will attribute it -- so a neighbouring process cannot move either one.
-    // Inkling-2 pack12 copies (SUROGATE_SERVE_INKLING_PACK12=1) of weights the warm rounds meet first -- the DSpark
-    // drafter's BF16 linears, packed on first use -- are weight copies too, not graph memory: without this an
-    // Inkling-2-Mini engine with DSpark refused to start (723 MB "consumed" against a 336 MB allowance).
+    // Inkling-2 pack12 copies (SUROGATE_SERVE_INKLING_PACK12=1) are weight copies too, not graph memory. They are
+    // made at load (the target's, and the DSpark drafter's through dspark_pack12_prepare), before the KV pool is
+    // sized; a matrix packed lazily on its first eager use, which can happen in the warm rounds inside this window,
+    // is a weight copy the KV sizing did not plan for, and is left out of the graph allowance here.
     const std::size_t plane_bytes = ops::detail::w8_derived_plane_bytes() +
                                     ops::detail::marlin_plane_bytes() +
                                     ops::detail::ggml::scratch_bytes() +

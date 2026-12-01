@@ -132,4 +132,10 @@ void dspark_append(const load::InklingWeights& w, const DSparkDerived& d, const 
 void dspark_propose(const load::InklingWeights& w, const DSparkDerived& d, const DSparkKv& kv,
                     const DSparkPropose& p, WorkspaceArena& work, cudaStream_t stream);
 
+/// SUROGATE_SERVE_INKLING_PACK12=1: makes now the 12-bit copies (ops::inkling_pack12_get) of every BF16 matrix the
+/// drafter's GEMMs read at decode widths (<= 8 columns), with the keys dspark_append / dspark_propose pass, so they
+/// are made at load (before the KV pool is sized) instead of on first use. No-op without PACK12. Returns the bytes
+/// it added.
+std::size_t dspark_pack12_prepare(const load::InklingWeights& w, const DSparkDerived& d);
+
 } // namespace sinfer::targets::inkling2::detail
