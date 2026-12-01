@@ -6,6 +6,7 @@
 #include "ops/linear/marlin/marlin_plane.h"
 #include "ops/linear/w8a8/w4fp4_plane.h"
 #include "ops/linear/w8a8/w8fp8_plane.h"
+#include "ops/inkling_mix/inkling_pack12.h"
 #include "family/impl/runtime/instance.h"
 #include "family/impl/runtime/program.h"
 #include <cstdio>
@@ -2378,6 +2379,7 @@ void ProgramImplCore::prepare_graphs() {
     };
     const std::size_t elastic_before = settled_elastic_kv_bytes();
     const DeviceFootprint footprint_before = sample_device_footprint();
+    const std::size_t pack12_before        = ops::inkling_pack12_bytes();
 
     const auto clear_stable_controls = [&] {
         std::vector<Tensor> controls{
@@ -2963,9 +2965,21 @@ void ProgramImplCore::prepare_graphs() {
     // bytes this process allocated -- the registries accumulate the sizes they
     // ask for, and the measurement above is per-process wherever the driver
     // will attribute it -- so a neighbouring process cannot move either one.
+    // Inkling-2 pack12 copies (SUROGATE_SERVE_INKLING_PACK12=1) are weight copies too, not graph memory. They are
+    // made at load (the target's, and the DSpark drafter's through dspark_pack12_prepare), before the KV pool is
+    // sized; a matrix packed lazily on its first eager use, which can happen in the warm rounds inside this window,
+    // is a weight copy the KV sizing did not plan for, and is left out of the graph allowance here (and reported: a
+    // load-time list that misses a key). The counter is per process: one device per engine process assumed.
+    const std::size_t pack12_window = ops::inkling_pack12_bytes() - pack12_before;
+    if (pack12_window > 0) {
+        std::fprintf(stderr,
+                     "engine: WARNING %.1f MiB of pack12 weight copies were made during graph preparation (not "
+                     "planned by the KV sizing)\n",
+                     static_cast<double>(pack12_window) / (1024.0 * 1024.0));
+    }
     const std::size_t plane_bytes = ops::detail::w8_derived_plane_bytes() +
                                     ops::detail::marlin_plane_bytes() +
-                                    ops::detail::ggml::scratch_bytes();
+                                    ops::detail::ggml::scratch_bytes() + pack12_window;
     // KV mapped in the window is left out; KV unmapped in it would hide as much graph memory.
     const std::size_t kv_growth = elastic_after > elastic_before ? elastic_after - elastic_before : 0;
     const std::size_t kv_shrink = elastic_before > elastic_after ? elastic_before - elastic_after : 0;
