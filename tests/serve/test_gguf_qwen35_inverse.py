@@ -158,3 +158,33 @@ def test_hf_names_mtp_block():
     assert hf_name_for("blk.3.nextn.shared_head_norm.weight", 3) == "mtp.norm.weight"
     assert hf_name_for("blk.3.attn_q.weight", 3) == "mtp.layers.0.self_attn.q_proj.weight"
     assert hf_name_for("blk.3.ffn_down.weight", 3) == "mtp.layers.0.mlp.down_proj.weight"
+
+
+def test_hf_names_moe_mtp_block_tensors_the_family_table_leaves_to_gguf_py():
+    """A Qwen3.5/3.6 MoE GGUF keeps its MTP layer's experts, router and shared expert
+    (`blk.{n_main}.ffn_*_exps` and friends: Surogate3.7-35B-A3B's community Q4_K_M has all 256
+    experts there). The family table names only that layer's attention and `nextn.*` tensors, so
+    the rest fall through to gguf-py, which knows nothing of MTP and names them as an ordinary
+    layer `n_main`. The converter then finds no `mtp.layers.0.mlp.experts.*` and refuses the
+    model. They belong under `mtp.layers.0`, like the block's attention."""
+    gguf = pytest.importorskip("gguf")  # noqa: F841 -- the generic map is gguf-py's own
+    from surogate.serve.gguf import bridge, qwen35
+
+    n_main, n_layers = 40, 41
+    name_map = bridge._hf_name_map("qwen35moe", n_layers)
+
+    def name(gguf_name: str) -> str | None:
+        return bridge._family_or_generic(qwen35, gguf_name, n_main, name_map)
+
+    for gguf_stem, hf_rest in (("ffn_gate_exps", "mlp.experts.gate_proj.weight"),
+                               ("ffn_up_exps", "mlp.experts.up_proj.weight"),
+                               ("ffn_down_exps", "mlp.experts.down_proj.weight"),
+                               ("ffn_gate_shexp", "mlp.shared_expert.gate_proj.weight"),
+                               ("ffn_gate_inp_shexp", "mlp.shared_expert_gate.weight")):
+        assert name(f"blk.39.{gguf_stem}.weight") == f"model.layers.39.{hf_rest}"
+        assert name(f"blk.40.{gguf_stem}.weight") == f"mtp.layers.0.{hf_rest}"
+    assert name("blk.40.ffn_gate_inp.weight").startswith("mtp.layers.0.")  # the router, in either spelling
+    # Unchanged: the main stack, the MTP block's own tensors, and its attention.
+    assert name("blk.40.nextn.eh_proj.weight") == "mtp.fc.weight"
+    assert name("blk.40.attn_q.weight") == "mtp.layers.0.self_attn.q_proj.weight"
+    assert name("token_embd.weight") == "model.embed_tokens.weight"

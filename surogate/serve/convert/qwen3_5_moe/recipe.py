@@ -12,6 +12,8 @@ from . import inventory
 NATIVE_EXCLUDE_SUFFIXES = (
     "attention/query_key_gate_value", "gdn/query_key_value_z", "gdn/output",
     "moe/shared_gate_up", "moe/shared_down",
+    # The target binds the MTP input projection as W8 only (bindings.cpp), not any linear format.
+    "mtp/input_projection",
 )
 
 
