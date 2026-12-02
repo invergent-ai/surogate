@@ -1916,6 +1916,16 @@ private:
                 continue;
             }
 
+            // Admission stages the prompt, and the staged set holds kMaximumMixedPrefills: fewer
+            // than the lanes a server may run. A deferred admission is CPU-only, so continuous
+            // admission would go on filling free lanes past it -- a burst of an RL eval's
+            // hundreds of prompts after a weight swap did -- and the set's overflow killed the
+            // worker. While it is full the head waits; the loop drains staged prompts first.
+            if (prefill_lanes_.full()) {
+                return control_progress ? AdmissionProgress::ControlProgress
+                                        : AdmissionProgress::None;
+            }
+
             std::optional<LaneChoice> head_lane;
             try {
                 const auto find_started = Clock::now();
