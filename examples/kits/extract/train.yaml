@@ -1,0 +1,27 @@
+# extract kit: train configuration. See README.md in this directory.
+model: Qwen/Qwen3.5-0.8B
+output_dir: ./outputs/kits/extract
+gpus: 1
+per_device_train_batch_size: 1
+sequence_len: 2048
+max_steps: 60
+save_steps: 20
+logging_steps: 1
+learning_rate: 0.0001
+lr_scheduler_type: constant
+recipe: bf16
+lora: true
+lora_rank: 16
+lora_alpha: 32
+lora_dropout: 0
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+report_to:
+- surogate
+surogate_metrics_path: ./outputs/kits/extract/metrics.jsonl

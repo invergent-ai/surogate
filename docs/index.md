@@ -47,6 +47,11 @@
 - [Qwen 3 QLoRA Fine-Tuning](examples/sft/qwen3-qlora.md)
 - [Qwen 3 MoE Fine-Tuning](examples/sft/qwen3moe-lora.md)
 - [GRPO: Teach a Model to Reverse the Prompt](examples/grpo/grpo.md)
+- [GRPO Kits: One Model, One Job, One GPU](examples/kits/index.md)
+  - [Document Extraction](examples/kits/extract.md)
+  - [Phone Actions](examples/kits/phone.md)
+  - [Policy Guard](examples/kits/guard.md)
+  - [Countdown (aha)](examples/kits/aha.md)
 
 ## Technical Reference
 

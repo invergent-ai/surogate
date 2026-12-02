@@ -36,6 +36,7 @@ quality or hardware-capacity guarantees.
 | DPO, differing-span masking, length normalization and reference-free loss | [Preference training](dpo/README.md) |
 | Offline top-K distillation, local/API teachers and tokenizer transplantation | [Distillation](distillation/README.md) |
 | Split-GPU, colocated and separate-process GRPO | [GRPO](grpo/README.md) |
+| One model, one job, one GPU: GRPO kits with measured before/after | [Kits](kits/README.md), [results](../docs/examples/kits/index.md) |
 | RL evaluation, difficulty filtering, temperature scheduling and resume | [GRPO orchestrator](grpo/orch.yaml), [guide](grpo/README.md) |
 | LLM judge rewards: replace, add or metrics only | [RULER](ruler/README.md) |
 | On-policy teacher rewards, multi-turn diagnostics, adaptive rollout depth | [TurnOPD](turnopd/README.md) |
