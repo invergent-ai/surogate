@@ -143,6 +143,23 @@ _TOP_MAP = {
 }
 
 
+_HF_LAYER = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+
+
+def mtp_reroot(hf_name: str | None, n_main_layers: int) -> str | None:
+    """A generic (gguf-py) name for a layer past the main stack belongs to the MTP block.
+
+    gguf-py names `blk.{n_main}.ffn_gate_exps` as an ordinary `model.layers.{n_main}` tensor: it
+    knows nothing of MTP. In a MoE export that is the MTP layer's experts, router and shared
+    expert, which the family table above does not list, so they live under `mtp.layers.{j}`
+    like the block's attention.
+    """
+    m = _HF_LAYER.match(hf_name or "")
+    if m is None or int(m.group(1)) < n_main_layers:
+        return hf_name
+    return f"mtp.layers.{int(m.group(1)) - n_main_layers}.{m.group(2)}"
+
+
 def hf_name_for(gguf_name: str, n_main_layers: int) -> str | None:
     """qwen35 gguf tensor name -> HF checkpoint name (mtp-aware)."""
     if gguf_name in _TOP_MAP:
