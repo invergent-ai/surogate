@@ -1,3 +1,4 @@
+import json
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -54,9 +55,11 @@ def get_eval_sampling_args(sampling_config: GRPOEvalSamplingConfig) -> dict[str,
     if sampling_config.reasoning_effort is not None:
         sampling_args["reasoning_effort"] = sampling_config.reasoning_effort
 
-    # extra_body is optional in config; default to an empty dict when unset.
+    # extra_body is optional in config; default to an empty dict when unset. It arrives as
+    # DictDefault, and a nested value (chat_template_kwargs) left as one breaks verifiers'
+    # pydantic request serialization, so convert it to plain dicts as get_sampling_args does.
     extra_body_cfg = sampling_config.extra_body or {}
-    extra_body: dict[str, Any] = dict(extra_body_cfg)
+    extra_body: dict[str, Any] = json.loads(json.dumps(dict(extra_body_cfg), default=str))
 
     # Server-side sampling extensions, if specified
     if sampling_config.top_k is not None:
