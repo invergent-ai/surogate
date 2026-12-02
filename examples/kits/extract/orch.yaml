@@ -1,0 +1,41 @@
+# extract kit: orch configuration. See README.md in this directory.
+model:
+  name: Qwen/Qwen3.5-0.8B
+  lora_adapter: default
+  lora_rank: 16
+  lora_alpha: 32
+env:
+- id: doc-extract
+  path: ./environments/doc-extract
+batch_size: 128
+rollouts_per_example: 8
+sequence_len: 2048
+max_steps: 60
+use_token_client: true
+output_dir: ./outputs/kits/extract/run_default
+dump_metrics: true
+sampling:
+  max_tokens: 512
+  extra_body:
+    chat_template_kwargs:
+      enable_thinking: false
+  temperature: 1.0
+  top_p: 1.0
+eval:
+  env:
+  - id: doc-extract
+    path: ./environments/doc-extract
+  num_examples: -1
+  rollouts_per_example: 1
+  interval: 20
+  eval_base_model: true
+  sampling:
+    max_tokens: 512
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: false
+    temperature: 0.0
+buffer:
+  online_difficulty_filtering: true
+  easy_threshold: 1.0
+  hard_threshold: 0.0

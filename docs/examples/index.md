@@ -13,6 +13,7 @@ the repository root after installing Surogate.
 | Preference optimization | [DPO](../../examples/dpo/README.md) |
 | Teacher capture and tokenizer transplantation | [Distillation](../../examples/distillation/README.md) |
 | Split/colocated GRPO, evaluation and checkpoints | [GRPO](../../examples/grpo/README.md) |
+| One small model, one job, one GPU, with before/after scores | [GRPO kits](kits/index.md) |
 | Judge rewards and multi-turn on-policy distillation | [RULER](../../examples/ruler/README.md), [TurnOPD](../../examples/turnopd/README.md) |
 | HTTP APIs, media, adapters, placement, caching and speculation | [Serving](../../examples/serve/README.md) |
 

@@ -196,7 +196,7 @@ Microbatches per step are `gpus × gradient_accumulation_steps` (accumulated int
 
 ## Multi-Node Distributed Training
 
-Configuration for training across multiple machines using Ray and NCCL. See the [Multi-Node Training Guide](guides/multi-node.md) for detailed setup instructions.
+Configuration for training across multiple machines using Ray and NCCL. See the [Multi-Node Training Guide](../guides/multi-node.md) for detailed setup instructions.
 
 | Option                          | Type   | Default  | Description                                                                                                                                                  |
 | ------------------------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |

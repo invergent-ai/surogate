@@ -1,0 +1,7 @@
+# aha kit: infer configuration. See README.md in this directory.
+backend: surogate
+model: Qwen/Qwen3.5-0.8B
+enable_lora: true
+max_model_len: 2048
+max_num_seqs: 128
+port: 8007

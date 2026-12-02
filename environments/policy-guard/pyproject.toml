@@ -1,0 +1,13 @@
+[project]
+name = "policy-guard"
+description = "Policy guard on Aegis 2.0: right verdict under a written policy"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["verifiers>=0.3.0", "transformers"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build]
+include = ["policy_guard.py", "pyproject.toml"]
