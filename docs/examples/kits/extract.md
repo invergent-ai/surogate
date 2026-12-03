@@ -5,6 +5,10 @@ notice) and return exactly the JSON object its schema describes. 60 GRPO steps o
 GPU take the share of fields it gets right on 500 held-out documents from **67.6% to
 87.8%**. Small enough to run on a laptop.
 
+| Model | GPU | Steps | Time | Before | After | Held-out set | Adapter |
+|---|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B | one L40S | 60 | 27 min | 67.6% | **87.8%** | 500 documents | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-doc-extract-grpo) |
+
 ## The task
 
 [LiquidAI/structured-extraction](https://huggingface.co/datasets/LiquidAI/structured-extraction)

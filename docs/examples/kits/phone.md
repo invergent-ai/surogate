@@ -4,6 +4,10 @@ Qwen3.5-0.8B learns to turn a phone request ("turn on the flashlight and show me
 library on the map") into the exact function calls a phone would run. 20 GRPO steps on
 one GPU take exact match on the 961 held-out requests from **74.2% to 85.3%**.
 
+| Model | GPU | Steps | Time | Before | After | Held-out set | Adapter |
+|---|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B | one L40S | 20 | 60 min | 74.2% | **85.3%** | 961 requests | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-mobile-actions-grpo) |
+
 ## The task
 
 [google/mobile-actions](https://huggingface.co/datasets/google/mobile-actions)

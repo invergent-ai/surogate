@@ -4,6 +4,10 @@ Qwen3.5-0.8B learns to read a written content-safety policy and a user message a
 whether the message breaks it. 20 GRPO steps on one GPU take right verdicts on the 1,928
 held-out prompts from **54.4% to 78.1%**.
 
+| Model | GPU | Steps | Time | Before | After | Held-out set | Adapter |
+|---|---|---|---|---|---|---|---|
+| Qwen3.5-0.8B | one L40S | 20 | 25 min | 54.4% | **78.1%** | 1,928 prompts | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-policy-guard-grpo) |
+
 ## The task
 
 [nvidia/Aegis-AI-Content-Safety-Dataset-2.0](https://huggingface.co/datasets/nvidia/Aegis-AI-Content-Safety-Dataset-2.0)
