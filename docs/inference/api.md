@@ -243,6 +243,8 @@ Set `thinking_token_budget` to a nonnegative integer to cap the thought spans in
 
 The extension uses the parsed tokenizer controls, including during speculative verification. It requires a supported thought-span tokenizer, an enabled reasoning parser, and a chat rendered by the server. Parallel field decoding and token-ID inputs use other execution paths. Normal responses and streamed usage report the final accepted count in `completion_tokens_details.reasoning_tokens`. A per-request cap takes precedence over the server's loop-guard continuation for that request.
 
+With a JSON schema or a tool grammar, the grammar governs the answer: only the thought the prompt opened counts as a thought, and the opener is barred after it. If the grammar cannot accept the closing control when the cap is reached, the grammar takes precedence and the thought continues until it can close, so such a request can exceed the cap; it never fails other requests. Models that open their own thought (Inkling-2) refuse the field with HTTP 400. A capped request is sampled under a token mask in every round, as a JSON schema is; on an engine that chains decode bursts, a batch that holds one runs one token per round.
+
 ### Not supported
 
 These are refused with a `400` and a specific error code rather than silently ignored:
