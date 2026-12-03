@@ -5,12 +5,12 @@ with GRPO on **one GPU** (`surogate grpo-colocate`), and scores the untouched mo
 first on a held-out set it never trains on, so the before/after comes out of the run
 itself.
 
-| Kit | What the model learns | Before | After | Scored on | Steps | L40S time | Adapter |
-|---|---|---|---|---|---|---|---|
-| [aha](aha.md) | Countdown: reach a target number with + − × ÷, reasoning in plain text | 1.0% | **69.5%** | 200 puzzles | 80 | 67 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-countdown-grpo) |
-| [phone](phone.md) | Turn a phone request into the right function calls (Google's Mobile Actions) | 74.2% | **85.3%** | 961 requests, exact match | 20 | 60 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-mobile-actions-grpo) |
-| [guard](guard.md) | Say whether a message breaks a written safety policy (Aegis 2.0) | 54.4% | **78.1%** | 1,928 prompts, right verdict | 20 | 25 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-policy-guard-grpo) |
-| [extract](extract.md) | Read a document and fill the JSON its schema asks for (30 types, 16 languages) | 67.6% | **87.8%** | 500 documents, fields right | 60 | 27 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-doc-extract-grpo) |
+| Kit | What the model learns | Before | After | Scored on | One L40S | Adapter |
+|---|---|---|---|---|---|---|
+| [aha](aha.md) | Countdown: reach a target number with + − × ÷, reasoning in plain text | 1.0% | **69.5%** | 200 puzzles | 67 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-countdown-grpo) |
+| [phone](phone.md) | Turn a phone request into the right function calls (Google's Mobile Actions) | 74.2% | **85.3%** | 961 requests, exact match | 60 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-mobile-actions-grpo) |
+| [guard](guard.md) | Say whether a message breaks a written safety policy (Aegis 2.0) | 54.4% | **78.1%** | 1,928 prompts, right verdict | 25 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-policy-guard-grpo) |
+| [extract](extract.md) | Read a document and fill the JSON its schema asks for (30 types, 16 languages) | 67.6% | **87.8%** | 500 documents, fields right | 27 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-doc-extract-grpo) |
 
 Scores are greedy, thinking off, with the same prompt and token budget as training.
 Each is one run, not an average over seeds.

@@ -1,6 +1,6 @@
 # Glossary
 
-The terms these docs use, in alphabetical order. Each one links to the page that explains it in full.
+The terms these docs use, grouped by topic. Each one links to the page that explains it in full.
 
 ## Training methods
 
