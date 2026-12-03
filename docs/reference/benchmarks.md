@@ -20,7 +20,8 @@ All numbers are total throughput in tokens per second (TPS).
 | **Qwen3 1.7B**         | 1.17x | 1.57x | 1.45x  | 1.73x | 1.42x  | 1.47x  |
 | **Qwen3 4B**           | 1.13x | 1.47x | 1.38x  | 1.80x | 1.35x  | 1.43x  |
 | **Qwen3 8B**           | 1.12x | 1.59x | 1.47x  | 2.03x | 1.44x  | 1.47x  |
-| **Qwen/Qwen3-30B-A3B** | -     | -     | 12.50x | -     | 12.50x | 18.75x |
+
+Qwen3-30B-A3B is left out of this table: Unsloth NF4 fits it but runs at about 16 tokens/s, so the ratio says more about that baseline than about Surogate. Its throughput is in the table above.
 
 
 ### NVIDIA H100 80GB HBM3

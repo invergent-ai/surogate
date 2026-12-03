@@ -234,7 +234,7 @@ The coefficient is treated as a constant (detached) during backpropagation, so t
 grad[t] = -coeff[t] * keep_mask[t] / loss_scale
 ```
 
-A token is masked (left out) when its importance ratio falls outside `[token_mask_low, token_mask_high]`, or when sequence-level ratios exceed the geometric or sequence mask thresholds.
+A token is masked (left out) when the trainer's probability for it differs from the rollout engine's by more than `ipo_mask_high` (above) or `ipo_mask_low` (below). The ratio in `coeff` is capped at `ratio_clip`.
 
 ## Asynchronous Off-Policy Training
 
@@ -282,7 +282,7 @@ $$
 \right)\hat{A}^{(j)}_{i,t}
 $$
 
-Here $\mu$ is the rollout policy, $\pi_\theta$ is the current trainer policy, $\hat{A}_{i,t}$ is the token-level advantage, and $\delta$ is the importance-sampling clip ratio (`token_mask_high`). The token masking thresholds (`token_mask_low`, `token_mask_high`, `geo_mask_low`, `geo_mask_high`) protect against tokens or sequences whose importance ratios are extreme because of the off-policy gap.
+Here $\mu$ is the rollout policy, $\pi_\theta$ is the current trainer policy, $\hat{A}_{i,t}$ is the token-level advantage, and $\delta$ is the importance-sampling cap (`ratio_clip`, e² by default). The probability-difference mask (`ipo_mask_low`, `ipo_mask_high`) leaves out tokens the off-policy gap has moved too far.
 
 ## Split-GPU Mode Details
 
@@ -914,11 +914,11 @@ RL training usually needs a lower learning rate than SFT (5e-7 to 5e-5). Start w
 
 ### Masking Thresholds
 
-The importance ratio masks keep training stable:
+Two settings keep training stable:
 
-- Token masks (`token_mask_low`/`token_mask_high`) filter out single tokens with extreme policy drift. The defaults (0.125, 8.0) allow a ratio of up to 8x before masking.
-- Geometric masks (`geo_mask_low`/`geo_mask_high`) filter out whole sequences based on the geometric mean of their token ratios. They catch sequences where many tokens have drifted a moderate amount.
-- If `is_masked_frac` in the logs is high (>50%), the policy is drifting too fast. Lower the learning rate or raise `kl_tau`.
+- The probability-difference mask (`ipo_mask_low`/`ipo_mask_high`, both `0.2`) leaves out a token when the trainer's probability for it is more than 0.2 above or below the rollout engine's.
+- `ratio_clip` (e², about 7.39) caps each kept token's importance ratio. The mask alone doesn't bound it: a rare token can pass the mask with a ratio in the thousands.
+- If `is_masked` in the logs is high (>50%), the policy is drifting too fast. Lower the learning rate or raise `kl_tau`.
 
 ### KL Penalty
 

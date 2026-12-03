@@ -155,11 +155,11 @@ See [GRPO loss](../reference/config.md#grpo-loss-loss-block-in-trainyaml) for ev
 
 ### Masking Thresholds
 
-Masks drop tokens or sequences where the policy has drifted too far:
+A mask drops tokens where the trainer and the rollout engine disagree too much:
 
-- **`token_mask_low`/`token_mask_high`** (default `0.125`/`8.0`): Per-token importance ratio bounds
-- **`geo_mask_low`/`geo_mask_high`** (default `0.1`/`10.0`): Per-sequence geometric mean bounds
-- If the `masked` fraction in the logs goes above 50%, lower the learning rate or raise `kl_tau`
+- **`ipo_mask_low`/`ipo_mask_high`** (default `0.2`/`0.2`): a token is left out when the trainer's probability for it is more than `ipo_mask_high` above the engine's, or more than `ipo_mask_low` below it
+- **`ratio_clip`** (default `7.389`, which is e²): caps each kept token's importance ratio, so one rare token can't dominate the batch
+- If `is_masked` in the logs goes above 50%, lower the learning rate or raise `kl_tau`
 
 ### QeRL Noise
 

@@ -375,10 +375,10 @@ For pre-training or continued pre-training on raw text data.
 ```yaml
 datasets:
   - path: "HuggingFaceFW/fineweb-edu"
-	type: text
-	text_field: text
-	split: train
-	samples: 100000
+    type: text
+    text_field: text
+    split: train
+    samples: 100000
 ```
 
 #### Instruction Dataset Options (`type: "instruction"`)
@@ -400,12 +400,12 @@ For instruction-following datasets with system/instruction/input/output format.
 ```yaml
 datasets:
   - path: "yahma/alpaca-cleaned"
-	type: instruction
-	instruction_field: instruction
-	input_field: input
-	output_field: output
-	system_prompt_type: fixed
-	system_prompt: "You are a helpful AI assistant."
+    type: instruction
+    instruction_field: instruction
+    input_field: input
+    output_field: output
+    system_prompt_type: fixed
+    system_prompt: "You are a helpful AI assistant."
 ```
 
 #### Conversation Dataset Options (`type: "conversation"`)
@@ -423,9 +423,9 @@ For multi-turn conversational datasets in chat format.
 ```yaml
 datasets:
   - path: "HuggingFaceH4/ultrachat_200k"
-	type: conversation
-	messages_field: messages
-	split: train_sft
+    type: conversation
+    messages_field: messages
+    split: train_sft
 ```
 
 #### Preference Dataset Options (`type: "preference"`)
@@ -454,12 +454,12 @@ hub repo, and `subset`/`split`/`samples` apply as usual.
 ```yaml
 datasets:
   - path: ./pairs.jsonl
-	type: preference
+    type: preference
   - path: "org/hf-preference-dataset"
-	type: preference
-	split: train
-	chosen_field: preferred
-	rejected_field: dispreferred
+    type: preference
+    split: train
+    chosen_field: preferred
+    rejected_field: dispreferred
 ```
 
 ## DPO Settings
@@ -492,7 +492,7 @@ loss:
   target_margin: 0.0
 datasets:
   - path: ./pairs.jsonl
-	type: preference
+    type: preference
 ```
 
 DPO inherits all LoRA, recipe, optimizer, checkpoint-resume, retention, and
@@ -747,9 +747,9 @@ warmup_ratio: 0.03
 datasets:
   # Conversation dataset (most common for fine-tuning)
   - path: "mlabonne/FineTome-100k"
-	type: conversation
-	messages_field: conversations
-	split: train
+    type: conversation
+    messages_field: conversations
+    split: train
   # Or use instruction dataset format
   # - path: "yahma/alpaca-cleaned"
   #   type: instruction

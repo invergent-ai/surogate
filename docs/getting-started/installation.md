@@ -10,11 +10,7 @@ This page gets Surogate onto your machine. Most people should use the install sc
 
 ## GPU / CUDA
 
-You need a recent NVIDIA driver and CUDA libraries.
-
-Supported CUDA versions:
-- CUDA 12.8 or newer in the 12.x line
-- CUDA 13.x
+You need CUDA 13 and an NVIDIA driver from the 580 series or newer. There is no CUDA 12 build: the install script stops on a CUDA 12 host, and [Compatibility](../appendix/compatibility.md) explains why.
 
 Multi-GPU training also needs NCCL (see [Multi-GPU Training](../guides/multi-gpu.md)).
 
@@ -31,7 +27,7 @@ curl -LsSf https://surogate.ai/install.sh | sh
 The script:
 - installs `uv` if it is missing
 - creates a local `.venv` with Python 3.12
-- detects your CUDA version and installs the matching Surogate wheel
+- checks that your host has CUDA 13, then installs the Surogate wheel
 - downloads example configs into `./examples/` (unless they are already there)
 
 Then activate the environment:
@@ -44,7 +40,7 @@ source .venv/bin/activate
 
 You need:
 
-- CUDA toolkit (12.8+ or 13.x)
+- CUDA toolkit 13.x
 - NCCL development libraries
 - Rust 1.87 or newer and Cargo (not needed when installing a wheel)
 
