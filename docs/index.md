@@ -51,7 +51,7 @@
   - [Document Extraction](examples/kits/extract.md)
   - [Phone Actions](examples/kits/phone.md)
   - [Policy Guard](examples/kits/guard.md)
-  - [Countdown (aha)](examples/kits/aha.md)
+  - [Countdown](examples/kits/countdown.md)
 
 ## Technical Reference
 

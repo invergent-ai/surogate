@@ -7,7 +7,7 @@ itself.
 
 | Kit | What the model learns | Before | After | Scored on | One L40S | Adapter |
 |---|---|---|---|---|---|---|
-| [aha](aha.md) | Countdown: reach a target number with + − × ÷, reasoning in plain text | 1.0% | **69.5%** | 200 puzzles | 67 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-countdown-grpo) |
+| [countdown](countdown.md) | Countdown: reach a target number with + − × ÷, reasoning in plain text | 1.0% | **69.5%** | 200 puzzles | 67 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-countdown-grpo) |
 | [phone](phone.md) | Turn a phone request into the right function calls (Google's Mobile Actions) | 74.2% | **85.3%** | 961 requests, exact match | 60 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-mobile-actions-grpo) |
 | [guard](guard.md) | Say whether a message breaks a written safety policy (Aegis 2.0) | 54.4% | **78.1%** | 1,928 prompts, right verdict | 25 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-policy-guard-grpo) |
 | [extract](extract.md) | Read a document and fill the JSON its schema asks for (30 types, 16 languages) | 67.6% | **87.8%** | 500 documents, fields right | 27 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-doc-extract-grpo) |
@@ -56,7 +56,7 @@ with room for the 0.8B model, its LoRA and 128 rollout slots works; lower
   83.8% at step 40. guard scored higher at step 40, but the part of its answer that
   earned no reward had degraded, so it ships at step 20. Keep the best checkpoint, and
   read its answers, not only the score.
-- **Give reasoning room to finish.** aha collapsed when answers were cut at 1,024
+- **Give reasoning room to finish.** countdown collapsed when answers were cut at 1,024
   tokens; at 1,536 it climbed steadily.
 - **Check prompt lengths against the context.** A prompt longer than
   `sequence_len` is refused by the server; the guard kit drops those few training

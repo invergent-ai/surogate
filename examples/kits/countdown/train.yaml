@@ -1,6 +1,6 @@
-# aha kit: train configuration. See README.md in this directory.
+# countdown kit: train configuration. See README.md in this directory.
 model: Qwen/Qwen3.5-0.8B
-output_dir: ./outputs/kits/aha
+output_dir: ./outputs/kits/countdown
 gpus: 1
 per_device_train_batch_size: 1
 sequence_len: 2048
@@ -24,4 +24,4 @@ lora_target_modules:
 - down_proj
 report_to:
 - surogate
-surogate_metrics_path: ./outputs/kits/aha/metrics.jsonl
+surogate_metrics_path: ./outputs/kits/countdown/metrics.jsonl

@@ -10,7 +10,7 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 [GRPO kits](../examples/kits/index.md) each teach a small model one job with GRPO on a single GPU, and score the untouched model first on a held-out set, so the before and after come out of the run itself.
 
-- **Four kits**: [aha](../examples/kits/aha.md) (Countdown arithmetic), [phone](../examples/kits/phone.md) (phone requests to function calls), [guard](../examples/kits/guard.md) (checking a message against a written policy) and [extract](../examples/kits/extract.md) (filling a JSON schema from a document).
+- **Four kits**: [countdown](../examples/kits/countdown.md) (arithmetic reasoning), [phone](../examples/kits/phone.md) (phone requests to function calls), [guard](../examples/kits/guard.md) (checking a message against a written policy) and [extract](../examples/kits/extract.md) (filling a JSON schema from a document).
 - **Make your own.** Each kit is a task, a reward and three configs; [Make your own kit](../examples/kits/index.md#make-your-own-kit) shows how to start from one.
 - The kits need two fixes merged after 1.5.16; see the note under [Run a kit](../examples/kits/index.md#run-a-kit).
 

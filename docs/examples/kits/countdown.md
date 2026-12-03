@@ -1,4 +1,4 @@
-# Countdown (aha): learning to reason from scratch
+# Countdown: learning to reason from scratch
 
 Qwen3.5-0.8B learns Countdown: reach a target number using each given number exactly
 once with + − × ÷. With thinking off, the base model solves **1%** of 200 held-out
@@ -31,9 +31,9 @@ next to it:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 surogate grpo-colocate \
-  --train examples/kits/aha/train.yaml \
-  --infer examples/kits/aha/infer.yaml \
-  --orch  examples/kits/aha/orch.yaml
+  --train examples/kits/countdown/train.yaml \
+  --infer examples/kits/countdown/infer.yaml \
+  --orch  examples/kits/countdown/orch.yaml
 ```
 
 16 puzzles × 8 rollouts a step, answers up to 1,536 tokens, thinking off, LoRA rank 16.
