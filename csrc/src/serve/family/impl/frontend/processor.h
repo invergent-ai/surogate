@@ -151,7 +151,8 @@ ProcessedInput process_lfm2_vl(const Tokenizer& tokenizer, const ProcessorOption
     MediaPreprocessCache& cache, std::vector<ChatMessage> messages, ChatRenderOptions render_options,
     const PreparationControl& control);
 
-EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered);
+EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
+                                 std::string_view scope = {});
 
 class Processor {
 public:

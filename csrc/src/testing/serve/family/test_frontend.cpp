@@ -2181,6 +2181,32 @@ int test_media_cache_reuses_immutable_payload() {
     return failures;
 }
 
+// --trusted-prefix-scope: the media cache, ready entries and producers in flight alike, is per scope. The
+// same image under another scope is prepared again; under its own scope it is a hit.
+int test_media_cache_is_scoped() {
+    const Frontend frontend = FrontendFactory::create_component(resources());
+    const std::string scope_a(64, 'a'), scope_b(64, 'b');
+    auto first  = frontend.prepare(image_input(), sinfer::PreparationControl{.prefix_cache_scope = scope_a});
+    auto other  = frontend.prepare(image_input(), sinfer::PreparationControl{.prefix_cache_scope = scope_b});
+    auto repeat = frontend.prepare(image_input(), sinfer::PreparationControl{.prefix_cache_scope = scope_a});
+    const auto& first_data  = FrontendFactory::inspect(first);
+    const auto& other_data  = FrontendFactory::inspect(other);
+    const auto& repeat_data = FrontendFactory::inspect(repeat);
+    int failures = check(first_data.prepare.media_cache_misses == 1 && other_data.prepare.media_cache_misses == 1 &&
+                             other_data.prepare.media_cache_hits == 0 && repeat_data.prepare.media_cache_hits == 1 &&
+                             repeat_data.prepare.media_cache_misses == 0,
+                         "media cache reused an image across prefix scopes or missed within one");
+    failures += check(first_data.media_payloads.size() == 1 && other_data.media_payloads.size() == 1 &&
+                          repeat_data.media_payloads.size() == 1 &&
+                          first_data.media_payloads.front() != other_data.media_payloads.front() &&
+                          first_data.media_payloads.front() == repeat_data.media_payloads.front(),
+                      "media payload shared across prefix scopes");
+    failures += check(first_data.identity.prefix_cache_scope == scope_a &&
+                          other_data.identity.prefix_cache_scope == scope_b,
+                      "prepared prompt lost its prefix scope");
+    return failures;
+}
+
 int test_media_payload_outlives_frontend_cache() {
     sinfer::family::PreparedPrompt survivor;
     {
@@ -2455,6 +2481,7 @@ int main(int argc, char** argv) {
     failures += test_byte_level_bos();
     failures += test_utf8_and_hidden_eos(frontend);
     failures += test_media_cache_reuses_immutable_payload();
+    failures += test_media_cache_is_scoped();
     failures += test_media_payload_outlives_frontend_cache();
     failures += test_media_live_bytes_follow_last_payload_reference();
     failures += test_media_cache_singleflight();

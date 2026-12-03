@@ -255,6 +255,7 @@ std::string serve_usage_text(const char* argv0) {
            "       --media-live-mib defaults to 2048 and bounds all live BF16 patch payloads\n"
            "       --media-preprocess-threads defaults to 0 (auto, at most 16 workers)\n"
            "       --request-log-jsonl appends full-precision server/request records\n"
+           "       --trusted-prefix-scope requires a gateway-assigned prefix namespace on generation requests\n"
            "       --api-key-file reads the key from a file, keeping it off the command line\n"
            "       --openrouter-models-file PATH enables /openrouter/v1/models with an operator-supplied catalog\n"
            "       --served-model-name overrides the supplied model argument reported by the "
@@ -403,6 +404,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.host = require_value("--host");
         } else if (arg == "--port") {
             options.port = parse_nonnegative_int(require_value("--port"), "port");
+        } else if (arg == "--trusted-prefix-scope") {
+            options.trusted_prefix_scope = true;
         } else if (arg == "--api-key") {
             api_key = require_value("--api-key");
         } else if (arg == "--api-key-file") {
@@ -928,6 +931,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         }
     }
     options.api_key = resolve_api_key(api_key, api_key_file);
+    if (options.trusted_prefix_scope && options.api_key.empty()) {
+        throw std::invalid_argument("--trusted-prefix-scope requires an authenticated gateway connection");
+    }
+    if (options.trusted_prefix_scope && options.thinking_retention != ThinkingRetentionMode::Off) {
+        throw std::invalid_argument("--trusted-prefix-scope requires --thinking-retention off");
+    }
     if (!max_context_explicit) { options.max_context = 0; } // auto by default
     if (!options.devices.empty()) {
         // SUROGATE_SERVE_TEST_SHARED_DEVICES=1 (tests only): pipeline stages may share a GPU (cli/options.cpp too).

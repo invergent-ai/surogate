@@ -392,7 +392,7 @@ RequestPlan ProgramImplCore::plan_request_for_lane(std::uint32_t lane,
                 .summary().reusable_prompt_tokens;
         }, speculative_backend == SpeculativeBackend::None &&
            decoder->linear_attention.layer_count() == 0 && decoder->ple.empty() &&
-           !window_paging()); // a saved window exists at its frontiers only
+           !window_paging(), prompt.identity.prefix_cache_scope); // a saved window exists at its frontiers only
         // A host-tier snapshot is usable only while the pool still holds every object of it (another
         // replica may have needed the room) and they are complete; the plan keeps them until done.
         std::shared_ptr<family::detail::HostKvPool::Lease> host_lease;
@@ -525,7 +525,8 @@ RequestPlan ProgramImplCore::plan_request_for_sequence(std::uint32_t lane,
         }
         return finish_plan();
     }
-    if (!sequence.target_only && base.allow_prefix_reuse && prompt.identity.reusable && sequence.retained && !sequence.cached_scores.empty()) {
+    const bool same_scope = prompt.identity.prefix_cache_scope == sequence.prefix_identity.prefix_cache_scope();
+    if (same_scope && !sequence.target_only && base.allow_prefix_reuse && prompt.identity.reusable && sequence.retained && !sequence.cached_scores.empty()) {
         const auto limit = std::min({prompt.token_ids.size(), sequence.ledger.size(), sequence.cached_scores.size()});
         const auto needed = std::min(cfg.token_domain, std::max(0, base.prompt_logprobs));
         std::uint32_t count = 1;
@@ -537,7 +538,7 @@ RequestPlan ProgramImplCore::plan_request_for_sequence(std::uint32_t lane,
         }
     }
 
-    if (!sequence.target_only && base.allow_prefix_reuse && prompt.identity.reusable && sequence.retained) {
+    if (same_scope && !sequence.target_only && base.allow_prefix_reuse && prompt.identity.reusable && sequence.retained) {
         auto append_frontier = reusable_append_frontier(sequence);
         if (speculative_backend == SpeculativeBackend::None &&
             decoder->linear_attention.layer_count() == 0 && decoder->ple.empty()) {

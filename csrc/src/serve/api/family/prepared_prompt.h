@@ -73,6 +73,7 @@ struct RewriteCheckpointSpec {
 struct PromptIdentity {
     bool reusable = true;
     std::optional<RewriteCheckpointSpec> rewrite_checkpoint;
+    std::string prefix_cache_scope;
 };
 
 struct PrepareStats {
@@ -126,6 +127,7 @@ struct PreparedPromptData {
 class PreparedPromptAccess {
 public:
     [[nodiscard]] static const PreparedPromptData& view(const PreparedPrompt& prompt);
+    static void set_prefix_cache_scope(PreparedPrompt& prompt, std::string scope);
     [[nodiscard]] static PreparedPromptData take(PreparedPrompt&& prompt);
 };
 

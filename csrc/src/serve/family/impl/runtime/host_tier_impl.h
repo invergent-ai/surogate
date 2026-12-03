@@ -320,7 +320,7 @@ bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
             adapter = kvkeys::adapter_digest(bytes);
         }
     }
-    const auto root  = kvkeys::namespace_root(tier.model, adapter);
+    const auto root  = kvkeys::namespace_root(tier.model, adapter, sequence.prefix_identity.prefix_cache_scope());
     const auto ledger = std::span<const std::int32_t>(sequence.ledger);
     const auto chain = kvkeys::chunk_chain(root, ledger, frontier / kvtier::kChunkTokens);
 
@@ -536,6 +536,9 @@ bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
     // lane descends from can be told apart from a parallel attempt that shares the prompt.
     const auto parent = tier.lane_parent[lane].lock();
     host_superseded += archived_prefixes.erase_if([&](const ArchivedSequence& value) {
+        if (value.state.prefix_identity.prefix_cache_scope() != sequence.prefix_identity.prefix_cache_scope()) {
+            return false;
+        }
         const auto& old = value.state.ledger;
         if (old.size() <= sequence.ledger.size() && std::equal(old.begin(), old.end(), sequence.ledger.begin()) &&
             value.state.prefix_identity.is_prefix_of(sequence.prefix_identity)) {
@@ -551,7 +554,8 @@ bool ProgramImplCore::snapshot_lane(std::uint32_t lane, int reason) {
     if (checkpoint && checkpoint_frontier != frontier) { boundaries.push_back(checkpoint_frontier); }
     // The index is only an index here: its byte count is the metadata the image keeps on the heap.
     const std::size_t index_bytes = sizeof(ArchivedSequence) + sequence.ledger.size() * (9 * sizeof(TokenId) + 1);
-    if (!archived_prefixes.insert(image->state.ledger, boundaries, image, index_bytes)) {
+    if (!archived_prefixes.insert(image->state.ledger, boundaries, image, index_bytes,
+                                  image->state.prefix_identity.prefix_cache_scope())) {
         ++host_refused; // the copies still run; the image is unreachable and goes with its writer lease
     } else {
         ++host_archived;

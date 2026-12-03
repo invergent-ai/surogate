@@ -76,7 +76,7 @@ public:
     /// further ahead than its longest token, so the ids are exactly encode()'s. An agent re-sends
     /// its whole conversation every turn; this encodes what the turn appended. A SentencePiece
     /// checkpoint (encoded by the project tokenizer) and short texts take encode().
-    std::vector<int> encode_reusing_prefix(std::string_view text) const;
+    std::vector<int> encode_reusing_prefix(std::string_view text, std::string_view scope = {}) const;
     std::string decode(std::span<const int> ids, DecodeOptions options = {}) const;
     std::string decode_token_bytes(int id, bool skip_special_tokens = false) const;
 

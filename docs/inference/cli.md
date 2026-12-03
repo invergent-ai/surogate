@@ -38,6 +38,14 @@ or after the model, and value options accept both `--flag value` and `--flag=val
 | `--request-log-jsonl FILE` | none | Append request records to this file |
 | `--log-stats-interval-ms N` | 5000 | Throughput log interval; `0` disables |
 
+#### Tenant-scoped prefixes behind an authenticated gateway
+
+Start the backend with `--trusted-prefix-scope`, a gateway-only credential from `--api-key-file`, and `--thinking-retention off`. Restrict backend connectivity to the gateway and protect that connection. For each authenticated account, the gateway assigns an opaque 256-bit namespace and encodes it as 64 lowercase hexadecimal characters. Store a randomly assigned namespace per account or derive it with a server-held, domain-separated HMAC key. Reuse the namespace across that account's requests.
+
+Strip every inbound `X-Surogate-Prefix-Scope` and set exactly one trusted value on the upstream request after authorization. The backend requires that header on Chat Completions, Completions, Responses, Messages, and their tokenization/counting paths. Decisions rejects requests in this mode. The process-wide credential authenticates the gateway. Its value cannot distinguish the accounts using it.
+
+The namespace participates in retained, shared-page, archived, and host-tier KV lookup, as well as tokenizer prefix reuse, shared media preparation, and replica prefix routing. API bodies never assign the namespace. Operator metrics describe the entire process and belong behind operator authorization. Accounts share scheduling, memory capacity and eviction pressure.
+
 ### Context and KV cache
 
 The context limit controls how much text a request can use. The KV cache holds information

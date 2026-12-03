@@ -22,7 +22,7 @@ using Clock = std::chrono::steady_clock;
 
 struct KeyHash {
     std::size_t operator()(const MediaCacheKey& key) const noexcept {
-        std::size_t value = 0;
+        std::size_t value = std::hash<std::string>{}(key.scope);
         for (std::uint8_t byte : key.digest) {
             value ^= static_cast<std::size_t>(byte) + 0x9e3779b9U + (value << 6U) + (value >> 2U);
         }
@@ -271,10 +271,12 @@ MediaPreprocessCache::acquire_request(const PreparationControl& control) const {
     }
 }
 
-PendingMedia MediaPreprocessCache::begin_prepare(const MediaCacheKey& key,
+PendingMedia MediaPreprocessCache::begin_prepare(const MediaCacheKey& media,
                                                  const PreparationControl& control,
                                                  Builder builder) {
     check_preparation_control(control);
+    MediaCacheKey key = media;
+    key.scope = control.prefix_cache_scope;
     PendingMedia pending;
     {
         std::lock_guard lock(impl_->state->mutex);

@@ -534,6 +534,8 @@ struct ExecutionOptions {
     /// Rollout Routing Replay: return the MoE expert ids each token was routed through
     /// (GenerationResult::routed_experts). Needs an engine started with routing capture.
     bool capture_routing = false;
+    /// Opaque namespace selected by the authenticated caller of the native API.
+    std::string prefix_cache_scope;
     bool allow_prefix_reuse               = true;
     /// Bank slot of the LoRA adapter this request selected, -1 for the base
     /// model. A slot rather than a name: the round stages an integer per lane,
@@ -927,6 +929,8 @@ private:
 struct PreparationControl {
     std::chrono::steady_clock::time_point deadline;
     CancellationView cancellation;
+    /// Namespace of the account on whose behalf preprocessing runs.
+    std::string prefix_cache_scope;
 };
 
 struct GenerationTimings {

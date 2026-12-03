@@ -286,7 +286,7 @@ ProcessedInput process_lfm2_vl(const Tokenizer& tokenizer, const ProcessorOption
     const auto tokenize_start = Clock::now();
     RenderedChat rendered{tokenizer.render_chat_template_json(
         structured.dump(), render_options.tool_jsons, render_options.add_generation_prompt)};
-    out.input_ids = encode_rendered_chat(tokenizer, rendered).input_ids;
+    out.input_ids = encode_rendered_chat(tokenizer, rendered, control.prefix_cache_scope).input_ids;
     out.token_types.resize(out.input_ids.size(), 0);
     std::size_t cursor = 0;
     for (auto& item : out.vision_items) {

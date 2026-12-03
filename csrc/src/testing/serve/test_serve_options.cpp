@@ -44,6 +44,20 @@ int main() {
         failures += check(rejected, "empty provider catalog path accepted");
     }
     {
+        // --trusted-prefix-scope: off by default; it needs the gateway's API key and --thinking-retention off.
+        failures += check(!defaults.trusted_prefix_scope, "trusted prefix scope should be opt-in");
+        failures += check(parse({"sinfer-serve", "model.sinfer", "--trusted-prefix-scope", "--api-key", "k"})
+                              .trusted_prefix_scope,
+                          "--trusted-prefix-scope not parsed");
+        for (auto args : {std::vector<std::string>{"sinfer-serve", "model.sinfer", "--trusted-prefix-scope"},
+                          std::vector<std::string>{"sinfer-serve", "model.sinfer", "--trusted-prefix-scope", "--api-key",
+                                                   "k", "--thinking-retention", "all"}}) {
+            bool rejected = false;
+            try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "--trusted-prefix-scope accepted without a key or with thinking retention");
+        }
+    }
+    {
         // --max-expert-lora-rank: 0 by default (= --max-lora-rank), parsed, refused above --max-lora-rank.
         failures += check(defaults.max_expert_lora_rank == 0, "the expert LoRA rank should default to 0");
         const auto mixed = parse({"sinfer-serve", "model.sinfer", "--enable-lora", "--max-lora-rank", "64",

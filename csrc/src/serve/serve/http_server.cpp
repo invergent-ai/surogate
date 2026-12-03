@@ -1,5 +1,6 @@
 #include <api/targets/inkling2/decision.h>
 #include "serve/http_server.h"
+#include "serve/prefix_cache_scope.h"
 
 #include "serve/lora_registry.h"
 #include "serve/model_scheduler.h"
@@ -374,6 +375,17 @@ HttpServer::HttpServer(ServeOptions options)
 
 void HttpServer::log_line(const std::string& line) {
     write_console_log(ConsoleLogLevel::Info, line);
+}
+
+std::string HttpServer::prefix_cache_scope(const httplib::Request& http) const {
+    if (!options_.trusted_prefix_scope) { return {}; }
+    const std::string header = "X-Surogate-Prefix-Scope";
+    const auto scope = http.get_header_value(header);
+    if (!valid_prefix_cache_scope(http.get_header_value_count(header), scope)) {
+        throw ApiException(ApiError{.status = 400, .message = "A single gateway prefix scope is required",
+                                    .code = "invalid_prefix_scope"});
+    }
+    return scope;
 }
 
 void HttpServer::restore_retained_thinking(const httplib::Request& http, GenerationRequest& request) {
@@ -1347,6 +1359,7 @@ void HttpServer::handle_tokenize(const httplib::Request& req, httplib::Response&
             completed.contains("messages")
                 ? parse_chat_completion_request(completed, limits)
                 : parse_completion_request(completed, limits);
+        request.prefix_cache_scope = prefix_cache_scope(req);
         if (limits.raw_chat) { request.raw_chat_body = std::make_shared<const std::string>(req.body); }
         t_routed_service = &route_model(request.model, &request.lora_adapter, &req,
                                         conversation_routing_key(request));
@@ -1390,6 +1403,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         limits.vllm_max_tokens    = options_.overlong_max_tokens == OverlongMaxTokens::Reject;
         limits.raw_chat           = renders_raw_chat(body);
         request                   = parse_chat_completion_request(body, limits);
+        request.prefix_cache_scope = prefix_cache_scope(req);
         request.client_request_id = request_id_of(req);
         if (limits.raw_chat) {
             // The renderer reads the body as sent (vLLM's request model, kwargs and all); --thinking-retention does
@@ -1708,6 +1722,7 @@ void HttpServer::handle_completions(const httplib::Request& req, httplib::Respon
         limits.default_max_tokens = options_.default_max_tokens;
         limits.vllm_max_tokens    = options_.overlong_max_tokens == OverlongMaxTokens::Reject;
         request                   = parse_completion_request(body, limits);
+        request.prefix_cache_scope = prefix_cache_scope(req);
         request.client_request_id = request_id_of(req);
         t_routed_service          = &route_model(request.model, &request.lora_adapter, &req,
                                                  conversation_routing_key(request));
@@ -1882,6 +1897,10 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
     std::string system15_mode = "balanced";
     int system15_max_loops    = 0;
     try {
+        if (options_.trusted_prefix_scope) {
+            throw ApiException(ApiError{.status = 400, .message = "Decisions do not support scoped prefix caching",
+                                        .code = "unsupported_scoped_endpoint"});
+        }
         request = parse_decisions_request(req.body);
         if (inkling2_decision::available(request.model)) {
             system15         = true;
@@ -2041,7 +2060,8 @@ void HttpServer::handle_count_tokens(const httplib::Request& req, httplib::Respo
     try {
         RequestLimits limits;
         limits.default_max_tokens       = options_.default_max_tokens;
-        const GenerationRequest request = parse_messages_request(body, limits);
+        GenerationRequest request = parse_messages_request(body, limits);
+        request.prefix_cache_scope = prefix_cache_scope(req);
         // Match /v1/messages soft routing before constructing its wake gate.
         const auto extra = extra_services_.find(request.model);
         t_routed_service = extra != extra_services_.end()
@@ -2082,6 +2102,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         // The Anthropic endpoint accepts any `model` string (Claude Code sends real
         // Claude model names) and echoes it back; it never 404s on model id.
         request = parse_messages_request(body, limits);
+        request.prefix_cache_scope = prefix_cache_scope(req);
         request.client_request_id = request_id_of(req);
         // Soft routing: an extra's served id selects it; anything else stays on
         // the primary (one of its replicas), preserving this endpoint's never-404 contract.
