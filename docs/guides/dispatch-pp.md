@@ -1,28 +1,28 @@
 # Dispatch Pipeline Parallelism (dispatch-PP)
 
-Dispatch Pipeline Parallelism is a single-node, **model-parallel** training mode for models whose
-**base weights do not fit on a single GPU**, on **PCIe-only** multi-GPU boxes (no NVLink / no
-GPU-to-GPU P2P required). It complements the data-parallel paths ([Multi-GPU / ZeRO](multi-gpu.md)),
-which require the base weights to fit on each GPU.
+Dispatch Pipeline Parallelism lets you train a model whose base weights do not fit on one GPU,
+on a single PCIe-only multi-GPU machine. It is a model-parallel mode and needs no NVLink or
+GPU-to-GPU P2P. The data-parallel paths ([Multi-GPU / ZeRO](multi-gpu.md)) need the base weights to
+fit on each GPU; dispatch-PP covers the case where they don't.
 
-It treats the node's GPUs as a stateless **round-robin compute pool**: the model's transformer
-blocks are grouped into small contiguous *stages*, each stage runs on whichever GPU is next, its
-weights are streamed from pinned CPU memory on demand, and the activations/gradients are handed from
-one stage to the next **through host memory** — so a model that OOMs under DDP/ZeRO can train on a
-box of consumer cards.
+The node's GPUs act as a stateless round-robin compute pool. The model's transformer blocks are
+grouped into small contiguous *stages*, and each stage runs on whichever GPU is next. Its weights
+stream from pinned CPU memory on demand, and activations and gradients pass from one stage to the
+next through host memory. A model that runs out of memory under DDP/ZeRO can then train on a box of
+consumer cards.
 
 ## When to use it
 
-Use dispatch-PP when the **base model weights alone exceed single-GPU memory**:
+Use dispatch-PP when the base model weights alone are larger than one GPU's memory:
 
-- ZeRO (even ZeRO-3) cannot train such a model — it reconstructs the full weights via all-gather
-  during forward/backward, so each GPU must momentarily hold full weight tensors (see the
+- ZeRO (even ZeRO-3) can't train such a model. It rebuilds the full weights with an all-gather
+  during forward/backward, so each GPU has to hold full weight tensors for a moment (see the
   limitations in [Multi-GPU Training](multi-gpu.md)).
-- Tensor parallelism would normally be required, but it needs fast GPU-to-GPU interconnect.
-- Dispatch-PP needs neither: boundaries cross GPUs **through host memory**, so it runs on
-  PCIe-only / retail multi-GPU systems without NVLink or P2P.
+- Tensor parallelism is the usual answer, but it needs a fast GPU-to-GPU interconnect.
+- Dispatch-PP needs neither. Stage boundaries cross GPUs through host memory, so it runs on
+  PCIe-only and retail multi-GPU systems without NVLink or P2P.
 
-**Validated:**
+Validated on:
 
 - Qwen3.6-27B (~54 GB in BF16, cannot fit on a 32 GB card) trains across 4× 32 GB RTX 5090 with
   LoRA + FP8 weight streaming.
@@ -33,24 +33,24 @@ Use dispatch-PP when the **base model weights alone exceed single-GPU memory**:
 ## How it works
 
 - **Round-robin stages.** Layers are split into *small* contiguous stages (4 blocks each by default,
-  or an explicit plan), so a whole stage stays resident across its microbatches and fits the VRAM
+  or an explicit plan). A whole stage stays resident across its microbatches and fits the VRAM
   budget. Stage `s` runs on GPU `s % gpus`, and stages pipeline across the GPUs (N parallel PCIe
   links). With more stages than GPUs, each GPU interleaves the units of its stages.
-- **Per-stage weight streaming.** With `offload_master`, the frozen base weights live in pinned CPU
-  RAM and are streamed to the GPU **once per step**, then reused across all of the step's
-  microbatches. The trainers size the resident window (`SUROGATE_DISPATCH_PREFETCH_BLOCKS`) to the
+- **Per-stage weight streaming.** With `offload_master` (see [Offloading](offloading.md#offloading-master-weights)),
+  the frozen base weights live in pinned CPU RAM. They stream to the GPU once per step and are reused
+  across all of the step's microbatches. The trainers size the resident window (`SUROGATE_DISPATCH_PREFETCH_BLOCKS`) to the
   layers each GPU runs plus two, so a GPU's stages stay resident while their units run.
 - **Host-staged boundaries.** Each stage's output activations (forward) and input gradients
-  (backward) are copied GPU→host→GPU to the next stage — **no NCCL / P2P on the hot path**, which is
-  what makes it work without NVLink.
-- **Bounded memory.** Activation memory is one stage's worth; resident base weights are one GPU's
-  stages; only the small, frozen-base **LoRA adapters** stay resident and get optimized, each GPU
+  (backward) are copied GPU→host→GPU to the next stage. There is no NCCL or P2P on the hot path,
+  which is why it works without NVLink.
+- **Bounded memory.** Activation memory is one stage's worth, and resident base weights are one GPU's
+  stages. Only the small LoRA adapters stay resident and get optimized, each GPU
   holding the adapters of its own stages ([stage-local LoRA](#stage-local-lora)). Peak memory is
   independent of model depth.
 
 ## Configuration
 
-Minimal dispatch-PP run:
+A minimal dispatch-PP run (all keys are in the [config reference](../reference/config.md#pipeline-parallelism-dispatch-pp-options)):
 
 ```yaml
 parallelism: dispatch_pp     # opt in to model-parallel mode
@@ -87,8 +87,8 @@ checkpoints only the adapters of the stages it runs (stage `s` on GPU `s % gpus`
 (`0`) keeps every layer's adapter on every GPU, collects every stage's gradients on GPU 0, runs the
 optimizer there and copies the weights back to all GPUs through the host.
 
-- **What it saves.** Adapter weights, gradients and optimizer state for the other GPUs' layers, and the
-  host round trip of every step. On Qwen3.5-35B-A3B at 131k with expert LoRA (8× RTX 5090), the peak per
+- **What it saves.** Adapter weights, gradients and optimizer state for the other GPUs' layers, plus the
+  host round trip on every step. On Qwen3.5-35B-A3B at 131k with expert LoRA (8× RTX 5090), the peak per
   card goes from 27.3 to 23.9 GB at r8, and r16, out of memory replicated, fits at 24.5 GB. At 4k the
   r16 train step goes from 5.2 to 1.65 s.
 - **What stays the same.** Log-probs and exported adapters match the replicated run bit for bit, and
@@ -97,7 +97,7 @@ optimizer there and copies the weights back to all GPUs through the host.
 - **Files.** The exported adapter is one PEFT file: rank 0 writes the tensors that every rank
   contributes. A checkpoint holds that adapter plus the optimizer state as one file per rank, and a
   resume reproduces the next steps exactly.
-- **When to use it.** Always with the SFT and GRPO trainers. Only the native API's one-step-stale mode
+- **When to use it.** Always, with the [SFT](../reference/cli.md#sft) and [GRPO](rl-training.md) trainers. Only the native API's one-step-stale mode
   (`dispatch_pp_train_step_multigpu(stale=True)`, which the trainers do not use) needs replicated LoRA.
   The stage plan is part of the adapter layout: keep `SUROGATE_DISPATCH_STAGE_PLAN` (or
   `SUROGATE_DISPATCH_STAGE_BLOCKS`) fixed for a run and its resumes. The dispatch-PP entry points refuse
@@ -120,10 +120,10 @@ single_sample_bins: true      # GRPO: one sample per row (chunked attention has 
 lora_dropout: 0.0
 ```
 
-- **Requirements.** As for chunked training in general: `per_device_train_batch_size: 1`,
-  `lora_dropout: 0`, BF16 attention. CUDA graphs are off under dispatch-PP anyway.
+- **Requirements.** The same as for [chunked training](../reference/config.md#chunked-sequence-training-long-sequences) in general: `per_device_train_batch_size: 1`,
+  `lora_dropout: 0` and BF16 attention. CUDA graphs are off under dispatch-PP anyway.
 - **Chunk state for the backward.** Each stage needs a row's chunk state again before it runs that
-  row's windows backward, but the forward of the later rows has overwritten it. A GRPO log-prob pass
+  row's windows backward, but by then the forward of the later rows has overwritten it. A GRPO log-prob pass
   that keeps its boundaries also copies each row's chunk state to pinned host memory, and the train
   step copies it back. That budget is `SUROGATE_DISPATCH_CHUNK_SNAPSHOT_GIB` per GPU (default 4; about
   0.74 GB per 131k row for a stage with two attention layers). Rows past the budget, and steps without
@@ -134,7 +134,7 @@ lora_dropout: 0.0
 - **Memory.** The stack also reserves the attention backward's dK/dV expansion over the whole row:
   about 2 GiB at 131k.
 
-**Production setting on 32 GB cards** (a Qwen3.5-35B-A3B model's NVFP4 export, 8× RTX 5090, GRPO):
+Production setting on 32 GB cards (a Qwen3.5-35B-A3B model's NVFP4 export, 8× RTX 5090, GRPO), with the base loaded as described in [QLoRA: compressed-tensors NVFP4](qlora.md#compressed-tensors-nvfp4-llm-compressor-exports):
 
 ```yaml
 model: <path to the NVFP4 checkpoint>   # pre-quantized base, see QLoRA: compressed-tensors NVFP4
@@ -178,40 +178,40 @@ The step times were measured with bf16 LoRA; fp32 LoRA steps take the same time.
 - **End to end.** A GRPO step of ten 131k rows (1.3M tokens, two dispatch calls, `teacher_from_base`
   on, fp32 LoRA) took 186 s.
 
-Per-stage plans are the main knob. With 8 stages on 8 GPUs, the 6-block first stage and the 4-block
+The stage plan is the setting that matters most. With 8 stages on 8 GPUs, the 6-block first stage and the 4-block
 lm-head stage balance the critical path. A 16-stage plan (two stages per GPU) needs about 2 GB less
 memory per card at 131k, but it is not faster at 32-64k.
 
 ### FP8 weight streaming (`recipe: fp8_hybrid`)
 
-Dispatch-PP on the 27B is **transfer-bound** — each step is dominated by streaming the base weights
-over PCIe. With `recipe: fp8_hybrid`, the frozen **matmul** base weights are quantized to FP8-E4M3
-**once at load** and streamed as FP8, halving the bytes on the wire and feeding the FP8 GEMM
-directly. Only the matmul weights are quantized; conv / norm / `A_log` and other non-matmul
-parameters stay BF16, so there is no silent precision loss in those kernels.
+Dispatch-PP on the 27B is transfer-bound: streaming the base weights over PCIe takes most of each
+step. With `recipe: fp8_hybrid` (see [Precision & recipes](precision-and-recipes.md#fp8-hybrid)), the
+frozen matmul base weights are quantized to FP8-E4M3 once, at load, and streamed as FP8. That halves
+the bytes on the wire and feeds the FP8 GEMM directly. Only the matmul weights are quantized. Conv,
+norm, `A_log` and other non-matmul parameters stay BF16, so those kernels lose no precision.
 
-- **~1.45× faster step** on the 27B (4× RTX 5090, seq 2048) versus BF16 streaming.
-- **Loss parity** — FP8-E4M3 base quantization is near-lossless; it also halves the pinned host RAM
+- The step is ~1.45× faster on the 27B (4× RTX 5090, seq 2048) than with BF16 streaming.
+- Loss matches: FP8-E4M3 base quantization is near-lossless. It also halves the pinned host RAM
   needed for the base.
 - Set `recipe: bf16` to disable and stream BF16 weights.
 
 ### Effective batch and throughput
 
 A dispatch-PP step runs `M = gpus × gradient_accumulation_steps` microbatches, all accumulated into
-**one** optimizer step:
+one optimizer step:
 
 ```
 Effective batch = gpus × per_device_train_batch_size × gradient_accumulation_steps
 ```
 
-Because the per-stage weight stream is fixed per step (each stage streams once and all microbatches
-reuse it), raising `gradient_accumulation_steps` amortizes the stream over more tokens and keeps the
-pipeline fuller (fewer bubbles) at **no extra peak memory** — so treat it as both the effective-batch
-and the throughput knob.
+The weight stream costs the same per step, because each stage streams once and every microbatch
+reuses it. Raising `gradient_accumulation_steps` spreads that cost over more tokens and keeps the
+pipeline fuller (fewer bubbles) with no extra peak memory. It sets both your effective batch and your
+throughput.
 
 ### GRPO steps
 
-GRPO drives the two halves of a dispatch-PP step itself. A staged forward through the loss stage returns
+[GRPO](rl-training.md) drives the two halves of a dispatch-PP step itself. A staged forward through the loss stage returns
 the per-token log-probs, Python forms the GRPO per-token gradients from them, and the staged backward is
 seeded with those gradients. They are normalized by the step's loss tokens (`loss_scale`), as on the
 standard path; the optimizer applies no second token scale.
@@ -230,7 +230,7 @@ update follows the last call, so the step trains exactly as one call would.
 | --- | --- |
 | `SUROGATE_DPP_CALL_TOKENS` | Tokens per call; a row counts the windows up to its last target. Unset: half of the host's available memory (`MemAvailable`) at the start of the step, at `SUROGATE_DPP_HOST_BYTES_PER_TOKEN` bytes per token (default `120000`). |
 
-**Adapter precision.** Use `lora_dtype: fp32` (the GRPO default) for expert LoRA. The adapter's
+**Adapter precision.** Use `lora_dtype: fp32` (the GRPO default) for expert LoRA. [Precision & recipes](precision-and-recipes.md#lora-dtype) explains the trade-off. The adapter's
 gradients are kept in `lora_dtype` and summed over every window of every row in the step. With bf16
 the running sum is rounded after each window. On a 1.04M-token step whose advantages largely cancel,
 as a GRPO group's do, the bf16-summed expert gradient was 41 % off the FP32 one (cosine 0.93); the
@@ -244,21 +244,21 @@ experts), which is what a BF16 serving engine loads. Checkpoints keep the FP32 m
 
 ## Constraints
 
-- **LoRA only (frozen base)** is the supported training mode. Full fine-tuning runs with `M = 1`
-  (cross-microbatch gradient accumulation for FFT is not wired yet).
-- **Mutually exclusive** with ZeRO sharding (`zero_level > 1`, `shard_weights`, `shard_gradients`),
-  `cpu_training`, and MoE expert parallelism (`ep_size > 1`).
-- **CUDA graphs are auto-disabled** — per-stage weight streaming cannot be captured.
-- **Recipes:** `bf16` or `fp8_hybrid`. The online NVFP4 recipe for stage streaming is deferred (the
-  4-bit base degrades convergence on this architecture and the block-scaled transpose negates the byte
-  savings). A **pre-quantized** NVFP4 checkpoint loads as the base under `recipe: bf16`: its experts
+- LoRA with a frozen base is the supported training mode. Full fine-tuning runs with `M = 1`
+  (cross-microbatch gradient accumulation for FFT is not wired up yet).
+- Can't be combined with ZeRO sharding (`zero_level > 1`, `shard_weights`, `shard_gradients`),
+  `cpu_training`, or [MoE expert parallelism](moe.md#expert-parallelism-ep) (`ep_size > 1`).
+- CUDA graphs are turned off automatically, because per-stage weight streaming can't be captured.
+- Recipes: `bf16` or `fp8_hybrid`. The online NVFP4 recipe for stage streaming is deferred: the
+  4-bit base hurts convergence on this architecture, and the block-scaled transpose cancels out the byte
+  savings. A pre-quantized NVFP4 checkpoint loads as the base under `recipe: bf16`: its experts
   stream as NVFP4 and are dequantized to BF16 on the GPU ([QLoRA](qlora.md)).
 - `recompute: true` (the dispatch default) bounds activation memory by replaying each stage's forward
   during the backward pass. `recompute: false` keeps the stage re-forward's activations instead, which saves
   one block forward per backward window (131k: 44.4 -> 37.8 s per step); with a QLoRA or pre-quantized base
   it also needs `qlora_recompute: false`.
-- **One-step-stale updates** (native API only) need replicated LoRA (`SUROGATE_DISPATCH_LORA_LOCAL=0`).
-- **Chunked sequences** need `per_device_train_batch_size: 1` and `lora_dropout: 0`.
+- One-step-stale updates (native API only) need replicated LoRA (`SUROGATE_DISPATCH_LORA_LOCAL=0`).
+- Chunked sequences need `per_device_train_batch_size: 1` and `lora_dropout: 0`.
 
 ## Example
 
@@ -287,8 +287,8 @@ lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_p
 
 ## See also
 
-- [Multi-GPU Training](multi-gpu.md)
-- [Offloading](offloading.md)
-- [Precision and recipes](precision-and-recipes.md)
-- [Config reference](../reference/config.md)
+- [Multi-GPU Training](multi-gpu.md): the data-parallel paths, for models whose base fits on one GPU
+- [Offloading](offloading.md): how `offload_master` keeps the base in pinned CPU memory
+- [Precision and recipes](precision-and-recipes.md): the `bf16` and `fp8_hybrid` recipes used for streaming
+- [Config reference](../reference/config.md): every dispatch-PP option
 - [Back to docs index](../index.md)

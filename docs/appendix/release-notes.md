@@ -1,6 +1,6 @@
 # Release notes
 
-What changed in each Surogate Engine release, newest first.
+Here is what changed in each Surogate Engine release, newest first.
 
 The full list of changes in every release is on the [GitHub Releases](https://github.com/invergent-ai/surogate/releases) page.
 
@@ -8,7 +8,7 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 ### Four one-GPU recipes, with measured before and after
 
-[GRPO kits](../examples/kits/index.md) each teach a small model one job with GRPO on a single GPU, and score the untouched model first on a held-out set, so the before and after come out of the run itself.
+Each [GRPO kit](../examples/kits/index.md) teaches a small model one job with GRPO on a single GPU. It first scores the untouched model on a held-out set, so the run itself measures the before and after.
 
 - **Four kits**: [countdown](../examples/kits/countdown.md) (arithmetic reasoning), [phone](../examples/kits/phone.md) (phone requests to function calls), [guard](../examples/kits/guard.md) (checking a message against a written policy) and [extract](../examples/kits/extract.md) (filling a JSON schema from a document).
 - **Make your own.** Each kit is a task, a reward and three configs; [Make your own kit](../examples/kits/index.md#make-your-own-kit) shows how to start from one.
@@ -47,7 +47,7 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 ### Conversations resume from host memory
 
-**Host prefix cache** (1.5.12). `--prefix-cache-host-gb N` keeps conversations the KV cache gives back in host RAM, so a long agent conversation resumes with a copy instead of a fresh prefill. See [Host prefix cache](../inference/cli.md#host-prefix-cache).
+**Host prefix cache** (1.5.12). `--prefix-cache-host-gb N` keeps conversations evicted from the KV cache in host RAM, so a long agent conversation resumes with a copy instead of a fresh prefill. See [Host prefix cache](../inference/cli.md#host-prefix-cache).
 
 ### Distillation and adapters
 
@@ -159,3 +159,5 @@ Covers 1.3.0 and 1.4.0.
 - **Dispatch pipeline parallelism for GRPO**, with turn-aware rollout budgeting. See [Dispatch Pipeline Parallelism](../guides/dispatch-pp.md#grpo-steps).
 - **Long sequences in chunks.** Train sequences far longer than activation memory allows, with exact gradients (`sequence_chunks`). See the [configuration reference](../reference/config.md).
 - **Preference datasets** (`{prompt, chosen, rejected}`) for offline DPO. See [Datasets](../guides/datasets.md).
+
+Next: [Installation](../getting-started/installation.md) covers installing the current wheel, and [Compatibility](compatibility.md) lists the CUDA and driver versions it needs.

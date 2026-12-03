@@ -2,7 +2,7 @@
 
 ## Training memory breakdown
 
-You can visualize the memory breakdown of your model training setting the `debug_memory_breakdown` flag to `true`. This will print a detailed breakdown of memory usage by different components such as model parameters, optimizer states, gradients, and activations and propose optimization suggestions:
+To see where your GPU memory goes, set `debug_memory_breakdown` to `true` (see [Debugging Options](../reference/config.md#debugging-options)). Surogate then prints memory use per component (model parameters, optimizer states, gradients, activations and more) and suggests optimizations:
 
 ```shell
 ================================================================================
@@ -104,24 +104,24 @@ Optimization Suggestions:
 
 ### Training timing breakdown
 
-You can also enable the `debug_timing_breakdown` flag to get a detailed timing breakdown of different components during training, which can help identify bottlenecks in the training process.
+Set `debug_time_breakdown` to get a timing breakdown of each component during training. Use it to find the bottleneck in a slow run; [Performance](performance.md) covers what to tune next.
 
 ### Debug tokenization issues
 
-If you suspect your dataset is being labeled/masked incorrectly (for example, wrong tokens are ignored), run the tokenizer step with `--debug`:
+If you suspect your dataset is labeled or masked incorrectly (for example, the wrong tokens are ignored), run the [tokenizer step](../reference/cli.md#tokenize) with `--debug`:
 
 ```bash
 surogate tokenize config.yaml --debug
 ```
 
-This prints tokens alongside their labels so you can confirm that the right spans are being ignored.
+It prints each token next to its label, so you can confirm that the right spans are ignored.
 
 ### Checkpoint loading on network or FUSE storage
 
-Weights are read with GPUDirect Storage (cuFile) when it is available, which requires the
-`nvidia-fs` kernel module and a filesystem that supports it. Neither is present on
-network- or FUSE-backed storage — Modal volumes, WSL, and most container storage drivers —
-so the loader detects this at startup and falls back to buffered reads, printing one of:
+When GPUDirect Storage (cuFile) is available, weights are read through it. It needs the
+`nvidia-fs` kernel module and a filesystem that supports it. Network- and FUSE-backed
+storage (Modal volumes, WSL, and most container storage drivers) has neither, so the
+loader detects this at startup, falls back to buffered reads and prints one of:
 
 ```
 cuFile: nvidia-fs kernel module not loaded; using buffered reads
@@ -129,14 +129,14 @@ cuFile: GPUDirect Storage unavailable (...); falling back to buffered reads
 cuFile: handle registration failed (...) for <file>; falling back to buffered reads ...
 ```
 
-The nvidia-fs check happens before any libcufile call on purpose. Without the module
-libcufile does not report an error — it logs `running in compatible mode` to `cufile.log`
-and, on container filesystems, then spins inside driver-open instead of returning, which
+The nvidia-fs check runs before any libcufile call on purpose. Without the module,
+libcufile reports no error: it logs `running in compatible mode` to `cufile.log` and,
+on container filesystems, then spins inside driver-open instead of returning, which
 hangs the load with no message at all.
 
-This is informational: the run continues and loads correctly, just without the
-DMA-straight-to-GPU fast path. To force buffered reads regardless — useful to rule cuFile
-out when diagnosing a load failure — set:
+The message is informational. The run continues and loads correctly, only without the
+DMA-straight-to-GPU fast path. To force buffered reads anyway (useful to rule cuFile out
+when you diagnose a load failure), set:
 
 ```bash
 SUROGATE_DISABLE_CUFILE=1 surogate sft config.yaml
@@ -146,6 +146,6 @@ SUROGATE_DISABLE_CUFILE=1 surogate sft config.yaml
 
 ## See also
 
-- [Memory](memory.md)
-- [Config reference](../reference/config.md)
+- [Memory](memory.md): fixes for the out-of-memory problems the breakdown reveals
+- [Config reference](../reference/config.md): all debugging and diagnostics options
 - [Back to docs index](../index.mdx)

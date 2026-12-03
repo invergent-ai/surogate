@@ -1,38 +1,38 @@
 # Multi-Node Training
 
-Surogate supports multi-node distributed training using [Ray](https://www.ray.io/) for cluster management and NCCL for high-speed GPU communication. This guide explains how to set up and run training across multiple machines.
+When one machine isn't enough, you can train across several. Surogate uses [Ray](https://www.ray.io/) to manage the cluster and NCCL for fast GPU-to-GPU communication. This guide shows how to set up and run a multi-node job.
 
 ## Overview
 
 In multi-node training:
-- **Ray** manages the cluster and coordinates work across nodes
-- **NCCL** handles GPU-to-GPU communication (uses InfiniBand when available, falls back to TCP)
-- Each node runs all its local GPUs using the threaded backend
-- Data is automatically sharded across nodes for efficient parallel processing
+- Ray manages the cluster and coordinates work across nodes.
+- NCCL handles GPU-to-GPU communication (InfiniBand when available, TCP otherwise).
+- Each node drives all its local GPUs with the threaded backend (see [Multi-GPU training](multi-gpu.md)).
+- Data is sharded across nodes automatically, so each node works on its own part.
 
 ## Setup
 
 ### 1. Start the Ray Cluster
 
-On your **head node** (the main machine), start Ray:
+On your head node (the main machine), start Ray:
 
 ```bash
 ray start --head --port=6379
 ```
 
-Ray will output the head node's IP address. Note this down—you'll need it for connecting worker nodes.
+Ray prints the head node's IP address. Note it down: the worker nodes need it to connect.
 
-On each **worker node**, connect to the head node:
+On each worker node, connect to the head node:
 
 ```bash
 ray start --address='<head-node-ip>:6379'
 ```
 
-Replace `<head-node-ip>` with the actual IP address from the head node output.
+Replace `<head-node-ip>` with the IP address the head node printed.
 
 ### 2. Configure Your Training
 
-Add a `distributed` section to your training configuration YAML:
+Add a `distributed` section to your training config:
 
 ```yaml
 # Your existing config...
@@ -48,14 +48,14 @@ distributed:
   worker_output_dir: null      # Optional: shared directory for tokenized data
 ```
 
-**Configuration options:**
-- `ray_address`: How to connect to Ray
-  - `"auto"`: Connect to existing cluster (recommended)
-  - `"local"`: Start local Ray instance (single-node testing)
-  - `"ray://host:port"`: Connect to specific head node
-- `num_nodes`: Total number of nodes to use
-- `gpus_per_node`: GPUs per node (leave at 0 to use `gpus` from main config)
-- `worker_output_dir`: Optional directory for worker-local data (defaults to `/tmp/surogate-{run_name}`)
+The options (also in the [config reference](../reference/config.md#multi-node-distributed-training)):
+- `ray_address`: how to connect to Ray
+  - `"auto"`: connect to an existing cluster (recommended)
+  - `"local"`: start a local Ray instance (for single-node testing)
+  - `"ray://host:port"`: connect to a specific head node
+- `num_nodes`: total number of nodes to use
+- `gpus_per_node`: GPUs per node (leave at 0 to use `gpus` from the main config)
+- `worker_output_dir`: optional directory for worker-local data (defaults to `/tmp/surogate-{run_name}`)
 
 ### 3. Run Training
 
@@ -65,39 +65,39 @@ Start training from the head node:
 surogate sft config.yaml
 ```
 
-Surogate automatically detects the distributed configuration and:
-1. Spawns one Ray worker per node
-2. Each node downloads the model independently
-3. Each node tokenizes its own data shard (1/num_nodes of the dataset)
-4. All nodes synchronize before initializing NCCL
-5. Training proceeds with gradients synchronized across nodes
+Surogate detects the `distributed` section ([`surogate sft`](../reference/cli.md#sft) works the same as on one machine), then:
+1. Spawns one Ray worker per node.
+2. Each node downloads the model on its own.
+3. Each node tokenizes its own data shard (1/num_nodes of the dataset).
+4. All nodes synchronize before initializing NCCL.
+5. Training runs, with gradients synchronized across nodes.
 
 ## How It Works
 
 ### Data Sharding
 
-When using distributed training, each node processes a different portion of your dataset:
-- Training data is automatically split: node 0 gets samples 0, N, 2N, ...; node 1 gets samples 1, N+1, 2N+1, ...
-- Each node tokenizes only its shard, reducing memory pressure and enabling parallel processing
-- Validation data is replicated on all nodes for consistent metrics
+Each node processes a different part of your dataset:
+- Training data is split automatically: node 0 gets samples 0, N, 2N, ...; node 1 gets samples 1, N+1, 2N+1, ...
+- Each node tokenizes only its shard, which saves memory and runs in parallel.
+- Validation data is replicated on all nodes, so metrics are consistent.
 
 ### Model Synchronization
 
-- All nodes start with identical model weights
-- During training, each node computes gradients on its local data
-- NCCL synchronizes gradients across nodes after each training step
-- The optimizer updates are applied identically on all nodes, keeping weights in sync
+- All nodes start with identical model weights.
+- During training, each node computes gradients on its local data.
+- NCCL synchronizes gradients across nodes after each training step.
+- Every node applies the same optimizer update, so the weights stay in sync.
 
 ### Network Communication
 
-Surogate automatically configures NCCL for optimal performance:
-- Uses InfiniBand/RoCE when available for maximum bandwidth
-- Falls back to TCP sockets over standard network interfaces
-- Auto-detects the correct network interface on each node
+Surogate configures NCCL for you:
+- It uses InfiniBand/RoCE when available, for maximum bandwidth.
+- It falls back to TCP sockets over standard network interfaces.
+- It detects the right network interface on each node.
 
 ## Monitoring
 
-During training, Surogate logs progress from the head node:
+The head node logs training progress:
 
 ```
 Starting distributed training with 2 nodes...
@@ -116,26 +116,26 @@ The logged metrics are averaged across all nodes.
 
 ## Checkpointing and Export
 
-- Only node 0 saves checkpoints and exports the final model
-- All nodes participate in checkpoint synchronization (NCCL barriers)
-- Checkpoints are saved to the `output_dir` on the head node
-- LoRA adapters are exported in PEFT-compatible format
+- Only node 0 saves checkpoints and exports the final model.
+- All nodes take part in checkpoint synchronization (NCCL barriers).
+- Checkpoints go to the `output_dir` on the head node.
+- LoRA adapters are exported in PEFT-compatible format.
 
 ## Troubleshooting
 
 ### Connection Issues
 
 If nodes can't communicate:
-1. Check firewall rules allow traffic on the required ports
-2. Verify all nodes can reach each other: `ping <node-ip>`
-3. Check NCCL logs in `/tmp/nccl_debug_node_*.log` (if debug is enabled)
+1. Check that firewall rules allow traffic on the required ports.
+2. Check that all nodes can reach each other: `ping <node-ip>`.
+3. Read the NCCL logs in `/tmp/nccl_debug_node_*.log` (if debug is enabled).
 
 ### Performance Tips
 
-- Use InfiniBand or high-bandwidth networking for best performance
-- Ensure all nodes have identical GPU configurations
-- Use a shared filesystem (NFS, Lustre) for `worker_output_dir` to enable data caching across runs
-- Increase `gradient_accumulation_steps` to reduce communication frequency
+- Use InfiniBand or other high-bandwidth networking.
+- Give all nodes identical GPU configurations.
+- Put `worker_output_dir` on a shared filesystem (NFS, Lustre) so tokenized data is cached across runs.
+- Increase `gradient_accumulation_steps` to communicate less often.
 
 ### Ray Cluster Management
 
@@ -153,8 +153,10 @@ ray stop
 
 ```yaml
 # config.yaml
-model_name: meta-llama/Llama-3.1-8B
-dataset: timdettmers/openassistant-guanaco
+model: meta-llama/Llama-3.1-8B
+datasets:
+  - path: timdettmers/openassistant-guanaco
+    type: auto
 
 per_device_train_batch_size: 4
 sequence_len: 2048
@@ -177,5 +179,7 @@ Start Ray on both nodes, then run:
 surogate sft config.yaml
 ```
 
-This configuration trains on 16 GPUs total (2 nodes × 8 GPUs) with an effective batch size of 128 sequences per step.
+This configuration trains on 16 GPUs total (2 nodes × 8 GPUs) with an effective batch size of 256 sequences per step (4 per GPU × 4 accumulation steps × 16 GPUs).
+
+Next: [Multi-GPU training](multi-gpu.md) explains the ZeRO levels each node uses, and the [config reference](../reference/config.md#multi-node-distributed-training) lists every `distributed` option.
 

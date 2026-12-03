@@ -48,8 +48,9 @@ The namespace participates in retained, shared-page, archived, and host-tier KV 
 
 ### Context and KV cache
 
-The context limit controls how much text a request can use. The KV cache holds information
-from earlier tokens; its capacity affects how many requests can run together.
+The context limit controls how much text a request can use. The [KV cache](../appendix/glossary.md)
+holds what the model computed for earlier tokens, and its capacity affects how many requests
+can run together.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -95,7 +96,7 @@ Only `rope_type: "yarn"` is accepted, with optional `beta_fast` (32), `beta_slow
 `attention_factor` (0.1 ln factor + 1); the checkpoint's own rope keys may be included and are
 ignored. Other model families refuse the flag. No reconversion is needed. YaRN changes the
 rotation for every position, so it costs a little quality below the native length (about 0.02
-nats per token at 95k on the 35B); turn it on only where longer contexts are needed. A cold
+nats per token at 95k on the 35B), so turn it on only when you need the longer context. A cold
 million-token prompt takes about 16 minutes on a DGX Spark; later turns reuse the cache.
 
 Compatible conversation context is cached automatically, including after a response
@@ -138,7 +139,7 @@ surogate serve surogate/Surogate3.7-35B-A3B-NVFP4 --devices 0,1,2,3 --data-paral
   they were (`surogate_prefix_cache_hit_tokens_total{tier="gpu|shared_prefix|host"}`), copy
   times, and request TTFT and queue-wait histograms; `/kv_stats` has the same per replica.
 
-How much to give it: enough for the conversations that wait while others hold the GPU. With 24
+Give it enough for the conversations that wait while others hold the GPU. With 24
 agents replaying recorded tool-calling conversations of up to 100k tokens on four GPUs (FP8 cache
 of 300k tokens each, 262,144 context), 2 GiB per GPU still let 18 % of the long turns prefill
 again and 8 GiB per GPU none. An RL rollout server on one RTX 5090 (FP8 cache of 400k tokens,
@@ -246,9 +247,9 @@ by the selected model. The scheduler accounts for available memory on each GPU.
 #### Pipeline or data-parallel
 
 `--devices` on its own is pipeline parallelism: each GPU holds a contiguous range of layers,
-and every token passes through all of them in turn. It is how a model too large for one GPU is
-served, and it gives the longest context, because every card's memory left after the weights
-holds cache. It does not add throughput: at any moment most of the cards wait for the one
+and every token passes through all of them in turn. This is how you serve a model too large for
+one GPU, and it gives the longest context, because every card's memory left after the weights
+holds cache. It adds no throughput, though: at any moment most of the cards wait for the one
 working on the current layers.
 
 When the model fits one GPU, add `--data-parallel`. Each listed GPU then runs its own complete
@@ -384,7 +385,7 @@ output limit, and its cache grows a step at a time. When the cache runs out, the
 that arrived last is paused: its cache is released, it goes back to the front of the queue, and it
 continues later by recomputing its prompt and the tokens it had produced (its stream, budget and
 sampling state carry on). Requests are admitted strictly in arrival order. A request whose prompt
-plus output limit could never fit the cache is refused at once, as before. `surogate_kv_preemptions_total`
+plus output limit could never fit the cache is refused at once. `surogate_kv_preemptions_total`
 and `surogate_kv_recomputed_tokens_total` count the pauses and the tokens they recomputed.
 Requests that return prompt log-probabilities or routing, decision readouts, DFlash drafting and
 multi-GPU pipelines keep the up-front reservation. An image request admitted this way keeps its
@@ -419,7 +420,7 @@ for both prompt tokens and the proposed tokens it checks.
 ### Speculative decoding
 
 Speculative decoding can make generation faster by proposing several tokens for the model to
-check together. It works best when those proposals are often accepted. Measure it with your
+check together. It works best when those proposals are often accepted. Measure it on your
 workload: more simultaneous requests or heavy CPU offload can reduce the benefit.
 
 | Flag | Meaning |
@@ -537,7 +538,7 @@ must match the served vocabulary.
 Saved full embedding and output-head weights, including `modules_to_save` exports, are
 also supported. These consume additional GPU memory for each loaded adapter.
 Full replacements of other modules and targets outside the supported
-modules still need `surogate merge` before serving. If an adapter contains unsupported weights,
+modules still need [`surogate merge`](../reference/cli.md#merge) before serving. If an adapter contains unsupported weights,
 loading fails with a message naming the affected tensor or module and explaining the next step.
 Runtime loading also writes a warning to the server log. Unsupported weights are never silently
 skipped; a rejected replacement leaves the currently loaded adapter available.
@@ -639,11 +640,11 @@ Responses and Messages APIs and `/tokenize` are served as before.
 A thinking request whose thought runs until `max_tokens` ends with an empty answer, after the longest possible
 wait. The two guard flags turn that into an answer. They are off by default.
 
-- **`--thinking-loop-guard`** watches the thought for a loop. A thought position repeats when the 32 tokens
+- `--thinking-loop-guard` watches the thought for a loop. A thought position repeats when the 32 tokens
   ending there have already appeared at least twice earlier in the same thought. The guard fires once 90% of the
   last 2,048 positions repeat. On Surogate3.7 replies it ended every looping thought 5,500 to 25,000 tokens in. It
   never fired on 7,200 ordinary chat replies and long agent turns, whose highest window share was 0.55.
-- **`--thinking-answer-reserve N`** closes a thought that reaches the request's output budget (its `max_tokens`,
+- `--thinking-answer-reserve N` closes a thought that reaches the request's output budget (its `max_tokens`,
   else `--default-max-tokens`, else the rest of the context) less `min(N, budget/4)` tokens.
 
 When either fires, the engine closes the thought with Qwen3's thinking-budget sentence:
@@ -717,7 +718,7 @@ surogate serve google/gemma-3-4b-it --vision --port 8080
 surogate serve google/gemma-4-E2B-it --vision --offload-vision --port 8080
 ```
 
-Choose one command and size the GPU group for the checkpoint. Send media through the
+Pick one of these commands and size the GPU group to the checkpoint. Send media through the
 [chat API](api.md#chat-completions) or Responses API. Without `--vision`, the same checkpoint
 serves text prompts.
 
@@ -753,7 +754,7 @@ Add `--devices 0,1` to split the model across two GPUs. Omit `--vision` for text
 serving. Reasoning is returned separately in `reasoning_content`.
 
 Send videos using `video_url` in the chat API. The first conversion downloads a small
-video-weight file from the original model release; subsequent starts use the local cache.
+video-weight file from the original model release; later starts use the local cache.
 
 To enable the separate DFlash assistant, also download `dflash-kquant.gguf` from the
 same GGUF release and add:
@@ -863,5 +864,9 @@ rejections it is a retry hint of one second, not a reservation. Clients should r
 
 These limits protect preparation and inference. Place a reverse proxy with connection, body,
 timeout and per-client limits in front of the loopback server for public service: the native HTTP
-worker queue does not bound accepted sockets. Only expose the inference routes needed by clients;
-keep administration and metrics private. Use `--api-key-file` to keep the secret out of process args.
+worker queue does not bound accepted sockets. Expose only the inference routes your clients need,
+and keep administration and metrics private. Use `--api-key-file` to keep the secret out of process args.
+
+Next: the [OpenAI-compatible API](api.md) describes the endpoints and request fields these
+options shape, and [Serving models](serving-models.md) puts them together in worked examples
+for NVFP4, GGUF, offload and several models per GPU.

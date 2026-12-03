@@ -1,17 +1,17 @@
 # How Surogate Works
 
-Surogate is designed from the ground up for maximum throughput and efficiency when training Large Language Models (LLMs) on modern NVIDIA hardware. Unlike many frameworks that rely heavily on high-level abstractions which introduce overhead, Surogate bridges the gap between Python's flexibility and CUDA's raw performance with a DSL-driven compiler pipeline.
+Surogate is built to train Large Language Models (LLMs) as fast and efficiently as possible on modern NVIDIA hardware. Many frameworks stack high-level abstractions that add overhead. Surogate instead pairs Python's flexibility with CUDA's raw performance through a DSL-driven compiler pipeline: you describe models in Python, and a native engine runs them.
 
 ## Core Architecture
 
 ### 1. Native C++/CUDA Execution Engine
-The heart of Surogate is a high-performance engine written in C++ and CUDA. This allows for:
-- **Zero-overhead execution**: Minimized Python-to-CUDA dispatch latency.
-- **Custom Kernel Fusions**: Specialized kernels that combine multiple operations (like activation, normalization, and projection) into a single pass, drastically reducing memory bandwidth bottlenecks.
-- **Memory Management**: Fine-grained control over GPU memory allocation and reuse.
+At the center of Surogate is an engine written in C++ and CUDA. It gives you:
+- Near-zero overhead: Python-to-CUDA dispatch latency is kept to a minimum.
+- Custom kernel fusions: specialized kernels combine several operations (such as activation, normalization and projection) into a single pass, which greatly reduces memory-bandwidth bottlenecks.
+- Memory management: fine-grained control over how GPU memory is allocated and reused.
 
 ### 2. DSL + Graph Compiler
-Model architectures are defined using a Python decorator-based DSL. The DSL produces explicit forward graphs and serializes them to a JSON IR, which the runtime consumes for execution. This unlocks:
+You define model architectures with a decorator-based Python DSL. The DSL produces explicit forward graphs and serializes them to a JSON IR, which the runtime executes. This gives you:
 
 - **Custom architectures** without changing C++/CUDA code
 - **Static shape metadata** for planning and verification
@@ -21,7 +21,7 @@ Model architectures are defined using a Python decorator-based DSL. The DSL prod
 See the [DSL Language Specification](./dsl.md) for details.
 
 ### 3. Graph-Based Autodiff
-Surogate derives backward graphs ahead of time from the forward graph. Because the backward pass is generated during compilation rather than at runtime, Surogate can:
+Surogate derives the backward graph from the forward graph ahead of time. Because the backward pass is generated at compile time instead of at runtime, Surogate can:
 
 - Optimize whole-graph execution (fusion, dead code elimination)
 - Plan memory across forward and backward passes
@@ -30,21 +30,25 @@ Surogate derives backward graphs ahead of time from the forward graph. Because t
 See [Automatic Differentiation (Autodiff)](./automatic-differentiation.md) for details.
 
 ### 4. Multi-threaded Scheduler
-Surogate uses a custom multi-threaded backend that handles data loading, gradient synchronization, and kernel dispatch in parallel. This ensures that the GPU is never idling while waiting for the next batch of data or for CPU-bound tasks.
+A custom multi-threaded backend runs data loading, gradient synchronization and kernel dispatch in parallel. This keeps the GPU busy instead of waiting for the next batch of data or for CPU-bound work.
 
 ### 5. Mixed-Precision & Quantization
-Surogate is at the forefront of mixed-precision training:
-- **BF16 & FP8**: Native support for modern data types on Hopper (H100/H200) and Blackwell (B200) GPUs.
-- **NVFP4**: Cutting-edge support for 4-bit floating point training on Blackwell architectures.
-- **Stochastic Rounding**: Used in low-precision training to maintain numerical stability without sacrificing speed.
+Surogate supports a wide range of mixed-precision training:
+- BF16 and FP8: native support for these data types on Hopper (H100/H200) and Blackwell (B200) GPUs.
+- NVFP4: 4-bit floating-point training on Blackwell GPUs.
+- Stochastic rounding: used in low-precision training to keep numerics stable without giving up speed.
+
+The [Precision & Recipes guide](../guides/precision-and-recipes.md) explains how to choose between them.
 
 ## Scalability
 
 ### Multi-GPU Training
-Surogate implements a high-efficiency Distributed Data Parallel (DDP) strategy. Using multi-threading, it overlaps gradient communication with computation, allowing for near-linear scaling across multiple GPUs.
+Surogate uses an efficient Distributed Data Parallel (DDP) strategy. Multi-threading lets it overlap gradient communication with computation, so throughput scales almost linearly as you add GPUs. See [Multi-GPU Training](../guides/multi-gpu.md).
 
 ### Multi-Node with Ray
-For very large-scale training, Surogate integrates with **Ray** to manage multi-node clusters. This provides a seamless transition from a single workstation to a massive GPU cluster.
+For larger runs, Surogate uses **Ray** to manage multi-node clusters, so the same setup carries over from a single workstation to a large GPU cluster. See [Multi-Node Training](../guides/multi-node.md).
 
 ## Deployment & Production
-Surogate is built for reliability. With deterministic configurations and explicit training "recipes," users can expect predictable results every time.
+Surogate aims for reliable, repeatable runs. Deterministic configurations and explicit training "recipes" mean you can expect predictable results from run to run.
+
+Next: [Installation](../getting-started/installation.md) gets Surogate running, and [Training Modes](../getting-started/training-modes.md) helps you pick a workflow.

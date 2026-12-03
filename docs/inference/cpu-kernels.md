@@ -3,8 +3,8 @@
 Validation date: September 18, 2026. Host: AMD EPYC 9124, two sockets, 32
 physical cores in total. TTS timings use four physical cores on one socket,
 with four generator threads and four codec threads sharing those cores.
-The machine is shared; timings include background load and are not a capacity
-guarantee for an otherwise idle production host.
+The machine is shared, so the timings include background load. Don't read them as
+the capacity of an idle production host.
 
 ## Kernel selection
 
@@ -22,11 +22,11 @@ MKL weight packing, combined attention projections and bounded caches; see
 ## TTS measurements
 
 The HTTP comparison uses benchmark sentences `001` and `293` with Doina,
-Tudor and Radu: six distinct recordings, approximately 4.8–5.6 seconds for
+Tudor and Radu: six distinct recordings, about 4.8 to 5.6 seconds for
 the short sentence and 20 seconds for the long passage. Each backend runs
 each case twice, in reference/optimized then optimized/reference order.
-Model startup and server warm-up are excluded; complete HTTP request latency
-is included. Throughput is total generated audio duration divided by total
+The timings exclude model startup and server warm-up and include the full HTTP
+request latency. Throughput is total generated audio duration divided by total
 request time. Real-time factor (RTF) is its inverse; an RTF above 1 is slower
 than real time.
 
@@ -35,15 +35,14 @@ than real time.
 | Original package kernels | 0.403 | 2.481 |
 | Optimized AVX-512 kernels | **0.461** | **2.168** |
 
-Across 24 HTTP requests, the optimized backend delivered **14.4% more
-throughput**, or **12.6% less generation time** for the same audio. A ten-second
-clip therefore corresponds to approximately 21.7 seconds of processing at this
-measured average. Per-voice optimized throughput was 0.458 for Doina, 0.462 for
+Across 24 HTTP requests, the optimized backend delivered 14.4% more
+throughput, or 12.6% less generation time for the same audio. At this measured
+average, a ten-second clip takes about 21.7 seconds to generate. Per-voice optimized throughput was 0.458 for Doina, 0.462 for
 Tudor and 0.464 for Radu. All 24 WAVs matched their frozen reference hashes.
 
 The standalone short-clip probe averaged 8.36 seconds to generate 4.92 seconds
-of audio (0.59 audio-seconds per second). That is a separate three-run,
-single-sentence measurement, not the broader HTTP average.
+of audio (0.59 audio-seconds per second). That figure comes from a separate
+three-run, single-sentence measurement and is not comparable to the HTTP average.
 
 ### Correctness
 
@@ -66,12 +65,12 @@ fingerprints before loading it.
 
 ## Initial STT oneDNN experiment (superseded)
 
-The following records the earlier candidate, which has been replaced by the
-exact FP32 path described in [STT CPU kernel measurements](stt-cpu-kernels.md).
+This section records the earlier candidate. The exact FP32 path described in
+[STT CPU kernel measurements](stt-cpu-kernels.md) has replaced it.
 
 With four threads and affinity to physical cores on the other socket, warm
-stage measurements gave the following median total latency. Each value uses
-12 warm repetitions; backend order was reversed between the two rounds.
+stage measurements gave the median total latencies below. Each value uses
+12 warm repetitions, and the backend order was reversed between the two rounds.
 These timings include mel extraction, encoder, CTC and language-model decoding,
 and exclude audio-file decoding and HTTP overhead.
 
@@ -81,9 +80,9 @@ and exclude audio-file decoding and HTTP overhead.
 | 20.20 seconds | 461.3 ms | 379.7 ms | 17.7% |
 
 Both the CTC decoder with language-model rescoring and the greedy TDT decoder
-produced identical transcripts for **903/903 recordings**: all 301 Romanian
-sentences in each of Doina, Tudor and Radu. This compares Surogate STT with
-itself under different CPU kernels; it does not use Whisper.
+produced identical transcripts for 903/903 recordings: all 301 Romanian
+sentences in each of Doina, Tudor and Radu. The comparison is Surogate STT against
+itself under different CPU kernels; Whisper is not involved.
 
 Intermediate tensors are not identical. In that run:
 
@@ -96,9 +95,9 @@ Intermediate tensors are not identical. In that run:
 
 Sixteen recordings exceeded the existing per-element tensor tolerances;
 thirteen exceeded the additional relative-RMS threshold of `1e-5`.
-The numerical qualification therefore **did not pass**. These thresholds
-were retained, and that candidate was kept opt-in until replaced. Identical transcripts
-on these recordings do not prove identical behavior on all future audio.
+The numerical qualification therefore did not pass. The thresholds stayed as
+they were, and the candidate stayed opt-in until it was replaced. Identical transcripts
+on these recordings don't prove identical behavior on all future audio.
 
 The Python serving suite passed 644 tests (218 skipped). The existing native
 serving suite completed 187 checks with no failures; the added matrix-kernel
@@ -122,7 +121,7 @@ csrc/build-tts/test_tts_cpu_kernels
   --output /tmp/tts-cpu-benchmark.json
 ```
 
-Choose a CPU list appropriate to the machine. The benchmark's frozen six-case
+Pick a CPU list that suits your machine. The benchmark's frozen six-case
 fixture targets the pinned released voices; custom exports need their own
 `--cases` JSON with `id`, `voice`, `input`, `seed` and reference WAV `sha256`.
 
@@ -132,5 +131,9 @@ set `SUROGATE_CPU_REFERENCE=1` for the original kernels. Repeat zero is the
 cold request for each recording. `test_speech_cpu_kernels MODEL CASES REPORT`
 performs the numerical and transcript comparison; its cases JSON contains
 `id`, `voice` and local `audio` paths, and it returns nonzero on qualification
-failures. Model-free CTest runs skip this check rather than substituting fake
+failures. CTest runs without a model skip this check instead of substituting fake
 weights.
+
+See also: [Romanian text-to-speech](tts.md#cpu-kernels-and-threads) for choosing kernels and
+threads when you serve TTS, and [STT CPU kernel measurements](stt-cpu-kernels.md) for the
+current speech-recognition path.

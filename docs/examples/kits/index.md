@@ -1,9 +1,9 @@
 # GRPO kits: one small model, one job, one GPU
 
 A kit is a task, a reward and three configs. Each one teaches Qwen3.5-0.8B a single job
-with GRPO on **one GPU** (`surogate grpo-colocate`), and scores the untouched model
-first on a held-out set it never trains on, so the before/after comes out of the run
-itself.
+with [GRPO](../../appendix/glossary.md) on one GPU ([`surogate grpo-colocate`](../../guides/rl-colocate.md)). Before training, it scores the untouched
+model on a held-out set the model never trains on, so you get the before and after
+numbers from the run itself.
 
 | Kit | What the model learns | Before | After | Scored on | One L40S | Adapter |
 |---|---|---|---|---|---|---|
@@ -17,7 +17,7 @@ Each is one run, not an average over seeds.
 
 ## Run a kit
 
-From the repository root, with the RL dependencies installed:
+Run from the repository root, with the RL dependencies installed:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 surogate grpo-colocate \
@@ -26,46 +26,48 @@ CUDA_VISIBLE_DEVICES=0 surogate grpo-colocate \
   --orch  examples/kits/extract/orch.yaml
 ```
 
-The environment loads from `environments/<name>`; there is nothing else to install.
-Datasets download from Hugging Face on first use. Read the scores in the
-orchestrator log (`Evaluated ... Avg@1=`); the adapter lands in
+The environment loads from `environments/<name>`, so there is nothing else to install.
+Datasets download from Hugging Face on first use. You'll find the scores in the
+orchestrator log (`Evaluated ... Avg@1=`) and the adapter in
 `outputs/kits/<kit>/`. Use a fresh output directory for each run.
 
-Engine version: the kits need two fixes from December 2026, evaluation with
+Engine version: the kits need two fixes from December 2026: evaluation with
 `chat_template_kwargs` ([#379](https://github.com/invergent-ai/surogate/pull/379)) and 128
 rollouts in flight on one GPU ([#381](https://github.com/invergent-ai/surogate/pull/381)).
 Use a build that includes both.
 
 Hardware: the published numbers are from one 48 GB L40S. Any single supported GPU
 with room for the 0.8B model, its LoRA and 128 rollout slots works; lower
-`max_num_seqs` in `infer.yaml` on a smaller card.
+`max_num_seqs` in `infer.yaml` ([inference config](../../reference/config.md#inference-server-config-inferyaml)) on a smaller card.
 
 ## What every kit does the same way
 
-- **Held-out evaluation before step 0 and every 20 steps**, on rows the model never
+- Held-out evaluation before step 0 and every 20 steps, on rows the model never
   trains on (`eval_base_model: true`).
-- **LoRA rank 16** on all attention and MLP projections, learning rate 1e-4, BF16.
-- **Online difficulty filtering**: prompts where all 8 rollouts score the same teach
-  nothing and are resampled. When the base model is already good (phone, extract),
-  this makes later steps slower, because most prompts are already solved.
-- **A reward you can read**: each environment is one short Python file.
+- LoRA rank 16 on all attention and MLP projections, learning rate 1e-4, BF16.
+- Online difficulty filtering: prompts where all 8 rollouts score the same teach
+  nothing, so they are resampled. When the base model is already good (phone, extract),
+  later steps get slower, because most prompts are already solved.
+- A reward you can read: each environment is one short Python file.
 
 ## Lessons from building them
 
-- **More steps is not always better.** phone peaked at step 20 (85.3%) and scored
+- **More steps are not always better.** phone peaked at step 20 (85.3%) and scored
   83.8% at step 40. guard scored higher at step 40, but the part of its answer that
   earned no reward had degraded, so it ships at step 20. Keep the best checkpoint, and
   read its answers, not only the score.
 - **Give reasoning room to finish.** countdown collapsed when answers were cut at 1,024
-  tokens; at 1,536 it climbed steadily.
-- **Check prompt lengths against the context.** A prompt longer than
-  `sequence_len` is refused by the server; the guard kit drops those few training
-  rows by counting them with the model's tokenizer.
+  tokens. At 1,536 it climbed steadily.
+- **Check prompt lengths against the context.** The server refuses a prompt longer than
+  `sequence_len`. The guard kit counts tokens with the model's tokenizer and drops the
+  few training rows that are too long.
 
 ## Make your own kit
 
-Copy the closest kit, write an environment with a `load_environment()` that returns
+Copy the closest kit and write an environment whose `load_environment()` returns
 your train and held-out sets and a reward function (see
 [environments/doc-extract](../../../environments/doc-extract/doc_extract.py)), and point
-`orch.yaml` at it. Start with 20 steps and read the step-20 evaluation before
-spending more.
+`orch.yaml` at it. Start with 20 steps, and read the step-20 evaluation before you
+spend more GPU time.
+
+Next: [RL Environments](../../guides/rl-environments.md) explains how to write the environment and reward, and [Single-GPU GRPO](../../guides/rl-colocate.md) covers the runner's settings and limits.

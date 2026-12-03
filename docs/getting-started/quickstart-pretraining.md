@@ -1,10 +1,10 @@
 # Quickstart: Pretraining (PT)
 
-This runs a pretraining job using a YAML config.
+This quickstart runs a pretraining job from a YAML config. Pretraining (PT) teaches a model by next-token prediction on raw text; use it to train a base model from scratch or to continue training one on your own domain. See [Training Modes](training-modes.md) if you are not sure PT is the right mode.
 
 ## 1) Pick an example config
 
-Example configs are in `examples/pt/`.
+You'll find example configs in `examples/pt/`.
 
 Start with:
 - `examples/pt/qwen3.yaml`
@@ -15,7 +15,7 @@ Start with:
 surogate pt examples/pt/qwen3.yaml
 ```
 
-Or, via `uv`:
+The [`pt` command](../reference/cli.md#pt) takes the config path as its only required argument. With `uv`:
 
 ```bash
 uv run surogate pt examples/pt/qwen3.yaml
@@ -23,7 +23,7 @@ uv run surogate pt examples/pt/qwen3.yaml
 
 ## 3) Outputs
 
-Outputs are written under the config's `output_dir`.
+Checkpoints and logs are written under the config's `output_dir`.
 
 ## 4) Recommended Hyperparameters
 
@@ -40,14 +40,14 @@ For pretraining from scratch, use a learning rate schedule with warmup and cosin
 
 ### Batch Size
 
-Global batch size should be large for stable pretraining:
+Pretraining is more stable with a large global batch:
 
 - **Recommended global batch size**: 1M-4M tokens
   - Small models: 1M-2M tokens
   - Medium models: 2M-4M tokens
   - Large models: 2M-4M tokens
 
-Calculate per-device batch size:
+Work out the per-device batch size from this formula:
 ```
 global_batch_size = per_device_train_batch_size × gradient_accumulation_steps × num_gpus × sequence_len
 ```
@@ -60,12 +60,12 @@ global_batch_size = per_device_train_batch_size × gradient_accumulation_steps �
 ### Weight Decay
 
 - **Recommended**: `0.1`
-- Applied to all parameters except biases and layer norms
+- Applies to all parameters except biases and layer norms
 
 ### Gradient Clipping
 
 - **Recommended**: `1.0`
-- Prevents training instability from outlier gradients
+- Keeps outlier gradients from destabilizing training
 
 ### Precision
 
@@ -78,6 +78,8 @@ global_batch_size = per_device_train_batch_size × gradient_accumulation_steps �
 - **1-2 GPUs**: ZeRO disabled or ZeRO-1
 - **4-8 GPUs**: ZeRO-2 (shard optimizer + gradients)
 - **8+ GPUs**: ZeRO-3 (shard optimizer + gradients + weights)
+
+The [Multi-GPU Training guide](../guides/multi-gpu.md) explains each ZeRO level.
 
 ### Example Configuration
 
@@ -110,7 +112,7 @@ zero_level: 2
 
 ## See also
 
-- [Training modes: Pretraining vs Full Fine-Tuning vs LoRA](training-modes.md)
-- [Quickstart: SFT](quickstart-sft.md)
-- [Configuration](../guides/configuration.md)
+- [Training modes: Pretraining vs Full Fine-Tuning vs LoRA](training-modes.md): how PT compares with the other modes
+- [Quickstart: SFT](quickstart-sft.md): fine-tune the model you pretrained on instructions or conversations
+- [Configuration](../guides/configuration.md): how a config file is put together; every key is in the [Configuration Reference](../reference/config.md)
 - [Back to docs index](../index.mdx)

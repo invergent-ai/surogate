@@ -1,8 +1,8 @@
 # OpenAI-compatible API
 
-Connect an OpenAI-compatible client to `surogate serve` by setting its base URL. The server
-also supports the Anthropic Messages API. Supported features and limits are listed below.
-The examples use `--served-model-name qwen3.6-27b` when starting the server.
+Point any OpenAI-compatible client at `surogate serve` by setting its base URL. The server
+also speaks the Anthropic Messages API. This page covers what each endpoint supports and
+where its limits are. The examples assume the server was started with `--served-model-name qwen3.6-27b`.
 
 ```python
 from openai import OpenAI
@@ -16,12 +16,12 @@ print(client.chat.completions.create(
 
 `--api-key KEY` enables authentication with either `Authorization: Bearer KEY` or `x-api-key:
 KEY`; without it authentication is disabled. `/health` and CORS preflight requests are exempt.
-`--api-key-file PATH` reads the key from a file instead: one line of visible ASCII, surrounding
-whitespace ignored. This keeps the key out of the process's command line, which every local user
+`--api-key-file PATH` reads the key from a file instead: one line of visible ASCII,
+with surrounding whitespace ignored. This keeps the key out of the process's command line, which every local user
 can read in `/proc`. The server refuses `--api-key` and `--api-key-file` together, and warns when
 other users can read the file.
 `--cors` enables browser cross-origin requests. `--served-model-name ID` overrides the model id
-the server reports, which is how you keep a client's hard-coded model string working.
+the server reports, so a client with a hard-coded model string keeps working.
 
 ## OpenRouter provider catalog
 
@@ -30,10 +30,10 @@ document supplied by the operator. It uses the same API-key authentication as in
 The file is read once at startup; unreadable, oversized or malformed catalogs fail startup,
 as do entries naming models the server does not serve. Validate the entire document against
 the [OpenRouter provider schema](https://openrouter.ai/docs/assets/provider-monitor-schema-v2.openapi.json)
-before installing it. The engine checks the envelope and required modality fields; it does
-not implement the complete external JSON schema validator.
+before installing it. The engine checks only the envelope and the required modality fields,
+not the complete external JSON schema.
 
-For example, an unpublished text decisions model can start with:
+For example, the catalog for an unpublished text decisions model can start like this:
 
 ```json
 {"data": [{
@@ -53,10 +53,10 @@ admission limits and usage accounting. These routes are enabled only with the ca
 compatibility aliases `/v1/systemone` and `/api/v1/systemone` also use the Decisions handler;
 they require an actual served model ID and do not rewrite another provider's model names.
 
-Supply real prices, capacity and policy declarations before launch; the server cannot infer
-them. `is_ready: false` stages the listing, not the inference route. Native image and thinking
-support does not prove OpenRouter forwards these extensions: test their adapter before
-advertising those capabilities through the router. See the
+Fill in real prices, capacity and policy declarations before launch, because the server cannot
+infer them. `is_ready: false` stages the listing; it does not stage the inference route. Even
+when the server supports images and thinking natively, OpenRouter may not forward those
+extensions, so test their adapter before advertising those capabilities through the router. See the
 [provider guide](https://openrouter.ai/docs/guides/community/for-providers) for onboarding.
 
 ## Endpoints
@@ -136,8 +136,8 @@ local paths, HTTP(S) URLs, or base64 data URIs. `input_audio` is refused with
 For automatic tool choice, start the server with `--enable-auto-tool-choice` and a matching
 `--tool-call-parser` (default `hermes`, and `qwen3_coder` for Qwen3.5 / Qwen3.6 checkpoints; `qwen3_xml`, `spark25`,
 `muse_glimmer`, `llama3_json`, and `llama4_json` are also accepted). The model generates tool calls, and your application
-executes them. With `qwen3_coder` the calls are the ones vLLM 0.31 returns for the same tokens, names it was not given
-included; a request with tools gets vLLM's content too, `null` when empty.
+executes them. With `qwen3_coder`, the parsed calls match what vLLM 0.31 returns for the same tokens,
+including calls to names the request did not define. A request with tools also gets the same content as vLLM, `null` when empty.
 
 Tool choice follows these rules for Chat Completions and Responses:
 
@@ -158,8 +158,8 @@ additional-property rules, enums, constants, numeric bounds, array length limits
 and local references. Declare required fields in `properties`. Their schema support is narrower
 than JSON answer formats: string patterns, string length limits, formats, `multipleOf`,
 `allOf`, `oneOf`, and assertion siblings alongside `$ref` or `anyOf` are currently rejected.
-Unsupported tool constraints return HTTP `400` with `tool_schema_not_supported`; they are
-not silently ignored. Schemas on disabled or unconstrained tools are not compiled.
+Unsupported tool constraints return HTTP `400` with `tool_schema_not_supported` instead of
+being silently ignored. Schemas on disabled or unconstrained tools are not compiled.
 
 Constrained tools require `ignore_eos: false`, `min_tokens: 0`, and no custom stop strings.
 If generation reaches its output or context limit, the call may be incomplete; no executable
@@ -204,7 +204,7 @@ the first score chunk; requested token-id arrays are sent once before the finish
 
 Every response reports `usage`: `prompt_tokens`, `completion_tokens`, `total_tokens` and
 `prompt_tokens_details.cached_tokens`. The last is the part of the prompt the prefix cache
-supplied instead of prefilling, which a price for cached input applies to. `prompt_tokens`
+supplied instead of prefilling, which is the part a cached-input price applies to. `prompt_tokens`
 still counts the whole prompt, cached part included. `/v1/completions` reports the same
 fields. When streaming with `stream_options.include_usage`, the usage chunk carries them too.
 The number equals `prefix_cache_hit_tokens` in the request's `request_done` log record
@@ -247,7 +247,7 @@ With a JSON schema or a tool grammar, the grammar governs the answer: only the t
 
 ### Not supported
 
-These are refused with a `400` and a specific error code rather than silently ignored:
+These are refused with a `400` and a specific error code instead of being silently ignored:
 
 | Field | Reason |
 |---|---|
@@ -292,7 +292,7 @@ mutually exclusive.
 
 JSON Schema support is partial. The following restrictions apply to both chat completions
 `response_format` and Responses `text.format`, including streaming requests. Unsupported
-constraints return HTTP `400` before generation; they are not silently ignored.
+constraints return HTTP `400` before generation instead of being silently ignored.
 
 | Limitation | Meaning and suggested alternative |
 |---|---|
@@ -307,8 +307,8 @@ schema to make a request acceptable, validate the result against your original r
 before using it.
 
 The constraint applies while generating, including streaming. An answer stopped by a token or
-context limit can still be incomplete; check `finish_reason` before parsing it. Use sufficient
-`max_tokens`, keep `ignore_eos` false and `min_tokens` at zero, and omit custom `stop` strings. JSON is
+context limit can still be incomplete; check `finish_reason` before parsing it. Set
+`max_tokens` high enough, keep `ignore_eos` false and `min_tokens` at zero, and omit custom `stop` strings. JSON is
 returned as answer content.
 
 With thinking on, a model whose template opens its reasoning in the prompt (Qwen3.5 and Qwen3.6
@@ -389,8 +389,8 @@ to evaluate fields concurrently. The shared conversation is processed once; each
 continues from it. Increasing the sequence limit allows more fields to run together, up to 64.
 A server with one sequence slot also accepts these requests. Classification needs GPU cache
 space for the shared conversation and the field continuations.
-Speedups depend on the model, prompt length, number of fields, and available memory; benchmark
-your workload.
+Speedups depend on the model, prompt length, number of fields, and available memory, so benchmark
+your own workload.
 
 The response also includes `parallel_decoding.fields`. Each field contains its selected
 `value` and a `probabilities` array of `{ "value": ..., "probability": ... }` entries.
@@ -418,8 +418,8 @@ keep their existing behavior when the opt-in is absent or false.
 
 ### Streaming shape
 
-The role chunk is sent immediately before the first output item, so receiving it reflects
-generation progress. Reasoning is emitted as `reasoning_content` deltas and answer text as
+The role chunk is sent immediately before the first output item, so its arrival tells you
+generation is under way. Reasoning is emitted as `reasoning_content` deltas and answer text as
 `content` deltas; parsed tool calls are emitted when generation finishes. A final chunk carries
 `finish_reason` and an empty delta. With
 `stream_options.include_usage`, content chunks carry `usage: null` and one usage-only chunk
@@ -566,12 +566,12 @@ Waiting for active requests is bounded by `--pending-timeout-ms`. An update that
 and leaves the current adapter unchanged. An incompatible replacement also leaves it
 unchanged. Replacing an adapter works with `--max-loras 1`.
 
-Requests for the base model cost what they cost without `--enable-lora`: a round in which no
+Requests for the base model cost the same as without `--enable-lora`: a round in which no
 request selects an adapter runs the base model's own kernels, as a server started without the
-flag does. A round that includes an adapter request runs on the adapter-capable routes for
-every request in it, base requests included: the same model through different kernels, so a
-base request's scores there can differ slightly from the ones it gets alone, and the round is
-slower than a base round. `--batch-invariant` and `--devices` pipelines keep every round on
+flag does. A round that includes an adapter request runs every request in it on the
+adapter-capable routes, base requests included. That is the same model through different
+kernels, so a base request's scores in such a round can differ slightly from the ones it gets
+alone, and the round is slower than a base round. `--batch-invariant` and `--devices` pipelines keep every round on
 the adapter-capable routes.
 
 A successful load replies in `text/plain`, not JSON: `Success: LoRA adapter 'my-tune' added
@@ -608,7 +608,7 @@ curl -X POST http://localhost:8080/v1/load_lora_adapter \
 - An adapter that fails validation leaves the current one serving. In-place loads take plain
   LoRA: a module with a DoRA magnitude, a bias or a replacement weight is refused with its
   name; load such an adapter without `in_place`.
-- No prefix computed under the earlier weights is reused after the swap: a conversation the
+- No prefix computed under the earlier weights is reused after the swap. A conversation the
   server retains, a shared prefix or a host-tier entry of that adapter is prefilled again once
   under the new weights ([Host prefix cache](cli.md#host-prefix-cache)), so a prompt sent again
   after the swap is answered and scored under the new adapter only. Requests in flight continue
@@ -628,14 +628,14 @@ Here completion tokens 0–2972 were sampled with version 41 and the rest with v
 versions describe the sampled tokens; the prompt's KV may come from an earlier version. A
 draining replacement never splits a response. Chat Completions and `/v1/completions` report the
 field on each choice of an adapter request; a stream sends it with the token-id arrays
-(`return_token_ids: true`). An RL client takes each call's behaviour policy from it rather than
+(`return_token_ids: true`). An RL client should take each call's behavior policy from this field instead of
 from the time it sent the request.
 
 ## Responses API
 
 `POST /v1/responses` accepts `input` (string or typed items), `instructions`,
 `metadata`, `tools`, `tool_choice`, and `stream`, and emits semantic SSE events when streaming.
-Requests are stateless: include the complete conversation history in `input`, including prior
+Requests are stateless, so include the complete conversation history in `input`, including prior
 assistant outputs and tool results. The server does not store conversations or provide
 response retrieval, deletion, or input-item listing endpoints.
 
@@ -694,4 +694,7 @@ curl http://127.0.0.1:8413/v1/embeddings \
 ```
 
 The response contains a `data` array with one item per input. Each item has an `index` and an
-`embedding` vector. Vectors are normalized, so you can compare them using a dot product.
+`embedding` vector. Vectors are normalized, so you can compare them with a dot product.
+
+Next: [CLI and parameters](cli.md) lists every server flag this page mentions, and the
+[Decisions API](decisions.md) page covers the decisions endpoint in full.

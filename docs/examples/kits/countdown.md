@@ -2,8 +2,8 @@
 
 Qwen3.5-0.8B learns Countdown: reach a target number using each given number exactly
 once with + − × ÷. With thinking off, the base model solves **1%** of 200 held-out
-puzzles. After 80 GRPO steps on one GPU it solves **69.5%**, by learning to try a
-combination, compute it and check it before answering.
+puzzles. After 80 GRPO steps on one GPU it solves **69.5%**. It gets there by learning
+to try a combination, compute it and check it before answering.
 
 | Steps | Time on one L40S | Before | After | Held-out set | Adapter |
 |---|---|---|---|---|---|
@@ -11,7 +11,7 @@ combination, compute it and check it before answering.
 
 ## The task
 
-The puzzles are generated in the environment, so there is no dataset licence to
+The environment generates the puzzles, so there is no dataset licence to
 consider, and every puzzle is solvable by construction: 3 or 4 numbers, a whole-number
 target from 1 to 999. Training and evaluation use different seeds.
 
@@ -50,7 +50,7 @@ CUDA_VISIBLE_DEVICES=0 surogate grpo-colocate \
 | **After 80 steps** | **69.5%** |
 
 Greedy decoding, the same prompt and budget as training, one run. The dip at step 40
-is real; it recovered.
+is real, and the run recovered from it.
 
 Checked outside the engine with plain `transformers` + `peft` on the first 24 held-out
 puzzles: 0% before, 66.7% after.
@@ -72,8 +72,8 @@ The trained model works the puzzle in plain text before it answers:
 
 ## The token budget matters
 
-A first run cut answers at 1,024 tokens. It reached 61% and then fell to 48.5%: long
-attempts were cut off before the answer, scored 0, and the model learned that working
+A first run cut answers at 1,024 tokens. It reached 61% and then fell to 48.5%. Long
+attempts were cut off before the answer and scored 0, so the model learned that working
 things out does not pay. At 1,536 tokens it kept improving to the end.
 
 ## Use the adapter
@@ -100,3 +100,5 @@ both tokens as above; the Surogate server does that already.
 - About 30% of puzzles are still wrong, mostly the four-number ones (in the 24-puzzle
   check: 11 of 12 three-number puzzles solved, 5 of 12 four-number ones).
 - One run, one seed.
+
+Next: compare the other [GRPO kits](index.md), or read [RL Environments](../../guides/rl-environments.md) to build a reward of your own.

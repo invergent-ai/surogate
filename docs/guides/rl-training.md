@@ -1,18 +1,18 @@
 # RL Training (GRPO)
 
-Surogate supports reinforcement learning fine-tuning via GRPO (Group Relative Policy Optimization). The pipeline coordinates Surogate's own inference server, a GRPO orchestrator, and the Surogate trainer.
+You can fine-tune a model with reinforcement learning in Surogate using [GRPO](../appendix/glossary.md) (Group Relative Policy Optimization). The pipeline ties together three parts: Surogate's own inference server, a GRPO orchestrator, and the Surogate trainer.
 
-This gives you:
+What you get:
 
 - Surogate's near-SOL training throughput (LoRA, QLoRA, FP8)
-- Async RL pipeline (rollouts, reward computation, sample packing)
-- Surogate's serving engine for rollouts, hot-loading the adapter between steps
-- Two single-command runners — split-GPU (`grpo`) and co-locate (`grpo-colocate`)
-- Training & Evaluation with [Environments](./rl-environments.md)
+- An async RL pipeline (rollouts, reward computation, sample packing)
+- Surogate's serving engine for rollouts, which hot-loads the adapter between steps
+- Two single-command runners: split-GPU (`grpo`) and co-locate (`grpo-colocate`)
+- Training and evaluation with [Environments](./rl-environments.md)
 
 ## Architecture
 
-GRPO training supports three deployment modes:
+GRPO training runs in one of three deployment modes:
 
 | Mode | Command | When to use |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ GRPO training supports three deployment modes:
 
 ### Split-GPU mode
 
-The inference server runs in a spawned subprocess with its own `CUDA_VISIBLE_DEVICES`; the trainer runs in the parent process on the remaining GPUs. Weight broadcasts go through the filesystem (no shared GPU memory):
+The inference server runs in a spawned subprocess with its own `CUDA_VISIBLE_DEVICES`, and the trainer runs in the parent process on the remaining GPUs. Weight broadcasts go through the filesystem (there is no shared GPU memory):
 
 ```
 surogate grpo --train train.yaml --infer infer.yaml --orch orch.yaml \
@@ -48,13 +48,13 @@ surogate grpo --train train.yaml --infer infer.yaml --orch orch.yaml \
 └───────────────────────────────────────────────────────────┘
 ```
 
-The CLI is the source of truth for the trainer GPU count: `--trainer-gpus 4,5,6,7` automatically sets `train.gpus = 4`, and (for MoE models) `ep_size` is set to the same value. The YAML `gpus` field is ignored in this mode. The inference GPU count must equal `infer.dp * infer.tp`.
+The trainer GPU count comes from the CLI: `--trainer-gpus 4,5,6,7` sets `train.gpus = 4`, and for MoE models it sets `ep_size` to the same value. The YAML `gpus` field is ignored in this mode. The inference GPU count must equal `infer.dp * infer.tp`.
 
 ### Co-locate mode
 
-For supported BF16 training models except Nemotron, native co-locate mode loads the base weights once
+With co-locate mode you can run GRPO on a single GPU. For supported BF16 training models (all except Nemotron), it loads the base weights once
 and shares them between serving and LoRA training. It generates a batch of
-rollouts, pauses generation for the training update, then continues with the
+rollouts, pauses generation for the training update, then carries on with the
 updated adapter. Adapter updates stay in GPU memory.
 
 ```bash
@@ -63,13 +63,13 @@ CUDA_VISIBLE_DEVICES=0 surogate grpo-colocate \
 ```
 
 Use `gpus: 1`, `recipe: bf16`, and
-`lora: true` in `train.yaml`. Training and orchestrator `max_steps` must match.
+`lora: true` in `train.yaml`. `max_steps` must match in the training and orchestrator configs.
 Start with a fresh output directory. See [Single-GPU GRPO](rl-colocate.md) for
-complete configuration and current limitations.
+the full configuration and current limitations.
 
 ### Multi-process mode
 
-The original three-process architecture, useful for multi-node setups or any case where each component must live in its own process:
+This is the original three-process architecture. Use it for multi-node setups, or whenever each component must live in its own process:
 
 ```
 ┌─────────────┐    rollouts    ┌──────────────┐    batches    ┌──────────────────┐
@@ -79,15 +79,15 @@ The original three-process architecture, useful for multi-node setups or any cas
        └─────────────── weight broadcast (filesystem) ───────────────┘
 ```
 
-1. **Inference server** (`surogate grpo-infer`) generates completions with log-probabilities
-2. **Orchestrator** (`surogate grpo-orch`) collects rollouts, computes rewards and advantages, packs samples into training batches
-3. **Surogate trainer** (`surogate grpo-train`) performs the policy gradient update and broadcasts updated weights back to the server
+1. The inference server (`surogate grpo-infer`) generates completions with log-probabilities.
+2. The orchestrator (`surogate grpo-orch`) collects rollouts, computes rewards and advantages, and packs samples into training batches.
+3. The Surogate trainer (`surogate grpo-train`) runs the policy gradient update and broadcasts the updated weights back to the server.
 
-The three processes communicate via a shared filesystem directory (`output_dir`).
+The three processes communicate through a shared filesystem directory (`output_dir`). The [CLI reference](../reference/cli.md#grpo-infer) lists each command's arguments.
 
 ## Quick Start (split-GPU mode)
 
-This walkthrough uses the **reverse-text** example. Split-GPU mode needs at least two GPUs (one for the server, one for the trainer). For a single-GPU setup, see [Co-locate mode](#quick-start-co-locate-mode) below.
+This walkthrough uses the reverse-text example. Split-GPU mode needs at least two GPUs, one for the server and one for the trainer. On a single GPU, see [Co-locate mode](#quick-start-co-locate-mode) below.
 
 ### 1. Create the three config files
 
@@ -163,29 +163,29 @@ surogate grpo --train train.yaml --infer infer.yaml --orch orch.yaml \
     --infer-gpus 0 --trainer-gpus 1
 ```
 
-That's it. The command:
+The command:
 
-1. Spawns the inference server as a subprocess with `CUDA_VISIBLE_DEVICES=0`
-2. Polls `/health` until it is ready
-3. Starts the Surogate trainer in a background thread, restricted to GPU 1
-4. Runs the orchestrator, which coordinates rollouts and training steps
-5. Shuts down the server and the trainer cleanly when `max_steps` is reached
+1. Spawns the inference server as a subprocess with `CUDA_VISIBLE_DEVICES=0`.
+2. Polls `/health` until the server is ready.
+3. Starts the Surogate trainer in a background thread, restricted to GPU 1.
+4. Runs the orchestrator, which coordinates rollouts and training steps.
+5. Shuts down the server and the trainer cleanly when `max_steps` is reached.
 
-`--trainer-gpus` doubles as the trainer's GPU count, so the YAML `gpus` field is optional. For MoE models, `ep_size` is also auto-set to the same count.
+`--trainer-gpus` also sets the trainer's GPU count, so the YAML `gpus` field is optional. For MoE models, `ep_size` is set to the same count. See [`surogate grpo`](../reference/cli.md#grpo) for every flag.
 
 ## Quick Start (co-locate mode)
 
-For a single-GPU setup, run serving and training with `surogate grpo-colocate`:
+On a single GPU, run serving and training together with `surogate grpo-colocate`:
 
 ```bash
 surogate grpo-colocate --train train.yaml --infer infer.yaml --orch orch.yaml
 ```
 
-Follow [Single-GPU GRPO](rl-colocate.md) for the configuration and its current limits.
+[Single-GPU GRPO](rl-colocate.md) covers the configuration and its current limits.
 
 ## Quick Start (multi-process mode)
 
-For multi-node setups, or any case where you want each component in its own process, use the three individual commands:
+For multi-node setups, or whenever you want each component in its own process, run the three commands separately:
 
 ```bash
 # Terminal 1: Start the inference server (GPU 0)
@@ -198,22 +198,22 @@ surogate grpo-orch orch.yaml
 CUDA_VISIBLE_DEVICES=1 surogate grpo-train train.yaml
 ```
 
-The trainer blocks at startup until the orchestrator delivers the first batch. The orchestrator blocks until inference has generated enough rollouts. Once all three are running, the pipeline flows automatically.
+At startup the trainer waits until the orchestrator delivers the first batch, and the orchestrator waits until inference has generated enough rollouts. Once all three are running, the pipeline runs on its own.
 
 ## How the Training Loop Works
 
-Each training step performs:
+Each training step does the following:
 
-1. **Weight broadcast** (after step > 0): Saves LoRA adapter to `{output_dir}/broadcasts/step_{N}/` with a `STABLE` marker file. The orchestrator watches for the marker and asks the server to hot-load the adapter. If QeRL is enabled, noisy norm weights are saved alongside the adapter.
+1. **Weight broadcast** (after step 0): saves the LoRA adapter to `{output_dir}/broadcasts/step_{N}/` with a `STABLE` marker file. The orchestrator watches for the marker and asks the server to hot-load the adapter. If QeRL is enabled, noisy norm weights are saved next to the adapter.
 
-2. **Pack and receive batch**: The packer (on master) converts `TrainingBatch` from the orchestrator into packed `MicroBatch` sequences. The data loader delivers these as numpy arrays.
+2. **Pack and receive the batch**: the packer (on master) turns the orchestrator's `TrainingBatch` into packed `MicroBatch` sequences, which the data loader delivers as numpy arrays.
 
 3. **For each micro-batch** (gradient accumulation):
     - `compute_logprobs()` computes log-probabilities under the current policy
     - `compute_grpo_per_token_grads()` computes per-token gradient multipliers using the GRPO loss formula
     - `step_with_custom_loss()` performs the forward + backward pass with GRPO gradient seeding
 
-4. **Optimizer step**: Updates LoRA adapter weights with the configured optimizer and learning rate schedule.
+4. **Optimizer step**: updates the LoRA adapter weights with the configured optimizer and learning rate schedule.
 
 ### GRPO Loss Formula
 
@@ -228,42 +228,42 @@ where:
   coeff = importance_ratio * (adv_tau * advantages - kl_tau * log_ratio)
 ```
 
-The coefficient is treated as a constant (detached) during backpropagation, so the per-token gradient is simply:
+The coefficient is treated as a constant (detached) during backpropagation, so the per-token gradient is:
 
 ```
 grad[t] = -coeff[t] * keep_mask[t] / loss_scale
 ```
 
-Tokens are masked (excluded) when their importance ratio falls outside `[token_mask_low, token_mask_high]`, or when sequence-level ratios exceed the geometric or sequence mask thresholds.
+A token is masked (left out) when its importance ratio falls outside `[token_mask_low, token_mask_high]`, or when sequence-level ratios exceed the geometric or sequence mask thresholds.
 
 ## Asynchronous Off-Policy Training
 
-Surogate implements asynchronous off-policy training: inference generates rollouts from a policy that may lag behind the trainer by up to `max_async_level` steps (call this $k$). With $k=1$ and equal trainer/inference step times, neither component idles. The default is `max_async_level: 1`; increase it to `2` when weight broadcasts have higher latency (e.g., over a network).
+Surogate trains asynchronously and off-policy: inference generates rollouts from a policy that may lag behind the trainer by up to `max_async_level` steps (call this $k$). With $k=1$ and equal trainer and inference step times, neither side sits idle. The default is `max_async_level: 1`. Raise it to `2` when weight broadcasts take longer (over a network, for example).
 
 ### Step Semantics
 
-Surogate uses a global step counter $n = 1, 2, 3, \ldots$ to tag all artifacts:
+Surogate tags every artifact with a global step counter $n = 1, 2, 3, \ldots$:
 
-- **Trainer**: Produces policy $\pi_n$ with weights $\theta_n$ from rollouts $(x_n, y_n)$
-- **Inference**: Produces rollouts $(x_n, y_n)$ from policy $\pi_{\max(0,\, n-k)}$
+- Trainer: produces policy $\pi_n$ with weights $\theta_n$ from rollouts $(x_n, y_n)$.
+- Inference: produces rollouts $(x_n, y_n)$ from policy $\pi_{\max(0,\, n-k)}$.
 
-The off-policy gap is at most $k$ steps. Rollouts whose gap exceeds `max_off_policy_steps` are discarded by the orchestrator.
+The off-policy gap is at most $k$ steps. The orchestrator discards rollouts whose gap exceeds `max_off_policy_steps`.
 
 ### Resuming a run
 
-The trainer resumes from the latest checkpoint in `checkpoint_dir` automatically
-(`resume_from_checkpoint` defaults to `true`). A checkpoint at step $S$ means
+The trainer resumes from the latest checkpoint in `checkpoint_dir` on its own
+(`resume_from_checkpoint` defaults to `true`; see [Checkpoint resume](../reference/config.md#checkpoint-resume)). A checkpoint at step $S$ means
 "trained through batch $S$", so the resumed run starts at $S + 1$ and logs:
 
 ```
 Resuming from checkpoint step 5 (next batch: 6)
 ```
 
-The resume point is trainer-owned, deliberately: the orchestrator's own progress
-counter is *ahead* by up to $k$ steps, so seeding from it would skip the
+The trainer owns the resume point on purpose. The orchestrator's progress
+counter runs *ahead* by up to $k$ steps, so starting from it would skip the
 unconsumed batches in between and publish broadcasts under step numbers the
-orchestrator has already read. Instead, the resumed trainer re-emits the
-checkpoint's weights under step $S$, which unblocks an orchestrator already
+orchestrator has already read. The resumed trainer re-emits the
+checkpoint's weights under step $S$ instead, which unblocks an orchestrator already
 waiting on that broadcast.
 
 ### Loss Objective
@@ -282,24 +282,24 @@ $$
 \right)\hat{A}^{(j)}_{i,t}
 $$
 
-where $\mu$ is the rollout policy, $\pi_\theta$ is the current trainer policy, $\hat{A}_{i,t}$ is the token-level advantage, and $\delta$ is the importance-sampling clip ratio (`token_mask_high`). The token masking thresholds (`token_mask_low`, `token_mask_high`, `geo_mask_low`, `geo_mask_high`) guard against tokens or sequences with extreme importance ratios caused by the off-policy gap.
+Here $\mu$ is the rollout policy, $\pi_\theta$ is the current trainer policy, $\hat{A}_{i,t}$ is the token-level advantage, and $\delta$ is the importance-sampling clip ratio (`token_mask_high`). The token masking thresholds (`token_mask_low`, `token_mask_high`, `geo_mask_low`, `geo_mask_high`) protect against tokens or sequences whose importance ratios are extreme because of the off-policy gap.
 
 ## Split-GPU Mode Details
 
 ### GPU assignment
 
-The `--infer-gpus` and `--trainer-gpus` CLI flags use **driver-level GPU indices** (the same values you would put in `CUDA_VISIBLE_DEVICES`). The two sets must be disjoint.
+The `--infer-gpus` and `--trainer-gpus` CLI flags take driver-level GPU indices (the same values you would put in `CUDA_VISIBLE_DEVICES`). The two sets must not overlap.
 
-- `--infer-gpus N0,N1,...` count must equal `infer.dp * infer.tp`. The server uses every one: `dp > 1` loads a whole replica on each GPU and spreads rollouts over them, `tp > 1` splits one replica's layers across the GPUs. The engine's replicas are one GPU each, so `dp` and `tp` cannot both exceed 1.
-- `--trainer-gpus M0,M1,...` count overrides `train.gpus`. The YAML field is ignored when present.
-- For MoE models, `ep_size` is set to the trainer GPU count automatically. The runner re-validates that `num_experts` is divisible by `ep_size`; if not, the run fails fast with a clear error.
+- The number of `--infer-gpus N0,N1,...` must equal `infer.dp * infer.tp`, and the server uses every one. `dp > 1` loads a whole replica on each GPU and spreads rollouts over them; `tp > 1` splits one replica's layers across the GPUs. The engine's replicas are one GPU each, so `dp` and `tp` cannot both be above 1.
+- The number of `--trainer-gpus M0,M1,...` overrides `train.gpus`. When the flag is present, the YAML field is ignored.
+- For MoE models, `ep_size` is set to the trainer GPU count. The runner checks again that `num_experts` is divisible by `ep_size`, and if it isn't, the run stops at once with a clear error.
 
-The CLI applies `CUDA_VISIBLE_DEVICES=<trainer ids>` to the parent process **before** any CUDA-touching import, and `CUDA_VISIBLE_DEVICES=<infer ids>` to the spawned server via its own environment. The two values are interpreted by the CUDA driver independently — the parent's mask does not propagate to the child.
+The CLI applies `CUDA_VISIBLE_DEVICES=<trainer ids>` to the parent process *before* any import touches CUDA, and passes `CUDA_VISIBLE_DEVICES=<infer ids>` to the spawned server in its own environment. The CUDA driver reads the two values independently, so the parent's mask does not carry over to the child.
 
 ### CPU offloading
 
-For split-GPU runs and `surogate grpo-infer`, configure serving offload in
-`infer.yaml`. For example, let the server choose how many MoE layers' experts
+For split-GPU runs and `surogate grpo-infer`, set up serving offload in
+`infer.yaml`. For example, you can let the server choose how many MoE layers' experts
 to keep in CPU RAM so the model fits:
 
 ```yaml
@@ -317,41 +317,41 @@ host_moe_layers: auto
 | `cpu_moe_prefill_share` | Number from `0` to `1` | Choose the CPU share of expert computation during prompt processing. |
 | `cpu_moe_min_tokens` | Nonnegative integer | Set the minimum token count for CPU expert computation. `0` uses the model's default. |
 
-Omit a setting, or use `null`, to keep the server default. Offloading trades GPU
-memory for CPU RAM and can reduce throughput. Changing the expert storage format
-can also change rollout numerics; monitor `mismatch_kl` when tuning it.
+Leave a setting out, or set it to `null`, to keep the server default. Offloading trades GPU
+memory for CPU RAM and can lower throughput. Changing the expert storage format
+can also change rollout numerics, so watch `mismatch_kl` while you tune it.
 
-Training offload is configured independently in `train.yaml`. For LoRA training,
+Training offload is configured separately, in `train.yaml`. For LoRA training,
 `cpu_training: true` streams the base weights from CPU RAM while adapter training
 stays on GPU. See [CPU offloading](offloading.md) for training settings.
 
-These serving settings are unavailable in `grpo-colocate`, which requires
-resident base weights. Use split-GPU mode when serving or training needs CPU
+These serving settings are not available in `grpo-colocate`, which needs the
+base weights resident on the GPU. Use split-GPU mode when serving or training needs CPU
 weight offload.
 
 ### Weight broadcast
 
-In split mode, weight broadcasts use the filesystem backend regardless of what is configured in the YAML. Each broadcast writes the LoRA adapter (~10 MB) to `{output_dir}/broadcasts/step_N/`; the orchestrator watches for the `STABLE` marker and asks the server to hot-load it. The adapter is written in BF16 (`broadcast_dtype: bf16`, the default): FP32 masters are rounded to nearest even, and checkpoints keep FP32.
+In split mode, weight broadcasts always use the filesystem backend, whatever the YAML says. Each broadcast writes the LoRA adapter (~10 MB) to `{output_dir}/broadcasts/step_N/`, and the orchestrator watches for the `STABLE` marker and asks the server to hot-load it. The adapter is written in BF16 (`broadcast_dtype: bf16`, the default): FP32 masters are rounded to nearest even, and checkpoints keep FP32.
 
 ### Long sequences: chunked GRPO
 
-Agentic rollouts run far longer than a dense activation budget allows. Setting
-`sequence_chunks: N` in `train.yaml` routes the native GRPO step through the
-chunked path: chunks are forwarded left-to-right to fill the attention KV
+Agentic rollouts run far longer than a dense activation budget allows. Set
+`sequence_chunks: N` in `train.yaml` to send the native GRPO step down the
+chunked path ([Chunked-sequence training](../reference/config.md#chunked-sequence-training-long-sequences)). Chunks are forwarded left to right to fill the attention KV
 caches, then walked in reverse for the GRPO dloss and backward, accumulating
-dK/dV across chunks. Gradients are exact; memory stays at the single-chunk
-footprint. All-padding tail chunks are detected from the per-sample end offsets
+dK/dV across chunks. Gradients are exact, and memory stays at the footprint of a
+single chunk. Tail chunks that are all padding are detected from the per-sample end offsets
 and skipped.
 
-The update is normalized by the step's loss-token total, and `loss`, `kl` and
+The update is normalized by the step's total loss tokens, and `loss`, `kl` and
 `masked` are per-sample means over all of a sample's loss tokens, so none of
 them depends on where the chunk boundaries fall. A prompt longer than one chunk
-— the usual shape of an agentic rollout, where the first chunks of every sample
-hold no loss token at all — needs no special handling.
+needs no special handling. That is the usual shape of an agentic rollout, where the
+first chunks of every sample hold no loss token at all.
 
-Pair it with `single_sample_bins: true`. Chunked-training attention carries no
-packed-document isolation, so a row holding several samples would let them
-attend across each other.
+Pair it with `single_sample_bins: true`. Attention in chunked training does not isolate
+packed documents, so a row holding several samples would let them
+attend to each other.
 
 ```yaml
 # train.yaml
@@ -363,20 +363,20 @@ per_device_train_batch_size: 1
 
 ### Adapter precision
 
-Keep `lora_dtype: fp32`, the GRPO default, also for MoE expert LoRA. A GRPO step sums the adapter's
+Keep `lora_dtype: fp32`, the GRPO default, for MoE expert LoRA too. A GRPO step sums the adapter's
 gradients over many micro-batches or chunks whose advantages partly cancel. In BF16 that sum is rounded
 after each one, and on a 1.04M-token step the result was 41 % off the FP32 sum. BF16 masters also round
-away the small updates RL learning rates make. See
+away the small updates that RL learning rates produce. See
 [Precision: LoRA dtype](precision-and-recipes.md#lora-dtype); for runs under `parallelism: dispatch_pp`,
 see [Dispatch-PP: GRPO steps](dispatch-pp.md#grpo-steps).
 
 ### Bounding the importance ratio
 
 `loss.ratio_clip` (default `7.389056`, i.e. e²) caps the importance ratio. The
-IPO mask drops tokens whose probability moved too far, but under periodic
-merged-weight reloads the sampling policy and the trainer policy can diverge
-enough that surviving tokens still carry an extreme ratio. `ratio_clip` bounds
-what any single token can contribute.
+IPO mask drops tokens whose probability moved too far. With periodic
+merged-weight reloads, though, the sampling policy and the trainer policy can drift
+far enough apart that tokens that survive the mask still carry an extreme ratio. `ratio_clip` limits
+how much any single token can contribute.
 
 ### GSPO: one ratio per sequence
 
@@ -473,30 +473,30 @@ group. The backward keeps the BF16 copies, and broadcasts stay BF16. On the same
 
 The orchestrator's rollout progress bar is `tqdm`, which needs a TTY. Under
 `nohup` or any redirect it writes nothing readable, so the orchestrator also
-emits plain `[progress]` INFO lines carrying rate and ETA:
+writes plain `[progress]` INFO lines with the rate and ETA:
 
 ```
 [progress] step 11 Generating rollouts (train): 128/256 (50%) | 42.7/min | elapsed 3m00s | eta 3m00s
 ```
 
-A step that stops completing rollouts says so rather than falling silent:
+When a step stops completing rollouts, the log says so instead of going quiet:
 
 ```
 [progress] step 11 Generating rollouts (train): 128/256 — NO completions in the last 60s (inflight 64, scoring 3, elapsed 14m22s)
 ```
 
-Treat that line as the cue to inspect the inference server. A deep queue, an
-unresponsive engine, and rollouts erroring out are indistinguishable from a
-frozen progress bar, and errored rollouts in particular are logged per-rollout —
-easy to scroll past in volume.
+When you see that line, check the inference server. A deep queue, an
+unresponsive engine and failing rollouts all look the same on a
+frozen progress bar. Failed rollouts in particular are logged one by one,
+which makes them easy to scroll past when there are many.
 
 ### Lifecycle
 
-The `surogate grpo` process owns the server subprocess: it terminates and (if necessary) kills the child during shutdown. If the parent is `SIGKILL`ed, the server can be left orphaned holding GPU memory — clean up with `nvidia-smi` if that happens.
+The `surogate grpo` process owns the server subprocess: on shutdown it terminates the child, and kills it if necessary. If the parent is `SIGKILL`ed, the server can be left orphaned and holding GPU memory. If that happens, clean up with `nvidia-smi`.
 
 ## QLoRA for RL Training
 
-All QLoRA formats work with GRPO. QLoRA is particularly useful for RL training since it reduces the memory footprint of the frozen base model, leaving more room for the sequence buffers and logprob computations:
+All QLoRA formats work with GRPO. QLoRA helps in RL training because it shrinks the frozen base model's memory footprint, which leaves more room for the sequence buffers and logprob computations:
 
 ```yaml
 # FP8 QLoRA (SM89+: RTX 40xx, L40, H100)
@@ -515,32 +515,32 @@ qlora_fp4: true
 recipe: nvfp4
 ```
 
-See [QLoRA guide](qlora.md) for details on each format.
+See the [QLoRA guide](qlora.md) for details on each format.
 
 ## Multi-GPU RL Training
 
-Multi-GPU training works the same as SFT. Surogate handles data parallelism internally — the trainer presents as a single process to the orchestrator:
+Multi-GPU training works as it does for SFT ([Multi-GPU training](multi-gpu.md)). Surogate handles data parallelism internally, and the orchestrator sees the trainer as a single process:
 
 ```yaml
 gpus: 4
 zero_level: 1  # Default: shard optimizer states
 ```
 
-Each micro-batch is replicated across all GPUs. The per-token gradient computation happens on the first GPU's logprobs, and the resulting gradients are replicated for the backward pass.
+Each micro-batch is replicated on every GPU. The per-token gradients are computed from the first GPU's logprobs, and the result is replicated for the backward pass.
 
 ### Fitting a large policy on the inference side
 
-Two `infer.yaml` keys decide whether a large model plus LoRA fits, and they are
-often reached for in the wrong order:
+Two `infer.yaml` keys ([Inference server config](../reference/config.md#inference-server-config-inferyaml)) decide whether a large model plus LoRA fits, and people
+often try them in the wrong order:
 
-- **`max_num_seqs`** caps concurrent sequences and therefore sizes the
+- `max_num_seqs` caps the number of concurrent sequences, which sets the size of the
   CUDA-graph and activation buffers. On a 27B model served TP2 with
-  `enable_lora: true`, the default OOMs at startup and a small value
+  `enable_lora: true`, the default runs out of memory at startup, and a small value
   (e.g. `16`) fits.
-- **`kv_cache_dtype: fp8`** halves KV bytes per token, which raises the
+- `kv_cache_dtype: fp8` halves the KV bytes per token, which raises the
   concurrency a KV-bound server can sustain. It also perturbs sampled
-  logprobs, and those feed GRPO's importance ratio — watch `mismatch_kl` for a
-  step or two after enabling it.
+  logprobs, which feed GRPO's importance ratio, so watch `mismatch_kl` for a
+  step or two after you turn it on.
 
 ```yaml
 # infer.yaml
@@ -552,17 +552,17 @@ kv_cache_dtype: fp8
 
 ### QeRL Adaptive Quantization Noise
 
-QeRL (Quantization-enhanced RL, [arXiv:2510.11696](https://arxiv.org/abs/2510.11696)) adds controlled Gaussian noise to the inference model's RMSNorm weights during rollout generation. This encourages exploration by making the inference policy slightly stochastic, improving reward signal diversity in early training.
+QeRL (Quantization-enhanced RL, [arXiv:2510.11696](https://arxiv.org/abs/2510.11696)) adds controlled Gaussian noise to the inference model's RMSNorm weights while it generates rollouts. The noise makes the inference policy slightly stochastic, which encourages exploration and gives more varied rewards early in training.
 
 #### How it works
 
-1. At each training step, the noise scheduler computes a sigma value based on a geometric decay schedule
-2. All RMSNorm weights (input_layernorm, post_attention_layernorm, etc.) are read from the base model
-3. Gaussian noise N(0, sigma^2) is added to produce noisy copies
-4. The noisy norm weights travel with a full-model broadcast to the inference server
-5. The trainer always uses the clean (non-noisy) weights for gradient computation
+1. At each training step, the noise scheduler computes a sigma from a geometric decay schedule.
+2. All RMSNorm weights (input_layernorm, post_attention_layernorm, etc.) are read from the base model.
+3. Gaussian noise N(0, sigma^2) is added to make noisy copies.
+4. The noisy norm weights go to the inference server with a full-model broadcast.
+5. The trainer always computes gradients with the clean weights.
 
-The sigma decays geometrically from `sigma_start` to `sigma_end` over `num_stages` intervals. The first interval uses sigma=0 (no noise) to establish a baseline.
+Sigma decays geometrically from `sigma_start` to `sigma_end` over `num_stages` intervals. The first interval uses sigma=0 (no noise) to set a baseline.
 
 #### Configuration
 
@@ -586,14 +586,14 @@ noise_scheduler:
 #### When to use QeRL
 
 - Models that converge too quickly to a local optimum
-- Tasks where reward signal diversity is low (many rollouts get the same reward)
-- Pre-quantized models (NVFP4, FP8) where quantization already introduces noise — QeRL amplifies this effect in a controlled way
+- Tasks with little variety in the reward (many rollouts get the same reward)
+- Pre-quantized models (NVFP4, FP8), where quantization already adds noise and QeRL amplifies it in a controlled way
 
-QeRL needs the inference server to take the perturbed norms between steps, which the native engine does not do yet: both runners refuse `noise_scheduler.enabled` rather than compute a sigma that nothing applies.
+QeRL needs the inference server to load the perturbed norms between steps, and the native engine can't do that yet. Both runners therefore refuse `noise_scheduler.enabled` instead of computing a sigma that nothing would apply.
 
 ### On-Policy Distillation
 
-On-policy distillation uses a teacher model to provide dense token-level feedback alongside (or instead of) the reward signal. The student generates rollouts, and the teacher's log-probabilities guide the student to stay close to stronger behavior while still learning from rewards.
+On-policy distillation adds a teacher model that gives dense, token-level feedback alongside the reward signal, or in place of it. The student generates rollouts, and the teacher's log-probabilities pull the student toward stronger behavior while it still learns from rewards.
 
 The loss coefficient for each token becomes:
 
@@ -601,20 +601,20 @@ The loss coefficient for each token becomes:
 coeff = importance_ratio * (adv_tau * advantages + teacher_tau * (teacher_logprob - trainer_logprob) - kl_tau * log_ratio)
 ```
 
-The `teacher_tau * (teacher_logprob - trainer_logprob)` term is positive when the teacher assigns higher probability to a token than the student, pulling the student toward the teacher's distribution.
+The `teacher_tau * (teacher_logprob - trainer_logprob)` term is positive when the teacher gives a token higher probability than the student does, which pulls the student toward the teacher's distribution.
 
 #### Enabling distillation
 
-Set `teacher_tau > 0` in `train.yaml` and configure the teacher in `orch.yaml`. The orchestrator computes teacher log-probabilities and delivers them alongside advantages in each micro-batch — no changes to the trainer command are needed.
+Set `teacher_tau > 0` in `train.yaml` and configure the teacher in `orch.yaml`. The orchestrator computes teacher log-probabilities and sends them with the advantages in each micro-batch, so the trainer command stays the same.
 
-When the teacher is the base model the adapter trains on (a KL anchor that keeps the policy near its start), a dispatch-PP trainer can score it itself: set `teacher_from_base: true` in `train.yaml` and leave `teacher_model` out of `orch.yaml`. Each dispatch call then runs one more log-prob pass with the LoRA delta off, on the same kernels as the policy pass, and its log-probs replace the rows' `teacher_logprobs`.
+When the teacher is the base model the adapter trains on (a KL anchor that keeps the policy near where it started), a [dispatch-PP](dispatch-pp.md) trainer can score it itself: set `teacher_from_base: true` in `train.yaml` and leave `teacher_model` out of `orch.yaml`. Each dispatch call then runs one more log-prob pass with the LoRA delta off, on the same kernels as the policy pass, and its log-probs replace the rows' `teacher_logprobs`.
 
 A run without the anchor sets `teacher_tau: 0` and `teacher_from_base: false`, and its producer sends no teacher
 log-probs. The trainer refuses `teacher_from_base: true` with `teacher_tau: 0`, a base pass that would only feed the
 `teacher_kl` metric. It warns once when rows arrive without teacher log-probs while `teacher_tau > 0` (no anchor on
 those rows), or with teacher log-probs while `teacher_tau` is 0.
 
-**`train.yaml`** — add `teacher_tau` to the loss block:
+In **`train.yaml`**, add `teacher_tau` to the loss block:
 
 ```yaml
 loss:
@@ -623,7 +623,7 @@ loss:
   kl_tau: 0.0
 ```
 
-**`orch.yaml`** — add a `teacher_model` section to the orchestrator:
+In **`orch.yaml`**, add a `teacher_model` section to the orchestrator:
 
 ```yaml
 model:
@@ -643,7 +643,7 @@ seq_len: 2048
 max_steps: 40
 ```
 
-If the teacher inference server is already running externally, point to it with a `client` entry instead:
+If the teacher's inference server is already running elsewhere, point to it with a `client` entry instead:
 
 ```yaml
 teacher_model:
@@ -661,9 +661,9 @@ proxy in [examples/turnopd](../../examples/turnopd/README.md).
 #### A teacher per environment
 
 An `env` entry can carry its own `teacher_model`, which replaces the top-level one for that environment's samples.
-Once any training environment has a teacher, every one must resolve to one (its own or the top-level one): a batch
-packs the samples of all environments together, and a sample without teacher log-probabilities has no neutral value
-to stand in for them. Environments whose teachers share base URLs and model share one connection pool.
+Once any training environment has a teacher, every environment must have one (its own or the top-level one). A batch
+packs the samples of all environments together, and there is no neutral value to stand in for a sample's missing
+teacher log-probabilities. Environments whose teachers share base URLs and model share one connection pool.
 
 ```yaml
 teacher_model:              # for every env without its own
@@ -684,7 +684,7 @@ env:
 
 #### Rule self-distillation
 
-With `rule`, the frozen model becomes its own teacher: serve the student's base model as the teacher, and give it a
+With `rule`, the frozen model becomes its own teacher. Serve the student's base model as the teacher, and give it a
 short rule that the student never sees. The orchestrator tokenizes the rule with the student tokenizer and splices
 it into every sequence it sends to that teacher, at the end of the first system message of a ChatML prompt, or as a
 new system message in front when there is none. It then drops the rule's positions from the returned
@@ -702,7 +702,7 @@ teacher_model:
 
 #### Pure distillation (no reward verification)
 
-For agentic tasks where verification is expensive (code execution, tool use, multi-turn), skip reward scoring entirely and learn only from the teacher signal:
+For agentic tasks where verification is expensive (code execution, tool use, multi-turn), you can skip reward scoring entirely and learn only from the teacher signal:
 
 **`train.yaml`**:
 
@@ -729,50 +729,50 @@ env:
 
 #### Monitoring
 
-When teacher log-probabilities are present, the trainer logs an additional metric:
+When teacher log-probabilities are present, the trainer logs one more metric:
 
 | Metric       | Description                                                   |
 | ------------ | ------------------------------------------------------------- |
 | `teacher_kl` | Mean KL divergence from teacher to student (lower = closer to teacher) |
 
-A decreasing `teacher_kl` confirms the student is learning to match the teacher's distribution.
+If `teacher_kl` goes down, the student is learning to match the teacher's distribution. For offline distillation from a teacher, see [Distillation](distillation.md).
 
 
 ### RULER (LLM-as-Judge Rewards)
 
-RULER ([Relative Universal LLM-Elicited Rewards](https://art.openpipe.ai/fundamentals/ruler)) replaces or augments the env's hand-crafted rubric with an LLM judge that ranks all rollouts in a group. It works because GRPO normalizes scores within each group — only the *relative* ordering matters, so the judge doesn't need to produce calibrated absolute values.
+RULER ([Relative Universal LLM-Elicited Rewards](https://art.openpipe.ai/fundamentals/ruler)) replaces the env's hand-written rubric, or adds to it, with an LLM judge that ranks all the rollouts in a group. This works because GRPO normalizes scores within each group. Only the *relative* order matters, so the judge doesn't need to give calibrated absolute scores.
 
 Use it when:
 
-- You don't have a verifiable reward function for your task (open-ended generation, agentic tasks)
-- Hand-crafting a rubric would take days; you'd rather pay for judge tokens
-- You want richer reward signal than a pass/fail check from the env
-- You need a quick baseline before investing in a custom rubric
+- your task has no verifiable reward function (open-ended generation, agentic tasks)
+- writing a rubric by hand would take days, and you'd rather pay for judge tokens
+- you want a richer reward signal than the env's pass/fail check
+- you need a quick baseline before you spend time on a custom rubric
 
 #### How it works
 
-1. The orchestrator wraps each train env's rubric in a `vf.RubricGroup` that adds a group-level RULER reward function
-2. When all `rollouts_per_example` rollouts of a scenario complete, the orchestrator sends the full group to the judge in a single request
-3. The judge returns one score in `[0, 1]` per rollout plus a short explanation
-4. Scores become per-rollout rewards; GRPO computes advantages via group-mean normalization as usual
+1. The orchestrator wraps each training env's rubric in a `vf.RubricGroup` that adds a group-level RULER reward function.
+2. When all `rollouts_per_example` rollouts of a scenario are done, the orchestrator sends the whole group to the judge in one request.
+3. The judge returns one score in `[0, 1]` per rollout, plus a short explanation.
+4. The scores become per-rollout rewards, and GRPO computes advantages with group-mean normalization as usual.
 
-Group judging runs concurrently with rollout generation — the scheduler dispatches each completed group as an `asyncio.Task` so judge latency is amortized over the next step's rollouts rather than blocking the pipeline. Concurrency is capped globally by `ruler.max_concurrent_judges`.
+Group judging runs at the same time as rollout generation. The scheduler dispatches each completed group as an `asyncio.Task`, so judge latency overlaps the next step's rollouts instead of blocking the pipeline. `ruler.max_concurrent_judges` caps concurrency globally.
 
-RULER requires `rollouts_per_example >= 2` (a single rollout has no peers to rank against); ART's launch report recommends **4–8 rollouts per scenario** for stable relative rankings.
+RULER needs `rollouts_per_example >= 2`, since a single rollout has nothing to be ranked against. ART's launch report recommends 4–8 rollouts per scenario for stable relative rankings.
 
 #### Configuration
 
-The judge runs as a *separate* OpenAI-compatible inference server — start it independently before launching `surogate grpo`:
+The judge runs as a *separate* OpenAI-compatible inference server. Start it on its own before you launch `surogate grpo`:
 
-**Terminal 1** — judge server:
+**Terminal 1**, the judge server:
 
 ```bash
 CUDA_VISIBLE_DEVICES=2 surogate grpo-infer judge.yaml
 ```
 
-where `judge.yaml` is a stock inference config (`enable_lora: false`, the model you want to judge with). Any OpenAI-compatible endpoint works — a local `surogate grpo-infer`, a hosted API, or a LiteLLM proxy.
+Here `judge.yaml` is a plain inference config (`enable_lora: false` and the model you want as judge). Any OpenAI-compatible endpoint works: a local `surogate grpo-infer`, a hosted API, or a LiteLLM proxy.
 
-**Terminal 2** — `surogate grpo` with RULER enabled in `orch.yaml`:
+**Terminal 2**, `surogate grpo` with RULER enabled in `orch.yaml`:
 
 ```yaml
 verification:
@@ -806,11 +806,11 @@ ruler:
 | `add`     | Sum RULER's score with the env's existing rubric (each weighted). Combines both signals.  |
 | `metric`  | Run RULER for observability only — `weight=0`, the env's rubric drives the reward.        |
 
-In `add` and `metric` mode, the env must have a rubric that produces non-zero rewards (otherwise `metric` mode trains on zeros). `replace` is the right default when the env has no usable rubric.
+In `add` and `metric` mode, the env needs a rubric that produces non-zero rewards (otherwise `metric` mode trains on zeros). When the env has no usable rubric, use `replace`.
 
 #### Custom rubric
 
-The built-in rubric is generic (efficiency, goal achievement, partial credit, hallucination penalty). Override per-task when needed:
+The built-in rubric is generic (efficiency, goal achievement, partial credit, a hallucination penalty). You can override it per task:
 
 ```yaml
 ruler:
@@ -821,11 +821,11 @@ ruler:
     - Award partial credit for incomplete but on-track attempts.
 ```
 
-The env's system prompts give the judge implicit context — make sure each env clearly states the agent's goal.
+The judge also takes context from the env's system prompts, so make sure each env states the agent's goal clearly.
 
 #### Cost tracking
 
-Set per-token rates (USD per 1M tokens) to surface a cost-in-dollars metric:
+Set per-token rates (USD per 1M tokens) to get a metric for cost in dollars:
 
 ```yaml
 ruler:
@@ -852,22 +852,22 @@ When RULER is enabled, the orchestrator adds these metrics:
 
 Healthy signals during a run:
 
-- `ruler/total_judge_calls` exactly equals `batch_size / rollouts_per_example` (no retries firing)
-- `ruler/judge_failure_rate == 0`
-- `ruler/score_std > 0` and ideally > 0.1 (the judge is meaningfully discriminating between rollouts)
-- `ruler/total_judge_latency_ms` × `max_concurrent_judges`-amortization fits within `time/step` — otherwise the judge is the bottleneck (use a smaller judge or add replicas to `ruler.judge.base_url`)
-- Under `mode: replace`, `reward/mean` should equal `ruler/score_mean` exactly
+- `ruler/total_judge_calls` equals `batch_size / rollouts_per_example` exactly (no retries firing).
+- `ruler/judge_failure_rate == 0`.
+- `ruler/score_std > 0`, ideally > 0.1 (the judge really tells rollouts apart).
+- `ruler/total_judge_latency_ms`, amortized over `max_concurrent_judges`, fits within `time/step`. If not, the judge is the bottleneck: use a smaller judge or add replicas to `ruler.judge.base_url`.
+- Under `mode: replace`, `reward/mean` equals `ruler/score_mean` exactly.
 
 #### Evaluating a RULER-trained model
 
-RULER attaches **only to training environments**. Two paths run the env's *native, ground-truth* rubric instead — by design:
+RULER attaches only to training environments. By design, two paths run the env's *native, ground-truth* rubric instead:
 
 | Path                                | Rubric used                       | Why                                                                                |
 | ----------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------- |
 | `eval:` block in `orch.yaml`        | Eval env's own rubric             | Online evaluation during training measures task improvement, not judge fit          |
 | `surogate vf-eval` (standalone CLI) | Env's own rubric                  | `vf-eval` doesn't import the orchestrator config; it loads the env directly         |
 
-This separation is the point. If you trained against the judge, evaluating against the same judge is circular — the model just learns to look good to *that* judge. Evaluating against the env's hand-crafted verifier tells you whether the RULER training actually improved task performance.
+If you trained against the judge, evaluating against the same judge is circular: the model may only have learned to look good to *that* judge. Evaluating against the env's hand-written verifier tells you whether RULER training improved task performance.
 
 The recommended workflow:
 
@@ -884,19 +884,19 @@ The recommended workflow:
 
 3. Compare to a baseline run (untrained model, or trained without RULER) to isolate the RULER training effect.
 
-**When the env has no usable rubric** (open-ended generation, agentic tasks), `vf-eval` can't measure ground truth. Two pragmatic options:
+When the env has no usable rubric (open-ended generation, agentic tasks), `vf-eval` can't measure ground truth. You have two practical options:
 
-- Use a *different, stronger* judge model for offline evaluation than the one used during training. Hold it out from the training loop entirely. This breaks the circularity but doesn't eliminate judge bias.
-- Run `ruler.mode: metric` during training so the judge logs `ruler/score_mean` for observability without driving the gradient. Useful for sanity-checking judge alignment as you iterate on the rubric prompt.
+- For offline evaluation, use a *different, stronger* judge than the one used in training, and keep it out of the training loop entirely. This breaks the circularity, though judge bias remains.
+- Run `ruler.mode: metric` during training, so the judge logs `ruler/score_mean` without driving the gradient. This helps you check the judge's alignment while you iterate on the rubric prompt.
 
-A complete worked example — `train.yaml`, `infer.yaml`, `judge.yaml`, `orch.yaml`, and a step-by-step runbook — lives in [`examples/ruler/`](https://github.com/invergent-ai/surogate/tree/main/examples/ruler).
+A complete worked example, with `train.yaml`, `infer.yaml`, `judge.yaml`, `orch.yaml` and a step-by-step runbook, is in [`examples/ruler/`](https://github.com/invergent-ai/surogate/tree/main/examples/ruler).
 
 #### Reasoning-mode judges and token budgets
 
-Reasoning models (Qwen3 with thinking on, OpenAI o-series, DeepSeek-R1) can consume thousands of tokens chain-of-thought before they begin emitting the JSON schema. If the judge runs out of tokens mid-response, the OpenAI SDK raises `LengthFinishReasonError`. RULER catches this and retries with a doubled `max_completion_tokens` (capped at 16K), but the wasted first attempt costs latency and tokens. Two things help:
+Reasoning models (Qwen3 with thinking on, OpenAI o-series, DeepSeek-R1) can spend thousands of chain-of-thought tokens before they start writing the JSON. If the judge runs out of tokens mid-response, the OpenAI SDK raises `LengthFinishReasonError`. RULER catches this and retries with double the `max_completion_tokens` (capped at 16K), but the wasted first attempt costs latency and tokens. Two things help:
 
-1. Set a generous budget up front: `ruler.sampling.max_completion_tokens: 4096` is a safe starting point for non-reasoning judges; bump to 8192+ if you want a reasoning judge.
-2. Disable reasoning on the judge entirely. For Qwen3:
+1. Set a generous budget from the start. `ruler.sampling.max_completion_tokens: 4096` is a safe starting point for non-reasoning judges; raise it to 8192 or more for a reasoning judge.
+2. Turn reasoning off on the judge. For Qwen3:
 
    ```yaml
    ruler:
@@ -910,27 +910,27 @@ Reasoning models (Qwen3 with thinking on, OpenAI o-series, DeepSeek-R1) can cons
 
 ### Learning Rate
 
-RL training typically uses a lower learning rate than SFT (5e-7 to 5e-5). Start with `5e-6` and adjust based on the KL divergence metrics.
+RL training usually needs a lower learning rate than SFT (5e-7 to 5e-5). Start with `5e-6` and adjust it based on the KL divergence metrics.
 
 ### Masking Thresholds
 
-The importance ratio masks are critical for training stability:
+The importance ratio masks keep training stable:
 
-- **Token masks** (`token_mask_low`/`token_mask_high`): Filter individual tokens with extreme policy drift. The defaults (0.125, 8.0) allow up to 8x ratio before masking.
-- **Geometric masks** (`geo_mask_low`/`geo_mask_high`): Filter entire sequences based on the geometric mean of token ratios. Catches sequences where many tokens have drifted moderately.
-- If you see high `is_masked_frac` in logs (>50%), your policy is drifting too fast. Reduce the learning rate or increase `kl_tau`.
+- Token masks (`token_mask_low`/`token_mask_high`) filter out single tokens with extreme policy drift. The defaults (0.125, 8.0) allow a ratio of up to 8x before masking.
+- Geometric masks (`geo_mask_low`/`geo_mask_high`) filter out whole sequences based on the geometric mean of their token ratios. They catch sequences where many tokens have drifted a moderate amount.
+- If `is_masked_frac` in the logs is high (>50%), the policy is drifting too fast. Lower the learning rate or raise `kl_tau`.
 
 ### KL Penalty
 
-Setting `kl_tau > 0` adds a KL penalty that keeps the policy close to the reference (inference) policy. This prevents reward hacking but slows learning. Start with `kl_tau: 0.0` and increase if the policy diverges.
+`kl_tau > 0` adds a KL penalty that keeps the policy close to the reference (inference) policy. This prevents reward hacking but slows learning. Start with `kl_tau: 0.0` and raise it if the policy diverges.
 
 ### Gradient Accumulation
 
-Unlike SFT where gradient accumulation increases effective batch size, in RL training it controls how many packed micro-batches are processed per optimizer step. With `gradient_accumulation_steps: 1` and packed sequences, each step processes one densely-packed sequence.
+In SFT, gradient accumulation increases the effective batch size. In RL training it sets how many packed micro-batches each optimizer step processes. With `gradient_accumulation_steps: 1` and packed sequences, each step processes one densely packed sequence.
 
 ## Monitoring
 
-The trainer logs these GRPO-specific metrics at each step:
+The trainer logs these GRPO metrics at each step (see [Training metrics](metrics.md) for the general ones):
 
 | Metric       | Description                                             |
 | ------------ | ------------------------------------------------------- |
@@ -941,12 +941,12 @@ The trainer logs these GRPO-specific metrics at each step:
 | `grad_norm`  | Norm of the step's gradient, before clipping            |
 | `teacher_kl` | KL from teacher to student (only when `teacher_tau > 0`) |
 
-A healthy training run shows:
+In a healthy training run:
 
-- `kl` gradually increasing from near-zero (policy is improving)
-- `masked` staying below 30-40% (policy isn't drifting too fast)
-- `loss` trending downward
-- `grad_norm` settling rather than growing from step to step. Values above `max_grad_norm` are clipped to it before the update
+- `kl` rises slowly from near zero (the policy is improving)
+- `masked` stays below 30-40% (the policy isn't drifting too fast)
+- `loss` trends downward
+- `grad_norm` settles instead of growing from step to step. Values above `max_grad_norm` are clipped to it before the update
 
 ---
 
@@ -954,7 +954,7 @@ A healthy training run shows:
 
 ### Inference config
 
-Key inference options:
+The main inference options (the full list is in the [config reference](../reference/config.md#inference-server-config-inferyaml)):
 
 | Key                       | Default        | Description                                            |
 | ------------------------- | -------------- | ------------------------------------------------------ |
@@ -976,7 +976,7 @@ Key inference options:
 
 ### Orchestrator config
 
-Key orchestrator settings:
+The main orchestrator settings:
 
 | Key                    | Default                 | Description                                                 |
 | ---------------------- | ----------------------- | ----------------------------------------------------------- |
@@ -1014,7 +1014,7 @@ Key orchestrator settings:
 | `env[].address`       | `null`     | Address of external env server (null = spawn subprocess)              |
 | `env[].teacher_model` | `null`     | Teacher for this environment's samples, in place of the top-level one |
 
-**Teacher** (`teacher_model.*`, also under `env[].teacher_model`) — see [On-Policy Distillation](#on-policy-distillation):
+**Teacher** (`teacher_model.*`, also under `env[].teacher_model`; see [On-Policy Distillation](#on-policy-distillation)):
 
 | Key                        | Default       | Description                                                                   |
 | -------------------------- | ------------- | ----------------------------------------------------------------------------- |
@@ -1034,11 +1034,11 @@ Key orchestrator settings:
 | `client.elastic.port`          | `8000`                         | Port for elastic pool servers           |
 | `client.elastic.sync_interval` | `5.0`                          | Discovery re-check interval (seconds)   |
 
-To roll out on several GPUs with a model that fits one, serve it once with
+To generate rollouts on several GPUs with a model that fits on one, serve it once with
 `surogate serve <model> --devices 0,1,... --data-parallel` and give that one URL, or start one
 server per GPU and list every URL in `client.base_url`. Either way, each GPU runs a whole copy
-of the model. A `--devices` server without `--data-parallel` is a pipeline, which is for models
-too large for one GPU and is many times slower for rollouts
+of the model. A `--devices` server without `--data-parallel` is a pipeline. That is meant for models
+too large for one GPU, and it is many times slower for rollouts
 ([Pipeline or data-parallel](../inference/cli.md#pipeline-or-data-parallel)).
 
 **Buffer** (`buffer.*`):
@@ -1114,7 +1114,7 @@ too large for one GPU and is many times slower for rollouts
 | `report_to.distributions` | `null`       | Log reward/advantage distributions |
 | `report_to.interval`      | `10`         | Logging interval in steps          |
 
-**RULER** (`ruler.*`) — see [RULER (LLM-as-Judge Rewards)](#ruler-llm-as-judge-rewards) above:
+**RULER** (`ruler.*`; see [RULER (LLM-as-Judge Rewards)](#ruler-llm-as-judge-rewards) above):
 
 | Key                                     | Default                 | Description                                                                                           |
 | --------------------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -1156,7 +1156,7 @@ too large for one GPU and is many times slower for rollouts
 
 ### Trainer config (inherited from SFT)
 
-GRPO trainer configs inherit all fields from `SFTConfig`. The most relevant ones for RL training:
+GRPO trainer configs inherit every field of `SFTConfig`. These are the ones that matter most for RL training:
 
 | Parameter                     | Default    | Description                                                 |
 | ----------------------------- | ---------- | ----------------------------------------------------------- |
@@ -1173,13 +1173,13 @@ GRPO trainer configs inherit all fields from `SFTConfig`. The most relevant ones
 | `lora_rank`                   | 16         | LoRA rank                                                   |
 | `output_dir`                  | output     | Parent directory containing orchestrator `run_*` subdirs    |
 
-All LoRA, QLoRA, precision, and multi-GPU settings from SFT are available. See the [Configuration guide](configuration.md) for the full list.
+All the LoRA, QLoRA, precision and multi-GPU settings from SFT are available. See the [Configuration guide](configuration.md) for the full list.
 
 ### GRPO-specific trainer fields
 
 #### `loss` (nested)
 
-Controls the GRPO policy gradient loss computation.
+Controls how the GRPO policy gradient loss is computed.
 
 | Parameter       | Default    | Description                                                                          |
 | --------------- | ---------- | ------------------------------------------------------------------------------------ |
@@ -1196,7 +1196,7 @@ Controls the GRPO policy gradient loss computation.
 
 #### `noise_scheduler` (nested)
 
-QeRL Adaptive Quantization Noise. See [QeRL section](#qerl-adaptive-quantization-noise) above.
+QeRL adaptive quantization noise. See the [QeRL section](#qerl-adaptive-quantization-noise) above.
 
 | Parameter     | Default | Description                                     |
 | ------------- | ------- | ----------------------------------------------- |
@@ -1216,10 +1216,13 @@ How the orchestrator delivers batches to the trainer.
 
 #### `max_async_level`
 
-Controls how many weight broadcasts can be in-flight simultaneously. Default: `1`. Higher values allow the inference engine to lag behind the trainer by more steps.
+Sets how many weight broadcasts can be in flight at once. Default: `1`. Higher values let the inference engine fall further behind the trainer.
 
 ## See also
 
+- [RL Environments](rl-environments.md): build the tasks and rewards GRPO trains on
+- [Single-GPU GRPO](rl-colocate.md): run the whole loop on one card
+- [GRPO kits](../examples/kits/index.md): ready-made tasks with measured before/after scores
 - [QLoRA](qlora.md)
 - [Multi-GPU Training](multi-gpu.md)
 - [Precision & Recipes](precision-and-recipes.md)

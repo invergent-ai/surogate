@@ -1,10 +1,10 @@
 # Mixture-of-Experts (MoE) Models
 
-Surogate provides full support for pre-training and fine-tuning Mixture-of-Experts (MoE) models. MoE architectures replace dense feed-forward networks (FFN) with multiple "expert" FFNs, where a learned router selects which experts process each token. This allows models to scale parameters without proportionally increasing compute.
+You can pre-train and fine-tune Mixture-of-Experts (MoE) models with Surogate. An MoE model replaces the dense feed-forward network (FFN) with several "expert" FFNs, and a learned router picks which experts process each token. That lets a model grow its parameter count without a matching growth in compute.
 
 ## Supported MoE Models
 
-Surogate natively supports:
+Supported models:
 
 | Model                   | Architecture | Experts | Active (top-k) |
 | ----------------------- | ------------ | ------- | -------------- |
@@ -14,7 +14,7 @@ Surogate natively supports:
 
 ## Pre-training from Scratch
 
-To pre-train an MoE model from scratch, use the `surogate pt` command with an MoE model preset:
+To pre-train an MoE model from scratch, run the [`surogate pt`](../reference/cli.md#pt) command with an MoE model preset:
 
 ```yaml
 # pt-moe-config.yaml
@@ -35,11 +35,11 @@ datasets:
 
 ## Fine-Tuning MoE Models
 
-Fine-tuning MoE models requires special care because of the router. There are three approaches:
+The router makes MoE fine-tuning need more care than a dense model. There are three approaches:
 
 ### 1. Full Fine-Tuning (FFT)
 
-Train all model weights including experts and router:
+Train all model weights, including the experts and the router:
 
 ```yaml
 # moe-fft.yaml
@@ -65,7 +65,7 @@ gpus: 4
 
 ### 2. LoRA Fine-Tuning (Experts Only)
 
-Train LoRA adapters on expert weights while keeping the router frozen:
+Train LoRA adapters on the expert weights and keep the router frozen (see [LoRA settings](../reference/config.md#lora-settings)):
 
 ```yaml
 # moe-lora.yaml
@@ -97,7 +97,7 @@ use_cuda_graphs: false
 
 ## QLoRA for MoE Models
 
-MoE models can be fine-tuned with QLoRA to reduce memory usage. All QLoRA variants (BnB, FP8, FP4) are supported:
+You can fine-tune MoE models with [QLoRA](qlora.md) to use less memory. All QLoRA variants (BnB, FP8, FP4) work:
 
 ```yaml
 # moe-qlora-bnb.yaml
@@ -120,12 +120,12 @@ train_router: true
 
 ## Configuring MoE Loss Coefficients
 
-MoE training uses two loss terms to regularize the router behavior:
+MoE training adds two loss terms that regularize the router:
 
-- **Auxiliary Loss** (`router_aux_loss_coef`): Encourages balanced token distribution across experts. Higher values push for more uniform load balancing.
-- **Z-Loss** (`router_z_loss_coef`): Regularizes router logits to prevent them from growing too large, which can cause routing instability.
+- Auxiliary loss (`router_aux_loss_coef`) pushes tokens to spread evenly across experts. Higher values push harder for uniform load.
+- Z-loss (`router_z_loss_coef`) keeps router logits from growing too large, which can make routing unstable.
 
-Both coefficients can be configured via the training YAML:
+Set both in the training YAML (see [MoE settings](../reference/config.md#moe-settings)):
 
 ```yaml
 # MoE router loss coefficients
@@ -133,7 +133,7 @@ router_aux_loss_coef: 0.01   # Load balancing (default: from model config, typic
 router_z_loss_coef: 0.001    # Logit regularization (default: from model config, typically 0.001)
 ```
 
-**When to adjust these values:**
+When to adjust them:
 
 | Scenario                   | Aux Loss Coef     | Z-Loss Coef       | Reasoning                                                     |
 | -------------------------- | ----------------- | ----------------- | ------------------------------------------------------------- |
@@ -143,13 +143,13 @@ router_z_loss_coef: 0.001    # Logit regularization (default: from model config,
 | Large batch training       | Keep default      | Keep default      | Usually stable                                                |
 | Small batch training       | Increase 2x       | Increase 2x       | More regularization helps with noisy gradients                |
 
-**Note:** Setting these values in the config overrides the model's default coefficients. Omit them to use the model's pre-configured values.
+**Note:** Values you set in the config override the model's default coefficients. Leave them out to use the model's own values.
 
 ## Hyperparameter Recommendations
 
 ### For Pre-trained MoE Models (e.g., Qwen3-MoE-30B-A3B)
 
-Pre-trained MoE models have a well-trained router, so standard LoRA hyperparameters work:
+A pre-trained MoE model already has a well-trained router, so standard LoRA hyperparameters work:
 
 | Parameter       | Recommended Value | Notes                       |
 | --------------- | ----------------- | --------------------------- |
@@ -160,7 +160,7 @@ Pre-trained MoE models have a well-trained router, so standard LoRA hyperparamet
 
 ### Dataset Size Guidelines
 
-**Fine-tuning (SFT/LoRA):**
+Fine-tuning (SFT/LoRA):
 
 | Scenario | Minimum | Recommended | Notes |
 | -------- | ------- | ----------- | ----- |
@@ -168,7 +168,7 @@ Pre-trained MoE models have a well-trained router, so standard LoRA hyperparamet
 | General instruction tuning | 50,000 | 200,000–500,000 | 1 epoch typically sufficient; mix diverse sources |
 | MoE with router training | 100,000 | 300,000+ | Router needs more signal to converge; extend warmup to 0.15 |
 
-**Pretraining / continual pretraining:**
+Pretraining and continual pretraining:
 
 | Scenario | Minimum | Recommended | Notes |
 | -------- | ------- | ----------- | ----- |
@@ -176,15 +176,15 @@ Pre-trained MoE models have a well-trained router, so standard LoRA hyperparamet
 | Full pretraining from scratch | 1T tokens | 5T–20T tokens | Scale data with model size; follow Chinchilla ratios |
 | Vocabulary / architecture extension | 50B tokens | 200B–500B tokens | Enough to stabilize new parameters before mixing |
 
-**General rules of thumb:**
+Rules of thumb:
 
-- Prefer more shorter sequences over fewer long ones when memory-constrained — `truncation_strategy: split` keeps all tokens in pretraining
-- For MoE models, ensure your dataset covers enough variety to keep all experts active; a narrow corpus can cause router collapse even with sufficient token count
-- Monitor `expert_utilization` during early training; below 0.5 after warmup suggests the dataset is too narrow or `router_aux_loss_coef` needs to be increased
+- When memory is tight, prefer more short sequences over fewer long ones. `truncation_strategy: split` keeps all tokens in pretraining (see [Chat template settings](../reference/config.md#chat-template-settings)).
+- Make sure your dataset is varied enough to keep all experts active. A narrow corpus can cause router collapse even with plenty of tokens.
+- Watch `expert_utilization` early in training. Below 0.5 after warmup suggests the dataset is too narrow or `router_aux_loss_coef` needs to go up.
 
 ## Monitoring MoE Training
 
-Surogate provides dedicated MoE metrics to monitor router health and expert utilization during training. These metrics are logged automatically for all MoE models and can be viewed in the console, JSON logs, or external backends (wandb/Aim).
+Surogate logs MoE metrics that show router health and expert utilization. They are logged automatically for every MoE model, and you can read them in the console, the JSON logs, or an external backend (wandb/Aim). [Training metrics](metrics.md#moe-metrics) lists all of them.
 
 ### MoE-Specific Metrics
 
@@ -195,27 +195,27 @@ Surogate provides dedicated MoE metrics to monitor router health and expert util
 | `expert_utilization` | Fraction of experts receiving tokens (0-1)        | 0.7 - 1.0                  |
 | `load_imbalance`     | Ratio of max to mean expert token counts (1.0 = perfect) | Depends on architecture* |
 
-*Load imbalance healthy range depends on the number of experts — see [Load Imbalance](#load-imbalance) for per-architecture guidance.
+*The healthy load imbalance range depends on the number of experts. See [Load Imbalance](#load-imbalance) for each architecture.
 
 ### Enabling MoE Metrics
 
-MoE metrics are logged automatically when training MoE models. To view them in external backends:
+MoE metrics are logged automatically for MoE models. To send them to an external backend, set `report_to` (see [Logging & reporting](../reference/config.md#logging--reporting)):
 
 ```yaml
 report_to: wandb  # or [wandb, aim]
 ```
 
-Metrics appear as:
-- **wandb/Aim**: `train/moe_aux_loss`, `train/moe_z_loss`, `train/moe_load_imbalance`, `train/moe_expert_utilization` (logged with each training step)
+They appear as:
+- wandb/Aim: `train/moe_aux_loss`, `train/moe_z_loss`, `train/moe_load_imbalance`, `train/moe_expert_utilization` (logged with each training step)
 
 ### Interpreting the Metrics
 
 #### Expert Utilization
 
-Measures what fraction of experts are receiving tokens each step. Monitor via:
-- **Console**: Not shown inline
-- **JSON logs**: `moe_expert_utilization` field in step logs
-- **wandb/Aim**: `train/moe_expert_utilization`
+The fraction of experts that receive tokens each step. Where to find it:
+- Console: not shown inline
+- JSON logs: the `moe_expert_utilization` field in step logs
+- wandb/Aim: `train/moe_expert_utilization`
 
 | Value     | Interpretation                       |
 | --------- | ------------------------------------ |
@@ -226,14 +226,14 @@ Measures what fraction of experts are receiving tokens each step. Monitor via:
 
 #### Load Imbalance
 
-Measures how evenly tokens are distributed across active experts, computed as `max_expert_tokens / mean_expert_tokens`. Monitor via:
-- **Console**: `imbal` field shown inline for MoE models
-- **JSON logs**: `moe_load_imbalance` field in step logs
-- **wandb/Aim**: `train/moe_load_imbalance`
+How evenly tokens spread across active experts, computed as `max_expert_tokens / mean_expert_tokens`. Where to find it:
+- Console: the `imbal` field on the step line
+- JSON logs: the `moe_load_imbalance` field in step logs
+- wandb/Aim: `train/moe_load_imbalance`
 
-**Important:** The expected load imbalance depends heavily on the number of experts and top-k. With more experts, the most popular expert will naturally receive many more tokens than the average, even with a well-trained router. A single threshold does not apply across architectures.
+**Important:** The expected load imbalance depends heavily on the number of experts and top-k. With more experts, the most popular expert naturally gets many more tokens than the average, even with a well-trained router, so no single threshold fits every architecture.
 
-**Per-architecture expected ranges (pre-trained models with trained router):**
+Expected ranges per architecture (pre-trained models with a trained router):
 
 | Architecture                          | Experts | Top-k | Expected Imbalance | Warning Threshold |
 | ------------------------------------- | ------- | ----- | ------------------ | ----------------- |
@@ -242,20 +242,20 @@ Measures how evenly tokens are distributed across active experts, computed as `m
 | GPT-OSS (128 experts, top-4)          | 128     | 4     | 4.0 - 6.0         | > 10.0            |
 | Qwen3-MoE-30B-A3B (128 experts, top-8) | 128   | 8     | 8.0 - 12.0        | > 20.0            |
 
-**Why large expert counts have high imbalance:** The metric reports the ratio of the *single busiest expert* to the *average across all experts*. With 128 experts and top-8 routing, each expert receives on average `tokens * 8 / 128 = 6.25%` of tokens. A trained router will specialize — popular experts may receive 50-75% of tokens while many experts receive very few. This is normal and expected behavior, not a sign of router collapse.
+Why large expert counts show high imbalance: the metric is the ratio of the *single busiest expert* to the *average across all experts*. With 128 experts and top-8 routing, each expert gets `tokens * 8 / 128 = 6.25%` of tokens on average. A trained router specializes, so popular experts may get 50-75% of tokens while many get very few. That is normal and does not mean the router has collapsed.
 
-**What to watch for:** Rather than absolute values, monitor for:
-- **Sudden spikes** in imbalance (2x+ increase within a few steps)
-- **Monotonically increasing** imbalance (router concentrating on fewer experts over time)
-- **Imbalance combined with low utilization** (< 0.5) — this indicates actual router collapse
+Watch the trend more than the absolute value. Look for:
+- Sudden spikes in imbalance (a 2x+ increase within a few steps)
+- Imbalance that only ever rises (the router concentrating on fewer experts over time)
+- Imbalance together with low utilization (< 0.5), which means the router really has collapsed
 
 #### Auxiliary Loss
 
-The load balancing loss that encourages uniform expert utilization. Monitor via:
-- **Console**: `aux` field shown inline for MoE models
-- **JSON logs**: `moe_aux_loss` field in step logs
-- **wandb/Aim**: `train/moe_aux_loss`
-- **Config**: Adjust strength with `router_aux_loss_coef` (see [Configuring MoE Loss Coefficients](#configuring-moe-loss-coefficients))
+The load-balancing loss that pushes for uniform expert utilization. Where to find it:
+- Console: the `aux` field on the step line
+- JSON logs: the `moe_aux_loss` field in step logs
+- wandb/Aim: `train/moe_aux_loss`
+- Config: adjust its strength with `router_aux_loss_coef` (see [Configuring MoE Loss Coefficients](#configuring-moe-loss-coefficients))
 
 | Value      | Interpretation                        |
 | ---------- | ------------------------------------- |
@@ -266,11 +266,11 @@ The load balancing loss that encourages uniform expert utilization. Monitor via:
 
 #### Z-Loss
 
-Regularization term that prevents router logits from becoming too large. Monitor via:
-- **Console**: Not shown inline (check JSON logs or external backends)
-- **JSON logs**: `moe_z_loss` field in step logs
-- **wandb/Aim**: `train/moe_z_loss`
-- **Config**: Adjust strength with `router_z_loss_coef` (see [Configuring MoE Loss Coefficients](#configuring-moe-loss-coefficients))
+The regularization term that keeps router logits from getting too large. Where to find it:
+- Console: not shown inline (check the JSON logs or an external backend)
+- JSON logs: the `moe_z_loss` field in step logs
+- wandb/Aim: `train/moe_z_loss`
+- Config: adjust its strength with `router_z_loss_coef` (see [Configuring MoE Loss Coefficients](#configuring-moe-loss-coefficients))
 
 | Value        | Interpretation                          |
 | ------------ | --------------------------------------- |
@@ -281,17 +281,17 @@ Regularization term that prevents router logits from becoming too large. Monitor
 
 ### Signs of Healthy Training
 
-Monitor these indicators for healthy MoE training:
+In a healthy MoE run:
 
-- **Loss**: Decreases steadily without sudden spikes
-- **Gradient norm**: Stays below 0.4 (or 1.0 with `max_grad_norm: 1.0`)
-- **Expert utilization**: Above 0.7 and stable or increasing
-- **Load imbalance**: Stable and within expected range for the architecture (see [Load Imbalance](#load-imbalance))
-- **Aux loss**: Decreasing or stable in the 0.01-0.1 range
+- Loss goes down steadily, without sudden spikes.
+- Gradient norm stays below 0.4 (or 1.0 with `max_grad_norm: 1.0`).
+- Expert utilization stays above 0.7 and is stable or rising.
+- Load imbalance is stable and within the expected range for the architecture (see [Load Imbalance](#load-imbalance)).
+- Aux loss is falling, or stable in the 0.01-0.1 range.
 
 ### Signs of Router Collapse
 
-Router collapse occurs when the router stops distributing tokens effectively:
+Router collapse is when the router stops spreading tokens across experts:
 
 | Symptom                     | Metric Indicator                                           |
 | --------------------------- | ---------------------------------------------------------- |
@@ -300,14 +300,14 @@ Router collapse occurs when the router stops distributing tokens effectively:
 | Router instability          | `z_loss` > 0.1 or spiking                                 |
 | Training divergence         | `aux_loss` > 2.0                                           |
 
-**Recovery steps:**
+To recover:
 
-1. **Reduce learning rate** by 2-5x
-2. **Increase warmup ratio** to 0.15-0.20
-3. **Enable gradient clipping** with `max_grad_norm: 0.5`
-4. **Enable router training** with `train_router: true`
-5. **Increase loss coefficients** - set `router_aux_loss_coef: 0.05` and `router_z_loss_coef: 0.01` for stronger regularization
-6. **Check batch size** - very small batches can cause routing instability
+1. Lower the learning rate by 2-5x.
+2. Raise the warmup ratio to 0.15-0.20.
+3. Turn on gradient clipping with `max_grad_norm: 0.5`.
+4. Turn on router training with `train_router: true`.
+5. Raise the loss coefficients: set `router_aux_loss_coef: 0.05` and `router_z_loss_coef: 0.01` for stronger regularization.
+6. Check the batch size. Very small batches can make routing unstable.
 
 
 ## Memory Considerations
@@ -320,18 +320,18 @@ MoE models have more parameters than dense models but similar active compute:
 | Qwen3-0.6B 8x2 MoE | ~2.4B        | ~0.6B         | ~6GB        | ~2GB             |
 | Qwen3-MoE-30B-A3B  | 30B          | 3B            | ~60GB       | ~12GB            |
 
-Tips for reducing memory:
-- Use QLoRA (`qlora_bnb: true` or `qlora_fp8: true`) for large models
-- Use Expert Parallelism (`ep_size: N`) to shard experts across GPUs — each GPU holds `1/N` of the experts
-- Enable `qlora_offload_experts: true` to offload inactive expert weights to CPU
-- Reduce `per_device_train_batch_size` and increase `gradient_accumulation_steps`
-- Enable `recompute` (default)
+To reduce memory:
+- Use [QLoRA](qlora.md) (`qlora_bnb: true` or `qlora_fp8: true`) for large models.
+- Use [Expert Parallelism](#expert-parallelism-ep) (`ep_size: N`) to shard experts across GPUs, so each GPU holds `1/N` of the experts.
+- Set `qlora_offload_experts: true` to offload inactive expert weights to CPU.
+- Lower `per_device_train_batch_size` and raise `gradient_accumulation_steps`.
+- Keep `recompute` on (the default; see [Recomputation](../reference/config.md#recomputation)).
 
 ## Expert Parallelism (EP)
 
-By default, every GPU holds a full copy of all expert weights (data-parallel only). For large MoE models with many experts, this means each GPU must fit all expert weights in memory — even though only a few experts are active per token.
+By default every GPU holds a full copy of all expert weights (data-parallel only). For a large MoE model with many experts, each GPU then has to fit every expert in memory, even though only a few experts are active per token.
 
-**Expert Parallelism** distributes experts across GPUs so that each GPU holds only `num_experts / ep_size` local experts. Tokens are routed to the correct GPU via all-to-all communication, experts run in parallel, and results are sent back. This reduces per-GPU memory and enables parallel expert compute across GPUs.
+Expert Parallelism spreads the experts across GPUs, so each GPU holds only `num_experts / ep_size` local experts. All-to-all communication sends tokens to the right GPU, the experts run in parallel, and the results come back. Each GPU needs less memory, and expert compute runs in parallel across GPUs.
 
 ### Configuration
 
@@ -347,7 +347,9 @@ ep_load_balance_threshold: 1.3   # LLEP activation threshold (default)
 | `ep_load_balance_threshold` | float | 1.3     | Imbalance ratio (`max_gpu_load / mean_gpu_load`) above which dynamic load balancing (LLEP) activates. Set to `1.0` for always-active load balancing. |
 | `ep_plan_refresh_interval`  | int   | 16      | LLEP sticky plans: recompute the expert placement every N forward dispatches per layer. `1` = recompute every step.                                  |
 
-**Constraints:**
+The full option list is under [Expert parallelism (MoE) options](../reference/config.md#expert-parallelism-moe-options).
+
+Constraints:
 
 - `ep_size` must evenly divide `gpus`
 - `num_experts` must be evenly divisible by `ep_size`
@@ -357,28 +359,28 @@ ep_load_balance_threshold: 1.3   # LLEP activation threshold (default)
 
 With `gpus: 4` and `ep_size: 2`:
 
-- **EP groups**: Ranks {0, 1} and {2, 3} each form an expert-parallel group
-- **DP groups**: Ranks {0, 2} and {1, 3} each form a data-parallel group
+- EP groups: ranks {0, 1} and {2, 3} each form an expert-parallel group
+- DP groups: ranks {0, 2} and {1, 3} each form a data-parallel group
 - Each GPU holds `num_experts / 2` local experts
 - Dense layer gradients are all-reduced across all 4 GPUs (global)
 - Expert weight gradients are all-reduced across the DP group only (2 GPUs)
 
 ### LLEP Load Balancing
 
-MoE routing is inherently imbalanced — some experts receive more tokens than others. Without load balancing, the GPU with the most-loaded experts becomes a bottleneck.
+MoE routing is uneven by nature: some experts get more tokens than others. Without load balancing, the GPU with the busiest experts becomes the bottleneck.
 
-**Least-Loaded EP (LLEP)** dynamically redistributes work when imbalance is detected:
+Least-Loaded EP (LLEP) moves work around when it detects imbalance (more in [Adaptive Training](../about/adaptive-training.md)):
 
 1. At each layer, expert token counts are measured across the EP group
 2. If `max_gpu_load / mean_gpu_load` exceeds `ep_load_balance_threshold`, the LPT (Longest Processing Time) scheduler activates
 3. Overloaded experts are temporarily transferred to underloaded GPUs along with their weights
 4. After computation, results and gradients are routed back to the native GPU
 
-The expert placement plan is **sticky**: it is recomputed every `ep_plan_refresh_interval` forward dispatches per layer (default 16) rather than every step. Any placement is mathematically exact — routing counts only affect balance quality — and a stable plan lets the runtime prefetch foreign expert weights one layer ahead in both the forward and backward pass, hiding the weight transfers behind compute. Routing drift is picked up at the next refresh; set the interval to `1` to restore per-step planning.
+The expert placement plan is sticky. It is recomputed every `ep_plan_refresh_interval` forward dispatches per layer (default 16), not every step. Every placement is mathematically exact; routing counts only affect how well the load is balanced. A stable plan lets the runtime prefetch foreign expert weights one layer ahead in both the forward and backward pass, which hides the weight transfers behind compute. Routing drift is picked up at the next refresh. Set the interval to `1` to plan every step again.
 
-LLEP works under `cpu_training` (foreign expert weights are fetched directly from the shared pinned host masters — no peer transfers for base weights) and balances VRAM as well as compute: the routing-hot rank no longer accumulates the largest working set.
+LLEP works under `cpu_training` (see [CPU-RAM centric training](../reference/config.md#cpu-ram-centric-training)). Foreign expert weights are fetched straight from the shared pinned host masters, with no peer transfers for base weights. It balances VRAM as well as compute, so the rank that gets the most routing no longer builds up the largest working set.
 
-LLEP is automatic when `ep_size > 1`. The `ep_load_balance_threshold` controls sensitivity:
+LLEP turns on automatically when `ep_size > 1`. `ep_load_balance_threshold` sets how sensitive it is:
 
 | Value  | Behavior                                                        |
 | ------ | --------------------------------------------------------------- |
@@ -388,7 +390,7 @@ LLEP is automatic when `ep_size > 1`. The `ep_load_balance_threshold` controls s
 
 ### EP with QLoRA
 
-EP works with all QLoRA variants. When combined with expert offloading (`qlora_offload_experts: true`), each GPU offloads only its local expert shard, reducing both GPU and CPU memory:
+EP works with all QLoRA variants. Combined with expert offloading (`qlora_offload_experts: true`), each GPU offloads only its local expert shard, which saves both GPU and CPU memory:
 
 ```yaml
 model: Qwen/Qwen3-30B-A3B
@@ -425,11 +427,11 @@ lora_target_modules:
 
 ## Limitations
 
-1. **CUDA Graphs:** MoE models cannot use CUDA graphs due to dynamic expert routing. Always set `use_cuda_graphs: false`.
+1. CUDA graphs: MoE models can't use CUDA graphs, because expert routing is dynamic. Always set `use_cuda_graphs: false`.
 
-2. **ZeRO-3:** MoE expert weights can be sharded with ZeRO-3, but routing overhead increases with world size.
+2. ZeRO-3: you can shard MoE expert weights with [ZeRO-3](multi-gpu.md), but routing overhead grows with world size.
 
-3. **EP checkpoint compatibility:** Checkpoints saved with EP require the same `ep_size` when resuming training.
+3. EP checkpoints: to resume a checkpoint saved with EP, use the same `ep_size`.
 
 ## Example Configurations
 
@@ -524,9 +526,9 @@ datasets:
 
 ## Verifying Router Training
 
-To confirm the router is being trained when using `train_router: true`:
+To confirm the router is training when you set `train_router: true`:
 
-1. **Check adapter checkpoint:** The exported adapter should contain router weights:
+1. Check the adapter checkpoint. The exported adapter should contain router weights:
    ```python
    from safetensors.torch import load_file
    weights = load_file("output/adapter_model.safetensors")
@@ -535,6 +537,8 @@ To confirm the router is being trained when using `train_router: true`:
    # Should show one per layer (e.g., 28 for 28-layer model)
    ```
 
-2. **Monitor gradient norms:** During training, router gradients contribute to the total gradient norm. You should see non-zero gradients being clipped.
+2. Watch the gradient norms. Router gradients add to the total gradient norm during training, so you should see non-zero gradients being clipped.
 
-3. **Compare before/after:** Load the merged model and compare router weights to the original. They should differ if the router was trained.
+3. Compare before and after. Load the merged model and compare its router weights to the original's. They should differ if the router was trained.
+
+Next: [Training metrics](metrics.md#moe-metrics) lists every MoE metric and log field, and [Multi-GPU training](multi-gpu.md) covers the data-parallel side that EP runs alongside.

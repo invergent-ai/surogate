@@ -1,8 +1,8 @@
 # GRPO kits
 
-One small model, one job, one GPU. Each directory holds the `train`, `infer` and `orch`
-configs for one kit; its environment is in `environments/`. Results, examples and
-how to run them: [docs/examples/kits](../../docs/examples/kits/index.md).
+Each kit trains one small model for one job on one GPU. Each directory holds the `train`, `infer` and `orch`
+configs for one kit, and the kit's environment is in `environments/`. For results, examples and
+how to run them, see [docs/examples/kits](../../docs/examples/kits/index.md).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 surogate grpo-colocate \
@@ -10,3 +10,6 @@ CUDA_VISIBLE_DEVICES=0 surogate grpo-colocate \
   --infer examples/kits/extract/infer.yaml \
   --orch  examples/kits/extract/orch.yaml
 ```
+
+Next: [Single-GPU GRPO](../../docs/guides/rl-colocate.md) explains the runner these kits use, and
+[RL environments](../../docs/guides/rl-environments.md) shows how to write a kit of your own.
