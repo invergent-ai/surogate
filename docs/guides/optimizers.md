@@ -187,5 +187,5 @@ zero_level: 1  # ZeRO optimization level (1, 2, or 3)
 
 - [Config reference](../reference/config.md): every optimizer key and its default
 - [Memory](memory.md): what to try when optimizer state doesn't fit
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)
 

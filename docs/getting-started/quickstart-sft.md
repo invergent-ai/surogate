@@ -246,4 +246,4 @@ checkpoint at full precision, skip it.
 - [Serving models](../inference/serving-models.md): serve and query the model you trained
 - [Quickstart: Pretraining](quickstart-pretraining.md)
 - [Configuration](../guides/configuration.md): how a config file is put together
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

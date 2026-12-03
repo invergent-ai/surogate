@@ -172,4 +172,4 @@ For finer control over multi-GPU communication and memory (all listed in the [co
 - [Offloading](offloading.md): use CPU RAM to fit more on each GPU
 - [Multi-node training](multi-node.md): scale past one machine
 - [Config reference](../reference/config.md)
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

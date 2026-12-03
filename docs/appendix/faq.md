@@ -23,4 +23,4 @@ If the run still fails, [Debugging Training Issues](../guides/debugging.md) cove
 
 ## Back
 
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

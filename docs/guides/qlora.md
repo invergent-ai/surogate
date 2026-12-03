@@ -314,5 +314,5 @@ recipe: bf16
 - [Precision & recipes](precision-and-recipes.md): how to pick the recipe that runs the adapters on top of your quantized base
 - [MoE](moe.md#qlora-for-moe-models): QLoRA on mixture-of-experts models, including expert parallelism
 - [Config reference](../reference/config.md): every QLoRA option with its default
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)
 

@@ -115,4 +115,4 @@ zero_level: 2
 - [Training modes: Pretraining vs Full Fine-Tuning vs LoRA](training-modes.md): how PT compares with the other modes
 - [Quickstart: SFT](quickstart-sft.md): fine-tune the model you pretrained on instructions or conversations
 - [Configuration](../guides/configuration.md): how a config file is put together; every key is in the [Configuration Reference](../reference/config.md)
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

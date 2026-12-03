@@ -63,4 +63,4 @@ On one node, Surogate drives all GPUs from threads in a single process, so GPUs 
 
 - [Multi-GPU](multi-gpu.md): fused kernels and communication overlap across GPUs
 - [Precision & recipes](precision-and-recipes.md): FP8 and FP4 training for higher throughput
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

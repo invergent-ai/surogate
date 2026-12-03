@@ -99,4 +99,4 @@ If the run doesn't fit in GPU memory, [Memory](memory.md) lists what to change, 
 - [Config reference](../reference/config.md): every option, its type and default
 - [Datasets](datasets.md): the dataset formats and how to configure each
 - [Knowledge Distillation](distillation.md): train a student from a larger teacher
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

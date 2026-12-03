@@ -51,4 +51,4 @@ The generated typing stubs document the full API:
 
 - [CLI reference](cli.md): the same training workflows driven from YAML configs
 - [Config reference](config.md): every config option with its default
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

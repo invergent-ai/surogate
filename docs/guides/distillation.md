@@ -260,4 +260,4 @@ A complete runnable config lives at [`examples/distillation/qwen3-kd.yaml`](http
 - [Datasets](datasets.md): preparing the data that both capture and training tokenize
 - [Metrics](metrics.md): reading `kd_loss` next to the other step metrics
 - [Config reference](../reference/config.md): every `distillation:` option
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

@@ -148,4 +148,4 @@ SUROGATE_DISABLE_CUFILE=1 surogate sft config.yaml
 
 - [Memory](memory.md): fixes for the out-of-memory problems the breakdown reveals
 - [Config reference](../reference/config.md): all debugging and diagnostics options
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

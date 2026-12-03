@@ -1227,4 +1227,4 @@ Sets how many weight broadcasts can be in flight at once. Default: `1`. Higher v
 - [Multi-GPU Training](multi-gpu.md)
 - [Precision & Recipes](precision-and-recipes.md)
 - [Config reference](../reference/config.md)
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

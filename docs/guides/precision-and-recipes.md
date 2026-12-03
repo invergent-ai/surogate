@@ -245,5 +245,5 @@ FP32 for resuming.
 - [QLoRA](qlora.md): freeze a quantized base model and train adapters on top, with any recipe above
 - [Offloading](offloading.md): move master weights and optimizer states off the GPU when precision alone doesn't save enough memory
 - [Config reference](../reference/config.md): every dtype and recipe option with its default
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)
 

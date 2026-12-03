@@ -220,4 +220,4 @@ Picked a mode? Each quickstart gets you to a first run in a few minutes:
 - [QLoRA](../guides/qlora.md)
 - [Knowledge Distillation](../guides/distillation.md)
 - [Config reference](../reference/config.md)
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

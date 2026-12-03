@@ -33,4 +33,4 @@ Next: [Installation](../getting-started/installation.md) walks through installin
 
 ## Back
 
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

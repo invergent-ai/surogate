@@ -238,4 +238,4 @@ On a single host, prefer `surogate grpo` (split GPUs) or `surogate grpo-colocate
 - [Quickstart: SFT](quickstart-sft.md): supervised fine-tuning, often a good first step before RL
 - [Quickstart: Pretraining](quickstart-pretraining.md)
 - [Configuration](../guides/configuration.md)
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

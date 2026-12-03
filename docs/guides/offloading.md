@@ -241,4 +241,4 @@ is moving fewer bytes or overlapping them better. See
 - [Multi-GPU](multi-gpu.md): ZeRO sharding, which `offload_grads` and the quantized-weight options build on
 - [Dispatch Pipeline Parallelism](dispatch-pp.md): uses `offload_master` to stream the base weights per stage
 - [Config reference](../reference/config.md): every option and its default
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

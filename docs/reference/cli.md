@@ -219,4 +219,4 @@ Options:
 
 - [Config reference](config.md): every option the YAML configs above accept
 - [Python API](python-api.md): drive the trainer from Python instead
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

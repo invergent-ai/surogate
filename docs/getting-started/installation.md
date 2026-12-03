@@ -93,4 +93,4 @@ surogate pt --help
 - [Training Modes](training-modes.md): pick the right workflow for your goal
 - [Quickstart: SFT](quickstart-sft.md): run your first fine-tune
 - [CLI reference](../reference/cli.md): every `surogate` command
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

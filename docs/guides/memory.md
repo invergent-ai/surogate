@@ -93,4 +93,4 @@ zero_level: 2
 - [Offloading](offloading.md): how each offload option works and what it costs
 - [Debugging](debugging.md): print a memory breakdown to find the biggest consumers
 - [Config reference](../reference/config.md): every memory-related option and its default
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)

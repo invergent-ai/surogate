@@ -98,4 +98,4 @@ datasets:
 - [Config reference: datasets](../reference/config.md): every dataset option, plus packing and validation splits
 - [Quickstart: SFT](../getting-started/quickstart-sft.md): your first fine-tuning run, from a ready-made config
 - [Quickstart: DPO](../getting-started/quickstart-dpo.md): train on preference pairs
-- [Back to docs index](../index.mdx)
+- [Back to docs index](../index.md)
