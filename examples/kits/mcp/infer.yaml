@@ -1,0 +1,8 @@
+# mcp kit: infer configuration. See README.md in this directory.
+backend: surogate
+model: Qwen/Qwen3.5-2B
+enable_lora: true
+max_model_len: 4096
+max_num_seqs: 128
+port: 8007
+enable_auto_tool_choice: true

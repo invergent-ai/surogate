@@ -1,6 +1,6 @@
 # GRPO kits
 
-Each kit trains one small model for one job on one GPU. Each directory holds the `train`, `infer` and `orch`
+Each kit trains one small model for one job on one GPU. The mcp kit trains a tool-calling agent against an MCP server; it needs [uv](https://docs.astral.sh/uv/) on the path to start the server. Each directory holds the `train`, `infer` and `orch`
 configs for one kit, and the kit's environment is in `environments/`. For results, examples and
 how to run them, see [docs/examples/kits](../../docs/examples/kits/index.md).
 
