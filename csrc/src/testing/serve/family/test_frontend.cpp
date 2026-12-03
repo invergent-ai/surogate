@@ -27,6 +27,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -1685,6 +1686,58 @@ sinfer::family::PreparedPrompt thinking_prompt(const Frontend& frontend) {
     return frontend.prepare(std::move(input));
 }
 
+int test_budgeted_stream(const Frontend& frontend) {
+    const auto prompt = thinking_prompt(frontend);
+    constexpr sinfer::TokenId open = 248068, close = 248069;
+    const std::array<sinfer::TokenId, 8> tokens{3, 4, close, 0, open, 0, close, 0};
+    int failures = 0;
+    for (std::size_t width : {1U, 2U, 3U, 8U}) {
+        sinfer::OutputOptions options;
+        options.reasoning_delimiters = std::array{open, close};
+        auto session = frontend.make_output_session(prompt, {}, options);
+        std::string thought, answer;
+        for (std::size_t pos = 0; pos < tokens.size();) {
+            const auto count = std::min(width, tokens.size() - pos);
+            (void)session.preview(std::span(tokens).subspan(pos, count),
+                                  static_cast<std::uint32_t>(tokens.size() - pos), sinfer::FinishReason::OutputLimit);
+            const auto out = session.commit_preview();
+            thought += channel_text(out, sinfer::OutputChannel::Reasoning);
+            answer += channel_text(out, sinfer::OutputChannel::Content);
+            pos += count;
+        }
+        failures += check(thought == "thought</think>\n\nanswerx" && answer == "xx",
+                          "a spelled delimiter switched channels or a second control span leaked");
+        failures += check(session.reasoning_tokens() == 5, "usage disagreed with the capped token spans");
+    }
+    // A redundant control in the answer must not erase a literal assembled from ordinary pieces.
+    const std::array<sinfer::TokenId, 10> repeated{0, close, 0, close, 3, 4, open, 0, close, 0};
+    for (std::size_t width : {1U, 2U, 3U, 10U}) {
+        sinfer::OutputOptions options;
+        options.reasoning_delimiters = std::array{open, close};
+        auto session = frontend.make_output_session(prompt, {}, options);
+        std::string thought, answer;
+        for (std::size_t pos = 0; pos < repeated.size();) {
+            const auto count = std::min(width, repeated.size() - pos);
+            const auto remaining = static_cast<std::uint32_t>(repeated.size() - pos);
+            const auto decision = session.preview(std::span(repeated).subspan(pos, count), remaining,
+                                                  sinfer::FinishReason::OutputLimit);
+            failures += check(decision.accepted_tokens == count, "redundant close changed token acceptance");
+            const auto published = session.commit_preview();
+            thought += channel_text(published, sinfer::OutputChannel::Reasoning);
+            answer += channel_text(published, sinfer::OutputChannel::Content);
+            pos += count;
+        }
+        failures += check(thought == "xx" && answer == "xthought</think>\n\nanswerx",
+                          "redundant dedicated closer published or literal markup changed");
+        failures += check(session.reasoning_tokens() == 4, "redundant closer changed reasoning usage");
+    }
+    auto raw = frontend.make_output_session(frontend.prepare_tokens({0}), {});
+    (void)raw.preview(std::array<sinfer::TokenId, 3>{0, close, close}, 3, sinfer::FinishReason::OutputLimit);
+    failures += check(channel_text(raw.commit_preview(), sinfer::OutputChannel::Content) == "x</think></think>",
+                      "raw completion lost literal closers");
+    return failures;
+}
+
 // Feeds a thought three tokens a round, `next()` choosing each, until the session finishes or
 // `limit` tokens went in; returns the finish reason, the last round's accepted count and the
 // tokens fed.
@@ -2361,8 +2414,11 @@ int test_media_cancelled_waiter_does_not_drain_another_request() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const FrontendResources owned = resources();
+    if (argc == 2 && std::string_view(argv[1]) == "--bounded-stream") {
+        return test_budgeted_stream(FrontendFactory::create_component(owned, false));
+    }
     const Frontend frontend       = FrontendFactory::create_component(owned);
     int failures                  = 0;
     failures += test_lfm2_image_preparation();
@@ -2390,6 +2446,7 @@ int main() {
     failures += test_same_token_stop_priority(frontend);
     failures += test_terminal_flush(frontend);
     failures += test_reasoning_split(frontend);
+    failures += test_budgeted_stream(frontend);
     failures += test_thinking_guard(frontend);
     failures += test_interleaved_reasoning_round();
     failures += test_muse_output_headers();

@@ -805,6 +805,16 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
     // A minimum length is honoured by barring the stop ids until it is reached, and
     // the round only knows numbers -- so resolve which ids those are here, where
     // the model's own stops and the request's are both in reach.
+    request_options.execution.thinking_token_budget = request.thinking_token_budget;
+    prepared.has_reasoning_budget = request.thinking_token_budget.has_value();
+    if (prepared.has_reasoning_budget && (request.parallel_decoding || !request.prompt_token_ids.empty())) {
+        throw ApiException(ApiError{.status = 400, .message = "thinking_token_budget requires a rendered chat prompt",
+                                    .param = "thinking_token_budget"});
+    }
+    if (prepared.has_reasoning_budget && options_.reasoning_format == ReasoningFormat::None) {
+        throw ApiException(ApiError{.status = 400, .message = "thinking_token_budget requires a reasoning parser",
+                                    .param = "thinking_token_budget"});
+    }
     request_options.execution.prompt_logprobs = request.prompt_logprobs;
     request_options.execution.top_logprobs = request.want_logprobs ? request.top_logprobs : -1;
     validate_routing_request(request);
@@ -845,7 +855,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
     prepared.tool_name_max_length          = request.tool_name_max_length;
     ResolvedPromptSemantics semantics =
         resolve_prompt_semantics(request, options_, prompt_capabilities_);
-    if (request.parallel_decoding) { semantics.enable_thinking = false; }
+    if (request.parallel_decoding || request.thinking_token_budget == 0) { semantics.enable_thinking = false; }
     // --thinking-retention all: reasoning restored into a turn before the last user message reaches the prompt only
     // where the template renders completed turns' reasoning, which a Qwen3.6 template does under preserve_thinking.
     // A request that said nothing about it gets it; one that turned it off keeps it off.
@@ -1031,7 +1041,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
         // the answer's continuation reproduces as one generation would. Not for one asking for logprobs, token ids
         // or routed experts, whose numbers would span two generations, nor where the answer would have to resume
         // something mid-way (the tool grammar, a JSON schema, a minimum length, media), nor for parallel decoding.
-        if (!thinking_guard_close_.empty() && prepared.enable_thinking && request.prompt_token_ids.empty() &&
+        if (!request.thinking_token_budget && !thinking_guard_close_.empty() && prepared.enable_thinking && request.prompt_token_ids.empty() &&
             !request.raw_prompt.has_value() && !request.parallel_decoding && !prepared.constrained_tools &&
             request_options.execution.json_schema.empty() && request.min_tokens <= 0 && !request_has_media &&
             !request.want_logprobs && request.prompt_logprobs < 0 && !request.return_token_ids &&
@@ -1288,6 +1298,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.prompt_tokens     = static_cast<int>(result.prompt.prompt_tokens);
     outcome.completion_tokens = static_cast<int>(result.generated_token_ids.size());
     outcome.reasoning_tokens  = static_cast<int>(result.reasoning_tokens);
+    outcome.report_reasoning_tokens = prepared.has_reasoning_budget;
     outcome.finish_reason     = result.finish_reason;
     outcome.stop_sequence     = std::move(result.stop_sequence);
     if (prepared.return_token_ids) {
@@ -1381,7 +1392,13 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     // with tools, except calls the tool grammar wrote (tool_choice required / named, strict tools), which keep the
     // reading below.
     if (vllm_qwen3_applies(prepared) && outcome.finish_reason != sinfer::FinishReason::Cancelled) {
-        const vllm_qwen3::Result parsed = vllm_qwen3_parse(prepared, result);
+        // A budgeted reply has already been split on its control ids, across all spans.
+        // Feed only the visible text into the tool parser, as the stream does.
+        const vllm_qwen3::Result parsed = prepared.has_reasoning_budget
+            ? vllm_qwen3::parse({.text = outcome.text, .thinking = false,
+                                 .suppress_tool_calls = prepared.tool_choice.mode == ToolChoiceMode::None},
+                                *qwen3_vocabulary_, prepared.tools)
+            : vllm_qwen3_parse(prepared, result);
         std::vector<ToolCall> calls;
         if (prepared.tool_capable) { // tool_choice "none": vLLM returns no calls (and the parser dropped their text)
             for (const auto& call : parsed.calls) {
@@ -1407,7 +1424,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
             const std::string tail = target.starts_with(sent) ? std::string(target.substr(sent.size())) : std::string();
             content  = sent + tail;
             streamed = output_sink->finish_with(tail);
-        } else {
+        } else if (!prepared.has_reasoning_budget) {
             outcome.reasoning = parsed.reasoning.value_or("");
         }
         outcome.text = std::move(content);

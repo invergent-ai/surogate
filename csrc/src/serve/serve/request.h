@@ -246,6 +246,7 @@ requested_reasoning_effort_name(RequestedReasoningEffort effort) noexcept {
 }
 
 struct GenerationRequest {
+    std::optional<std::uint32_t> thinking_token_budget;
     /// The caller's request id (X-Request-Id), already validated; empty when none was sent.
     /// Written to the request log only; it never changes what is generated.
     std::string client_request_id;

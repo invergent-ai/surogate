@@ -1120,6 +1120,20 @@ int test_finish_reason_wire() {
 
 int main() {
     int failures = 0;
+    {
+        nlohmann::ordered_json body = {{"model", "test"}, {"messages", {{{"role", "user"}, {"content", "hello"}}}}};
+        failures += check(!parse_chat_completion_request(body, default_limits()).thinking_token_budget, "absent budget");
+        for (const int cap : {0, 1, 128, 3072}) {
+            body["thinking_token_budget"] = cap;
+            failures += check(parse_chat_completion_request(body, default_limits()).thinking_token_budget == cap,
+                              "per-request budget did not round trip");
+        }
+        for (const auto& value : nlohmann::ordered_json::array({-1, 1.5, "4", 1ULL << 40})) {
+            body["thinking_token_budget"] = value;
+            failures += check(throws_api([&] { (void)parse_chat_completion_request(body, default_limits()); }),
+                              "invalid budget accepted");
+        }
+    }
     failures += test_parse_string_content();
     failures += test_preserve_thinking_options();
     failures += test_reasoning_effort();

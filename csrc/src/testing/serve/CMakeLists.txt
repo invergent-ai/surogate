@@ -463,6 +463,7 @@ sinfer_add_test(sinfer_family_frontend_test
 target_include_directories(sinfer_family_frontend_test PRIVATE
   ${SERVE_ROOT}/family/export
   ${SERVE_ROOT}/family/impl)
+add_test(NAME sinfer_bounded_stream_test COMMAND sinfer_family_frontend_test --bounded-stream)
 # Prompt-render parity with vLLM: request bodies through the serving layer against the
 # prompts vLLM renders for them (fixtures/frontend/prompt_parity). No checkpoint: the
 # tokenizer is a byte-level one the test builds.
@@ -996,6 +997,11 @@ foreach(test_target IN LISTS sinfer_qwen3_5_internal_tests)
     ${SERVE_ROOT}/family/export)
 endforeach()
 
+
+sinfer_add_test(sinfer_thought_budget_test
+  SOURCES test_thought_budget.cpp
+  LIBRARIES sinfer_engine)
+target_compile_options(sinfer_thought_budget_test PRIVATE -UNDEBUG)
 
 sinfer_add_test(sinfer_json_constraint_test
   SOURCES test_json_constraint.cpp

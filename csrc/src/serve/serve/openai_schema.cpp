@@ -834,6 +834,10 @@ GenerationRequest parse_chat_completion_request(const OJson& body, const Request
     require_object(body);
     GenerationRequest out;
     parse_output_features(body, out);
+    if (const auto cap = get_int(body, "thinking_token_budget")) {
+        if (*cap < 0) { bad_request("thinking_token_budget must be nonnegative", "thinking_token_budget"); }
+        out.thinking_token_budget = static_cast<std::uint32_t>(*cap);
+    }
     out.parallel_decoding = get_bool(body, "parallel_decoding", false);
     if (out.parallel_decoding && (!body.contains("response_format") ||
         !body["response_format"].is_object() || body["response_format"].value("type", "") != "json_schema")) {

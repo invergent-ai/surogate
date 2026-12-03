@@ -851,6 +851,7 @@ std::size_t longest_suffix_prefix(std::string_view text, std::string_view marker
 struct DecoderState {
     /// The markers this stream is being read against, from the artifact.
     fi::ReasoningSyntax reasoning;
+    std::optional<std::array<TokenId, 2>> reasoning_delimiters;
     bool muse_header = true;
     bool muse_tool = false;
     std::string utf8_pending;
@@ -858,6 +859,7 @@ struct DecoderState {
     std::array<std::string, 3> stop_pending;
     std::optional<std::uint32_t> matched_stop_index;
     bool in_reasoning              = false;
+    bool has_closed_reasoning      = false;
     bool strip_content_leading     = false;
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
@@ -985,6 +987,14 @@ void feed_muse_text(DecoderState& state, std::string_view text, const StopPolicy
 void feed_decoded_text(DecoderState& state, std::string_view text, const StopPolicy& policy,
                        PublishedOutput& emitted, std::uint32_t committed_tokens,
                        StopMatch* best_match) {
+    if (state.reasoning_delimiters) {
+        if (state.in_reasoning) {
+            feed_channel(state, OutputChannel::Reasoning, text, policy, emitted, committed_tokens, best_match);
+        } else {
+            feed_content(state, std::string(text), policy, emitted, committed_tokens, best_match);
+        }
+        return;
+    }
     if (state.reasoning.muse_glimmer) {
         feed_muse_text(state,text,policy,emitted,committed_tokens,best_match);
         return;
@@ -1602,6 +1612,7 @@ public:
         : tokenizer(std::move(tokenizer_)), policy(std::move(policy_)),
           preserve_special(output.raw || output.preserve_special_tokens),
           report_token_ids(output.report_token_ids) {
+        state.reasoning_delimiters = output.reasoning_delimiters;
         state.in_reasoning = starts_in_reasoning && !output.raw && !output.structured;
         // The raw path publishes the stream as the model wrote it, markers included, so it
         // is given no pair to act on.
@@ -1824,8 +1835,28 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         const bool marker = std::find(markers.begin(), markers.end(), token) != markers.end();
         const std::string bytes =
             impl_->tokenizer->decode_token_bytes(token, !impl_->preserve_special && !marker);
-        feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
-                         &match);
+        auto& state = impl_->preview_state;
+        const auto& delimiters = state.reasoning_delimiters;
+        const bool expected_delimiter = delimiters && token == (*delimiters)[state.in_reasoning ? 1 : 0];
+        // A bounded chat can receive a second, dedicated close after the first span closed.
+        // Consume it without switching channels. Ordinary pieces still publish literal markup.
+        const bool repeated_close = delimiters && !state.in_reasoning && state.has_closed_reasoning &&
+                                    token == (*delimiters)[1];
+        if (expected_delimiter || repeated_close) {
+            if (!state.utf8_pending.empty()) {
+                state.utf8_pending.clear();
+                feed_decoded_text(state, "\xef\xbf\xbd", impl_->policy, impl_->preview_output, count, &match);
+            }
+            if (expected_delimiter) {
+                close_channel(state, state.in_reasoning ? OutputChannel::Reasoning : OutputChannel::Content,
+                              impl_->preview_output);
+                state.has_closed_reasoning |= state.in_reasoning;
+                state.strip_content_leading = state.in_reasoning;
+                state.in_reasoning = !state.in_reasoning;
+            }
+        } else {
+            feed_token_bytes(state, bytes, impl_->policy, impl_->preview_output, count, &match);
+        }
 
         if (match.found) {
             impl_->preview_state  = terminal_state(std::move(impl_->preview_state));

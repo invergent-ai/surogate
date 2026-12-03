@@ -205,6 +205,7 @@ struct PreparedRequest {
     bool return_token_ids = false;
     bool return_routed_experts = false;
     std::vector<sinfer::TokenId> prompt_token_ids;
+    bool has_reasoning_budget = false;
     /// Set when the thinking guard is armed for this request (GenerationService::prepare says when).
     std::shared_ptr<ThinkingGuardContinuation> thinking_guard;
     /// Inkling-2: the request as vLLM's request model holds it (PromptCapabilities::inkling2_chat), for reading the
