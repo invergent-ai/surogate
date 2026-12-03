@@ -4,6 +4,10 @@ Qwen3.5-0.8B learns to turn a phone request ("turn on the flashlight and show me
 library on the map") into the exact function calls a phone would run. 20 GRPO steps on
 one GPU take exact match on the 961 held-out requests from **74.2% to 85.3%**.
 
+| Steps | Time on one L40S | Before | After | Held-out set | Adapter |
+|---|---|---|---|---|---|
+| 20 | 60 min | 74.2% | **85.3%** | 961 requests | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-mobile-actions-grpo) |
+
 ## The task
 
 [google/mobile-actions](https://huggingface.co/datasets/google/mobile-actions)
@@ -13,12 +17,12 @@ and the request and answers with tool calls.
 
 **Reward:** 1 when the ordered list of function names and the ordered list of
 arguments both equal the gold answer, else 0. This is the exact-match rule from
-Google's own notebook for this dataset. Nothing for a half-right answer.
+Google's own notebook for this dataset. A half-right answer scores nothing.
 
 ## Can the base model do it?
 
-Mostly. It picks the right tool 74.2% of the time with every argument right. Where it
-fails is the second half of a two-part request, and arguments it shortens or shifts.
+Mostly. 74.2% of the time it picks the right tool and gets every argument right. It
+fails on the second half of two-part requests, and on arguments it shortens or shifts.
 
 ## Run it
 
@@ -41,7 +45,7 @@ About 60 minutes to step 20 on one L40S. The run evaluates before step 0 and at 
 | After 40 steps (a longer run) | 83.8% |
 
 Greedy decoding, the same prompt and budget as training, one run. Training on to step
-40 did not help: keep step 20.
+40 did not help, so keep step 20.
 
 We checked the result outside the engine too. On the first 48 held-out requests,
 plain `transformers` + `peft` scores the base model 72.9% and the step-20 adapter
@@ -92,3 +96,5 @@ adapter loaded at runtime ([runtime adapters](../../inference/serving-models.md)
 - Dates are relative to the date in the dataset's system prompt, as in the data.
 - Exact match is strict: an argument with an extra word counts as wrong.
 - One run, one seed. Expect a point or two of variance between runs.
+
+Next: compare the other [GRPO kits](index.md), or read [RL Environments](../../guides/rl-environments.md) to build a reward of your own.

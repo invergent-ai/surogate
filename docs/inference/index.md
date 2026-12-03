@@ -1,7 +1,7 @@
 # Inference
 
-Surogate serves models with the same CLI that trains them. Start a server, then connect an
-OpenAI- or Anthropic-compatible client:
+You serve models with the same CLI you train them with. Start a server, then point any
+OpenAI- or Anthropic-compatible client at it:
 
 ```bash
 surogate serve Qwen/Qwen3.6-27B --port 8080
@@ -9,26 +9,26 @@ surogate serve Qwen/Qwen3.6-27B --port 8080
 
 ## Features
 
-- **Chat and text completion**, with streaming responses, tool calls, and separate reasoning output.
-- **Concurrent requests** — set `--max-num-seqs` to the number of requests to process at once.
-- **Prompt caching** — reuse compatible earlier prompts to reduce processing time.
-- **Speculative decoding** — speed up supported models with MTP or DFlash (`--spec`).
-- **Models larger than GPU memory** — use system RAM for part of a model, or spread supported
+- Chat and text completion, with streaming responses, tool calls, and separate reasoning output.
+- Concurrent requests: set `--max-num-seqs` to the number of requests to process at once.
+- Prompt caching: compatible earlier prompts are reused, which cuts processing time.
+- [Speculative decoding](cli.md#speculative-decoding): speed up supported models with MTP or DFlash (`--spec`).
+- Models larger than GPU memory: use [system RAM](cli.md#host-offload) for part of a model, or spread supported
   models across several GPUs.
-- **Several models across GPUs**, with per-model placement and optional sleep mode to free memory when a model is idle.
-- **Images and video** for supported vision models (`--vision`).
-- **Embeddings** on GPU or CPU through `surogate serve --embed`.
-- **Romanian speech recognition** with file uploads and live partial transcripts through
+- Several models across GPUs, with per-model placement and optional [sleep mode](api.md#sleep-mode) to free memory when a model is idle.
+- Images and video for supported vision models (`--vision`).
+- Embeddings on GPU or CPU through `surogate serve --embed`.
+- Romanian speech recognition with file uploads and live partial transcripts through
   [`surogate serve --stt`](speech.md).
-- **Romanian speech generation on CPU**, with named and cloned voices through
+- Romanian speech generation on CPU, with named and cloned voices through
   [`surogate serve --tts`](tts.md).
 
 See [Serving models](serving-models.md) for worked examples.
 
 ## Loading a model
 
-The model argument can be a **Hugging Face repo id, a local safetensors directory, or a GGUF
-file**:
+The model argument can be a Hugging Face repo id, a local safetensors directory, or a GGUF
+file:
 
 ```bash
 surogate serve Qwen/Qwen3.6-27B
@@ -38,32 +38,32 @@ surogate serve ~/models/qwen3.6-27b-Q4_K_M.gguf
 
 Surogate reads the model's dimensions and context limit from `config.json`, or from the GGUF
 metadata. Keep the checkpoint's configuration and tokenizer files alongside local safetensors
-weights. Renaming the directory or setting `--served-model-name` changes the name used to
-identify the model; it does not select a different model size or change its settings.
+weights. Renaming the directory or setting `--served-model-name` only changes the name the
+model is listed under. The model size and settings stay the same.
 
-The served ID defaults to the model argument you supplied, preserving a repository ID or local
-path through preparation. Set `--served-model-name` to choose another ID. `/v1/models` lists
-the names accepted by the server. This applies to text-generation, embedding, and speech servers.
+The served ID defaults to the model argument you passed, so a repository ID or local path
+stays as you typed it. Set `--served-model-name` to choose another ID. `/v1/models` lists
+the names the server accepts. This applies to text-generation, embedding, and speech servers.
 
 The first start prepares the model and saves reusable files under `~/.cache/surogate/serve`.
-Later starts skip that preparation, but still need time to load the model. Set
+Later starts skip preparation but still take time to load the model. Set
 `SUROGATE_SERVE_CACHE` to use a different cache directory; `--no-cache` rebuilds an entry.
 Changes to local configuration, tokenizer, or chat-template files trigger fresh preparation.
 
-Supported GGUF weights are read from the original file, so preparation does not require a
+Supported GGUF weights are read from the original file, so preparation doesn't need a
 second full copy of the model. Keep the GGUF files at their original paths while using the
 cache. For a split GGUF, pass the first shard; the remaining shards are found automatically.
 
-The model's tokenizer and chat template are included during preparation. A base model without
-a chat template can be used through `/v1/completions`.
+Preparation includes the model's tokenizer and chat template. You can use a base model without
+a chat template through `/v1/completions`.
 
-To serve a model you trained here, merge its adapter first. You can serve the merged
+To serve a model you trained here, [merge its adapter](../reference/cli.md#merge) first. You can serve the merged
 safetensors directory directly or create a GGUF with `surogate quantize`; see the
 [CLI reference](../reference/cli.md).
 
 ## Supported quantizations
 
-Quantization is detected from the model files. There is no separate serving flag to select the
+Surogate detects the quantization from the model files, so there is no serving flag for the
 weight format. Supported formats depend on the model family and export:
 
 | Format | What to know |
@@ -90,11 +90,11 @@ originally stored at more than four bits.
 
 ### KV cache precision
 
-The KV cache stores information from earlier tokens so the model can continue a response
+The [KV cache](../appendix/glossary.md) holds what the model computed for earlier tokens, so it can continue a response
 without processing the whole conversation again. Set its precision with
 `--kv-cache-dtype auto|fp8|bf16|int8`.
 
-The default, **auto**, chooses a setting for the model: BF16 for models such as Qwen3 and
+The default, auto, picks a setting for the model: BF16 for models such as Qwen3 and
 Llama, and FP8 for hybrid models such as Qwen3.5/3.6/3.8. Explicit `fp8` uses half the cache
 storage of BF16; explicit `bf16` keeps BF16 regardless of model family. Changing cache
 precision can affect output quality. `int8` is also available for comparison.
@@ -110,7 +110,7 @@ DFlash supports BF16 and FP8 caches. Use `--kv-cache-dtype fp8` to reduce cache 
 
 ## Model families
 
-The family is detected automatically. Available formats and optional features vary by model:
+Surogate detects the family automatically. Available formats and optional features vary by model:
 
 | Family | Notes |
 |---|---|
@@ -131,8 +131,8 @@ The family is detected automatically. Available formats and optional features va
 | GLM-5.3-Flash | GGUF; supports CPU offload, multiple GPUs, and MTP |
 | EmbeddingGemma 300M | Embeddings on GPU or CPU |
 
-Model size is detected from the checkpoint. Its format and features must still be supported;
-unsupported checkpoints are refused with an error message.
+Model size is read from the checkpoint. Its format and features must still be supported:
+the server refuses an unsupported checkpoint with an error message.
 
 LFM2, LFM2.5, and LFM2-MoE GGUF files include their configuration, tokenizer, and chat template, so no
 separate Hugging Face download is needed. They are prepared as 8-bit serving weights;
@@ -155,11 +155,11 @@ up and captures its graphs, so a full cache still leaves the host its reserve; s
 there: with no separate system RAM to park a model in, sleeping would free nothing.
 See the [CLI reference](cli.md#devices) for models that can use several GPUs.
 
-CPU-only serving supports **embedding models** and requires AVX-512. Generative models need
+CPU-only serving supports embedding models and requires AVX-512. Generative models need
 an NVIDIA GPU even when some work is offloaded to the CPU.
 
 ## Next
 
-- [OpenAI-compatible API](api.md) — endpoints, request fields, and supported client features.
-- [CLI and parameters](cli.md) — options and defaults.
-- [Serving models](serving-models.md) — NVFP4, GGUF, offload, and embedding examples.
+- [OpenAI-compatible API](api.md): endpoints, request fields, and supported client features.
+- [CLI and parameters](cli.md): options and defaults.
+- [Serving models](serving-models.md): NVFP4, GGUF, offload, and embedding examples.

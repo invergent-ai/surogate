@@ -1,11 +1,11 @@
 # Quantized LoRA (QLoRA)
 
-QLoRA enables memory-efficient fine-tuning by quantizing the frozen base model weights while training LoRA adapters in higher precision. Surogate supports two modes:
+QLoRA lets you fine-tune with much less memory. The frozen base model weights are quantized, and the LoRA adapters (see [LoRA settings](../reference/config.md#lora-settings)) train in higher precision. Surogate supports two modes:
 
-- **Online QLoRA**: Weights are quantized on-the-fly at startup from a standard BF16/FP16 checkpoint.
-- **Pre-quantized models**: Load a model that is already quantized (e.g., from HuggingFace Hub). Supported formats are **Fine-Grained FP8** (compatible with NVIDIA ModelOpt FP8 exports), **ModelOpt NVFP4** (two-level FP8+FP32 block scaling), **compressed-tensors NVFP4** (llm-compressor exports, e.g. NVFP4 experts beside per-channel FP8 projections), and **MXFP4** (microscaling FP4, GPT-OSS models). Pre-quantized models skip the quantization step at startup and load directly into the quantized format.
+- Online QLoRA: Surogate quantizes the weights at startup from a standard BF16/FP16 checkpoint.
+- Pre-quantized models: you load a model that is already quantized (for example, from the Hugging Face Hub). The supported formats are Fine-Grained FP8 (compatible with NVIDIA ModelOpt FP8 exports), ModelOpt NVFP4 (two-level FP8+FP32 block scaling), compressed-tensors NVFP4 (llm-compressor exports, such as NVFP4 experts beside per-channel FP8 projections) and MXFP4 (microscaling FP4, GPT-OSS models). These skip the quantization step at startup and load straight into the quantized format.
 
-Surogate supports three online QLoRA quantization formats:
+Online QLoRA comes in three formats:
 
 | Aspect                 | FP8 QLoRA                      | FP4 QLoRA                    | NF4 QLoRA (BitsAndBytes)          |
 | ---------------------- | ------------------------------ | ---------------------------- | --------------------------------- |
@@ -16,7 +16,7 @@ Surogate supports three online QLoRA quantization formats:
 
 ## Pre-Quantized Models
 
-When a HuggingFace model already ships with pre-quantized weights (e.g., a ModelOpt-quantized checkpoint), Surogate can load the quantized tensors directly from the safetensors files without running an online quantization pass at startup. This saves significant startup time for large models and ensures the training run uses exactly the same quantized representation as the published checkpoint.
+When a Hugging Face model already ships pre-quantized weights (a ModelOpt-quantized checkpoint, for example), Surogate loads the quantized tensors straight from the safetensors files, with no quantization pass at startup. For large models this saves a lot of startup time, and your training run uses exactly the quantized representation of the published checkpoint.
 
 ### Supported Formats
 
@@ -29,9 +29,9 @@ When a HuggingFace model already ships with pre-quantized weights (e.g., a Model
 
 ### How It Works
 
-Surogate inspects the model's `quantization_config` in its HuggingFace `config.json` at startup to detect the pre-quantized format automatically — no extra config keys are needed.
+At startup Surogate reads the `quantization_config` in the model's Hugging Face `config.json` and detects the pre-quantized format from it. You don't need any extra config keys.
 
-**HuggingFace tensor naming:**
+Hugging Face tensor naming:
 
 | Format           | Data tensor     | Block scale tensor        | Global scale tensor     |
 | ---------------- | --------------- | ------------------------- | ----------------------- |
@@ -40,17 +40,17 @@ Surogate inspects the model's `quantization_config` in its HuggingFace `config.j
 | compressed-tensors NVFP4 | `{name}.weight_packed` | `{name}.weight_scale` | `{name}.weight_global_scale` |
 | MXFP4            | `{base}_blocks` | `{base}_scales`           | —                       |
 
-MXFP4 uses a different base name convention — there is no `.weight` suffix; instead, the packed FP4 data is stored as `{base}_blocks` and the FP8 scales as `{base}_scales`.
+MXFP4 names tensors differently. There is no `.weight` suffix: the packed FP4 data is stored as `{base}_blocks` and the FP8 scales as `{base}_scales`.
 
-For all formats, layers listed in the model's `modules_to_not_convert` (typically the embedding and LM head) are loaded at full BF16 precision.
+In every format, layers listed in the model's `modules_to_not_convert` (usually the embedding and LM head) load at full BF16 precision.
 
-Fused weight tensors (e.g., `gate_up_proj`) that are stored as separate components in the pre-quantized checkpoint are loaded, dequantized, fused, and re-quantized automatically.
+Some fused weight tensors (such as `gate_up_proj`) are stored as separate pieces in pre-quantized checkpoints. Surogate loads, dequantizes, fuses and re-quantizes them for you.
 
 ### Constraints
 
-- **Requires `lora: true`** — base weights are frozen; only LoRA adapters are trained.
-- **Mutually exclusive with online QLoRA** — `qlora_fp8`, `qlora_fp4`, and `qlora_bnb` must all be `false`.
-- **No adapter merging** — `adapter_path` is not supported because there is no BF16 intermediate.
+- Requires `lora: true` ([LoRA settings](../reference/config.md#lora-settings)). The base weights are frozen and only the LoRA adapters train.
+- Can't be combined with online QLoRA ([QLoRA settings](../reference/config.md#qlora-settings)): `qlora_fp8`, `qlora_fp4`, and `qlora_bnb` must all be `false`.
+- No adapter merging: `adapter_path` is not supported, because there is no BF16 intermediate.
 
 ### Example — Fine-Grained FP8
 
@@ -61,7 +61,7 @@ lora_rank: 16
 recipe: bf16
 ```
 
-No quantization flags are needed — the format is detected from the checkpoint's `quantization_config`.
+You don't need quantization flags. The format is detected from the checkpoint's `quantization_config`.
 
 ### Example — ModelOpt NVFP4
 
@@ -80,15 +80,15 @@ E2M1 codes (`weight_packed`), E4M3 block scales (`weight_scale`) and a global sc
 (`weight_global_scale`, the encode scale, inverted on load). The trainer quantizes weights only:
 `input_global_scale` is not used, and NVFP4 weights are dequantized to BF16 where they are used.
 
-- **MoE experts stored one by one** (`experts.{e}.{gate,up,down}_proj`, as llm-compressor writes them) are
-  stacked for Qwen3.5 / Qwen3.6 MoE models. Each expert keeps its own global scale: the dequant kernel
-  applies one decode scale per expert instead of folding them into one, which would re-round the E4M3
+- MoE experts stored one by one (`experts.{e}.{gate,up,down}_proj`, as llm-compressor writes them) are
+  stacked for Qwen3.5 / Qwen3.6 MoE models. Each expert keeps its own global scale. The dequant kernel
+  applies one decode scale per expert; folding them into one would re-round the E4M3
   block scales (up to ~6 % error).
-- **Every other module loads as the checkpoint stores it.** Per-channel FP8 Linears (in a Qwen3.5-35B-A3B
+- Every other module loads as the checkpoint stores it. Per-channel FP8 Linears (in a Qwen3.5-35B-A3B
   export: the attention and Gated DeltaNet projections and the lm-head) stay FP8 (codes + row scales)
-  and stream with their stage under `parallelism: dispatch_pp`, instead of becoming a BF16 copy on every
+  and stream with their stage under `parallelism: dispatch_pp` ([Dispatch Pipeline Parallelism](dispatch-pp.md)). They do not become a BF16 copy on every
   GPU. BF16 modules load at full precision.
-- **Recipe:** `bf16`.
+- Recipe: `bf16`.
 
 ```yaml
 model: /path/to/nvfp4-checkpoint   # NVFP4 in compressed-tensors format
@@ -98,7 +98,7 @@ lora_target_modules: [gate_proj, up_proj, down_proj]
 recipe: bf16
 ```
 
-Checked on an NVFP4 export of a Qwen3.5-35B-A3B model (8× RTX 5090, `parallelism: dispatch_pp`, zero LoRA delta),
+We checked this on an NVFP4 export of a Qwen3.5-35B-A3B model (8× RTX 5090, `parallelism: dispatch_pp`, zero LoRA delta),
 against our serving engine's rollouts of the same checkpoint, as k3 KL per token:
 
 | Comparison | k3 |
@@ -119,17 +119,17 @@ lora_rank: 16
 recipe: bf16
 ```
 
-MXFP4 is currently only supported for GPT-OSS model architectures. The format is detected automatically from the checkpoint's `quantization_config`.
+MXFP4 is only supported for GPT-OSS model architectures for now. The format is detected from the checkpoint's `quantization_config`.
 
 ---
 
 ## QLoRA vs Recipes
 
-**QLoRA** determines how the frozen base model weights are stored and used during the forward pass. The base weights remain quantized and are never updated.
+QLoRA decides how the frozen base model weights are stored and used in the forward pass. The base weights stay quantized and are never updated.
 
-**Recipes** determine the precision format used for LoRA adapter computations, activations, and gradients during training.
+The [recipe](precision-and-recipes.md) decides the precision of the LoRA adapter computations, activations and gradients during training.
 
-You can combine any QLoRA format with any compatible recipe:
+You can pair any QLoRA format with any compatible recipe:
 
 ```
 QLoRA (base weights) + Recipe (LoRA training) = Full Configuration
@@ -137,18 +137,18 @@ QLoRA (base weights) + Recipe (LoRA training) = Full Configuration
 
 ## FP8 QLoRA
 
-FP8 QLoRA stores base model weights in FP8 format, reducing memory by ~50% compared to FP16/BF16.
+FP8 QLoRA stores the base model weights in FP8, which uses ~50% less memory than FP16/BF16.
 
 ### How It Works
 
-Base weights are quantized to FP8 using two formats optimized for their use cases:
+Base weights are quantized to FP8 in two formats, one for each pass:
 
 | Format   | Exponent | Mantissa | Max Value | Use Case                             |
 | -------- | -------- | -------- | --------- | ------------------------------------ |
 | **E4M3** | 4 bits   | 3 bits   | 448       | Forward pass (higher precision)      |
 | **E5M2** | 5 bits   | 2 bits   | 57344     | Backward pass (larger dynamic range) |
 
-**Delayed Scaling**: Scale factors are computed from the previous iteration's abs-max values (history window of 1024 by default), providing more stable training than just-in-time scaling.
+[Delayed scaling](precision-and-recipes.md#fp8-hybrid) computes scale factors from the previous iteration's abs-max values (over a history window of 1024 by default). This trains more stably than just-in-time scaling.
 
 ### Parameters
 
@@ -183,11 +183,11 @@ lora_rank: 16
 
 ## FP4 QLoRA
 
-FP4 QLoRA stores base model weights in NVIDIA's FP4 E2M1 format, reducing memory by ~75% compared to FP16/BF16. Requires Blackwell GPUs (SM100+).
+FP4 QLoRA stores the base model weights in NVIDIA's FP4 E2M1 format, which uses ~75% less memory than FP16/BF16. It needs a Blackwell GPU (SM100+).
 
 ### How It Works
 
-FP4 E2M1 provides extreme compression with only 8 representable values per sign:
+FP4 E2M1 compresses hard: it has only 8 representable values per sign.
 
 | Property          | Value                                     |
 | ----------------- | ----------------------------------------- |
@@ -196,17 +196,17 @@ FP4 E2M1 provides extreme compression with only 8 representable values per sign:
 | **Values**        | ±{0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0} |
 | **Storage**       | 2 values per byte (4 bits each)           |
 
-**Two-Level Block Scaling**:
+Two-level block scaling:
 
 - Level 1: FP8 E4M3 scales per block (16 values for activations, 16x16 for weights)
 - Level 2: FP32 global amax baked into block scales
 
-**Stability Techniques**:
+Stability techniques:
 
-- **Random Hadamard Transform (RHT)**: Spreads outliers before quantization
-- **Stochastic Rounding**: Prevents quantization bias accumulation in gradients
-- **Four-Over-Six (4/6) Adaptive Scaling**: Selects optimal scale per block
-- **Layer Skipping**: Keep critical layers (embedding, lm_head) in BF16
+- Random Hadamard Transform (RHT) spreads outliers out before quantization.
+- Stochastic rounding stops quantization bias from accumulating in gradients.
+- Four-Over-Six (4/6) adaptive scaling picks the best scale for each block.
+- Layer skipping keeps sensitive layers (embedding, lm_head) in BF16 (see [Layer quantization skip options](../reference/config.md#layer-quantization-skip-options)).
 
 ### Parameters
 
@@ -238,11 +238,11 @@ skip_quant_last_layers: 4
 
 ## NF4 QLoRA (BitsAndBytes)
 
-NF4 QLoRA uses the BitsAndBytes NF4 (NormalFloat4) quantization format, providing ~75% memory reduction with broad GPU compatibility.
+NF4 QLoRA uses the BitsAndBytes NF4 (NormalFloat4) quantization format. It saves ~75% of memory and runs on almost any GPU.
 
 ### How It Works
 
-NF4 is a 4-bit data type optimized for normally distributed weights:
+NF4 is a 4-bit data type designed for normally distributed weights:
 
 | Property           | Value                                             |
 | ------------------ | ------------------------------------------------- |
@@ -251,13 +251,13 @@ NF4 is a 4-bit data type optimized for normally distributed weights:
 | **Quantile-based** | 16 levels mapped to normal distribution quantiles |
 | **Block size**     | Configurable (default: 64 values per block)       |
 
-**Block-wise Quantization**:
+Block-wise quantization:
 
 - Weights are divided into blocks (default 64 values)
 - Each block stores an FP32 absmax scale factor
 - Values are quantized to 4-bit indices into a fixed NF4 lookup table
 
-**Double Quantization** (optional):
+Double quantization (optional):
 
 - Absmax scales are further quantized to INT8
 - Groups of 256 blocks share an FP32 scale and offset
@@ -283,7 +283,7 @@ For a weight tensor with N elements using block size 64:
 
 ### GPU Compatibility
 
-Unlike FP8 and FP4 QLoRA which require specific GPU architectures, NF4 QLoRA works on any CUDA GPU. The dequantization happens on-the-fly during forward and backward passes.
+FP8 and FP4 QLoRA need specific GPU architectures. NF4 QLoRA works on any CUDA GPU, and dequantizes on the fly during the forward and backward passes.
 
 ### Recommended Recipe Combinations
 
@@ -311,7 +311,8 @@ recipe: bf16
 
 ## See also
 
-- [Precision & recipes](precision-and-recipes.md)
-- [Config reference](../reference/config.md)
-- [Back to docs index](../index.mdx)
+- [Precision & recipes](precision-and-recipes.md): how to pick the recipe that runs the adapters on top of your quantized base
+- [MoE](moe.md#qlora-for-moe-models): QLoRA on mixture-of-experts models, including expert parallelism
+- [Config reference](../reference/config.md): every QLoRA option with its default
+- [Back to docs index](../index.md)
 

@@ -1,13 +1,13 @@
 # Precision & Recipes
 
-This guide helps you choose a precision setup (recipes and optional QLoRA) and explains how the dtype knobs interact.
+This guide helps you pick a precision setup (a recipe, plus QLoRA if you want it) and explains how the dtype settings interact.
 
 ## How to choose
 
-- Start with **BF16** if you want maximum stability and portability.
-- Use **FP8-hybrid** if you are on SM89+ (Ada/Hopper/Blackwell) and want higher throughput.
-- Use **NVFP4** if you are on SM100+ (Blackwell) and want maximum compression/speed.
-- Add **QLoRA** when you want to freeze base weights and fine-tune adapters with minimal VRAM.
+- Start with BF16 if you want the most stability and portability.
+- Use FP8-hybrid if you are on SM89+ (Ada/Hopper/Blackwell) and want higher throughput.
+- Use NVFP4 if you are on SM100+ (Blackwell) and want the most compression and speed.
+- Add [QLoRA](qlora.md) when you want to freeze the base weights and fine-tune adapters with as little VRAM as possible.
 
 For QLoRA details, see [QLoRA](qlora.md).
 
@@ -15,22 +15,22 @@ For QLoRA details, see [QLoRA](qlora.md).
 
 ## Precision Recipes
 
-Surogate provides 3 out-of-the-box precision recipes for the 3 most common numerical formats used in training:
+Surogate ships 3 precision recipes (set with `recipe`, see [Mixed precision & recipe options](../reference/config.md#mixed-precision--recipe-options)), one for each of the 3 most common numerical formats in training:
 
-- **BF16 (bfloat16)**: default recipe providing maximum numerical accuracy and most memory usage.
-- **FP8-Hybrid (float8)**: provides a balance between numerical accuracy and memory usage by using 8-bit floating point precision.
-- **FP4 (nvfp4)**: provides maximum acceleration on Blackwell GPUs by using 4-bit floating point precision, at the cost of some numerical accuracy.
+- BF16 (bfloat16) is the default. It gives the best numerical accuracy and uses the most memory.
+- FP8-Hybrid (float8) uses 8-bit floating point to balance numerical accuracy against memory use.
+- FP4 (nvfp4) uses 4-bit floating point for the most speed on Blackwell GPUs, at the cost of some numerical accuracy.
 
 ### BF16
 
-This recipe uses `bfloat16` for all GEMM operations without any quantization. It is suitable when memory and compute resources are not constrained, or when training smaller models where the savings from lower precision formats are not significant.
+This recipe runs every GEMM in `bfloat16`, with no quantization. Use it when memory and compute are not tight, or for smaller models where lower-precision formats would save little.
 
 Use this recipe when:
 
 - Only bfloat16 is supported on your hardware
 - Memory and compute are not constrained
 - You need a baseline for comparing quantized training
-- Training smaller models where FP8/FP4 savings aren't significant
+- You are training a smaller model, where FP8/FP4 would save little
 
 #### Forward/Backward Format
 
@@ -47,20 +47,20 @@ recipe: bf16
 
 ### FP8-Hybrid
 
-This recipe uses FP8 with E4M3 format for the forward pass and E5M2 format for the backward pass, employing delayed scaling for improved stability.
+This recipe uses FP8 in E4M3 format for the forward pass and E5M2 format for the backward pass, with delayed scaling for stability.
 
-- **E4M3** (max=448): Used for forward pass activations and weights - higher precision
-- **E5M2** (max=57344): Used for backward pass gradients - larger dynamic range
+- E4M3 (max=448) holds forward-pass activations and weights. It has more precision.
+- E5M2 (max=57344) holds backward-pass gradients. It has a larger dynamic range.
 
-Delayed scaling uses scale factors computed from the previous iteration's abs-max values, providing more stable training than just-in-time scaling. The recipe maintains an amax history window and uses the maximum value from the history to compute scale factors.
+Delayed scaling computes scale factors from the previous iteration's abs-max values, which trains more stably than just-in-time scaling. The recipe keeps a window of amax history and takes the maximum value in it to compute the scale factors.
 
-The numerical accuracy is generally comparable to bfloat16, while providing significant memory savings and speedup on supported hardware with FP8 tensor cores (SM89+: Ada Lovelace, Hopper, Blackwell).
+Accuracy is usually close to bfloat16, and you save a lot of memory and time on hardware with FP8 tensor cores (SM89+: Ada Lovelace, Hopper, Blackwell).
 
 Use this recipe when:
 
 - Your GPU supports FP8 tensor cores (SM89+: Ada Lovelace, Hopper, Blackwell)
-- You accept a minor drop in numerical accuracy for significant memory and speed benefits
-- Training large models
+- You accept a small drop in numerical accuracy for large memory and speed gains
+- You are training a large model
 
 #### Forward/Backward Format
 
@@ -80,8 +80,10 @@ Use this recipe when:
 
 #### Stability Tips
 
-- Use `skip_quant_first_layers: 1` to keep embedding layer in BF16
-- Use `skip_quant_last_layers: 2` if training is unstable (keeps lm_head layers in BF16)
+The layer-skip options are listed under [Layer quantization skip options](../reference/config.md#layer-quantization-skip-options).
+
+- Use `skip_quant_first_layers: 1` to keep the embedding layer in BF16
+- Use `skip_quant_last_layers: 2` if training is unstable (keeps the lm_head layers in BF16)
 
 #### Example
 
@@ -93,9 +95,9 @@ skip_quant_last_layers: 2
 
 ### FP4 (NVFP4)
 
-This recipe uses NVIDIA's NVFP4 format for both forward and backward passes, employing two-level block scaling for improved stability. It uses FP8 E4M3 scales per 16 values and a global FP32 amax, along with 2D block quantization for weights, stochastic rounding for gradients, and optional Random Hadamard Transforms (RHT) to spread outliers before quantization.
+This recipe uses NVIDIA's NVFP4 format for both the forward and backward passes, with two-level block scaling for stability: an FP8 E4M3 scale per 16 values plus a global FP32 amax. Weights get 2D block quantization and gradients get stochastic rounding. Optional Random Hadamard Transforms (RHT) spread outliers out before quantization.
 
-It also includes the Four Over Six (4/6) technique (enabled by default), a modification to the NVFP4 quantization algorithm that evaluates two potential scale factors (max=4.0 vs max=6.0) for each block of values and selects the one with lower quantization error.
+It also uses the Four Over Six (4/6) technique, on by default. This change to the NVFP4 quantization algorithm tries two scale factors (max=4.0 and max=6.0) for each block of values and keeps the one with the lower quantization error.
 
 FP4 E2M1 representable values: ±{0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}
 
@@ -122,32 +124,32 @@ Use this recipe when:
 
 #### Backend Selection
 
-- **cutlass** (default): Uses CUTLASS with Sm1xxBlkScaledConfig interleaved scale layout. Supports alpha fusion in epilogue for direct BF16 output.
-- **cudnn**: Uses cuDNN with F8_128x4 scale swizzling layout.
+- cutlass (default) uses CUTLASS with the Sm1xxBlkScaledConfig interleaved scale layout. It can fuse alpha into the epilogue to write BF16 output directly.
+- cudnn uses cuDNN with the F8_128x4 scale swizzling layout.
 
-Both backends implement the same quantization strategy; choose based on performance benchmarks for your workload.
+Both backends implement the same quantization strategy (`fp4_backend` in [FP4/NVFP4 recipe options](../reference/config.md#fp4nvfp4-recipe-options)). Benchmark your workload and pick the faster one.
 
 #### Weight Caching (SM100+)
 
-On Blackwell GPUs (SM100+), FP4 weight caching is **enabled by default** to eliminate per-forward weight quantization overhead.
+On Blackwell GPUs (SM100+), FP4 weight caching is on by default, so weights are not re-quantized on every forward pass.
 
-**How it works:**
+How it works:
 
-1. Weights are pre-quantized to FP4 format with CUTLASS-optimized layout during model initialization
+1. Weights are pre-quantized to FP4 in a CUTLASS-optimized layout when the model is initialized
 2. The cached FP4 weights (packed data + FP8 block scales + global amax) are reused across forward passes
-3. A separate transposed weight cache is maintained for the backward pass (dgrad)
+3. A separate transposed weight cache serves the backward pass (dgrad)
 
-**Requirements:**
+Requirements:
 
 - Blackwell GPU (SM100+)
 - ZeRO-3/FSDP weight streaming disabled (weights must be static on device)
-- Best suited for LoRA/QLoRA fine-tuning where base weights are frozen
+- Best suited for [LoRA/QLoRA](qlora.md) fine-tuning where base weights are frozen
 
 #### Stability Tips
 
-- Use `skip_quant_first_layers: 1` to keep embedding layer in BF16
-- Use `skip_quant_last_layers: 4` if training is unstable (keeps lm_head layers in BF16)
-- Random Hadamard Transforms and stochastic rounding are recommended (enabled by default)
+- Use `skip_quant_first_layers: 1` to keep the embedding layer in BF16
+- Use `skip_quant_last_layers: 4` if training is unstable (keeps the lm_head layers in BF16)
+- Keep Random Hadamard Transforms and stochastic rounding on (they are on by default)
 
 #### Example
 
@@ -161,9 +163,9 @@ skip_quant_last_layers: 4
 
 ## Mixed-Precision Training
 
-Surogate is a versatile framework that supports mixed-precision training using a combination of numerical formats to optimize memory usage and computational speed while maintaining model accuracy.
+Mixed-precision training combines several numerical formats to save memory and time without losing model accuracy.
 
-The framework provides the following parameters to configure the precision of different components during training:
+These parameters set the precision of each part of training (all of them are in the [config reference](../reference/config.md#mixed-precision--recipe-options)):
 
 | Parameter          | Options          | Description                                                                                                                                                         |
 | ------------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -175,7 +177,7 @@ The framework provides the following parameters to configure the precision of di
 
 ### Matmul Dtype and Gradient Dtype
 
-**Note on recipe behavior:** The `matmul_dtype` and `gradient_dtype` parameters are only respected when using the default `bf16` recipe. When using `fp8-hybrid` or `nvfp4` recipes, these parameters are overridden:
+**Note on recipe behavior:** `matmul_dtype` and `gradient_dtype` only take effect with the default `bf16` recipe. The `fp8-hybrid` and `nvfp4` recipes override them:
 
 | Recipe       | Forward matmul | Backward matmul |
 | ------------ | -------------- | --------------- |
@@ -185,7 +187,7 @@ The framework provides the following parameters to configure the precision of di
 
 ### Supported Matmul Dispatches
 
-The following dtype combinations are supported for matrix multiplications:
+Matrix multiplications support these dtype combinations:
 
 | A (input/weight) | B (input/weight) | C (output) | Use Case                                        |
 | ---------------- | ---------------- | ---------- | ----------------------------------------------- |
@@ -198,29 +200,26 @@ The following dtype combinations are supported for matrix multiplications:
 
 ### Master Weights Dtype
 
-The `master_dtype` parameter controls the precision of **master weights** - the authoritative copy of model weights used for:
+`master_dtype` sets the precision of the master weights, the authoritative copy of the model weights. They are used for:
 
-1. **Optimizer updates**
-2. **Checkpointing**
-3. **Weight synchronization**
+1. Optimizer updates
+2. Checkpointing
+3. Weight synchronization
 
-**Work weights** vs **Master weights**:
+Work weights are a separate copy used for the forward and backward passes.
 
-- **Work weights**: Used for forward/backward passes
-- **Master weights**: Used for optimizer updates
+When `master_dtype` differs from `model_dtype` or `matmul_dtype`, the two copies get separate storage:
 
-When `master_dtype` differs from `model_dtype` or `matmul_dtype`, separate storage is allocated:
-
-- Master weights are updated by the optimizer
-- Work weights are converted from master weights before each forward pass
+- The optimizer updates the master weights
+- Work weights are converted from the master weights before each forward pass
 
 ### Model Dtype
 
-The `model_dtype` parameter is the fundamental dtype that controls the precision of non-matmul parameters and activations.
+`model_dtype` is the base dtype. It sets the precision of non-matmul parameters and of activations.
 
 ### LoRA Dtype
 
-The `lora_dtype` parameter controls the precision of **LoRA adapter master weights**, and of the
+`lora_dtype` sets the precision of the LoRA adapter master weights and of the
 adapter's gradients. The forward and backward use work copies of the masters in `model_dtype` (BF16 by
 default, rounded to nearest even), so compute precision is the same either way. What `lora_dtype`
 decides is where updates and gradient sums are kept:
@@ -235,15 +234,16 @@ decides is where updates and gradient sums are kept:
   row), the BF16-summed gradient was 41 % off the FP32 one (cosine 0.93). Small updates to large
   weights are also rounded away, so at RL learning rates the A matrices barely move.
 
-Exported adapters keep the master dtype. GRPO weight broadcasts round FP32 masters to BF16
-(`broadcast_dtype: bf16`, the default) for serving engines that load BF16 LoRA, while checkpoints keep
+Exported adapters keep the master dtype. [GRPO](rl-training.md) weight broadcasts round FP32 masters to BF16
+(`broadcast_dtype: bf16`, the default; see [GRPO settings](../reference/config.md#grpo-rl-settings)) for serving engines that load BF16 LoRA, while checkpoints keep
 FP32 for resuming.
 
 ---
 
 ## See also
 
-- [QLoRA](qlora.md)
-- [Config reference](../reference/config.md)
-- [Back to docs index](../index.mdx)
+- [QLoRA](qlora.md): freeze a quantized base model and train adapters on top, with any recipe above
+- [Offloading](offloading.md): move master weights and optimizer states off the GPU when precision alone doesn't save enough memory
+- [Config reference](../reference/config.md): every dtype and recipe option with its default
+- [Back to docs index](../index.md)
 

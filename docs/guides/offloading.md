@@ -1,8 +1,8 @@
 # Offloading in Surogate
 
-Surogate supports offloading model components to CPU or NVMe storage to optimize GPU memory usage during training and inference. Offloading allows larger models to fit within limited GPU memory by moving less frequently accessed data to slower but larger storage.
+Offloading lets you fit a larger model on a smaller GPU. Surogate moves model components that are accessed less often to CPU or NVMe storage, which is slower but much larger than GPU memory. It works for both training and inference.
 
-The following offloading options are available in Surogate:
+These are the offloading options. The [config reference](../reference/config.md#offloading-options-legacy) lists them too, and for most setups recommends [CPU-RAM centric training](../reference/config.md#cpu-ram-centric-training) as the simpler replacement for the legacy ones.
 
 | Parameter             | Description                                                                                          | Default |
 | --------------------- | ---------------------------------------------------------------------------------------------------- | ------- |
@@ -15,7 +15,7 @@ The following offloading options are available in Surogate:
 
 ## Offloading Residual Activations
 
-When `offload_residual` is enabled, Surogate offloads residual activations from GPU to pinned CPU memory during the forward pass, then prefetches them back during the backward pass. Combined with `recompute_block`, this makes activation memory **O(1) instead of O(L)** where L is the number of layers.
+With `offload_residual` on, Surogate copies residual activations from the GPU to pinned CPU memory during the forward pass and prefetches them back during the backward pass. Together with `recompute: true` (see [Recomputation](../reference/config.md#recomputation)), this makes activation memory O(1) instead of O(L), where L is the number of layers.
 
 ### Buffer Allocation
 
@@ -37,11 +37,11 @@ When `offload_residual` is enabled, Surogate offloads residual activations from 
 
 ## Offloading Optimizer States
 
-When `offload_optimizer` is enabled, Surogate stores optimizer states (first moment `m` and second moment `v` for AdamW) in pinned CPU memory instead of GPU memory. This significantly reduces GPU memory usage during training, especially for large models.
+With `offload_optimizer` on, Surogate keeps the optimizer states (the first moment `m` and second moment `v` for AdamW) in pinned CPU memory instead of on the GPU. For large models this frees a lot of GPU memory.
 
 ### Optimizer State Structure
 
-The optimizer maintains per-parameter states:
+The optimizer keeps these states for each parameter:
 
 - **First moment (m):** Exponential moving average of gradients (momentum)
 - **Second moment (v):** Exponential moving average of squared gradients (variance)
@@ -49,14 +49,14 @@ The optimizer maintains per-parameter states:
 
 ### Double-Buffering Mechanism
 
-Surogate uses double-buffering to overlap data transfers with computation:
+Surogate double-buffers the states so data transfers overlap with computation:
 
 ```
 Buffer 0: layer 0, 2, 4, ...  (layer_idx % 2 == 0)
 Buffer 1: layer 1, 3, 5, ...  (layer_idx % 2 == 1)
 ```
 
-Two temporary GPU buffers are allocated during the optimizer pass, allowing one buffer to receive data while the other is being used for computation.
+Two temporary GPU buffers exist during the optimizer pass. One receives data while the other is used for computation.
 
 ### Memory Impact
 
@@ -68,26 +68,24 @@ Two temporary GPU buffers are allocated during the optimizer pass, allowing one 
 
 ### Performance Considerations
 
-This will slow down the optimizer step drastically (memory-bound operation), but if enough gradient accumulation steps are performed, the overall contribution of the optimizer step will be negligible.
-
-The optimizer step becomes PCIe-bound when offloading, but this overhead is amortized across gradient accumulation steps. With `gradient_accumulation_steps=4`, the optimizer runs once per 4 forward/backward passes, reducing its relative impact.
+Offloading makes the optimizer step much slower, because the step is memory-bound and now has to go over PCIe. With enough gradient accumulation steps, though, its share of the total time becomes negligible. With `gradient_accumulation_steps=4` (a [training loop setting](../reference/config.md#training-loop-settings)), for example, the optimizer runs once per 4 forward/backward passes.
 
 ## Offloading Master Weights
 
-When `offload_master` is enabled, Surogate stores the master copy of model weights in pinned CPU memory instead of GPU memory. Master weights are the full-precision (typically FP32) copies used for optimizer updates, while lower-precision work weights (BF16/FP8/FP4) are used for forward/backward passes.
+With `offload_master` on, Surogate keeps the master copy of the model weights in pinned CPU memory instead of on the GPU. Master weights (see [Precision & recipes](precision-and-recipes.md#master-weights-dtype)) are the full-precision (typically FP32) copies the optimizer updates. The forward and backward passes use lower-precision work weights (BF16/FP8/FP4).
 
 ### What are Master Weights?
 
-In mixed-precision training, two copies of weights exist:
+Mixed-precision training keeps two copies of the weights:
 
 - **Master weights** (`master_dtype`): Full-precision (FP32 or BF16) weights updated by the optimizer
 - **Work weights** (`matmul_dtype`): Lower-precision weights (BF16, FP8, FP4) used for forward/backward passes
 
-The optimizer updates master weights, which are then converted to work weights for the next iteration.
+The optimizer updates the master weights, and Surogate converts them to work weights for the next iteration.
 
 ### Double-Buffering Mechanism
 
-Like optimizer state offloading, master weights use double-buffering:
+Master weights are double-buffered in the same way as optimizer states:
 
 ```
 Layer 0 → Buffer 0
@@ -97,7 +95,7 @@ Layer 3 → Buffer 1  (reuse)
 ...
 ```
 
-Two temporary GPU buffers are allocated during the optimizer pass. While one layer is being updated, the next layer's weights are prefetched.
+Two temporary GPU buffers exist during the optimizer pass. While one layer is updated, the next layer's weights are prefetched.
 
 ### Memory Impact
 
@@ -108,31 +106,31 @@ Two temporary GPU buffers are allocated during the optimizer pass. While one lay
 
 ### Performance Considerations
 
-Offloading master weights adds PCIe overhead during the optimizer step:
+Offloading master weights adds two PCIe transfers to the optimizer step:
 
 - H2D transfer before each layer's update
 - D2H transfer after each layer's update
 
-This is worthwhile when GPU memory is constrained and gradient accumulation amortizes the optimizer overhead.
+It pays off when GPU memory is tight and gradient accumulation spreads the optimizer cost over many passes.
 
 ### QLoRA Mode
 
-**Note:** `offload_master` has no effect when using QLoRA. In QLoRA mode, base model weights are frozen and stored in quantized format. Only LoRA adapter weights are trainable, and these are small enough that offloading provides no significant benefit.
+**Note:** `offload_master` has no effect with [QLoRA](qlora.md). In QLoRA the base model weights are frozen and stored quantized. Only the LoRA adapter weights are trainable, and they are too small for offloading to help.
 
 ## Offloading Gradients (Multi-GPU only)
 
-When `offload_grads` is enabled, Surogate stores the persistent gradient shards in pinned CPU memory instead of GPU memory. This reduces GPU memory usage during training while maintaining gradient accumulation correctness.
+With `offload_grads` on, Surogate keeps the persistent gradient shards in pinned CPU memory instead of on the GPU. This saves GPU memory, and gradient accumulation still works correctly.
 
-**Important:** `offload_grads` requires `shard_gradients=true` (ZeRO-2). It is not supported for unsharded gradients.
+**Important:** `offload_grads` requires `shard_gradients=true` (ZeRO-2, see [Multi-GPU options](../reference/config.md#multi-gpu-training-zero-options)). It is not supported for unsharded gradients.
 
 ### How Gradient Sharding Works (ZeRO-2)
 
 With gradient sharding enabled:
 
-- Each GPU computes full gradients during backward pass
+- Each GPU computes full gradients during the backward pass
 - Gradients are reduce-scattered across GPUs (each rank receives its local shard of the sum)
-- Each rank only stores its own shard persistently
-- During optimizer step, each rank updates only its shard of the weights
+- Each rank stores only its own shard persistently
+- During the optimizer step, each rank updates only its shard of the weights
 
 ### Buffer Architecture
 
@@ -164,7 +162,7 @@ With gradient sharding enabled:
 
 ## Quantized Weights: persistent_quants and offload_quants (Multi-GPU only)
 
-These two options work together to manage quantized weight storage in distributed training scenarios.
+These two options control where quantized weights are stored in distributed training.
 
 **Important constraints:**
 
@@ -173,7 +171,7 @@ These two options work together to manage quantized weight storage in distribute
 
 ### What are Quantized Weights?
 
-In weight-sharded (ZeRO-3) training, weights must be gathered across GPUs before each forward/backward pass. Quantized weights are lower-precision copies (FP8, FP4, or INT8) of the master weights that:
+In weight-sharded (ZeRO-3) training, weights have to be gathered across GPUs before each forward/backward pass. Quantized weights are lower-precision copies (FP8, FP4, or INT8) of the master weights. They:
 
 - Reduce all-gather communication bandwidth
 - Reduce GPU memory for the gathered full weights
@@ -181,20 +179,20 @@ In weight-sharded (ZeRO-3) training, weights must be gathered across GPUs before
 
 ### persistent_quants
 
-When `persistent_quants` is enabled:
+With `persistent_quants` on:
 
 - Quantized weights are computed once and stored persistently (one copy per layer)
-- Avoids re-quantizing on every forward pass (saves compute)
-- After optimizer updates, quantized weights are marked **stale** via version tracking
+- No re-quantizing on every forward pass, which saves compute
+- After an optimizer update, version tracking marks the quantized weights as stale
 - Stale weights are re-quantized on the next `gather_block()` call
 
-**Without persistent_quants:** Weights are quantized on-the-fly during each gather operation.
+Without it, weights are quantized on the fly during each gather.
 
 ### offload_quants
 
-When `offload_quants` is enabled (requires `persistent_quants`):
+With `offload_quants` on (it requires `persistent_quants`):
 
-- Persistent quantized weights are stored in **pinned host memory** instead of GPU
+- Persistent quantized weights live in pinned host memory instead of on the GPU
 - Double-buffered GPU staging buffers handle H2D transfers
 - Quantized weights are streamed to GPU only when needed for gather/all-gather
 
@@ -211,7 +209,7 @@ When `offload_quants` is enabled (requires `persistent_quants`):
 - `persistent_quants` trades memory for compute (avoids repeated quantization)
 - `offload_quants` moves quantized weights to CPU, reducing GPU memory
 - In PCIe multi-GPU setups, H2D transfer may overlap with all-gather communication
-- Combined with `--memcpy-all-gather`, can lead to speedups
+- Combined with `--memcpy-all-gather` (see [Multi-GPU options](../reference/config.md#multi-gpu-training-zero-options)), this can speed up training
 
 ### QLoRA Mode
 
@@ -221,9 +219,9 @@ When `offload_quants` is enabled (requires `persistent_quants`):
 
 ## Tuning a PCIe-bound step
 
-Any configuration that streams weights (`cpu_training`, `offload_master`) tends to end up
-limited by the PCIe link rather than by compute. Before optimizing kernels, check which one
-you are actually waiting on:
+Any configuration that streams weights (`cpu_training`, `offload_master`) tends to be
+limited by the PCIe link before compute. Before you optimize kernels, check which of the two
+you are waiting on:
 
 ```bash
 nsys profile -o prof --trace=cuda -y 50 -d 45 python -m surogate.cli.sft config.yaml
@@ -231,16 +229,16 @@ nsys stats --report cuda_gpu_mem_time_sum prof.nsys-rep
 ```
 
 If `[CUDA memcpy Host-to-Device]` dominates and its achieved bandwidth is close to your
-link's ceiling (~53 GB/s measured on PCIe 5.0 x16), the step is transfer-bound: making
-kernels faster will convert busy time into idle time rather than shortening the step. The
-levers that help are the ones that move fewer bytes or overlap them better — see
+link's ceiling (~53 GB/s measured on PCIe 5.0 x16), the step is transfer-bound. Faster
+kernels would only turn busy time into idle time; the step would not get shorter. What helps
+is moving fewer bytes or overlapping them better. See
 [Tuning knobs](../reference/config.md#tuning-knobs-environment-variables) for
 `SUROGATE_DISPATCH_PREFETCH_BLOCKS` and `SUROGATE_RESIDENT_LAYERS`.
 
 ## See also
 
-- [Memory](memory.md)
-- [Multi-GPU](multi-gpu.md)
-- [Dispatch Pipeline Parallelism](dispatch-pp.md) — uses `offload_master` to stream the base weights per stage
-- [Config reference](../reference/config.md)
-- [Back to docs index](../index.mdx)
+- [Memory](memory.md): the other ways to cut GPU memory, in the order to try them
+- [Multi-GPU](multi-gpu.md): ZeRO sharding, which `offload_grads` and the quantized-weight options build on
+- [Dispatch Pipeline Parallelism](dispatch-pp.md): uses `offload_master` to stream the base weights per stage
+- [Config reference](../reference/config.md): every option and its default
+- [Back to docs index](../index.md)

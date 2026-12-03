@@ -1,17 +1,17 @@
 # Multi-turn on-policy distillation
 
-This is one Qwen3.5-2B student / Qwen3.5-9B teacher recipe on the local `multihop-tools`
-environment. It demonstrates teacher log-ratio rewards, turn-level supervision
-metrics, and adaptive rollout-depth budgeting. The tiny step budget demonstrates
-wiring; it is not a claim of reward improvement or a paper reproduction.
+This recipe pairs a Qwen3.5-2B student with a Qwen3.5-9B teacher on the local `multihop-tools`
+environment. It shows teacher log-ratio rewards ([on-policy distillation](../../docs/guides/rl-training.md#on-policy-distillation)), turn-level supervision
+metrics, and adaptive rollout-depth budgeting. The step budget is tiny because the point is
+to show the wiring. It makes no claim of reward improvement and does not reproduce a paper.
 
-The teacher must score the **exact student token IDs** using the same tokenizer.
+The teacher must score the exact student token IDs, using the same tokenizer.
 Native Surogate serving can score prompt tokens too (`prompt_logprobs` on
 `/v1/chat/completions/tokens`, see [docs/inference/api.md](../../docs/inference/api.md));
 this recipe uses a vLLM teacher instead. The included
-[teacher_proxy.py](teacher_proxy.py) translates the orchestrator's token endpoint
-into a vLLM `/v1/completions` prompt-scoring request. It selects each actual input
-token's logprob and keeps the first-token placeholder so supervision stays aligned.
+[teacher_proxy.py](teacher_proxy.py) translates calls to the orchestrator's token endpoint
+into vLLM `/v1/completions` prompt-scoring requests. It picks out the logprob of each actual input
+token and keeps the first-token placeholder, so supervision stays aligned.
 
 Run the external teacher in a separate vLLM environment (GPU 2), then the CPU proxy:
 
@@ -30,30 +30,34 @@ surogate grpo --train examples/turnopd/train.yaml --infer examples/turnopd/infer
 python examples/turnopd/analyze.py outputs/turnopd/turn_stats.jsonl
 ```
 
-The proxy only exposes health/model discovery and token scoring on localhost; it
-is an example adapter for a local teacher, not a general inference server. Set
-`TEACHER_API_KEY` if the upstream requires authentication. Errors and missing or
-misaligned prompt scores stop the request instead of inventing training targets.
-For other student/teacher pairs, verify tokenizer/vocabulary compatibility first.
+The proxy exposes only health checks, model discovery and token scoring, on localhost.
+It is an example adapter for a local teacher and is not meant as a general inference server. Set
+`TEACHER_API_KEY` if the upstream requires authentication. An error, or a missing or
+misaligned prompt score, stops the request rather than inventing training targets.
+For other student/teacher pairs, check tokenizer and vocabulary compatibility first.
 
-[orch.yaml](orch.yaml) uses `use_token_client: false`: this chat template can rewrite
-earlier thinking blocks, invalidating token-prefix extension. `rollout_depth`
-adapts the turn cap using success-conditioned coverage, with periodic full-depth
-probes. Turn depth and per-turn generation limits are independent. With no successful
-trajectories the coverage controller has little information; start with an easier
+[orch.yaml](orch.yaml) uses `use_token_client: false` because this chat template can rewrite
+earlier thinking blocks, which breaks token-prefix extension. `rollout_depth`
+adapts the turn cap from success-conditioned coverage, with periodic full-depth
+probes. Turn depth and per-turn generation limits are set independently. If no trajectories
+succeed, the coverage controller has little to go on, so start with an easier
 environment or a stronger student.
 
 [train.yaml](train.yaml) sets `teacher_tau: 1.0` and `turn_diagnostics: true`.
-The diagnostics route the loss through Python and are slower; disable them for
-normal throughput. Set `rollout_depth.enabled: false` to compare fixed-depth rollouts
-without maintaining another almost-identical experiment directory.
+The diagnostics route the loss through Python, which is slower, so disable them for
+normal throughput. To compare against fixed-depth rollouts, set `rollout_depth.enabled: false`
+instead of keeping a second, almost identical experiment directory.
 
-To inspect task competence before training, start only the student and probe it:
+To see how well the student handles the task before training, start only the student and probe it:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 surogate grpo-infer examples/turnopd/infer.yaml
 python examples/turnopd/probe_env.py --port 8007 --model Qwen/Qwen3.5-2B -n 20
 ```
 
-Stop that standalone student before using the split runner, which starts its own.
+Stop that standalone student before you use the split runner, which starts its own.
 The probe reports malformed tools, repeated lookups, turn-cap hits and task success.
+
+Next: the [GRPO example](../grpo/README.md) covers the runners and config alignment this recipe
+builds on, and [On-policy distillation](../../docs/guides/rl-training.md#on-policy-distillation) lists
+the teacher settings.

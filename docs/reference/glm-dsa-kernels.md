@@ -3,9 +3,9 @@
 Reviewed on 2026-09-09 at
 [`Dogacel/DeepSeek-Sparse-Attention-Kernels@9734cf8`](https://github.com/Dogacel/DeepSeek-Sparse-Attention-Kernels/tree/9734cf83fe82a61466a24e0e95e7f470dff7eb47).
 
-The repository contains useful decode optimizations, especially split sparse
-attention, radix top-k, and bypassing score computation when every key is selected.
-Its kernels are not used or vendored in this implementation.
+The repository has useful decode optimizations, especially split sparse
+attention, radix top-k, and skipping score computation when every key is selected.
+Surogate neither uses nor vendors its kernels.
 
 ## Compatibility
 
@@ -35,7 +35,7 @@ Code-review concerns that need resolution before adapting these kernels:
 
 - Sparse attention synchronizes CTAs through a global atomic counter and spin
   barrier. Its target advances on the host. A captured graph would replay a fixed
-  target while the device counter continues advancing, potentially consuming
+  target while the device counter keeps advancing, and could consume
   stale partial results. This concern was not tested because the kernel did not
   launch on the RTX 5090. Scheduling assumptions also need review for larger grids.
 - Scratch tensors are cached globally with incomplete device/shape keys. Concurrent
@@ -51,3 +51,7 @@ Future optimizations can replace full sorting with radix selection, skip scoring
 when all visible pools fit, and split attention across selected keys. Use separate
 partial/reduction launches or another graph-safe synchronization scheme, and
 validate forward, backward, packing, cache resets and graph replay independently.
+
+See also: [GLM sparse indexer memory](../guides/long-context.md#glm-sparse-indexer-memory)
+for how the indexer behaves in long-context training, and [Single-GPU GRPO](../guides/rl-colocate.md)
+for GLM in native co-locate.

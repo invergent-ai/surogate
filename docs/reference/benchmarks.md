@@ -1,6 +1,6 @@
 # Speed Benchmarks
 
-All numbers represent **total TPS (Tokens per Second)**
+All numbers are total throughput in tokens per second (TPS).
 
 ## Single GPU
 
@@ -20,7 +20,8 @@ All numbers represent **total TPS (Tokens per Second)**
 | **Qwen3 1.7B**         | 1.17x | 1.57x | 1.45x  | 1.73x | 1.42x  | 1.47x  |
 | **Qwen3 4B**           | 1.13x | 1.47x | 1.38x  | 1.80x | 1.35x  | 1.43x  |
 | **Qwen3 8B**           | 1.12x | 1.59x | 1.47x  | 2.03x | 1.44x  | 1.47x  |
-| **Qwen/Qwen3-30B-A3B** | -     | -     | 12.50x | -     | 12.50x | 18.75x |
+
+Qwen3-30B-A3B is left out of this table: Unsloth NF4 fits it but runs at about 16 tokens/s, so the ratio says more about that baseline than about Surogate. Its throughput is in the table above.
 
 
 ### NVIDIA H100 80GB HBM3
@@ -79,7 +80,7 @@ All numbers represent **total TPS (Tokens per Second)**
 
 Notes:
 - Expert Parallelism: 4
-- `gpt-oss-20B` is pre-quatized to `mxfp4`. This means only QLoRA training is possible.
+- `gpt-oss-20B` is pre-quantized to `mxfp4`, so only QLoRA training is possible.
 
 ## Benchmark configuration
 ```
@@ -124,9 +125,9 @@ uv pip install unsloth
 
 
 # Accuracy Benchmarks
-We studied the impact of the recipes supported by Surogate using a custom version of the `gsm8k` dataset, specifically the `ro_gsm8k` dataset which is a Romanian translation of the original dataset. 
+To measure how each Surogate [recipe](../guides/precision-and-recipes.md) affects accuracy, we fine-tuned on `ro_gsm8k`, a Romanian translation of the `gsm8k` dataset.
 
-`Qwen/Qwen3-0.6B` was chosen as a reference model. The measured accuracy of the original model on the `ro_gsm8k` dataset is close to 0, so this provides a good way to see how fine-tuning will teach the model this new dataset.
+The reference model is `Qwen/Qwen3-0.6B`. Before fine-tuning, its accuracy on `ro_gsm8k` is close to 0, so any gain shows how well fine-tuning taught it the new dataset.
 
 ## Summary table
 | Precision / Config | accuracy | Stderr |
@@ -148,11 +149,11 @@ We studied the impact of the recipes supported by Surogate using a custom versio
 ### FP4
 ![FP4](./loss-charts/training_plot_fp4.png)
 ### QBnB
-![FP4](./loss-charts/training_plot_qbnb.png)
+![QBnB](./loss-charts/training_plot_qbnb.png)
 ### QFP8
-![FP4](./loss-charts/training_plot_qfp8.png)
+![QFP8](./loss-charts/training_plot_qfp8.png)
 ### QFP4
-![FP4](./loss-charts/training_plot_qfp4.png)
+![QFP4](./loss-charts/training_plot_qfp4.png)
 
 
 ## Config used:
@@ -195,3 +196,4 @@ curl -X POST http://localhost:8001/v1/load_lora_adapter -H "Content-Type: applic
 ```shell
 curl -X POST http://localhost:8001/v1/unload_lora_adapter -H "Content-Type: application/json" -d '{"lora_name": "adapter"}'
 ```
+Next: [Precision & Recipes](../guides/precision-and-recipes.md) explains each recipe measured here and how to choose one, and the [Config reference](config.md#mixed-precision--recipe-options) lists the recipe options.

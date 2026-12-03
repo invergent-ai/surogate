@@ -1,6 +1,6 @@
 # Training Metrics & Monitoring
 
-Surogate provides comprehensive training metrics that can be logged to file (JSON), stdout, and external backends like Weights & Biases (wandb) or Aim.
+Surogate logs training metrics to a JSON file, to stdout, and to external backends such as Weights & Biases (wandb) or Aim (see [Logging & reporting](../reference/config.md#logging--reporting)). This page lists what each metric means and where to find it.
 
 ## Metrics Overview
 
@@ -16,7 +16,7 @@ Surogate provides comprehensive training metrics that can be logged to file (JSO
 
 ## Training Metrics
 
-Logged every training step via `log_step()`:
+Logged on every training step by `log_step()`:
 
 | Metric              | Type  | Description                                                  |
 | ------------------- | ----- | ------------------------------------------------------------ |
@@ -30,33 +30,33 @@ Logged every training step via `log_step()`:
 
 ### Console Output
 
-**Dense models:**
+Dense models:
 ```
 :: step     100 [ 12.5%] \ loss 2.3456 | norm  0.1234 | 125.3k tps |   156 ms | sol 78.2 | eta 02h15m
 ```
 
-**MoE models (includes aux_loss and load_imbalance inline):**
+MoE models also show aux_loss and load_imbalance on the line:
 ```
 :: step     100 [ 12.5%] \ loss 2.3456 | norm  0.1234 | 125.3k tps |   156 ms | aux 0.0234 | imbal 1.45 | sol 78.2 | eta 02h15m
 ```
 
-**Knowledge distillation (includes kd_loss inline):**
+Knowledge distillation also shows kd_loss on the line:
 ```
 :: step     100 [ 12.5%] \ loss 2.3456 | norm  0.1234 | 125.3k tps |   156 ms | kd 0.5678 | sol 78.2 | eta 02h15m
 ```
 
 Legend:
-- `\ / ` - Loss trend indicator (decreasing/increasing)
-- `!` before norm - Gradient spike detected (>5x moving average)
-- `aux` - MoE auxiliary load balancing loss (MoE models only)
-- `imbal` - MoE load imbalance ratio (MoE models only)
-- `kd` - Distillation KL term (KD training only, see below)
-- `sol` - Speed-of-light percentage (actual vs theoretical peak)
-- `eta` - Estimated time remaining
+- `\ / `: loss trend (decreasing/increasing)
+- `!` before norm: gradient spike detected (>5x the moving average)
+- `aux`: MoE auxiliary load-balancing loss (MoE models only)
+- `imbal`: MoE load imbalance ratio (MoE models only)
+- `kd`: distillation KL term (KD training only, see below)
+- `sol`: speed-of-light percentage (actual vs theoretical peak)
+- `eta`: estimated time remaining
 
 ### JSON Log Format
 
-**Dense models:**
+Dense models:
 ```json
 {
   "log": "step",
@@ -71,7 +71,7 @@ Legend:
 }
 ```
 
-**MoE models (includes MoE metrics inline):**
+MoE models add the MoE metrics to the same line:
 ```json
 {
   "log": "step",
@@ -89,7 +89,7 @@ Legend:
 }
 ```
 
-**Knowledge distillation (adds `kd_loss` to the step line):**
+Knowledge distillation adds `kd_loss` to the step line:
 ```json
 {
   "log": "step",
@@ -100,11 +100,11 @@ Legend:
 }
 ```
 
-`kd_loss` is the mean τ²-scaled KL divergence `τ² · KL(teacher_topk ‖ student)` per valid token, accumulated over the micro-steps of the optimizer step and reported rank-0 local. `loss` remains the plain (unweighted) cross-entropy; the optimized objective is `ce_weight · loss + kd_weight · kd_loss`. See the [Knowledge Distillation guide](distillation.md). For MoE models the step line carries the MoE metrics instead.
+`kd_loss` is the mean τ²-scaled KL divergence `τ² · KL(teacher_topk ‖ student)` per valid token. It is accumulated over the micro-steps of the optimizer step and reported for rank 0 only. `loss` stays the plain (unweighted) cross-entropy, and the objective being optimized is `ce_weight · loss + kd_weight · kd_loss`. See the [Knowledge Distillation guide](distillation.md). For MoE models the step line carries the MoE metrics instead.
 
 ## Evaluation Metrics
 
-Logged during validation via `log_eval()`:
+Logged during validation by `log_eval()`:
 
 | Metric              | Type  | Description                                                        |
 | ------------------- | ----- | ------------------------------------------------------------------ |
@@ -136,7 +136,7 @@ Logged during validation via `log_eval()`:
 
 ## MoE Metrics
 
-For Mixture-of-Experts models (e.g., Qwen3-MoE), additional metrics track router health:
+For Mixture-of-Experts models (such as Qwen3-MoE), extra metrics track router health. The [MoE guide](moe.md#monitoring-moe-training) explains how to turn them on and read them.
 
 | Metric               | Type  | Range | Description                                                  |
 | -------------------- | ----- | ----- | ------------------------------------------------------------ |
@@ -170,18 +170,18 @@ For Mixture-of-Experts models (e.g., Qwen3-MoE), additional metrics track router
 
 ### Tracking in External Backends
 
-**Weights & Biases:**
+Weights & Biases:
 - `train/aux_loss`
 - `train/z_loss`
 - `train/expert_utilization`
 - `train/load_imbalance`
 
-**Aim:**
-- Same metric names tracked via `run.track()`
+Aim:
+- The same metric names, tracked with `run.track()`
 
 ## GPU Metrics
 
-Hardware telemetry logged via `log_gpu_state()`:
+Hardware telemetry logged by `log_gpu_state()` (the interval is `log_gpu_util`, see [Logging & reporting](../reference/config.md#logging--reporting)):
 
 | Metric          | Unit    | Description                      |
 | --------------- | ------- | -------------------------------- |
@@ -225,17 +225,17 @@ Hardware telemetry logged via `log_gpu_state()`:
 
 ### Tracking in External Backends
 
-**Weights & Biases:**
+Weights & Biases:
 - `gpu/clock`, `gpu/power`, `gpu/temperature`, etc.
 - `dram_free` converted to MiB
 - `pcie_rx`/`pcie_tx` converted to MiB/s
 
-**Aim:**
+Aim:
 - `gpu/{gpu_id}/{metric_name}` (e.g., `gpu/0/power`)
 
 ## Speed-of-Light (SOL) Metrics
 
-Theoretical peak performance estimates via `log_sol_estimate()`:
+Theoretical peak performance estimates, logged by `log_sol_estimate()`:
 
 | Metric      | Type    | Description                                     |
 | ----------- | ------- | ----------------------------------------------- |
@@ -261,16 +261,16 @@ Theoretical peak performance estimates via `log_sol_estimate()`:
 
 ### Per-Step SOL Percentage
 
-Each training step shows SOL percentage in the console:
+Each training step shows the SOL percentage in the console:
 ```
 :: step     100 [ 12.5%] \ loss 2.3456 | norm  0.1234 | 125.3k tps |   156 ms | sol 78.2
 ```
 
-This represents `(theoretical_time / actual_time) * 100`, where higher is better (80%+ is excellent).
+It is `(theoretical_time / actual_time) * 100`. Higher is better, and 80%+ is excellent. If it stays low, the [Performance guide](performance.md) covers what to tune.
 
 ## Memory Metrics
 
-Memory allocation tracking via `log_allocator()`:
+Memory allocations, logged by `log_allocator()`. For a more detailed breakdown, see `debug_memory_breakdown` under [Debugging options](../reference/config.md#debugging-options).
 
 | Field      | Type   | Description            |
 | ---------- | ------ | ---------------------- |
@@ -308,15 +308,15 @@ Memory allocation tracking via `log_allocator()`:
 
 ### Tracking in External Backends
 
-**Weights & Biases:**
-- Pie chart visualization of GPU allocations by segment
+Weights & Biases:
+- A pie chart of GPU allocations by segment
 
-**Aim:**
+Aim:
 - `allocator/{segment_name}_mib` for each segment
 
 ## Dataset Metrics
 
-Dataset information logged at startup via `log_dataset()`:
+Dataset information logged at startup by `log_dataset()`:
 
 | Field         | Type   | Description               |
 | ------------- | ------ | ------------------------- |
@@ -329,7 +329,7 @@ Dataset information logged at startup via `log_dataset()`:
 
 ## GPU Model Information
 
-Hardware info logged at startup via `log_gpu_model()`:
+Hardware information logged at startup by `log_gpu_model()`:
 
 | Field           | Type   | Description                                    |
 | --------------- | ------ | ---------------------------------------------- |
@@ -371,7 +371,7 @@ log_file: ./output/training.json  # Default: {output_dir}/training.json
 
 ### Verbosity Levels
 
-Control console output detail:
+These levels control how much the console shows:
 
 | Level | Description                                             |
 | ----- | ------------------------------------------------------- |
@@ -406,7 +406,7 @@ moe_stats = trainer.get_moe_stats()
 
 ### Reading Log Files
 
-The log file is a JSON array that can be parsed directly:
+The log file is a JSON array, so you can load it directly:
 
 ```python
 import json
@@ -422,8 +422,10 @@ moe_logs = [l for l in logs if l.get("log") == "moe"]
 
 ## Best Practices
 
-1. **Monitor loss trend**: The `\ /` indicators help spot divergence early
-2. **Watch gradient norms**: The `!` indicator flags potential instability
-3. **Track SOL percentage**: Sustained <60% SOL may indicate a bottleneck
-4. **For MoE models**: Keep `expert_utilization` > 0.7 and `load_imbalance` < 2.5
-5. **Use external backends**: wandb/Aim provide better visualization for long runs
+1. Watch the loss trend. The `\ /` indicators help you spot divergence early.
+2. Watch gradient norms. The `!` indicator flags possible instability.
+3. Track the SOL percentage. If it stays below 60%, something is probably a bottleneck.
+4. For MoE models, keep `expert_utilization` > 0.7 and `load_imbalance` < 2.5.
+5. Use an external backend for long runs. wandb and Aim plot the metrics better than the console.
+
+Next: the [MoE guide](moe.md#monitoring-moe-training) shows how to read the router metrics and spot collapse, and [Debugging](debugging.md) helps when a metric looks wrong.

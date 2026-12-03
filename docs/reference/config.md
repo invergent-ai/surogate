@@ -1,6 +1,6 @@
 # Configuration Reference
 
-This section provides a comprehensive reference for all configuration options available in Surogate. Each option is described in detail, including its purpose, default value, and possible values.
+This page lists every configuration option in Surogate, with what it does, its default and the values it accepts.
 
 ## General Settings
 
@@ -29,7 +29,7 @@ This section provides a comprehensive reference for all configuration options av
 
 ## Recomputation
 
-Recomputation trades compute for memory by recomputing activations during the backward pass instead of storing them.
+Recomputation saves memory at the cost of extra compute: activations are recomputed during the backward pass instead of being stored. The [Memory guide](../guides/memory.md) shows when to reach for it.
 
 | Option      | Type | Default | Description                                                                                                                                                                   |
 | ----------- | ---- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -38,7 +38,7 @@ Recomputation trades compute for memory by recomputing activations during the ba
 
 ## Chunked-Sequence Training (long sequences)
 
-Train sequences far longer than activation memory would normally allow by processing the layer stack in fixed-size chunks with attention KV carried across chunks. Memory stays at the single-chunk footprint plus a small KV/state budget (KV is `2 * kv_heads * head_dim` bytes per token per attention layer), while gradients remain exact: backward walks chunks in reverse and accumulates dK/dV in FP32. Trailing all-padding chunks are skipped automatically (nothing attends to them). Works with `sample_packing` (per-document attention across chunk boundaries is preserved, including documents split across rows) and with GDN hybrid models (Qwen3.5/3.6 — the delta-rule recurrent state and causal-conv tail are carried across chunks exactly). Requires `per_device_train_batch_size: 1`, BF16 attention, and `lora_dropout: 0`; CUDA graphs are disabled automatically. Applies to GRPO as well as SFT: when `sequence_chunks > 1`, the native GRPO step dispatches to the chunked path, which windows the GRPO dloss per chunk and skips all-padding tail chunks. It also works with `parallelism: dispatch_pp`, where every chunk passes through every stage; that is the 131k path ([dispatch-PP: long sequences](../guides/dispatch-pp.md#long-sequences-chunked-up-to-131k)).
+You can train sequences far longer than activation memory would normally allow. The engine runs the layer stack over fixed-size chunks and carries attention KV from one chunk to the next. Memory stays at the single-chunk footprint plus a small KV/state budget (KV is `2 * kv_heads * head_dim` bytes per token per attention layer), while gradients remain exact: backward walks chunks in reverse and accumulates dK/dV in FP32. Trailing all-padding chunks are skipped automatically, since nothing attends to them. It works with `sample_packing` (per-document attention across chunk boundaries is preserved, including documents split across rows) and with GDN hybrid models (Qwen3.5/3.6: the delta-rule recurrent state and causal-conv tail are carried across chunks exactly). It requires `per_device_train_batch_size: 1`, BF16 attention, and `lora_dropout: 0`; CUDA graphs are disabled automatically. It applies to GRPO as well as SFT: when `sequence_chunks > 1`, the native GRPO step dispatches to the chunked path, which windows the GRPO dloss per chunk and skips all-padding tail chunks. It also works with `parallelism: dispatch_pp`, where every chunk passes through every stage; that is the 131k path ([dispatch-PP: long sequences](../guides/dispatch-pp.md#long-sequences-chunked-up-to-131k)).
 
 | Option            | Type | Default | Description                                                                                                        |
 | ----------------- | ---- | ------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -46,7 +46,7 @@ Train sequences far longer than activation memory would normally allow by proces
 
 ## CPU-RAM Centric Training
 
-CPU-RAM centric training keeps model weights and optimizer state on CPU, streaming data to/from GPU per-layer. This allows training models that exceed GPU memory on a single GPU or across multiple GPUs with simple data parallelism (no ZeRO sharding required).
+[CPU-RAM centric training](../guides/offloading.md) keeps model weights and optimizer state on the CPU and streams them to and from the GPU one layer at a time. You can then train models that don't fit in GPU memory, on one GPU or on several with plain data parallelism (no ZeRO sharding needed).
 
 | Option         | Type | Default | Description                                                                                                                                                                                                                                                                              |
 | -------------- | ---- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -54,11 +54,11 @@ CPU-RAM centric training keeps model weights and optimizer state on CPU, streami
 
 **What `cpu_training` enables:**
 
-- **Weight streaming**: Base model weights stored in CPU pinned memory, loaded to GPU one layer at a time via double-buffered prefetch (overlaps H2D with compute).
-- **Gradient streaming** (FFT only): Parameter gradients copied to CPU per-layer during backward via double-buffered D2H, then recycled. GPU gradient memory is constant regardless of model depth.
-- **CPU optimizer** (FFT only): FP32 AdamW runs on CPU with OpenMP parallelization. No 8-bit quantization (CPU RAM is abundant).
-- **LoRA support**: With LoRA, only weight streaming is active (LoRA adapters and their optimizer stay on GPU since they're small).
-- **Multi-GPU**: Each GPU streams weights independently. Gradients are all-reduced per-layer on GPU (fast NVLink/PCIe) before D2H. All ranks run identical CPU optimizer updates, keeping weights in sync.
+- **Weight streaming**: base model weights live in CPU pinned memory and load to the GPU one layer at a time through a double-buffered prefetch, which overlaps H2D copies with compute.
+- **Gradient streaming** (FFT only): during backward, parameter gradients are copied to the CPU layer by layer through a double-buffered D2H, then the GPU buffers are reused. GPU gradient memory stays constant whatever the model depth.
+- **CPU optimizer** (FFT only): FP32 AdamW runs on the CPU with OpenMP. There is no 8-bit quantization, because CPU RAM is plentiful.
+- **LoRA support**: with LoRA only weight streaming is active. The adapters and their optimizer are small, so they stay on the GPU.
+- **Multi-GPU**: each GPU streams weights on its own. Gradients are all-reduced per layer on the GPU (over NVLink/PCIe) before the D2H copy, and every rank runs the same CPU optimizer update, so the weights stay in sync.
 
 **GPU memory usage with `cpu_training`:**
 
@@ -72,8 +72,8 @@ CPU-RAM centric training keeps model weights and optimizer state on CPU, streami
 
 **Limitations:**
 
-- Not compatible with QLoRA (`qlora_bnb`, `qlora_fp8`, `qlora_fp4`) or pre-quantized models — these use a separate weight pipeline that doesn't support CPU streaming.
-- Not recommended for MoE models — per-layer expert weight streaming is too slow due to many small PCIe transfers. Use QLoRA with `qlora_offload_experts` instead.
+- Not compatible with QLoRA (`qlora_bnb`, `qlora_fp8`, `qlora_fp4`) or pre-quantized models. These use a separate weight pipeline that doesn't support CPU streaming.
+- Not recommended for MoE models: streaming expert weights per layer means many small PCIe transfers and is too slow. Use QLoRA with `qlora_offload_experts` instead.
 - Mutually exclusive with ZeRO sharding (`zero_level > 1`).
 
 **Example:**
@@ -88,15 +88,15 @@ sequence_len: 2048
 
 ### Tuning knobs (environment variables)
 
-`cpu_training` is normally **PCIe-bound**: the GPU spends much of the step waiting for the
-next layer's weights to arrive. Profiling a 27B fp8 step (Nsight Systems, RTX 5090) found
-the GPU idle 29.4% of wall time — 26.1% of it with an H2D transfer in flight and only 3.3%
-launch-bound — while H2D ran at 53.5 GB/s, i.e. PCIe 5.0 line rate with 97% of bytes in
-transfers larger than 16 MB. There is no bandwidth or batching left to recover there, so
-the knobs below either overlap the transfers better or remove bytes from the bus.
+`cpu_training` is usually PCIe-bound: the GPU spends much of the step waiting for the
+next layer's weights. Profiling a 27B fp8 step (Nsight Systems, RTX 5090) found
+the GPU idle 29.4% of wall time (26.1% of it with an H2D transfer in flight, only 3.3%
+launch-bound), while H2D ran at 53.5 GB/s, which is PCIe 5.0 line rate, with 97% of bytes in
+transfers larger than 16 MB. No bandwidth or batching is left to recover, so
+the knobs below either overlap the transfers better or take bytes off the bus.
 
-All of them are **numerically neutral** — they change where bytes live and when they move,
-not what is computed. They are off by default because each one spends GPU memory, and the
+All of them are numerically neutral: they change where bytes live and when they move,
+and leave the computation alone. They are off by default because each one spends GPU memory, and the
 safe amount depends on your model, sequence length and free VRAM.
 
 | Variable | Default | Effect |
@@ -134,19 +134,18 @@ it converts VRAM into avoided PCIe traffic about twice as efficiently. It still 
 accuracy (≈+3.4% loss against BF16 over 120 training steps, versus ≈+0.3% for FP8-hybrid),
 so FP8-hybrid remains the better default and NVFP4 the choice when memory is the constraint.
 
-Residency scales with how much of the model stops crossing the bus, so the useful ceiling is
-whatever VRAM allows — on a 32 GB card with this 27B model that was 20 layers. Only the
+The gain grows with how much of the model stops crossing the bus, so the useful ceiling is
+whatever VRAM allows: on a 32 GB card with this 27B model that was 20 layers. Only the
 FP8-streamed weights are promoted (the fields in the stream-eligible set, i.e. `mlp_up` and
 `mlp_down` on a Qwen3.5/3.6 hybrid), so the log line `promoted N FP8 block masters to device`
 tells you how many actually moved.
 
 Start with `SUROGATE_DISPATCH_PREFETCH_BLOCKS=3`, then raise `SUROGATE_RESIDENT_LAYERS`
-until it OOMs at startup and back off one. Both fail fast and loudly rather than degrading
-silently.
+until it OOMs at startup and back off by one. Both fail fast with a clear error if they don't fit.
 
 ## Offloading Options (Legacy)
 
-These options provide fine-grained control over CPU offloading. For most use cases, `cpu_training: true` is simpler and replaces these flags. These remain available for advanced configurations and backward compatibility.
+These options give fine-grained control over CPU offloading (see the [Offloading guide](../guides/offloading.md)). For most setups `cpu_training: true` is simpler and replaces them; they stay available for advanced configurations and backward compatibility.
 
 | Option               | Type | Default | Description                                                                                                                                                                                                                   |
 | -------------------- | ---- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -161,7 +160,7 @@ These options provide fine-grained control over CPU offloading. For most use cas
 
 ## Multi-GPU Training (ZeRO) Options
 
-These options apply to single-node multi-GPU training. For multi-node distributed training, see [Multi-Node Distributed Training](#multi-node-distributed-training).
+These options apply to single-node multi-GPU training, covered in the [Multi-GPU guide](../guides/multi-gpu.md). For multi-node distributed training, see [Multi-Node Distributed Training](#multi-node-distributed-training).
 
 | Option                  | Type | Default | Description                                                                                                                                                                     |
 | ----------------------- | ---- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -174,7 +173,7 @@ These options apply to single-node multi-GPU training. For multi-node distribute
 
 ## Expert Parallelism (MoE) Options
 
-Distribute MoE experts across GPUs so each GPU holds `num_experts / ep_size` local experts. See the [MoE guide](../guides/moe.md#expert-parallelism-ep) and [Adaptive Training](../about/adaptive-training.md) for LLEP details.
+Spread MoE experts across GPUs so each GPU holds `num_experts / ep_size` local experts. See the [MoE guide](../guides/moe.md#expert-parallelism-ep) and [Adaptive Training](../about/adaptive-training.md) for LLEP details.
 
 | Option                      | Type  | Default | Description                                                                                                                                                                      |
 | --------------------------- | ----- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -184,7 +183,7 @@ Distribute MoE experts across GPUs so each GPU holds `num_experts / ep_size` loc
 
 ## Pipeline Parallelism (dispatch-PP) Options
 
-Model-parallel mode for models whose base weights don't fit on a single GPU, on PCIe-only boxes. See [Dispatch Pipeline Parallelism](../guides/dispatch-pp.md). Mutually exclusive with the ZeRO options above, `cpu_training`, and MoE expert parallelism (`ep_size > 1`); CUDA graphs are auto-disabled.
+A model-parallel mode for models whose base weights don't fit on one GPU, on PCIe-only machines. See [Dispatch Pipeline Parallelism](../guides/dispatch-pp.md). Mutually exclusive with the ZeRO options above, `cpu_training`, and MoE expert parallelism (`ep_size > 1`); CUDA graphs are auto-disabled.
 
 | Option              | Type | Default | Description                                                                                                                                                  |
 | ------------------- | ---- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -192,11 +191,11 @@ Model-parallel mode for models whose base weights don't fit on a single GPU, on 
 | `offload_master`    | bool | `false` | Required for dispatch-PP on models that can't sit resident: streams the frozen base weights from pinned CPU per block.                                       |
 | `recipe`            | str  | `bf16`  | `bf16` or `fp8_hybrid`. `fp8_hybrid` quantizes the frozen matmul base weights to FP8-E4M3 once at load and streams them as FP8 (~half the PCIe bytes).       |
 
-Microbatches per step are `gpus × gradient_accumulation_steps` (accumulated into one optimizer step). Stage size is set via the `SUROGATE_DISPATCH_STAGE_BLOCKS` environment variable (default `4`).
+Each step runs `gpus × gradient_accumulation_steps` microbatches, accumulated into one optimizer step. Set the stage size with the `SUROGATE_DISPATCH_STAGE_BLOCKS` environment variable (default `4`).
 
 ## Multi-Node Distributed Training
 
-Configuration for training across multiple machines using Ray and NCCL. See the [Multi-Node Training Guide](../guides/multi-node.md) for detailed setup instructions.
+Settings for training across several machines with Ray and NCCL. The [Multi-Node Training Guide](../guides/multi-node.md) walks through the setup.
 
 | Option                          | Type   | Default  | Description                                                                                                                                                  |
 | ------------------------------- | ------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -216,7 +215,7 @@ distributed:
 
 ## Knowledge Distillation
 
-Offline top-K logit distillation on the SFT path: capture teacher logprobs once with `surogate distill-capture config.yaml`, then train with `surogate sft config.yaml`. The teacher and student must share a tokenizer. See the [Knowledge Distillation Guide](../guides/distillation.md). Single-node only (mutually exclusive with `distributed:` and `parallelism: dispatch_pp`); CUDA graphs and `lmhead_drop_ignored_rows` are auto-disabled.
+Offline top-K logit distillation on the SFT path. Capture teacher logprobs once with `surogate distill-capture config.yaml`, then train with `surogate sft config.yaml`. The teacher and student must share a tokenizer. See the [Knowledge Distillation Guide](../guides/distillation.md). Single-node only (mutually exclusive with `distributed:` and `parallelism: dispatch_pp`); CUDA graphs and `lmhead_drop_ignored_rows` are auto-disabled.
 
 | Option                            | Type   | Default           | Description                                                                                                                                                  |
 | --------------------------------- | ------ | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -304,7 +303,7 @@ Used when `optimizer: "adamw_8bit"` (default).
 
 ### NorMuon Optimizer Parameters
 
-Used when `optimizer: "normuon"`. NorMuon uses a hybrid approach: AdamW for embeddings/norms/lm_head, and orthogonalized momentum for 2D weight matrices.
+Used when `optimizer: "normuon"`. NorMuon (see the [Optimizers guide](../guides/optimizers.md#normuon)) is a hybrid: it uses AdamW for embeddings, norms and lm_head, and orthogonalized momentum for 2D weight matrices.
 
 | Option                | Type  | Default | Description                                                                            |
 | --------------------- | ----- | ------- | -------------------------------------------------------------------------------------- |
@@ -352,7 +351,7 @@ Requirements and limits: a padded shard (`sample_packing: false`), `doc_masking`
 
 ### Dataset Configuration Options
 
-Each dataset in the `datasets` or `validation_datasets` list is configured with the following options. Dataset type determines which additional fields are required.
+Each entry in the `datasets` or `validation_datasets` list takes the options below; the [Datasets guide](../guides/datasets.md) has an overview. The dataset type decides which extra fields are required.
 
 #### Base Dataset Options (All Types)
 
@@ -376,10 +375,10 @@ For pre-training or continued pre-training on raw text data.
 ```yaml
 datasets:
   - path: "HuggingFaceFW/fineweb-edu"
-	type: text
-	text_field: text
-	split: train
-	samples: 100000
+    type: text
+    text_field: text
+    split: train
+    samples: 100000
 ```
 
 #### Instruction Dataset Options (`type: "instruction"`)
@@ -401,12 +400,12 @@ For instruction-following datasets with system/instruction/input/output format.
 ```yaml
 datasets:
   - path: "yahma/alpaca-cleaned"
-	type: instruction
-	instruction_field: instruction
-	input_field: input
-	output_field: output
-	system_prompt_type: fixed
-	system_prompt: "You are a helpful AI assistant."
+    type: instruction
+    instruction_field: instruction
+    input_field: input
+    output_field: output
+    system_prompt_type: fixed
+    system_prompt: "You are a helpful AI assistant."
 ```
 
 #### Conversation Dataset Options (`type: "conversation"`)
@@ -424,9 +423,9 @@ For multi-turn conversational datasets in chat format.
 ```yaml
 datasets:
   - path: "HuggingFaceH4/ultrachat_200k"
-	type: conversation
-	messages_field: messages
-	split: train_sft
+    type: conversation
+    messages_field: messages
+    split: train_sft
 ```
 
 #### Preference Dataset Options (`type: "preference"`)
@@ -455,19 +454,19 @@ hub repo, and `subset`/`split`/`samples` apply as usual.
 ```yaml
 datasets:
   - path: ./pairs.jsonl
-	type: preference
+    type: preference
   - path: "org/hf-preference-dataset"
-	type: preference
-	split: train
-	chosen_field: preferred
-	rejected_field: dispreferred
+    type: preference
+    split: train
+    chosen_field: preferred
+    rejected_field: dispreferred
 ```
 
 ## DPO Settings
 
 Direct Preference Optimization (the `surogate dpo` command). Offline: a static set
 of `{prompt, chosen, rejected}` pairs (`type: preference`) with the frozen reference
-model evaluated inline — no reward model, no rollouts. See
+model evaluated inline, with no reward model and no rollouts. See
 [Training Modes](../getting-started/training-modes.md) and
 [Quickstart: DPO](../getting-started/quickstart-dpo.md).
 
@@ -493,7 +492,7 @@ loss:
   target_margin: 0.0
 datasets:
   - path: ./pairs.jsonl
-	type: preference
+    type: preference
 ```
 
 DPO inherits all LoRA, recipe, optimizer, checkpoint-resume, retention, and
@@ -577,9 +576,9 @@ for SFT: re-running `grpo-train` picks up the latest checkpoint instead of
 starting over. A checkpoint at step `S` means "trained through batch `S`", so the
 resumed run starts at `S + 1`. That single resume point drives which batch is
 packed, which batch is read from the transport, the LR schedule position, the
-save cadence, and the step number weights are broadcast under — so an
-orchestrator already waiting on the step-`S` broadcast is unblocked rather than
-desynchronized. Set `resume_from_checkpoint: false` to force a fresh run.
+save cadence, and the step number weights are broadcast under. An
+orchestrator already waiting on the step-`S` broadcast is therefore unblocked instead of
+falling out of sync. Set `resume_from_checkpoint: false` to force a fresh run.
 
 `adapter_path` is honored by GRPO: the adapter is applied before weight import (`adapter_init_mode: merge`) or loaded as the initial trainable adapter (`adapter_init_mode: trainable`), matching the SFT trainer.
 
@@ -621,7 +620,7 @@ adapters merged into the weights.
 
 ## MoE Settings
 
-MoE (Mixture-of-Experts) settings control router loss coefficients for load balancing during training.
+These settings control the router loss coefficients that balance load across experts during MoE (Mixture-of-Experts) training. The [MoE guide](../guides/moe.md) covers MoE training end to end.
 
 | Option                 | Type  | Default | Description                                                                             |
 | ---------------------- | ----- | ------- | --------------------------------------------------------------------------------------- |
@@ -630,8 +629,8 @@ MoE (Mixture-of-Experts) settings control router loss coefficients for load bala
 
 **Understanding MoE Losses:**
 
-- **Auxiliary Loss (`aux_loss`)**: Encourages load balancing across experts. Higher values enforce more even token distribution but may reduce model capacity. Typical range: 0.001-0.1.
-- **Z-Loss (`z_loss`)**: Regularizes router logits to prevent them from growing too large, which can cause routing collapse. Typical range: 0.0001-0.01.
+- **Auxiliary Loss (`aux_loss`)**: encourages balanced load across experts. Higher values spread tokens more evenly but may reduce model capacity. Typical range: 0.001-0.1.
+- **Z-Loss (`z_loss`)**: keeps router logits from growing too large, which can cause routing collapse. Typical range: 0.0001-0.01.
 
 ## QLoRA Settings
 
@@ -649,7 +648,7 @@ MoE (Mixture-of-Experts) settings control router loss coefficients for load bala
 
 ## Chat Template Settings
 
-Chat template settings control how conversations are formatted for training and inference.
+These settings control how conversations are formatted for training and inference.
 
 | Option                   | Type   | Default     | Description                                                                                                                                                                                  |
 | ------------------------ | ------ | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -699,7 +698,7 @@ Chat template settings control how conversations are formatted for training and 
 
 ## Training Diagnostics & Automation
 
-These options control automatic training monitoring, early stopping, and compute-optimal adjustments. All are disabled by default and safe to enable — they only add diagnostics or automation on top of the normal training loop.
+These options add automatic training monitoring, early stopping and compute-optimal adjustments. All are off by default and safe to turn on: they only add diagnostics or automation on top of the normal training loop.
 
 | Option              | Type | Default | Description                                                                                                                                                                                                                                                          |
 | ------------------- | ---- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -709,9 +708,9 @@ These options control automatic training monitoring, early stopping, and compute
 
 **Always-on diagnostics** (no config flag required):
 
-- **Plateau detection**: Warns when training loss stops improving over a rolling window. No automatic action taken.
-- **Phase detection**: Classifies training into WARMUP / CONVERGING / PLATEAU / UNSTABLE / DIVERGING phases. Phase transitions are logged and the current phase is shown in the step log output.
-- **Chinchilla token budget**: Printed at training start — shows the Chinchilla-optimal token count (20 × params) alongside planned tokens, so you can gauge training sufficiency at a glance.
+- **Plateau detection**: warns when training loss stops improving over a rolling window. It takes no action on its own.
+- **Phase detection**: classifies training into WARMUP / CONVERGING / PLATEAU / UNSTABLE / DIVERGING phases. Transitions are logged, and the current phase appears in the step log.
+- **Chinchilla token budget**: printed at training start. It shows the Chinchilla-optimal token count (20 × params) next to the planned tokens, so you can see whether you are training long enough.
 
 ## Recipe Comparison
 
@@ -748,9 +747,9 @@ warmup_ratio: 0.03
 datasets:
   # Conversation dataset (most common for fine-tuning)
   - path: "mlabonne/FineTome-100k"
-	type: conversation
-	messages_field: conversations
-	split: train
+    type: conversation
+    messages_field: conversations
+    split: train
   # Or use instruction dataset format
   # - path: "yahma/alpaca-cleaned"
   #   type: instruction
@@ -784,3 +783,6 @@ recipe: bf16
 gpus: 1
 use_cuda_graphs: true
 ```
+
+Next: the [CLI reference](cli.md) shows how to run a config like this one, and
+[Precision & Recipes](../guides/precision-and-recipes.md) helps you pick a `recipe`.

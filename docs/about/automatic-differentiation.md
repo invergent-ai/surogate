@@ -2,7 +2,7 @@
 title: Automatic Differentiation
 ---
 
-Surogate's DSL includes a powerful **Ahead-Of-Time (AOT) automatic differentiation system** that derives backward computation graphs from forward graphs. This enables automatic gradient computation for training without manually implementing backward passes.
+Surogate's [DSL](dsl.md) includes an ahead-of-time (AOT) automatic differentiation system that derives backward computation graphs from forward graphs. You get gradients for training without writing backward passes by hand.
 
 ## Overview
 
@@ -10,11 +10,11 @@ The autodiff system operates on the DSL's intermediate representation (IR) graph
 
 ### Graph-Based vs. Tape-Based Autodiff
 
-Unlike tape-based autograd engines (PyTorch, TinyGrad, JAX eager mode), which record operations dynamically during execution and construct the backward pass on-the-fly, Surogate's autodiff works **ahead-of-time** on static computation graphs. This fundamental difference enables significant performance advantages:
+Tape-based autograd engines (PyTorch, TinyGrad, JAX eager mode) record operations as they execute and build the backward pass on the fly. Surogate's autodiff instead works ahead of time on static computation graphs, which brings several performance advantages:
 
-**Compile-Time Optimization**: The backward graph is derived once during model compilation, not rebuilt on every training iteration. This eliminates runtime overhead for gradient graph construction and enables whole-graph optimizations (fusion, memory planning, dead code elimination).
+**Compile-Time Optimization**: The backward graph is derived once, during model compilation, instead of on every training iteration. This removes the runtime overhead for gradient graph construction and enables whole-graph optimizations (fusion, memory planning, dead code elimination).
 
-**Explicit Memory Management**: By analyzing both forward and backward graphs together, the system precisely determines which activations must be saved (`saved.*` references), which can be recomputed, and when buffers can be freed. Tape-based systems must conservatively retain all intermediate tensors until the backward pass completes.
+**Explicit Memory Management**: By analyzing the forward and backward graphs together, the system determines exactly which activations must be saved (`saved.*` references), which can be recomputed, and when buffers can be freed. Tape-based systems must conservatively retain all intermediate tensors until the backward pass completes.
 
 **Kernel Fusion Opportunities**: Static graphs expose multi-operation patterns that can be fused into specialized CUDA kernels (e.g., `fused_lm_head_loss_backward` combines matmul + cross-entropy gradient). Tape-based systems struggle to identify fusion opportunities across dynamically recorded operations.
 
@@ -22,11 +22,11 @@ Unlike tape-based autograd engines (PyTorch, TinyGrad, JAX eager mode), which re
 
 **Activation Checkpointing Integration**: The `save` list produced by `compute_required_saves()` integrates directly with memory planning, enabling efficient activation checkpointing strategies determined at compile time rather than runtime.
 
-The trade-off is reduced flexibility: dynamic control flow and data-dependent shapes require explicit graph variants, whereas tape-based systems handle these naturally. For transformer training workloads with static shapes and fixed layer counts, the performance benefits are substantial.
+The cost is flexibility: dynamic control flow and data-dependent shapes need explicit graph variants, which tape-based systems handle naturally. For transformer training, with static shapes and fixed layer counts, the performance gains are substantial.
 
-**Key Features:**
+**Features:**
 
-- **Graph-level differentiation**: Operates on entire computation graphs, not individual operations
+- **Graph-level differentiation**: Operates on whole computation graphs instead of individual operations
 - **Backward rule registry**: Extensible registry of differentiation rules for each operation type
 - **Automatic tensor saving**: Detects which intermediate tensors must be saved for the backward pass
 - **Gradient accumulation**: Handles multi-use tensors with automatic gradient accumulation
@@ -393,4 +393,6 @@ The autodiff system integrates with Surogate's training pipeline:
 3. **Kernel Dispatch**: Executor maps operations to CUDA kernels
 4. **Memory Planning**: `save` list determines activation checkpointing
 
-This enables end-to-end training with automatic gradient computation while maintaining the performance benefits of hand-optimized CUDA kernels.
+The result is end-to-end training with automatic gradients that still runs on hand-optimized CUDA kernels.
+
+See also: the [DSL Language](dsl.md) reference for writing the forward graphs this system differentiates, and [How Surogate Works](how-it-works.md) for where autodiff fits in the engine.

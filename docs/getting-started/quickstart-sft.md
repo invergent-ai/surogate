@@ -1,14 +1,14 @@
 # Quickstart: Supervised Fine-Tuning (SFT)
 
-This runs a small LoRA SFT example using a YAML config.
+In a few minutes you will fine-tune a small model with LoRA from a ready-made YAML config. Supervised fine-tuning (SFT) teaches a pretrained model from example conversations or instructions. Once the first run works, the hyperparameter advice below helps you tune your own.
 
 ## 1) Pick an example config
 
-Example configs are in `examples/sft/`.
+You'll find example configs in `examples/sft/`.
 
 For MiniCPM5 and Spark-X2.5 checkpoints, see the [fine-tuning guide](../guides/minicpm5-spark.md) for examples and LoRA target names.
 
-A reasonable default starting point:
+A good first choice:
 - `examples/sft/qwen3/qwen3-lora-bf16.yaml`
 
 ## 2) Run
@@ -17,7 +17,7 @@ A reasonable default starting point:
 surogate sft examples/sft/qwen3/qwen3-lora-bf16.yaml
 ```
 
-If you use `uv` and want to guarantee you’re running inside the project environment:
+The [`sft` command](../reference/cli.md#sft) takes the config path and a few optional flags. If you use `uv` and want to be sure you're running inside the project environment:
 
 ```bash
 uv run surogate sft examples/sft/qwen3/qwen3-lora-bf16.yaml
@@ -25,7 +25,7 @@ uv run surogate sft examples/sft/qwen3/qwen3-lora-bf16.yaml
 
 ## 3) Outputs
 
-Your run outputs (checkpoints, logs, artifacts) are written under the config's `output_dir`.
+Checkpoints, logs and other artifacts are written under the config's `output_dir`. Every key used in this page is described in the [Configuration Reference](../reference/config.md).
 
 ## 4) Recommended Hyperparameters
 
@@ -94,7 +94,7 @@ zero_level: 2
 
 ## 5) Fine-Tuning Mixture-of-Experts (MoE) Models
 
-MoE models require different hyperparameters than dense models, especially when training upcycled MoE models (converted from dense checkpoints).
+MoE models need different hyperparameters from dense models, especially upcycled MoE models (converted from dense checkpoints). The [MoE guide](../guides/moe.md) covers MoE training in depth.
 
 ### Recommended Settings for MoE
 
@@ -170,7 +170,7 @@ zero_level: 2
 
 ### Upcycled MoE Models
 
-If you've upcycled a dense model to MoE using `scripts/upcycle_moe.py`, additional care is needed during the initial training phase.
+If you upcycled a dense model to MoE with `scripts/upcycle_moe.py`, take extra care in the first phase of training.
 
 **Critical Guidelines:**
 
@@ -223,8 +223,8 @@ sequence_len: 2048
 
 ## 6) Serve what you trained
 
-A LoRA run leaves an adapter, and the engine serves whole models, so merge first. To serve the
-merged checkpoint quantized, produce a GGUF from it and point the server at that:
+A LoRA run produces an adapter, but the engine serves whole models, so merge the adapter into the base first. To serve the
+merged checkpoint quantized, produce a GGUF from it and point the server at that file ([`merge`](../reference/cli.md#merge) and [`quantize`](../reference/cli.md#quantize) list their options):
 
 ```bash
 surogate merge --base-model Qwen/Qwen3.5-0.8B --checkpoint-dir output/step_00000050 --output merged
@@ -232,18 +232,18 @@ surogate quantize --model merged --output merged-Q4_K_M.gguf --type q4_k_m
 surogate serve merged-Q4_K_M.gguf --port 8080
 ```
 
-The quantization step is llama.cpp's, and the file it writes is an ordinary GGUF. Skip it to
-serve the merged checkpoint at full precision.
+The quantization step uses llama.cpp, and it writes an ordinary GGUF file. To serve the merged
+checkpoint at full precision, skip it.
 
 ## Notes
 
-- For private Hugging Face models/datasets, pass `--hub_token`.
-- To distill a larger teacher model into the student during SFT, add a `distillation:` block and run `surogate distill-capture` before `surogate sft` — see the [Knowledge Distillation guide](../guides/distillation.md).
+- For private Hugging Face models or datasets, pass `--hub_token`.
+- To distill a larger teacher model into the student during SFT, add a `distillation:` block and run `surogate distill-capture` before `surogate sft`. See the [Knowledge Distillation guide](../guides/distillation.md).
 
 ## See also
 
-- [Training modes: Pretraining vs Full Fine-Tuning vs LoRA](training-modes.md)
-- [Serving models](../inference/serving-models.md)
+- [Training modes: Pretraining vs Full Fine-Tuning vs LoRA](training-modes.md): when to choose LoRA, QLoRA or full fine-tuning
+- [Serving models](../inference/serving-models.md): serve and query the model you trained
 - [Quickstart: Pretraining](quickstart-pretraining.md)
-- [Configuration](../guides/configuration.md)
-- [Back to docs index](../index.mdx)
+- [Configuration](../guides/configuration.md): how a config file is put together
+- [Back to docs index](../index.md)
