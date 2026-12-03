@@ -4,6 +4,11 @@ Here is what changed in each Surogate Engine release, newest first.
 
 The full list of changes in every release is on the [GitHub Releases](https://github.com/invergent-ai/surogate/releases) page.
 
+## December 3, 2026: MCP agent kit
+
+- **A fifth GRPO kit, [mcp](../examples/kits/mcp.md)**: Qwen3.5-2B learns to answer questions by calling the tools of an MCP server (a read-only SQLite music store), from 48.4% to 81.5% on 184 held-out questions in 30 steps on one L40S. Point the environment at your own stdio MCP server to train against it.
+- Its reward counts a right answer in any form, with guards against hedging, so the base model is measured fairly. It uses a lower, decaying learning rate than the other kits: with a constant 1e-4 the agent collapsed after step 20, making more and more tool calls until it ran out of turns before answering.
+
 ## December 2, 2026: GRPO kits
 
 ### Four one-GPU recipes, with measured before and after
