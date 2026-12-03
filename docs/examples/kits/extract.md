@@ -15,7 +15,10 @@ that fit a 2,048-token context with room for the answer, and evaluates on all 50
 documents: 14 of those do not fit, and count as wrong before and after alike.
 
 **Reward:** the fraction of top-level fields whose normalised value equals the gold
-one (dates as YYYY-MM-DD, times as HH:MM, amounts as numbers). Invalid JSON scores 0.
+one (dates as YYYY-MM-DD, times as HH:MM, amounts as numbers). Invalid JSON scores 0. A field the
+reply leaves out scores 0 even where the gold is `null`, so echoing the schema back earns nothing. The
+numbers below were scored before that rule; rescoring the run's saved answers with it moves the base model
+about half a point down and the trained model not at all.
 
 ## Can the base model do it?
 
