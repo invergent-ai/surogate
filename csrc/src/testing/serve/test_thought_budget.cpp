@@ -10,8 +10,8 @@
 using namespace sinfer;
 
 namespace {
-constexpr TokenId open = 31, close = 32, word = 8;
-constexpr std::size_t words = 2;
+constexpr TokenId kOpen = 31, kClose = 32, kWord = 8;
+constexpr std::size_t kWords = 2;
 
 bool permits(std::span<const std::int32_t> mask, TokenId id) {
     return (static_cast<std::uint32_t>(mask[id / 32]) & (std::uint32_t{1} << (id % 32))) != 0;
@@ -20,22 +20,22 @@ bool permits(std::span<const std::int32_t> mask, TokenId id) {
 void check_drafts(std::size_t depth) {
     // Probe a complete speculative burst. Once the first draft word is consumed,
     // its successor must close. The live state can still choose the early close.
-    ThoughtBudgetState state(nullptr, open, close, 2, true);
-    std::vector<TokenId> draft(depth, word);
-    std::vector<std::int32_t> rows((depth + 1) * words);
+    ThoughtBudgetState state(nullptr, kOpen, kClose, 2, true);
+    std::vector<TokenId> draft(depth, kWord);
+    std::vector<std::int32_t> rows((depth + 1) * kWords);
     state.fill_draft_masks(draft, rows);
-    assert(permits(std::span(rows).first(words), word));
+    assert(permits(std::span(rows).first(kWords), kWord));
     for (std::size_t i = 1; i <= depth; ++i) {
-        const auto mask = std::span(rows).subspan(i * words, words);
-        assert(permits(mask, close) && !permits(mask, word) && !permits(mask, open));
+        const auto mask = std::span(rows).subspan(i * kWords, kWords);
+        assert(permits(mask, kClose) && !permits(mask, kWord) && !permits(mask, kOpen));
     }
-    state.accept(close);
-    state.accept(word);
-    state.accept(open);
-    assert(!state.try_accept(word));
-    state.accept(close);
-    assert(!state.try_accept(open));
-    assert(state.try_accept(word));
+    state.accept(kClose);
+    state.accept(kWord);
+    state.accept(kOpen);
+    assert(!state.try_accept(kWord));
+    state.accept(kClose);
+    assert(!state.try_accept(kOpen));
+    assert(state.try_accept(kWord));
 }
 
 class WordsOnly final : public TokenConstraintState {
@@ -46,7 +46,7 @@ public:
         }
     }
     bool try_accept(TokenId id) override {
-        return id == word;
+        return id == kWord;
     }
     bool stopped() const override {
         return false;
@@ -56,7 +56,7 @@ public:
     }
     void fill(std::span<std::int32_t> mask) override {
         std::fill(mask.begin(), mask.end(), 0);
-        mask[0] = 1 << word;
+        mask[0] = 1 << kWord;
     }
 };
 }  // namespace
@@ -64,25 +64,25 @@ public:
 int main() {
     check_drafts(2);
     check_drafts(3);
-    ThoughtBudgetState zero(nullptr, open, close, 0, false);
-    assert(!zero.try_accept(open) && zero.try_accept(word));
+    ThoughtBudgetState zero(nullptr, kOpen, kClose, 0, false);
+    assert(!zero.try_accept(kOpen) && zero.try_accept(kWord));
     for (const auto cap : {1U, 2U, 128U, 3072U}) {
-        ThoughtBudgetState budget(nullptr, open, close, cap, true);
+        ThoughtBudgetState budget(nullptr, kOpen, kClose, cap, true);
         for (unsigned i = 1; i < cap; ++i) {
-            budget.accept(word);
+            budget.accept(kWord);
         }
-        assert(!budget.try_accept(word));
-        budget.accept(close);
-        assert(!budget.try_accept(open) && budget.try_accept(word));
+        assert(!budget.try_accept(kWord));
+        budget.accept(kClose);
+        assert(!budget.try_accept(kOpen) && budget.try_accept(kWord));
     }
 
-    ThoughtBudgetState constrained(std::make_unique<WordsOnly>(), open, close, 1, true);
-    std::array<std::int32_t, words> mask;
+    ThoughtBudgetState constrained(std::make_unique<WordsOnly>(), kOpen, kClose, 1, true);
+    std::array<std::int32_t, kWords> mask;
     bool conflict = false;
     try {
         constrained.fill(mask);
     } catch (const std::runtime_error&) {
         conflict = true;
     }
-    assert(conflict && !constrained.try_accept(close));
+    assert(conflict && !constrained.try_accept(kClose));
 }
