@@ -83,7 +83,9 @@ private:
     // Probes run on a fork, at the budget boundary or for an opener only.
     bool inner_allows(TokenId token) const { return !inner_ || inner_->fork()->try_accept(token); }
     bool inner_allows_other_than_open() const {
-        if (!inner_ || words_ == 0) return true;
+        if (!inner_) return true;
+        // Not filled yet: a resumed request replays tokens that were already sampled under a mask.
+        if (words_ == 0) return false;
         std::vector<std::int32_t> mask(words_);
         inner_->fork()->fill(mask);
         if (index(open_) < mask.size()) mask[index(open_)] &= static_cast<std::int32_t>(~bit(open_));

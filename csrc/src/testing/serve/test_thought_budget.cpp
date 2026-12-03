@@ -110,6 +110,8 @@ void check_real_grammars() {
     state->fill(mask);
     assert(!permits(mask, opener) && permits(mask, '<'));
     assert(!state->try_accept(opener));
+    auto resumed = budget.create_state(); // replay before any fill, as after a preemption
+    for (const TokenId token : {TokenId{'a'}, TokenId{'b'}, closer, TokenId{'"'}}) { resumed->accept(token); }
     for (unsigned char token : std::string("<t>a\"")) { state->accept(token); }
     state->accept(stop);
     assert(state->stopped());
@@ -164,6 +166,10 @@ int main() {
     opener_only.fill(mask);
     assert(permits(mask, kOpen));
     opener_only.accept(kOpen);
+    // A request resumed after preemption replays its tokens into a fresh state before any fill:
+    // the opener the grammar required is accepted again.
+    ThoughtBudgetState replay(std::make_unique<OpenOnly>(), kOpen, kClose, 0, false);
+    replay.accept(kOpen);
 
     check_real_grammars();
 }
