@@ -5,9 +5,9 @@ once with + − × ÷. With thinking off, the base model solves **1%** of 200 he
 puzzles. After 80 GRPO steps on one GPU it solves **69.5%**, by learning to try a
 combination, compute it and check it before answering.
 
-| Model | GPU | Steps | Time | Before | After | Held-out set | Adapter |
-|---|---|---|---|---|---|---|---|
-| Qwen3.5-0.8B | one L40S | 80 | 67 min | 1.0% | **69.5%** | 200 puzzles | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-countdown-grpo) |
+| Steps | Time on one L40S | Before | After | Held-out set | Adapter |
+|---|---|---|---|---|---|
+| 80 | 67 min | 1.0% | **69.5%** | 200 puzzles | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-countdown-grpo) |
 
 ## The task
 
