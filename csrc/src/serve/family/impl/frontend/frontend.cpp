@@ -1362,6 +1362,7 @@ public:
             const PreparationControl worker_control{
                 .deadline     = control.deadline,
                 .cancellation = CancellationView([&stop] { return stop.load(std::memory_order_relaxed); }),
+                .prefix_cache_scope = control.prefix_cache_scope, // the media cache and its single-flight are per scope
             };
             const media::decode::Policy policy{
                 .max_bytes                = processor.max_encoded_media_bytes,

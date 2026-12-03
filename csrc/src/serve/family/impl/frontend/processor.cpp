@@ -698,6 +698,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         .deadline     = control.deadline,
         .cancellation = CancellationView(
             [&stop_preparation] { return stop_preparation.load(std::memory_order_relaxed); }),
+        .prefix_cache_scope = control.prefix_cache_scope, // the media cache and its single-flight are per scope
     };
     const media::decode::Policy policy{
         .max_bytes                  = options_.max_encoded_media_bytes,
