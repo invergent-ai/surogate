@@ -156,6 +156,9 @@ struct BindingPlan {
     artifact::LinearBinding draft_head{};
     artifact::ObjectHandle draft_head_token_ids{};
     artifact::ObjectHandle ple_table;
+    /// The table's row format (IQ4_NL, or the release's FP8 codes with BF16 row multipliers).
+    ops::NgramPleTableFormat ple_table_format = ops::NgramPleTableFormat::Iq4Nl;
+    std::int64_t ple_table_scale_offset = 0;
     // The hash constants are read out of the artifact at bind time (the reader is gone by
     // the time the model is constructed).
     std::vector<std::uint64_t> ple_multipliers{};

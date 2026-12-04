@@ -7,6 +7,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -109,6 +110,27 @@ __global__ void history_update_kernel(const int* __restrict__ ids,
                                                  (t - begin)) * history_len
                                  : history + slot * history_len;
     for (int j = 0; j < history_len; ++j) { destination[j] = fresh[j]; }
+}
+
+// Gathers head rows into the [heads*head_dim, T] embedding (BF16) from FP8 E4M3FN codes with one
+// BF16 multiplier per row: bf16(float(code) * float(multiplier)), as the reference multiplies a
+// BF16 lookup by its BF16 scale.
+__global__ void gather_fp8_kernel(const int* __restrict__ rows, const std::uint8_t* __restrict__ table,
+                                  std::int64_t scale_plane_offset, int head_dim, int heads,
+                                  __nv_bfloat16* __restrict__ embedding) {
+    const int t      = static_cast<int>(blockIdx.x);
+    const int values = heads * head_dim;
+    const auto* multipliers = reinterpret_cast<const __nv_bfloat16*>(table + scale_plane_offset);
+    for (int v = static_cast<int>(threadIdx.x); v < values; v += kThreads) {
+        const int head   = v / head_dim;
+        const int within = v - head * head_dim;
+        const std::int64_t row = rows[static_cast<std::int64_t>(t) * heads + head];
+        __nv_fp8_e4m3 code;
+        code.__x = table[row * head_dim + within];
+        const float multiplier = __bfloat162float(multipliers[row]);
+        embedding[static_cast<std::int64_t>(t) * values + v] =
+            __float2bfloat16_rn(__fmul_rn(static_cast<float>(code), multiplier));
+    }
 }
 
 // Decodes head rows into the [heads*head_dim, T] embedding (BF16) from IQ4_NL blocks.
@@ -400,8 +422,13 @@ void ngram_ple_forward(Tensor& residual, const NgramPleColumns& columns, const N
         hash.heads > kNgramPleMaxHeads || (hash.heads % (hash.ngram - 1)) != 0) {
         throw std::invalid_argument("ngram_ple: invalid hash geometry");
     }
+    const bool fp8_table = table.format == NgramPleTableFormat::Fp8RowBf16;
     if (table.rows == nullptr || table.row_count <= 0 || table.head_dim <= 0 ||
-        (table.head_dim % 32) != 0 || table.row_bytes != table.head_dim / 32 * 18) {
+        (table.head_dim % 32) != 0 ||
+        (fp8_table ? (table.row_bytes != table.head_dim ||
+                      table.scale_plane_offset < table.row_count * table.head_dim)
+                   : (table.format != NgramPleTableFormat::Iq4Nl ||
+                      table.row_bytes != table.head_dim / 32 * 18))) {
         throw std::invalid_argument("ngram_ple: invalid table");
     }
     for (int h = 0; h < hash.heads; ++h) {
@@ -489,10 +516,17 @@ void ngram_ple_forward(Tensor& residual, const NgramPleColumns& columns, const N
     history_update_kernel<false><<<static_cast<unsigned>(tokens), 32, 0, stream>>>(
         ids, begin, slots, last, hash.ngram - 1, slot_count, history_ptr, 0, nullptr);
     CUDA_CHECK(cudaGetLastError());
-    gather_kernel<<<static_cast<unsigned>(tokens), kThreads, 0, stream>>>(
-        static_cast<const int*>(rows.data), static_cast<const std::uint8_t*>(table.rows),
-        table.row_count, table.row_bytes, table.head_dim, hash.heads,
-        static_cast<__nv_bfloat16*>(embedding.data));
+    if (fp8_table) {
+        gather_fp8_kernel<<<static_cast<unsigned>(tokens), kThreads, 0, stream>>>(
+            static_cast<const int*>(rows.data), static_cast<const std::uint8_t*>(table.rows),
+            table.scale_plane_offset, table.head_dim, hash.heads,
+            static_cast<__nv_bfloat16*>(embedding.data));
+    } else {
+        gather_kernel<<<static_cast<unsigned>(tokens), kThreads, 0, stream>>>(
+            static_cast<const int*>(rows.data), static_cast<const std::uint8_t*>(table.rows),
+            table.row_count, table.row_bytes, table.head_dim, hash.heads,
+            static_cast<__nv_bfloat16*>(embedding.data));
+    }
     CUDA_CHECK(cudaGetLastError());
     detail::bf16_cublaslt_gemm(weights.key, embedding, key, stream);
     detail::bf16_cublaslt_gemm(weights.value, embedding, value, stream);

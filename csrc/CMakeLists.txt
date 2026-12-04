@@ -1531,6 +1531,7 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/hyper_connection/hyper_connection.cu
   ${SERVE_ROOT}/ops/hyper_connection/manifold.cu
   ${SERVE_ROOT}/ops/ngram_ple/ngram_ple.cu
+  ${SERVE_ROOT}/ops/kv_fp4_round_trip/kv_fp4_round_trip.cu
   ${SERVE_ROOT}/ops/qsa_indexer/qsa_indexer.cu
   ${SERVE_ROOT}/ops/glm_indexer/glm_indexer.cu
   ${SERVE_ROOT}/ops/expert_slot_cache/expert_slot_cache.cu
@@ -1630,6 +1631,10 @@ set_source_files_properties(${SERVE_ROOT}/ops/inkling_mix/inkling_mix.cu
 set_source_files_properties(${SERVE_ROOT}/ops/inkling_mix/inkling_cert_head.cu
   PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
 set_source_files_properties(${SERVE_ROOT}/ops/inkling_mix/inkling_lora.cu
+  PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
+# K/V FP4 round trip (api/ops/kv_fp4_round_trip.h): reproduces the reference's per-block arithmetic
+# exactly, so nothing may be contracted or flushed differently from one build to another.
+set_source_files_properties(${SERVE_ROOT}/ops/kv_fp4_round_trip/kv_fp4_round_trip.cu
   PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
 # Inkling-2-Mini DSpark drafter ops (api/ops/dspark.h). -fmad=false: unfused like
 # the Python reference (dspark_ref.py); only the inkling2 target calls them.

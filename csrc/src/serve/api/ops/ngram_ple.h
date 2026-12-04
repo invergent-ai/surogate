@@ -32,16 +32,28 @@ struct NgramPleHash {
     std::int32_t eos_token = 0;
 };
 
+/// How the n-gram table's rows are stored.
+enum class NgramPleTableFormat : std::int32_t {
+    /// Blocks of 32 values in 18 bytes: FP16 scale and 16 nibble bytes; value = scale *
+    /// kvalues[nibble]. `row_bytes` = head_dim / 32 * 18.
+    Iq4Nl = 0,
+    /// A release's FP8 codes, E4M3FN, one byte per value (`row_bytes` = head_dim), and after the
+    /// code plane, at `scale_plane_offset`, one BF16 multiplier per row:
+    /// value = bf16(float(code) * float(multiplier)), the reference runtimes' arithmetic.
+    Fp8RowBf16 = 1,
+};
+
 /**
- * The n-gram embedding table: IQ4_NL rows (blocks of 32 values in 18 bytes: FP16 scale and 16
- * nibble bytes; value = scale * kvalues[nibble]) at any device-accessible address, typically
- * pinned host memory mapped into the device address space.
+ * The n-gram embedding table at any device-accessible address, typically pinned host memory
+ * mapped into the device address space.
  */
 struct NgramPleTable {
     const void* rows       = nullptr;
     std::int64_t row_count = 0;
-    std::int32_t row_bytes = 0; ///< head_dim / 32 * 18
+    std::int32_t row_bytes = 0; ///< bytes per row of the code plane (see the format)
     std::int32_t head_dim  = 0; ///< values per row, a multiple of 32
+    NgramPleTableFormat format = NgramPleTableFormat::Iq4Nl;
+    std::int64_t scale_plane_offset = 0; ///< Fp8RowBf16: byte offset of the BF16 multipliers
 };
 
 /**

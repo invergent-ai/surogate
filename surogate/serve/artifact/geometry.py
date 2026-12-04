@@ -65,6 +65,7 @@ TEXT_INT_FIELDS = (
     "ple_table_rows",
     "ple_eos_token",
     "ple_image_token",
+    "kv_fp4_round_trip",
 )
 
 TEXT_FLOAT_FIELDS = (
@@ -150,6 +151,8 @@ def validate_resolved_geometry(values: Mapping[str, object]) -> dict[str, int | 
         raise ValueError("invalid interleaved MRoPE sections")
     if result.get("residual_fp32", 0) not in (0, 1):
         raise ValueError("geometry.residual_fp32 must be 0 or 1")
+    if result.get("kv_fp4_round_trip", 0) not in (0, 1):
+        raise ValueError("geometry.kv_fp4_round_trip must be 0 or 1")
     sliding_dim = result.get("sliding_rotary_dim", 0)
     if sliding_dim > result["head_dim"] or sliding_dim % 2:
         raise ValueError("geometry.sliding_rotary_dim must be even and no greater than head_dim")

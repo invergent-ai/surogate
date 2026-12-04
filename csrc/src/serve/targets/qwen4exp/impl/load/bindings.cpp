@@ -1,3 +1,4 @@
+#include <array>
 #include "targets/qwen4exp/impl/load/bindings.h"
 #include "ops/linear/ggml/ggml_dispatch.h"
 
@@ -478,13 +479,29 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, family::StartupFeatures
             previous_end = offset + count;
         }
 
-        // A tensor rather than a raw resource: as IQ4_NL blocks it is describable, so the artifact
-        // points at the GGUF's 28.8 GB instead of copying them.
-        out.ple_table = artifact::bind_tensor(
-            binder, "text/ple/table.iq4nl", NumericFormat::IQ4_NL,
-            {static_cast<std::uint64_t>(g.ple_table_rows), static_cast<std::uint64_t>(g.ple_head_dim)},
-            TensorPlacement::ValidateOnly);
-        {
+        const std::array<std::uint64_t, 2> table_shape = {
+            static_cast<std::uint64_t>(g.ple_table_rows), static_cast<std::uint64_t>(g.ple_head_dim)};
+        if (binder.has("text/ple/table.fp8")) {
+            // The release's FP8 codes with one BF16 multiplier per row (converter --ple-table fp8).
+            out.ple_table = artifact::bind_tensor(
+                binder, "text/ple/table.fp8", NumericFormat::FP8_E4M3FN_ROW_BF16S,
+                {table_shape[0], table_shape[1]}, TensorPlacement::ValidateOnly);
+            const artifact::RowScaleGeometry geometry =
+                artifact::row_scale_geometry(NumericFormat::FP8_E4M3FN_ROW_BF16S, table_shape);
+            const auto payload = binder.payload(out.ple_table).data;
+            if (payload.size() != geometry.encoded_bytes) {
+                throw artifact::ArtifactError("PLE table has " + std::to_string(payload.size()) +
+                                              " bytes, expected " + std::to_string(geometry.encoded_bytes));
+            }
+            out.ple_table_format       = ops::NgramPleTableFormat::Fp8RowBf16;
+            out.ple_table_scale_offset = static_cast<std::int64_t>(geometry.scale_plane_offset);
+            out.host_bank.objects.push_back({out.ple_table, payload, "text/ple/table.fp8"});
+        } else {
+            // A tensor rather than a raw resource: as IQ4_NL blocks it is describable, so the artifact
+            // points at the GGUF's 28.8 GB instead of copying them.
+            out.ple_table = artifact::bind_tensor(
+                binder, "text/ple/table.iq4nl", NumericFormat::IQ4_NL,
+                {table_shape[0], table_shape[1]}, TensorPlacement::ValidateOnly);
             const auto payload = binder.payload(out.ple_table).data;
             const std::uint64_t expected = static_cast<std::uint64_t>(g.ple_table_rows) *
                                            g.ple_table_row_bytes();
@@ -713,8 +730,12 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         const HostObject& table = host_bank->object(plan.ple_table);
         ple.table.rows          = table.device;
         ple.table.row_count     = g.ple_table_rows;
-        ple.table.row_bytes     = g.ple_table_row_bytes();
+        ple.table.format        = plan.ple_table_format;
+        ple.table.row_bytes     = plan.ple_table_format == ops::NgramPleTableFormat::Fp8RowBf16
+                                      ? g.ple_head_dim
+                                      : g.ple_table_row_bytes();
         ple.table.head_dim      = g.ple_head_dim;
+        ple.table.scale_plane_offset = plan.ple_table_scale_offset;
     }
 }
 

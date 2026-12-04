@@ -77,6 +77,8 @@ _NGRAM_TABLE = re.compile(r"model\.language_model\.layers\.(\d+)\.ple\.ple_embed
 #: The n-gram table kept at the release's FP8 codes (`--ple-table fp8`).
 PLE_TABLE_FP8 = "text/ple/table.fp8"
 PLE_TABLE_FP8_FORMAT = "FP8_E4M3FN_ROW_BF16S"
+#: Release model types whose attention reads K/V after the FP4 round trip.
+QWEN4_MODEL_TYPES = ("qwen4_moe", "qwen4")
 #: Every object the IQ4_NL table name can stand for, whichever form the artifact stores.
 PLE_TABLE_OBJECTS = frozenset((inv.PLE_TABLE_RESOURCE, PLE_TABLE_FP8))
 
@@ -717,7 +719,7 @@ def encode(tensor: torch.Tensor, spec, device: torch.device) -> bytes:
 
 def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None = None,
             mtp: bool = True, draft_head: bool = True, dense: str = "w8",
-            ple_table: str = "iq4nl") -> Path:
+            ple_table: str = "iq4nl", kv_fp4_round_trip: str = "auto") -> Path:
     if dense not in ("w8", "bf16") or ple_table not in ("iq4nl", "fp8"):
         raise ValueError(f"unknown storage choice dense={dense!r} ple_table={ple_table!r}")
     started = time.perf_counter()
@@ -726,6 +728,9 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
     output.parent.mkdir(parents=True, exist_ok=True)
     target = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     config = json.loads((model_dir / "config.json").read_text())
+    # Qwen4 checkpoints are trained to read their K/V after an FP4 round trip (one E4M3 scale per
+    # 16 values, after the key norm and RoPE); Qwen3.8-Flash-Next's are not.
+    round_trip = {"auto": int(config.get("model_type") in QWEN4_MODEL_TYPES), "0": 0, "1": 1}[kv_fp4_round_trip]
     mtp = mtp and int(text_config(config, mtp=True).get("mtp_num_hidden_layers") or 0) > 0
     text = text_config(config, mtp=mtp)
     layers = int(text.get("num_hidden_layers", 0))
@@ -801,7 +806,7 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
             output,
             ArtifactIdentity(inv.MODEL_ID, WEIGHTS_ID, architecture="qwen4exp"),
             plan.specs,
-            geometry=geometry_block(g, draft_vocab=draft_vocab),
+            geometry={**geometry_block(g, draft_vocab=draft_vocab), **({"kv_fp4_round_trip": 1} if round_trip else {})},
             layer_types=g.layer_types,
         ) as writer:
             for index, spec in enumerate(specs, start=1):
@@ -844,7 +849,7 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
         "storage": {"dense": dense, "ple_table": ple_table},
         "model_id": inv.MODEL_ID,
         "weights_id": WEIGHTS_ID,
-        "geometry": geometry_block(g, draft_vocab=draft_vocab),
+        "geometry": {**geometry_block(g, draft_vocab=draft_vocab), **({"kv_fp4_round_trip": 1} if round_trip else {})},
         "layer_types": list(g.layer_types),
         "draft_head": None if draft is None else {
             "rows": g.draft_vocab,
@@ -876,9 +881,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="dense projections and mixers: W8 (default) or the release's BF16")
     parser.add_argument("--ple-table", choices=("iq4nl", "fp8"), default="iq4nl",
                         help="n-gram table: IQ4_NL (default) or the release's FP8 codes")
+    parser.add_argument("--kv-fp4-round-trip", choices=("auto", "0", "1"), default="auto",
+                        help="whether attention reads K/V after the FP4 round trip (auto: Qwen4 configs)")
     args = parser.parse_args(argv)
     convert(args.model, args.out, device=args.device, mtp=not args.no_mtp,
-            draft_head=not args.no_draft_head, dense=args.dense, ple_table=args.ple_table)
+            draft_head=not args.no_draft_head, dense=args.dense, ple_table=args.ple_table,
+            kv_fp4_round_trip=args.kv_fp4_round_trip)
     return 0
 
 
