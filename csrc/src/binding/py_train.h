@@ -307,8 +307,9 @@ public:
     float dispatch_pp_last_grad_norm() const {
         return mDispatchPpLastGradNorm;
     }
-    // Top-1 token per position of the last scoring pass (compute_logprobs or dispatch_pp_forward_logprobs_multigpu),
-    // laid out like its log-probs; -1 where the target was masked or the window was not run.
+    // Top-1 token per position of the last scoring pass, laid out like its log-probs; -1 where the target was masked.
+    // compute_logprobs: only with SUROGATE_LOGPROB_ARGMAX=1, empty otherwise. dispatch_pp_forward_logprobs_multigpu:
+    // only with SUROGATE_LOGPROB_NO_GRAD=1 (-1 also for windows not run), all -1 otherwise.
     const std::vector<std::int32_t>& last_logprob_argmax() const {
         return mLastArgmax;
     }

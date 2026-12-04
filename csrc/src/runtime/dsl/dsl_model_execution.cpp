@@ -628,13 +628,13 @@ void DslModel::reissue_cu_seqlens_for_micro_step(int micro_step) {
     }
 }
 
-void DslModel::ensure_score_scratch(std::size_t tokens) {
-    if (tokens <= mScoreCap && mScoreLpDev && mScoreArgmaxDev) return;
+void DslModel::ensure_score_scratch(std::size_t tokens, bool with_logprobs) {
+    if (tokens <= mScoreCap && mScoreArgmaxDev && (mScoreLpDev || !with_logprobs)) return;
     if (mScoreLpDev) CUDA_CHECK(cudaFree(mScoreLpDev));
     if (mScoreArgmaxDev) CUDA_CHECK(cudaFree(mScoreArgmaxDev));
     mScoreLpDev = nullptr;
     mScoreArgmaxDev = nullptr;
-    CUDA_CHECK(cudaMalloc(&mScoreLpDev, tokens * sizeof(float)));
+    if (with_logprobs) CUDA_CHECK(cudaMalloc(&mScoreLpDev, tokens * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&mScoreArgmaxDev, tokens * sizeof(std::int32_t)));
     mScoreCap = tokens;
 }
@@ -735,8 +735,16 @@ std::vector<float> DslModel::compute_logprobs(const std::int32_t* input_ids,
     request.reduce_loss_on_completion = false;
     request.disable_forward_saves = true;
     request.logprobs_gpu = logprobs_gpu;
-    ensure_score_scratch(token_count);
-    request.argmax_gpu = mScoreArgmaxDev;
+    // The top-1 token of every position costs an extra vocabulary pass per lm-head chunk: opt-in
+    // (SUROGATE_LOGPROB_ARGMAX=1); otherwise last_argmax() is left empty.
+    static const bool want_argmax = [] {
+        const char* e = std::getenv("SUROGATE_LOGPROB_ARGMAX");
+        return e && e[0] == '1';
+    }();
+    if (want_argmax) {
+        ensure_score_scratch(token_count, /*with_logprobs=*/false);
+        request.argmax_gpu = mScoreArgmaxDev;
+    }
     request.inv_temperature_gpu = inv_temperature_gpu;
     request.forward_hook = hook_ptr;
     // Inline LoRA dispatch uses executor state, not the legacy hook pointer.
@@ -758,12 +766,16 @@ std::vector<float> DslModel::compute_logprobs(const std::int32_t* input_ids,
                                token_bytes,
                                cudaMemcpyDeviceToHost,
                                rs.MainStream));
-    mLastArgmax.resize(token_count);
-    CUDA_CHECK(cudaMemcpyAsync(mLastArgmax.data(),
-                               mScoreArgmaxDev,
-                               token_count * sizeof(std::int32_t),
-                               cudaMemcpyDeviceToHost,
-                               rs.MainStream));
+    if (want_argmax) {
+        mLastArgmax.resize(token_count);
+        CUDA_CHECK(cudaMemcpyAsync(mLastArgmax.data(),
+                                   mScoreArgmaxDev,
+                                   token_count * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost,
+                                   rs.MainStream));
+    } else {
+        mLastArgmax.clear();
+    }
     CUDA_CHECK(cudaStreamSynchronize(rs.MainStream));
     std::memcpy(result.data(), scratch.host_inference_logprobs[staging_slot].get<float>(), token_bytes);
 

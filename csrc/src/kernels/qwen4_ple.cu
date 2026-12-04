@@ -204,14 +204,15 @@ __device__ __forceinline__ float conv_input(const __nv_bfloat16* __restrict__ no
 
 // conv weight: HF layout [width, 1, kernel] (tap k of channel c at c*kernel + k); tap k reads (kernel-1-k)*dilation
 // positions back. r' = bf16(r + gv + silu(a)); `pre` (optional, FP32) keeps a.
+// Grid: x = token (b*T + t; gridDim.x allows 2^31-1, gridDim.y only 65,535), y = block of kThreads channels.
 __global__ void conv_forward_kernel(const __nv_bfloat16* __restrict__ residual_in,
                                     const __nv_bfloat16* __restrict__ gated,
                                     const __nv_bfloat16* __restrict__ normalized,
                                     const __nv_bfloat16* __restrict__ tail, const __nv_bfloat16* __restrict__ weight,
                                     int T, int width, int kernel, int dilation, int hist,
                                     __nv_bfloat16* __restrict__ residual_out, float* __restrict__ pre) {
-    const int bt = static_cast<int>(blockIdx.y);
-    const int c = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
+    const int bt = static_cast<int>(blockIdx.x);
+    const int c = static_cast<int>(blockIdx.y) * kThreads + static_cast<int>(threadIdx.x);
     if (c >= width) return;
     const int b = bt / T;
     const int t = bt - b * T;
@@ -243,6 +244,8 @@ __global__ void tail_out_kernel(const __nv_bfloat16* __restrict__ normalized, co
 // d_a = d_out * silu'(a), then
 //   d_n[t, c] = sum_k w[c,k] d_a[t + back_k, c] over this window (+ d_tail_in for the last hist positions)
 //   d_tail_out[b, c, j] = sum_k w[c,k] d_a[j - hist + back_k, c]   (the gradient of this window's tail)
+//                         + d_tail_in[b, c, j - T] for j >= T       (a window shorter than hist passes the older
+//                                                                     part of its tail on to the next one)
 // d_a is computed on the fly from `pre`.
 __device__ __forceinline__ float d_a_at(const __nv_bfloat16* __restrict__ d_out, const float* __restrict__ pre,
                                         std::int64_t i) {
@@ -254,8 +257,8 @@ __device__ __forceinline__ float d_a_at(const __nv_bfloat16* __restrict__ d_out,
 __global__ void conv_backward_kernel(const __nv_bfloat16* __restrict__ d_out, const float* __restrict__ pre,
                                      const __nv_bfloat16* __restrict__ weight, const float* __restrict__ d_tail_in,
                                      int T, int width, int kernel, int dilation, int hist, float* __restrict__ d_n) {
-    const int bt = static_cast<int>(blockIdx.y);
-    const int c = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
+    const int bt = static_cast<int>(blockIdx.x);  // grid as conv_forward_kernel
+    const int c = static_cast<int>(blockIdx.y) * kThreads + static_cast<int>(threadIdx.x);
     if (c >= width) return;
     const int b = bt / T;
     const int t = bt - b * T;
@@ -275,8 +278,9 @@ __global__ void conv_backward_kernel(const __nv_bfloat16* __restrict__ d_out, co
 }
 
 __global__ void conv_tail_grad_kernel(const __nv_bfloat16* __restrict__ d_out, const float* __restrict__ pre,
-                                      const __nv_bfloat16* __restrict__ weight, int B, int T, int width, int kernel,
-                                      int dilation, int hist, float* __restrict__ d_tail_out) {
+                                      const __nv_bfloat16* __restrict__ weight, const float* __restrict__ d_tail_in,
+                                      int B, int T, int width, int kernel, int dilation, int hist,
+                                      float* __restrict__ d_tail_out) {
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t total = static_cast<std::int64_t>(B) * width * hist;
     if (i >= total) return;
@@ -293,6 +297,9 @@ __global__ void conv_tail_grad_kernel(const __nv_bfloat16* __restrict__ d_out, c
             acc = fmaf(w, d_a_at(d_out, pre, (static_cast<std::int64_t>(b) * T + p) * width + c), acc);
         }
     }
+    // The next window's tail entry j - T is this window's tail entry j when T < hist (tail_out_kernel); the
+    // backward kernel only adds the d_tail_in entries that land on this window's own positions.
+    if (d_tail_in != nullptr && j >= T) acc += d_tail_in[bc * hist + (j - T)];
     d_tail_out[i] = acc;
 }
 
@@ -376,6 +383,16 @@ __global__ void gate_backward_kernel(const __nv_bfloat16* __restrict__ d_out, co
 
 unsigned grid_for(std::int64_t count) { return static_cast<unsigned>((count + kThreads - 1) / kThreads); }
 
+// conv_forward_kernel / conv_backward_kernel: one block row per token on x (up to 2^31-1 tokens), the channel
+// blocks on y (at most 65,535, i.e. widths up to 16.7M).
+dim3 conv_grid(int B, int T, int width) {
+    const std::int64_t tokens = static_cast<std::int64_t>(B) * T;
+    if (B <= 0 || T <= 0 || width <= 0 || tokens > 0x7fffffffLL || grid_for(width) > 65535u) {
+        throw std::invalid_argument("qwen4_ple: conv shape outside the launch limits");
+    }
+    return dim3(static_cast<unsigned>(tokens), grid_for(width));
+}
+
 void check_launch() { CUDA_CHECK(cudaGetLastError()); }
 
 }  // namespace
@@ -425,9 +442,9 @@ void qwen4_ple_conv_forward(nv_bfloat16* residual_out, float* pre, nv_bfloat16* 
             normalized, tail, B, T, width, hist, tail_out);
         check_launch();
     }
-    const dim3 grid(grid_for(width), static_cast<unsigned>(B * T));
-    conv_forward_kernel<<<grid, kThreads, 0, stream>>>(residual_in, gated, normalized, tail, weight, T, width, kernel,
-                                                       dilation, hist, residual_out, pre);
+    conv_forward_kernel<<<conv_grid(B, T, width), kThreads, 0, stream>>>(residual_in, gated, normalized, tail, weight,
+                                                                         T, width, kernel, dilation, hist,
+                                                                         residual_out, pre);
     check_launch();
 }
 
@@ -439,13 +456,13 @@ void qwen4_ple_backward(nv_bfloat16* d_residual, float* d_n, float* d_tail_out, 
                         cudaStream_t stream) {
     const int width = hidden * streams;
     const int hist = (kernel - 1) * dilation;
-    const dim3 grid(grid_for(width), static_cast<unsigned>(B * T));
-    conv_backward_kernel<<<grid, kThreads, 0, stream>>>(d_out, pre, weight, d_tail_in, T, width, kernel, dilation,
-                                                        hist, d_n);
+    if (kernel < 1 || dilation < 1 || hist > kMaxHistory) throw std::invalid_argument("qwen4_ple: conv geometry");
+    conv_backward_kernel<<<conv_grid(B, T, width), kThreads, 0, stream>>>(d_out, pre, weight, d_tail_in, T, width,
+                                                                          kernel, dilation, hist, d_n);
     check_launch();
     if (d_tail_out != nullptr && hist > 0) {
         conv_tail_grad_kernel<<<grid_for(static_cast<std::int64_t>(B) * width * hist), kThreads, 0, stream>>>(
-            d_out, pre, weight, B, T, width, kernel, dilation, hist, d_tail_out);
+            d_out, pre, weight, d_tail_in, B, T, width, kernel, dilation, hist, d_tail_out);
         check_launch();
     }
     gate_backward_kernel<<<static_cast<unsigned>(static_cast<long>(B) * T), kThreads, 0, stream>>>(

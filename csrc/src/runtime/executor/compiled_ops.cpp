@@ -464,12 +464,14 @@ CompiledExecutor::~CompiledExecutor() {
     mSavedCache.free_all();
 
     // Free the recycled cross-stage inject buffers (active + pooled).
-    for (void* p : mInjectBuffers) {
+    for (auto& [p, bytes] : mInjectBuffers) {
         if (p) cudaFree(p);
     }
     mInjectBuffers.clear();
-    for (void* p : mInjectPool) {
-        if (p) cudaFree(p);
+    for (auto& [bytes, pool] : mInjectPool) {
+        for (void* p : pool) {
+            if (p) cudaFree(p);
+        }
     }
     mInjectPool.clear();
 

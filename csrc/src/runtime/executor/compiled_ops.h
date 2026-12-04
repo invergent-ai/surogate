@@ -322,6 +322,17 @@ public:
     }
     void clear_inject_named();  // frees the device buffers
     void apply_named_inject();  // bind staged named tensors (fwd + bwd boundary handoff)
+    // The dispatch-PP boundary tensors the model declares (IR config "stage_boundary_fields":
+    // "<residual>,<output>" with {L} for the layer index); empty when it declares none.
+    void set_stage_boundary_fields(const std::string& fields) {
+        mStageBoundaryTemplates.clear();
+        for (std::size_t start = 0; start < fields.size();) {
+            std::size_t comma = fields.find(',', start);
+            if (comma == std::string::npos) comma = fields.size();
+            if (comma > start) mStageBoundaryTemplates.push_back(fields.substr(start, comma - start));
+            start = comma + 1;
+        }
+    }
     // Restore the stack to the stage's post-init base, dropping the (preserved)
     // stage's block allocations after the boundary read — so a GPU reused for a
     // later stage starts clean. No-op if no base was captured.
@@ -393,9 +404,11 @@ public:
     bool mBwdLayerLoss = false;
     bool mBwdLayerEmbed = false;
     StageBoundary mInjectNamed;
-    std::vector<void*> mInjectBuffers;  // device buffers backing mInjectNamed binds (active)
-    std::vector<void*> mInjectPool;     // recycled inject buffers -> no per-call cudaMalloc/cudaFree
-    std::size_t mInjectBufBytes = 0;    // size of the pooled inject buffers (all boundaries are equal)
+    // Device buffers backing mInjectNamed binds (active), with their byte sizes.
+    std::vector<std::pair<void*, std::size_t>> mInjectBuffers;
+    // Recycled inject buffers by byte size (boundaries may differ in width) -> no per-call cudaMalloc/cudaFree.
+    std::unordered_map<std::size_t, std::vector<void*>> mInjectPool;
+    std::vector<std::string> mStageBoundaryTemplates;  // see set_stage_boundary_fields
     DeviceMemoryStack::Checkpoint mStageBase{};
     bool mStageBaseValid = false;
     DeviceMemoryStack::Checkpoint mDispatchStepBase{};

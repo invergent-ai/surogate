@@ -263,8 +263,9 @@ public:
     [[nodiscard]] bool dispatch_pp_no_grad() const {
         return mDispatchPpNoGrad;
     }
-    // Top-1 token per position of the last scoring forward (compute_logprobs, or a no-grad dispatch-PP loss stage),
-    // B*T entries, -1 where the target was masked.
+    // Top-1 token per position of the last scoring forward (compute_logprobs with SUROGATE_LOGPROB_ARGMAX=1, or a
+    // no-grad dispatch-PP loss stage), B*T entries, -1 where the target was masked; empty after a compute_logprobs
+    // without the switch.
     [[nodiscard]] const std::vector<std::int32_t>& last_argmax() const {
         return mLastArgmax;
     }
@@ -766,10 +767,11 @@ private:
     bool mDispatchPpNoGrad = false;
     std::vector<std::int32_t> mLastArgmax;
     // Scoring scratch (device): per-position log-probs and top-1 ids for no-grad passes; grown on demand.
+    // with_logprobs = false: only the top-1 ids (compute_logprobs writes its log-probs elsewhere).
     float* mScoreLpDev = nullptr;
     std::int32_t* mScoreArgmaxDev = nullptr;
     std::size_t mScoreCap = 0;
-    void ensure_score_scratch(std::size_t tokens);
+    void ensure_score_scratch(std::size_t tokens, bool with_logprobs = true);
     float* mMoeActScalesDev = nullptr;
     float mDispatchPpLastLoss = 0.0f;         // mean loss stashed by the dispatch backward's forward
     int mDispatchPpLossValidTokens = 0;       // valid (non-pad) target tokens the loss stage counted

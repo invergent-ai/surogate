@@ -825,17 +825,34 @@ void CompiledExecutor::execute_backward(const CompiledGraph& graph,
         // (d_layer{L}.res_out, d_layer{L}.res_out_from_N) that an add_grad op sums. That op names only d_layer{L}.*
         // tensors and would be attributed to block L, i.e. to the stage BELOW the boundary, which never sees the
         // parts (dispatch-PP: "tensor not found: d_layer34.res_out_from_4553"). It belongs to block L+1, whose stage
-        // produces the parts and hands the sum across the boundary.
-        if (detected_any >= 0 && !op.inputs.empty()) {
-            auto is_boundary_grad = [](const std::string& n) {
-                return n.size() > 8 && n.compare(0, 7, "d_layer") == 0 && n[7] >= '0' && n[7] <= '9';
+        // produces the parts and hands the sum across the boundary. Only for the tensors the model declares in
+        // stage_boundary_fields, and never past the last block.
+        if (detected_any >= 0 && !op.inputs.empty() && !mStageBoundaryTemplates.empty()) {
+            // d_<declared template at some L>, or one of its parts d_<...>_<suffix>.
+            auto is_boundary_grad = [&](const std::string& n) {
+                if (n.size() <= 8 || n.compare(0, 7, "d_layer") != 0 || n[7] < '0' || n[7] > '9') return false;
+                const std::string_view name = std::string_view(n).substr(2);
+                for (const auto& t : mStageBoundaryTemplates) {
+                    const std::size_t at = t.find("{L}");
+                    if (at == std::string::npos) continue;
+                    const std::string_view pre = std::string_view(t).substr(0, at);
+                    const std::string_view post = std::string_view(t).substr(at + 3);
+                    if (name.substr(0, pre.size()) != pre) continue;
+                    std::size_t i = pre.size();
+                    while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
+                    if (i == pre.size()) continue;
+                    const std::string_view rest = name.substr(i);
+                    if (rest.substr(0, post.size()) == post && (rest.size() == post.size() || rest[post.size()] == '_'))
+                        return true;
+                }
+                return false;
             };
             bool all_boundary = true;
             for (const auto& ref : op.inputs)
                 all_boundary = all_boundary && is_boundary_grad(ref.name);
             for (const auto& ref : op.outputs)
                 all_boundary = all_boundary && (ref.name.empty() || is_boundary_grad(ref.name));
-            if (all_boundary) detected_any += 1;
+            if (all_boundary && detected_any + 1 < static_cast<int>(mConfig.NumLayers)) detected_any += 1;
         }
         return detected_any;
     };

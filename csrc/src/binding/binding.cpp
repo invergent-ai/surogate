@@ -1783,9 +1783,11 @@ NB_MODULE(_surogate, m) {
                 nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<std::int32_t*>(p); });
                 return nb::ndarray<nb::numpy, std::int32_t, nb::ndim<1>>(data, {n}, owner);
             },
-            "Top-1 token per position of the last scoring pass (compute_logprobs or "
-            "dispatch_pp_forward_logprobs_multigpu), flat in the same layout as its log-probs; -1 where the "
-            "target was masked or the window was not run.")
+            "Top-1 token per position of the last scoring pass, flat in the same layout as its log-probs; -1 "
+            "where the target was masked. compute_logprobs fills it only with SUROGATE_LOGPROB_ARGMAX=1 and "
+            "leaves it empty otherwise. dispatch_pp_forward_logprobs_multigpu fills it only with "
+            "SUROGATE_LOGPROB_NO_GRAD=1 (-1 also for the windows the pass did not run) and leaves all -1 "
+            "otherwise.")
         .def(
             "set_moe_act_input_scales",
             [](MultiGPUPyTrainer* trainer, nb::ndarray<float, nb::ndim<3>, nb::c_contig> scales) {

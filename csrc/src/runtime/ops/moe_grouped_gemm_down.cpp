@@ -224,6 +224,15 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_down(const CompiledOp& op) {
             throw std::runtime_error("moe_grouped_gemm_down: SUROGATE_TRAIN_W4A4_EMULATION=1 needs the experts' input scales "
                                      "(set_moe_act_input_scales) for layer " + std::to_string(layer_idx_any));
         }
+        // The kernel reads input_scale[e] for the rows of offsets slot e: the slots must be the global experts.
+        if (mOptions.EPSize > 1 || is_llep_active || num_experts != mRunState.moe_act_scale_experts) {
+            throw std::runtime_error("moe_grouped_gemm_down: SUROGATE_TRAIN_W4A4_EMULATION=1 needs every expert on "
+                                     "this rank, numbered globally 0.." +
+                                     std::to_string(mRunState.moe_act_scale_experts - 1) +
+                                     " (no expert parallelism, no LLEP); this layer routes over " +
+                                     std::to_string(num_experts) + " experts with EP " +
+                                     std::to_string(mOptions.EPSize));
+        }
         base_inp = mRunState.temp_alloc(inp.DType, {total_tokens, static_cast<long>(intermediate_size)}, "moe_grouped_gemm_down_w4a4_in");
         mTemps.push_back(base_inp);
         moe_nvfp4_act_fake_quant(base_inp.get<nv_bfloat16>(), inp.get<nv_bfloat16>(), expert_offsets.get<int>(),

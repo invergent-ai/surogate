@@ -1,8 +1,9 @@
 // Qwen4 PLE kernels (kernels/qwen4_ple.cu) on a small geometry against a double-precision CPU reference:
 // (1) rows: the engine's hash, exact; (2) forward: residual' within BF16 rounding of the reference; (3) a row split
-// into two windows with the history / tail carry gives the one-window values bit for bit; (4) backward: d_residual
-// equals central finite differences of the reference's sum(d_out * residual'), and the two-window backward with the
-// tail-gradient carry equals the one-window backward.
+// into two, four or eight windows (the last two shorter than the convolution history) with the history / tail carry
+// gives the one-window values bit for bit; (4) backward: d_residual equals central finite differences of the
+// reference's sum(d_out * residual'), and the split backward with the tail-gradient carry equals the one-window
+// backward. A second case runs the convolution kernels on one window of more than 65,535 tokens.
 #include <catch2/catch_test_macros.hpp>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -144,9 +145,11 @@ struct Fixture {
     }
 };
 
-// Double-precision reference of residual' for a residual (key / value fixed).
+// Double-precision reference of residual' for a residual (key / value fixed). `scale` (optional) gets, per value,
+// |r| + 2 |gv| + |silu(a)| + 1.1 sum_k |w_k n_k|: the magnitudes the kernels' BF16 roundings scale with (see the
+// forward check).
 std::vector<double> reference(const Fixture& f, const std::vector<double>& r, const std::vector<nv_bfloat16>& key,
-                              const std::vector<nv_bfloat16>& value) {
+                              const std::vector<nv_bfloat16>& value, std::vector<double>* scale = nullptr) {
     auto F = [](nv_bfloat16 v) { return static_cast<double>(__bfloat162float(v)); };
     std::vector<double> gv(r.size()), n(r.size()), out(r.size());
     for (int i = 0; i < B * T; ++i) {
@@ -177,16 +180,23 @@ std::vector<double> reference(const Fixture& f, const std::vector<double>& r, co
             }
         }
     }
+    if (scale) scale->assign(r.size(), 0.0);
     for (int b = 0; b < B; ++b)
         for (int t = 0; t < T; ++t)
             for (int c = 0; c < W; ++c) {
-                double a = 0;
+                double a = 0, taps = 0;
                 for (int k = 0; k < K; ++k) {
                     const int p = t - (K - 1 - k) * DIL;
-                    if (p >= 0) a += F(f.conv[c * K + k]) * n[(static_cast<std::size_t>(b) * T + p) * W + c];
+                    if (p >= 0) {
+                        const double wn = F(f.conv[c * K + k]) * n[(static_cast<std::size_t>(b) * T + p) * W + c];
+                        a += wn;
+                        taps += std::fabs(wn);
+                    }
                 }
                 const std::size_t j = (static_cast<std::size_t>(b) * T + t) * W + c;
-                out[j] = r[j] + gv[j] + a / (1 + std::exp(-a));
+                const double silu = a / (1 + std::exp(-a));
+                out[j] = r[j] + gv[j] + silu;
+                if (scale) (*scale)[j] = std::fabs(r[j]) + 2 * std::fabs(gv[j]) + std::fabs(silu) + 1.1 * taps;
             }
     return out;
 }
@@ -294,34 +304,45 @@ TEST_CASE("qwen4_ple: rows, forward, window carry and backward", "[qwen4_ple]") 
     // Forward within BF16 rounding of the double reference.
     std::vector<double> r(f.residual.size());
     for (std::size_t i = 0; i < r.size(); ++i) r[i] = __bfloat162float(f.residual[i]);
-    const auto ref = reference(f, r, key, value);
-    // residual' = bf16(r + gv + silu(a)) with |r| ~ 1: the output's rounding (and gv / n stored in BF16) scale with
-    // the summands, not with the sum, which may cancel. Bound: 2^-7 (1 + |r|) + 1e-3 per value.
+    std::vector<double> scale;
+    const auto ref = reference(f, r, key, value, &scale);
+    // residual' = bf16(r + gv + silu(a)), with gv and n stored in BF16 before the sum and the convolution. A BF16
+    // rounding is within 2^-8 of its value's magnitude and |silu'| <= 1.1, so per value
+    //   |error| <= 2^-8 (|r| + |gv| + |silu(a)|)   the output's rounding
+    //            + 2^-8 |gv|                        gv stored in BF16
+    //            + 1.1 * 2^-8 sum_k |w_k n_k|       n stored in BF16, through the convolution
+    // = 2^-8 * scale (reference). 1 % and 1e-3 cover the FP32 gate (fast math) and sums; a wrong gate, row or scale
+    // moves values by O(|gv|) or more, far above this.
     double worst = 0;
     for (std::size_t i = 0; i < ref.size(); ++i) {
         const double err = std::fabs(__bfloat162float(one.out[i]) - ref[i]);
-        worst = std::max(worst, err / (std::ldexp(1.0, -7) * (1.0 + std::fabs(r[i])) + 1e-3));
+        worst = std::max(worst, err / (1.01 * std::ldexp(scale[i], -8) + 1e-3));
     }
     CHECK(worst < 1.0);
 
-    // Two windows with the carries == one window: forward bit for bit, backward within float rounding.
-    std::vector<int> rows_two;
-    const GpuRun two = run_gpu(f, key, value, 2, &rows_two);
-    CHECK(rows_two == rows_cpu);
-    long fdiff = 0;
-    for (std::size_t i = 0; i < one.out.size(); ++i) {
-        std::uint16_t a, b;
-        std::memcpy(&a, &one.out[i], 2);
-        std::memcpy(&b, &two.out[i], 2);
-        fdiff += a != b;
+    // Two, four and eight windows with the carries == one window: forward bit for bit, backward within float
+    // rounding. Four and eight windows (6 and 3 tokens) are shorter than the convolution history (9), so the tail
+    // and its gradient reach back across several windows.
+    for (const int windows : {2, 4, 8}) {
+        CAPTURE(windows);
+        std::vector<int> rows_split;
+        const GpuRun split = run_gpu(f, key, value, windows, &rows_split);
+        CHECK(rows_split == rows_cpu);
+        long fdiff = 0;
+        for (std::size_t i = 0; i < one.out.size(); ++i) {
+            std::uint16_t a, b;
+            std::memcpy(&a, &one.out[i], 2);
+            std::memcpy(&b, &split.out[i], 2);
+            fdiff += a != b;
+        }
+        CHECK(fdiff == 0);
+        double bworst = 0;
+        for (std::size_t i = 0; i < one.d_res.size(); ++i) {
+            const double a = __bfloat162float(one.d_res[i]), b = __bfloat162float(split.d_res[i]);
+            bworst = std::max(bworst, std::fabs(a - b) / (1e-2 + std::fabs(a)));
+        }
+        CHECK(bworst < 1e-2);
     }
-    CHECK(fdiff == 0);
-    double bworst = 0;
-    for (std::size_t i = 0; i < one.d_res.size(); ++i) {
-        const double a = __bfloat162float(one.d_res[i]), b = __bfloat162float(two.d_res[i]);
-        bworst = std::max(bworst, std::fabs(a - b) / (1e-2 + std::fabs(a)));
-    }
-    CHECK(bworst < 1e-2);
 
     // Backward vs central finite differences of L = sum(d_out * residual') on the double reference, at entries of
     // both rows and every stream (the d_out identity path removed, the query path compared).
@@ -345,4 +366,92 @@ TEST_CASE("qwen4_ple: rows, forward, window carry and backward", "[qwen4_ple]") 
         if (std::fabs(got - fd) <= 2e-2 * (std::fabs(fd) + 0.05)) ++close;
     }
     CHECK(close == checked);
+}
+
+// The convolution kernels on one window of more than 65,535 tokens (beyond a CUDA grid's y limit; e.g.
+// sequence_chunks = 2 at 131,072 tokens, or an unchunked log-prob pass): r' and the convolution's d_n against a
+// double-precision recomputation from the kernels' own BF16 gv / n, and r', d_n, d_residual bit for bit against
+// the same rows run one at a time. Width 8 keeps it to about 12 MB.
+TEST_CASE("qwen4_ple: conv forward and backward past 65,535 tokens", "[qwen4_ple]") {
+    constexpr int LB = 2, LT = 32800, LS = 2, LH = 4, LW = LS * LH, LST = 2 * LS + 2;
+    constexpr long LN = static_cast<long>(LB) * LT;
+    static_assert(LN > 65535, "the window must exceed the old grid limit");
+    std::mt19937 rng(7);
+    std::normal_distribution<float> n01(0.0F, 1.0F);
+    auto random_bf16 = [&](long n, float s) {
+        std::vector<nv_bfloat16> v(static_cast<std::size_t>(n));
+        for (auto& x : v) x = __float2bfloat16_rn(n01(rng) * s);
+        return v;
+    };
+    const auto res_h = random_bf16(LN * LW, 1.0F);
+    const auto key_h = random_bf16(LN * LW, 1.0F);
+    const auto value_h = random_bf16(LN * LH, 1.0F);
+    const auto dout_h = random_bf16(LN * LW, 1.0F);
+    const auto conv_h = random_bf16(LW * K, 0.5F);
+    Dev<nv_bfloat16> res(res_h), key(key_h), value(value_h), dout(dout_h), conv(conv_h);
+    Dev<nv_bfloat16> nk(random_bf16(LW, 0.2F)), nq(random_bf16(LW, 0.2F)), nc(random_bf16(LW, 0.2F));
+    Dev<nv_bfloat16> gated(LN * LW), normalized(LN * LW), out(LN * LW), dres(LN * LW);
+    Dev<float> stats(LN * LST), pre(LN * LW), dn(LN * LW);
+    qwen4_ple_gate_forward(gated.p, normalized.p, stats.p, res.p, key.p, value.p, nk.p, nq.p, nc.p, LN, LH, LS, EPS,
+                           nullptr);
+    qwen4_ple_conv_forward(out.p, pre.p, nullptr, res.p, gated.p, normalized.p, nullptr, conv.p, LB, LT, LW, K, DIL,
+                           nullptr);
+    qwen4_ple_backward(dres.p, dn.p, nullptr, dout.p, pre.p, nullptr, res.p, key.p, value.p, stats.p, nk.p, nq.p, nc.p,
+                       conv.p, LB, LT, LH, LS, K, DIL, EPS, nullptr);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    const auto g_h = gated.get(), n_h = normalized.get(), out_h = out.get(), dres_h = dres.get();
+    const auto pre_h = pre.get(), dn_h = dn.get();
+
+    // a = sum_k w_k n[t - back_k] (zero before the row), r' = bf16(r + gv + silu(a)) from the stored gv / n;
+    // d_n = sum_k w_k d_a[t + back_k] (within the row), d_a = d_out silu'(a) at the kernel's own a.
+    auto F = [](nv_bfloat16 v) { return static_cast<double>(__bfloat162float(v)); };
+    double worst_out = 0, worst_pre = 0, worst_dn = 0;
+    for (int b = 0; b < LB; ++b)
+        for (int t = 0; t < LT; ++t)
+            for (int c = 0; c < LW; ++c) {
+                const std::size_t i = (static_cast<std::size_t>(b) * LT + t) * LW + c;
+                double a = 0, a_mag = 0, d = 0, d_mag = 0;
+                for (int k = 0; k < K; ++k) {
+                    const int back = (K - 1 - k) * DIL;
+                    const double w = F(conv_h[static_cast<std::size_t>(c) * K + k]);
+                    if (t - back >= 0) {
+                        const double wn = w * F(n_h[i - static_cast<std::size_t>(back) * LW]);
+                        a += wn;
+                        a_mag += std::fabs(wn);
+                    }
+                    if (t + back < LT) {
+                        const std::size_t j = i + static_cast<std::size_t>(back) * LW;
+                        const double pa = pre_h[j];
+                        const double s = 1 / (1 + std::exp(-pa));
+                        const double wd = w * F(dout_h[j]) * s * (1 + pa * (1 - s));
+                        d += wd;
+                        d_mag += std::fabs(wd);
+                    }
+                }
+                const double expect = F(res_h[i]) + F(g_h[i]) + a / (1 + std::exp(-a));
+                worst_out = std::max(worst_out, std::fabs(F(out_h[i]) - expect) /
+                                                    (1.01 * std::ldexp(std::fabs(expect), -8) + 1e-5 * (1 + a_mag)));
+                worst_pre = std::max(worst_pre, std::fabs(pre_h[i] - a) / (1e-5 * (1 + a_mag)));
+                worst_dn = std::max(worst_dn, std::fabs(dn_h[i] - d) / (1e-5 * (1 + d_mag)));
+            }
+    CHECK(worst_out < 1.0);
+    CHECK(worst_pre < 1.0);
+    CHECK(worst_dn < 1.0);
+
+    // The same rows one at a time (B = 1): bit for bit.
+    Dev<nv_bfloat16> out1(LN * LW), dres1(LN * LW);
+    Dev<float> pre1(LN * LW), dn1(LN * LW);
+    for (int b = 0; b < LB; ++b) {
+        const std::size_t o = static_cast<std::size_t>(b) * LT * LW;
+        const std::size_t ov = static_cast<std::size_t>(b) * LT * LH;
+        const std::size_t os = static_cast<std::size_t>(b) * LT * LST;
+        qwen4_ple_conv_forward(out1.p + o, pre1.p + o, nullptr, res.p + o, gated.p + o, normalized.p + o, nullptr,
+                               conv.p, 1, LT, LW, K, DIL, nullptr);
+        qwen4_ple_backward(dres1.p + o, dn1.p + o, nullptr, dout.p + o, pre1.p + o, nullptr, res.p + o, key.p + o,
+                           value.p + ov, stats.p + os, nk.p, nq.p, nc.p, conv.p, 1, LT, LH, LS, K, DIL, EPS, nullptr);
+    }
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(std::memcmp(out1.get().data(), out_h.data(), out_h.size() * sizeof(nv_bfloat16)) == 0);
+    CHECK(std::memcmp(dn1.get().data(), dn_h.data(), dn_h.size() * sizeof(float)) == 0);
+    CHECK(std::memcmp(dres1.get().data(), dres_h.data(), dres_h.size() * sizeof(nv_bfloat16)) == 0);
 }

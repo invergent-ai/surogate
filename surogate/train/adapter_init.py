@@ -5,6 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+#: Target names that only select a variant of the adapted modules (no_shared_expert: the routed experts without
+#: the shared expert). An exported adapter's target_modules never lists them.
+_PSEUDO_TARGETS = frozenset({"no_shared_expert"})
+
 
 def configure_initial_adapter(config, trainer: object, *, fresh_run: bool) -> Path | None:
     """Configure merged initialization or return a trainable parent to import."""
@@ -37,7 +41,7 @@ def configure_initial_adapter(config, trainer: object, *, fresh_run: bool) -> Pa
         raise ValueError("trainable parent adapter rank does not match trainer LoRA rank")
     if float(adapter_config.get("lora_alpha", -1.0)) != float(config.lora_alpha):
         raise ValueError("trainable parent adapter alpha does not match trainer LoRA alpha")
-    if set(adapter_config.get("target_modules", ())) != set(config.lora_target_modules):
+    if set(adapter_config.get("target_modules", ())) != set(config.lora_target_modules) - _PSEUDO_TARGETS:
         raise ValueError("trainable parent adapter targets do not match trainer LoRA targets")
     return weights_path
 

@@ -2938,8 +2938,6 @@ void dpp_run_stages_interleaved(const std::vector<int>& mine, const std::vector<
     }
 }
 
-// Stage one window into a GPU's input buffers: B rows of T tokens from `inputs` (and `targets`
-// when given), rows row_tokens apart, absolute positions pos0 .. pos0 + T - 1.
 // The name under which the stage above a boundary leaves the COMPLETE gradient of a boundary tensor. When the
 // tensor is read by several ops above the boundary (Qwen4's wide residual layer{L}.res_out), its gradient arrives
 // in parts (d_<name>, d_<name>_from_N) summed by add_grad ops (d_<name>_accum_N); the complete one is the part the
@@ -2960,6 +2958,8 @@ std::string dpp_boundary_grad_name(const dsl::GraphExecutor* ge, const std::stri
     return base;
 }
 
+// Stage one window into a GPU's input buffers: B rows of T tokens from `inputs` (and `targets`
+// when given), rows row_tokens apart, absolute positions pos0 .. pos0 + T - 1.
 template <class Ctx>
 void dpp_stage_window(Ctx& ctx,
                       const std::int32_t* inputs,
@@ -3063,6 +3063,25 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
         const char* e = std::getenv("SUROGATE_LOGPROB_NO_GRAD");
         return e && e[0] == '1';
     }();
+    // Restores the scoring flags set below if the pass throws; the normal path restores them in its cleanup.
+    struct ScoringFlagsGuard {
+        MultiGPUPyTrainer* trainer;
+        bool base_model;
+        bool active = true;
+        ~ScoringFlagsGuard() {
+            if (!active) return;
+            try {
+                trainer->run_work([base = base_model](sThreadContext& ctx) {
+                    if (auto* m = dynamic_cast<dsl::DslModel*>(ctx.Model.get())) {
+                        if (base) m->set_dispatch_pp_lora_forward(true);
+                        m->set_dispatch_pp_no_grad(false);
+                    }
+                });
+            } catch (...) {
+                // A crashed worker leaves the trainer defunct; the pass's own error is the one to surface.
+            }
+        }
+    } scoring_flags_guard{this, base_model};
     run_work([base_model](sThreadContext& ctx) {
         if (auto* m = dynamic_cast<dsl::DslModel*>(ctx.Model.get())) {
             if (auto* ge = m->graph_executor()) {
@@ -3193,6 +3212,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
             m->set_dispatch_pp_no_grad(false);
         }
     });
+    scoring_flags_guard.active = false;
     // The boundaries are exactly the stage inputs the training step's forward would
     // recompute (same rows, same weights), so a GRPO step can hand them over.
     if (keep_boundaries) {

@@ -81,7 +81,8 @@ __global__ void moe_nvfp4_act_fake_quant_kernel(__nv_bfloat16* __restrict__ out,
     }
     const float sf = gs * (amax * rcp_approx_ftz(6.0F));
     const float sf8 = static_cast<float>(__nv_fp8_e4m3(sf));  // round to nearest even, saturating
-    const float out_scale = amax != 0.0F ? rcp_approx_ftz(sf8 * rcp_approx_ftz(gs)) : 0.0F;
+    // TRT-LLM tests the E4M3 scale (SFValue != 0): a scale that underflows to 0 gives 0, not rcp(0) = inf.
+    const float out_scale = sf8 != 0.0F ? rcp_approx_ftz(sf8 * rcp_approx_ftz(gs)) : 0.0F;
 #pragma unroll
     for (int i = 0; i < kBlock; ++i) {
         const float q = e2m1_rne(v[i] * out_scale);
