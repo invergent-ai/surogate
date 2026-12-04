@@ -252,6 +252,9 @@ struct GenerationRequest {
     /// Written to the request log only; it never changes what is generated.
     std::string client_request_id;
     std::string json_schema;
+    /// Debug field `debug_forced_token_ids` (served only with SUROGATE_SERVE_DEBUG_FORCED_TOKENS=1): the
+    /// output is exactly these tokens (runtime/contract/forced_tokens.h).
+    std::vector<sinfer::TokenId> debug_forced_token_ids;
     bool parallel_decoding = false;
     std::string model;
     /// A `/v1/completions` prompt, served exactly as written with no chat template. Set for a

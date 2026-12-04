@@ -528,6 +528,9 @@ struct ExecutionOptions {
     /// One-step readout for 1..256 candidate tokens; requires requested_output_tokens=1.
     /// Values are raw logits in this order, independent of sampling filters and penalties.
     std::vector<TokenId> next_token_candidates;
+    /// Debug (SUROGATE_SERVE_DEBUG_FORCED_TOKENS=1 only): the output is exactly these tokens
+    /// (runtime/contract/forced_tokens.h); empty for every other request.
+    std::vector<TokenId> forced_token_ids;
     /// Publish the completed prefix for reuse by other lanes, subject to cache capacity.
     bool cache_prompt = false;
     std::shared_ptr<const GpuPrefixKey> gpu_prefix;

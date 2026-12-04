@@ -659,6 +659,20 @@ void parse_output_features(const OJson& body, GenerationRequest& out) {
     if (body.contains("response_format") && !body.at("response_format").is_null()) {
         out.json_schema = parse_json_response_format(body.at("response_format"), "response_format");
     }
+    if (body.contains("debug_forced_token_ids") && !body.at("debug_forced_token_ids").is_null()) {
+        const OJson& ids = body.at("debug_forced_token_ids");
+        if (!ids.is_array()) {
+            bad_request("debug_forced_token_ids must be an array of integers", "debug_forced_token_ids");
+        }
+        for (const OJson& item : ids) {
+            if (!item.is_number_integer() || (!item.is_number_unsigned() && item.get<std::int64_t>() < 0) ||
+                item.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<sinfer::TokenId>::max())) {
+                bad_request("debug_forced_token_ids entries must be nonnegative 32-bit token IDs",
+                            "debug_forced_token_ids");
+            }
+            out.debug_forced_token_ids.push_back(item.get<sinfer::TokenId>());
+        }
+    }
 }
 
 Json completion_base_chunk(const std::string& id, const std::string& model,
