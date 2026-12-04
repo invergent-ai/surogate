@@ -216,17 +216,30 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_down(const CompiledOp& op) {
     Tensor out = mRunState.temp_alloc(inp.DType, out_shape, "moe_grouped_gemm_down_out");
     mTemps.push_back(out);
 
+    // W4A4 emulation (see moe_nvfp4_act_fake_quant): the base GEMM reads the FP4-quantized input.
+    Tensor base_inp = inp;
+    if (moe_w4a4_emulation_enabled() && inp.DType == ETensorDType::BF16 && total_tokens > 0) {
+        const float* act_scales = mRunState.moe_act_input_scales_for(layer_idx_any, 1);
+        if (!act_scales) {
+            throw std::runtime_error("moe_grouped_gemm_down: SUROGATE_TRAIN_W4A4_EMULATION=1 needs the experts' input scales "
+                                     "(set_moe_act_input_scales) for layer " + std::to_string(layer_idx_any));
+        }
+        base_inp = mRunState.temp_alloc(inp.DType, {total_tokens, static_cast<long>(intermediate_size)}, "moe_grouped_gemm_down_w4a4_in");
+        mTemps.push_back(base_inp);
+        moe_nvfp4_act_fake_quant(base_inp.get<nv_bfloat16>(), inp.get<nv_bfloat16>(), expert_offsets.get<int>(),
+                                 num_experts, act_scales, total_tokens, intermediate_size, mRunState.MainStream);
+    }
     if (weight_is_compact && compact.active_experts.empty()) {
         fill_zero(out, mRunState.MainStream);
     } else if (mOptions.rollout_parity() && mGlmMatmulKernels.is_ready() && !weight_is_compact && !is_llep_active &&
                mOptions.EPSize == 1) {
-        if (inp.DType != weights.DType || out.DType != inp.DType)
+        if (base_inp.DType != weights.DType || out.DType != base_inp.DType)
             throw std::runtime_error("GLM rollout parity requires matching expert activation and weight dtypes");
         mGlmMatmulKernels.grouped(out.Data,
-                                  inp.Data,
+                                  base_inp.Data,
                                   weights.Data,
                                   expert_offsets.get<int>(),
-                                  inp.DType,
+                                  base_inp.DType,
                                   num_experts,
                                   total_tokens,
                                   hidden_size,
@@ -234,13 +247,13 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_down(const CompiledOp& op) {
                                   1.0f,
                                   0.0f,
                                   mRunState.MainStream);
-    } else if (mRecipe && inp.DType == ETensorDType::BF16 && !weight_is_compact && !is_llep_active) {
+    } else if (mRecipe && base_inp.DType == ETensorDType::BF16 && !weight_is_compact && !is_llep_active) {
         // Recipe-driven MoE GEMM (the bf16 recipe: one CUTLASS grouped launch; FP8/FP4 recipes may
         // quantize). Not with LLEP, whose merged expert counts vary; the branch below handles it.
         // down weight is (E, C, D) → N=C, K=D
         modules::MoeMatmulContext ctx;
         ctx.out = out.get<nv_bfloat16>();
-        ctx.inp = inp.get<nv_bfloat16>();
+        ctx.inp = base_inp.get<nv_bfloat16>();
         ctx.weights = weights.get<nv_bfloat16>();
         ctx.expert_offsets = expert_offsets.get<int>();
         ctx.num_experts = num_experts;
@@ -265,9 +278,9 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_down(const CompiledOp& op) {
         ctx.weight_is_compact = weight_is_compact;
         attach_moe_fp8_cache(ctx, op.inputs[1].name);
         mRecipe->forward_moe_matmul(ctx);
-    } else if (inp.DType == ETensorDType::BF16) {
+    } else if (base_inp.DType == ETensorDType::BF16) {
         moe_grouped_gemm_down(out.get<nv_bfloat16>(),
-                              inp.get<nv_bfloat16>(),
+                              base_inp.get<nv_bfloat16>(),
                               weights.get<nv_bfloat16>(),
                               expert_offsets.get<int>(),
                               num_experts,
@@ -282,7 +295,7 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_down(const CompiledOp& op) {
                               llep_weight_ptrs);
     } else {
         moe_grouped_gemm_down(out.get<float>(),
-                              inp.get<float>(),
+                              base_inp.get<float>(),
                               weights.get<float>(),
                               expert_offsets.get<int>(),
                               num_experts,

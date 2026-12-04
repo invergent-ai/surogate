@@ -384,6 +384,15 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
                              V,
                              P,
                              mRunState.MainStream);
+            if (mArgmaxGpu) {
+                extract_argmax(logits,
+                               mArgmaxGpu + token_offset,
+                               tgt_slice,
+                               static_cast<int>(nano_batch_size),
+                               V,
+                               P,
+                               mRunState.MainStream);
+            }
         }
 
         if (need_lm_head) {

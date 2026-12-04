@@ -305,6 +305,14 @@ public:
     float dispatch_pp_last_grad_norm() const {
         return mDispatchPpLastGradNorm;
     }
+    // Top-1 token per position of the last scoring pass (compute_logprobs or dispatch_pp_forward_logprobs_multigpu),
+    // laid out like its log-probs; -1 where the target was masked or the window was not run.
+    const std::vector<std::int32_t>& last_logprob_argmax() const {
+        return mLastArgmax;
+    }
+    // W4A4 emulation of the routed NVFP4 experts: the checkpoint's per-expert input_scale, [layers][2][experts]
+    // (0 = gate/up, 1 = down), copied to every GPU.
+    void set_moe_act_input_scales(const float* host, int layers, int experts);
     // Apply the last deferred (stale) gradients, if any.
     void dispatch_pp_flush_pending(const optimizers::OptimizerConfig& opt_config);
     std::vector<std::pair<std::string, Tensor>> get_lora_gradients(int gpu_id);
@@ -606,6 +614,7 @@ private:
     // Boundaries kept by the last log-prob pass (keep_boundaries): [stage][microbatch] output of
     // each stage but the last, valid for the rows/stages/weights summarized by mDppKeptKey.
     std::vector<std::vector<dsl::StageBoundary>> mDppKeptBoundaries;
+    std::vector<std::int32_t> mLastArgmax;
     std::uint64_t mDppKeptKey = 0;
     // Bumped by every dispatch-PP weight update, so kept boundaries never outlive their weights.
     std::uint64_t mDppWeightVersion = 0;

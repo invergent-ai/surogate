@@ -135,6 +135,7 @@ public:
     void set_execution_request_context(const ExecutionRequest* request) {
         mExecutionRequest = request;
         mLogprobsGpu = request ? request->logprobs_gpu : nullptr;
+        mArgmaxGpu = request ? request->argmax_gpu : nullptr;
         mInvTemperatureGpu = request ? request->inv_temperature_gpu : nullptr;
         mCustomDLossGpu = request ? request->custom_dloss_gpu : nullptr;
         mSkippedBackwardTensors = request ? &request->skipped_backward_tensors : nullptr;
@@ -858,6 +859,7 @@ private:
 
     // Log-prob extraction context (null in training mode)
     float* mLogprobsGpu = nullptr;
+    std::int32_t* mArgmaxGpu = nullptr;
 
     // Custom per-token d_loss for GRPO backward (null = standard d_loss=1 seeding)
     float* mCustomDLossGpu = nullptr;

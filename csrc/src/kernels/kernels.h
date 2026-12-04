@@ -1070,6 +1070,14 @@ void qwen4_ple_backward(nv_bfloat16* d_residual, float* d_n, float* d_tail_out, 
 /// multiples of 16. Each value depends only on its own block.
 void kv_fp4_round_trip(nv_bfloat16* x, long rows, int row_channels, int region_start, int region_len,
                        cudaStream_t stream);
+/// W4A4 emulation for routed NVFP4 experts (the serving engine's TRT-LLM MoE runner quantizes the expert inputs to
+/// FP4 before its block-scaled GEMMs). `in` holds `rows` expert-sorted rows of K BF16 values (row r belongs to the
+/// expert e with expert_offsets[e] <= r < expert_offsets[e + 1]); each block of 16 is quantized as the runner does
+/// it (global scale gs = fp32(1 / input_scale[e]), block scale e4m3(gs * (amax * rcp(6))), value e2m1_rne(x *
+/// rcp(scale * rcp(gs)))) and written dequantized, bf16(e2m1 * block scale * input_scale[e]), to `out`.
+/// input_scale: [num_experts] FP32, the checkpoint's per-expert ModelOpt `input_scale`.
+void moe_nvfp4_act_fake_quant(nv_bfloat16* out, const nv_bfloat16* in, const int* expert_offsets, int num_experts,
+                              const float* input_scale, long rows, int K, cudaStream_t stream);
 void mrope_backward(Tensor& dinp,
                     const Tensor& dout,
                     const Tensor& freqs_cis,
@@ -1837,6 +1845,15 @@ void extract_logprobs(const Tensor& logits,
                       int V,
                       int P,
                       cudaStream_t stream);
+
+/// The top-1 token of every row: argmax[t] = the lowest index of the largest of logits[t, 0..V). Masked rows
+/// (target == -100) receive -1. Read with extract_logprobs on the same logits (scoring passes).
+void extract_argmax(const float* logits, int* argmax, const int* targets, int BT, int V, int P,
+                    cudaStream_t stream);
+void extract_argmax(const nv_bfloat16* logits, int* argmax, const int* targets, int BT, int V, int P,
+                    cudaStream_t stream);
+void extract_argmax(const Tensor& logits, int* argmax, const Tensor& targets, int BT, int V, int P,
+                    cudaStream_t stream);
 
 void compute_grpo_custom_dloss(float* custom_dloss,
                                float* metrics,

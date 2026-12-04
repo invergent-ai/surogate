@@ -1195,6 +1195,18 @@ void extract_logprobs(const Tensor& logits,
     }
 }
 
+void extract_argmax(const Tensor& logits, int* argmax, const Tensor& targets, int BT, int V, int P,
+                    cudaStream_t stream) {
+    const int* tgt = targets.Data ? targets.get<int>() : nullptr;
+    if (logits.DType == ETensorDType::FP32) {
+        extract_argmax(logits.get<float>(), argmax, tgt, BT, V, P, stream);
+    } else if (logits.DType == ETensorDType::BF16) {
+        extract_argmax(logits.get<nv_bfloat16>(), argmax, tgt, BT, V, P, stream);
+    } else {
+        throw std::runtime_error("extract_argmax: unsupported logits dtype");
+    }
+}
+
 void scale_logits_rows(Tensor& logits, const float* inv_temperature, int BT, int V, int P, cudaStream_t stream) {
     if (!inv_temperature) {
         return;

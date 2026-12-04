@@ -3017,6 +3017,14 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
     // ops produce *before* it can form its per-token gradients.
     // base_model: the same pass without the LoRA delta (the base model's log-probs, e.g. a KL
     // anchor's reference). It leaves a policy pass's kept boundaries and chunk states alone.
+    // No-grad scoring (opt-in: SUROGATE_LOGPROB_NO_GRAD=1, set by the IR builder for Qwen4 graphs; otherwise the
+    // training forward with its saves, as before): nothing reads this pass's saves -- the train step's backward
+    // re-forwards each stage -- so the stages keep none, and the loss stage scores through the lm-head op's
+    // log-prob mode.
+    static const bool no_grad = [] {
+        const char* e = std::getenv("SUROGATE_LOGPROB_NO_GRAD");
+        return e && e[0] == '1';
+    }();
     run_work([base_model](sThreadContext& ctx) {
         if (auto* m = dynamic_cast<dsl::DslModel*>(ctx.Model.get())) {
             if (auto* ge = m->graph_executor()) {
@@ -3024,12 +3032,15 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                 if (!base_model) ge->invalidate_sequence_chunk_snapshots();
             }
             if (base_model) m->set_dispatch_pp_lora_forward(false);
+            m->set_dispatch_pp_no_grad(no_grad);
         }
     });
     timer.mark("reset");
     const bool keep_chunk_state = keep_boundaries && C > 1 && !dpp_kv_sweep_forced();
 
     std::vector<float> logprobs(static_cast<std::size_t>(M) * static_cast<std::size_t>(mb_stride), 0.0f);
+    mLastArgmax.assign(logprobs.size(), -1);
+    std::int32_t* am_out = mLastArgmax.data();
     const int units = M * C;
     std::vector<std::vector<Boundary>> fwd_out(static_cast<std::size_t>(num_stages),
                                                std::vector<Boundary>(static_cast<std::size_t>(units)));
@@ -3053,7 +3064,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
         const std::vector<int>* orderp = &fwd_order;
         dispatch_async(
             [this, inputs, targets, mb_stride, row_tokens, C, units, occ, num_stages, mine, orderp, fwd_outp, &los,
-             &his, readyp, lp_out, keep_chunk_state](sThreadContext& ctx) {
+             &his, readyp, lp_out, am_out, keep_chunk_state](sThreadContext& ctx) {
                 auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
                 if (!model) throw std::runtime_error("dispatch_pp_forward_logprobs_multigpu: DSL model required");
                 auto* ge = model->graph_executor();
@@ -3091,6 +3102,12 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                             std::copy(lp.begin(),
                                       lp.begin() + std::min<std::size_t>(lp.size(), static_cast<std::size_t>(B) * T),
                                       lp_out + window);
+                            if (model->dispatch_pp_no_grad()) {
+                                const auto& am = model->last_argmax();
+                                std::copy(am.begin(),
+                                          am.begin() + std::min<std::size_t>(am.size(), static_cast<std::size_t>(B) * T),
+                                          am_out + window);
+                            }
                         } else {
                             model->dispatch_pp_forward_stage(ctx.Model->get_input_buffer(),
                                                              ctx.Model->get_position_ids_buffer(),
@@ -3135,6 +3152,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                 ge->dispatch_reset_stack();
             }
             if (base_model) m->set_dispatch_pp_lora_forward(true);
+            m->set_dispatch_pp_no_grad(false);
         }
     });
     // The boundaries are exactly the stage inputs the training step's forward would
@@ -4263,7 +4281,7 @@ std::vector<float> MultiGPUPyTrainer::compute_logprobs(const std::int32_t* input
                                                        const std::int32_t* position_ids,
                                                        const float* temperatures) {
     std::vector<float> result;
-    run_work([&result, input_ids, targets, B, T, use_lora, position_ids, temperatures](sThreadContext& ctx) {
+    run_work([this, &result, input_ids, targets, B, T, use_lora, position_ids, temperatures](sThreadContext& ctx) {
         auto* dsl_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
         if (!dsl_model) {
             throw std::runtime_error("compute_logprobs: model is not a DslModel");
@@ -4273,9 +4291,20 @@ std::vector<float> MultiGPUPyTrainer::compute_logprobs(const std::int32_t* input
                 ->compute_logprobs(input_ids, targets, B, T, use_lora, *ctx.Communicator, position_ids, temperatures);
         if (ctx.Communicator->local_rank() == 0) {
             result = std::move(logprobs);
+            mLastArgmax = dsl_model->last_argmax();
         }
     });
     return result;
+}
+
+void MultiGPUPyTrainer::set_moe_act_input_scales(const float* host, int layers, int experts) {
+    run_work([host, layers, experts](sThreadContext& ctx) {
+        auto* dsl_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
+        if (!dsl_model) {
+            throw std::runtime_error("set_moe_act_input_scales: model is not a DslModel");
+        }
+        dsl_model->set_moe_act_input_scales(host, layers, experts);
+    });
 }
 
 void MultiGPUPyTrainer::step_with_custom_loss(const std::int32_t* inputs,

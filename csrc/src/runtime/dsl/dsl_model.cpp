@@ -1611,7 +1611,12 @@ DslModel::DslModel(const PretrainedConfig& config,
     }
 }
 
-DslModel::~DslModel() = default;
+DslModel::~DslModel() {
+    // Scoring scratch and the W4A4 scale table (plain cudaMalloc; errors at teardown are not actionable).
+    if (mScoreLpDev) cudaFree(mScoreLpDev);
+    if (mScoreArgmaxDev) cudaFree(mScoreArgmaxDev);
+    if (mMoeActScalesDev) cudaFree(mMoeActScalesDev);
+}
 
 const GraphExecutor* DslModel::graph_executor() const {
     return dynamic_cast<const GraphExecutor*>(mExecutor.get());

@@ -1152,6 +1152,21 @@ void CompiledExecutor::handle_layer_end(int layer_idx) {
         mRunState.mark_residual_ready(layer_idx, mRunState.MainStream);
         mRunState.put_residual(layer_idx, mRunState.side_stream());
     }
+
+    // No-grad scoring passes (forward-only requests that keep no saves for a backward): an op-managed persistent
+    // buffer of layer L-1 (GDN states, q/k-norm and RoPE outputs, MoE bookkeeping, ...) has no reader once layer L
+    // has consumed L-1's output, so recycle it into the pool at the end of layer L. Memory then stays at about two
+    // layers' worth instead of growing with depth (Qwen4 at 4,096 tokens: 6.3 GB after 9 layers before this).
+    // Opt-in: SUROGATE_NO_GRAD_RETIRE=1 (set by the IR builder for Qwen4 graphs). A model whose later layers read
+    // an earlier layer's op buffers (shared K/V, for example) must not set it.
+    static const bool no_grad_retire = [] {
+        const char* e = std::getenv("SUROGATE_NO_GRAD_RETIRE");
+        return e && e[0] == '1';
+    }();
+    if (no_grad_retire && !mCapturing && !mInBackwardPass && layer_idx > 0 && mExecutionRequest &&
+        mExecutionRequest->disable_forward_saves && !mExecutionRequest->decoding() && mCurrentGraph) {
+        retire_saved_layers(mCurrentGraph, nullptr, layer_idx - 1, layer_idx - 1);
+    }
 }
 
 // ============================================================================

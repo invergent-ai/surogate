@@ -1754,6 +1754,32 @@ NB_MODULE(_surogate, m) {
             nb::arg("opt_config"),
             "Apply the last deferred (stale) dispatch-PP gradients, if any.")
         .def(
+            "last_logprob_argmax",
+            [](MultiGPUPyTrainer* trainer) {
+                const auto& am = trainer->last_logprob_argmax();
+                const std::size_t n = am.size();
+                auto* data = new std::int32_t[n];
+                std::copy(am.begin(), am.end(), data);
+                nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<std::int32_t*>(p); });
+                return nb::ndarray<nb::numpy, std::int32_t, nb::ndim<1>>(data, {n}, owner);
+            },
+            "Top-1 token per position of the last scoring pass (compute_logprobs or "
+            "dispatch_pp_forward_logprobs_multigpu), flat in the same layout as its log-probs; -1 where the "
+            "target was masked or the window was not run.")
+        .def(
+            "set_moe_act_input_scales",
+            [](MultiGPUPyTrainer* trainer, nb::ndarray<float, nb::ndim<3>, nb::c_contig> scales) {
+                if (scales.shape(1) != 2) {
+                    throw std::invalid_argument("set_moe_act_input_scales: expected [layers][2][experts]");
+                }
+                trainer->set_moe_act_input_scales(scales.data(),
+                                                  static_cast<int>(scales.shape(0)),
+                                                  static_cast<int>(scales.shape(2)));
+            },
+            nb::arg("scales"),
+            "W4A4 emulation of routed NVFP4 experts (SUROGATE_TRAIN_W4A4_EMULATION=1): the checkpoint's per-expert "
+            "ModelOpt input_scale as float32 [layers][2][experts] (0 = gate/up input, 1 = down input).")
+        .def(
             "dispatch_pp_last_grad_norm",
             [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_last_grad_norm(); },
             "Grad norm from the last dispatch-PP optimizer apply (for the loss display).")

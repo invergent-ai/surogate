@@ -529,6 +529,17 @@ public:
         return mRoutingCapture;
     }
 
+    /// W4A4 emulation of routed NVFP4 experts: the checkpoint's per-expert `input_scale`, device FP32
+    /// [layers][2][experts] (projection 0 = gate/up input, 1 = down input), owned by the model. nullptr when unset.
+    const float* moe_act_input_scale = nullptr;
+    int moe_act_scale_layers = 0;
+    int moe_act_scale_experts = 0;
+    /// The scales of one layer's projection, or nullptr when the layer is outside the table.
+    [[nodiscard]] const float* moe_act_input_scales_for(int layer_idx, int projection) const noexcept {
+        if (!moe_act_input_scale || layer_idx < 0 || layer_idx >= moe_act_scale_layers) return nullptr;
+        return moe_act_input_scale + (static_cast<long>(layer_idx) * 2 + projection) * moe_act_scale_experts;
+    }
+
 private:
     RoutingCaptureState mRoutingCapture;
     CompiledExecutor* mActiveExecutor = nullptr;  // unowned back-ref

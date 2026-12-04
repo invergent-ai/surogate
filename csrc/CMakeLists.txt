@@ -586,6 +586,7 @@ target_sources(surogate-common PRIVATE
     src/kernels/column_scale.cu
     src/kernels/rope.cu
     src/kernels/kv_fp4_round_trip.cu
+    src/kernels/moe_nvfp4_act_quant.cu
     src/kernels/qwen4_ple.cu
     src/kernels/mrope.cu
     src/kernels/mask_scatter.cu
@@ -1645,6 +1646,10 @@ set_source_files_properties(${SERVE_ROOT}/ops/kv_fp4_round_trip/kv_fp4_round_tri
   PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
 # The trainer's copy of the same arithmetic (kernels/kv_fp4_round_trip.cu): bit-equal to the engine's.
 set_source_files_properties(src/kernels/kv_fp4_round_trip.cu
+  PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
+# W4A4 emulation of the routed NVFP4 experts (kernels/moe_nvfp4_act_quant.cu): the TRT-LLM runner's activation
+# quantization, product for product.
+set_source_files_properties(src/kernels/moe_nvfp4_act_quant.cu
   PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
 # Inkling-2-Mini DSpark drafter ops (api/ops/dspark.h). -fmad=false: unfused like
 # the Python reference (dspark_ref.py); only the inkling2 target calls them.

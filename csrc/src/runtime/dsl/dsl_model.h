@@ -255,6 +255,23 @@ public:
     // Forwards with or without the LoRA delta: off detaches the executor's LoRA run state, as
     // compute_ref_logprobs does, so the base model's log-probs come from the policy's kernels.
     void set_dispatch_pp_lora_forward(bool on);
+    // No-grad scoring under dispatch-PP: stage forwards keep no saves (and recycle each layer's op buffers), and the
+    // loss stage writes log-probs + the top-1 token through the scoring kernels instead of the training loss.
+    void set_dispatch_pp_no_grad(bool on) {
+        mDispatchPpNoGrad = on;
+    }
+    [[nodiscard]] bool dispatch_pp_no_grad() const {
+        return mDispatchPpNoGrad;
+    }
+    // Top-1 token per position of the last scoring forward (compute_logprobs, or a no-grad dispatch-PP loss stage),
+    // B*T entries, -1 where the target was masked.
+    [[nodiscard]] const std::vector<std::int32_t>& last_argmax() const {
+        return mLastArgmax;
+    }
+    // W4A4 emulation of the routed NVFP4 experts: the checkpoint's per-expert ModelOpt input_scale, host array
+    // [layers][2][experts] (0 = gate/up input, 1 = down input), copied to this GPU. Used by the MoE GEMM ops when
+    // SUROGATE_TRAIN_W4A4_EMULATION=1.
+    void set_moe_act_input_scales(const float* host, int layers, int experts);
     // Valid (non-pad) tokens the loss stage counted for the last microbatch; the multi-GPU
     // trainer sums these across microbatches and publishes the total via the setter below so
     // dispatch_pp_apply_optimizer (which runs on the master GPU, not the loss GPU) can scale
@@ -741,6 +758,14 @@ private:
     // so the optimizer must skip the cross-GPU grad/norm all-reduce that would
     // deadlock waiting for the idle pool.
     bool mDispatchPpLocalGrads = false;
+    bool mDispatchPpNoGrad = false;
+    std::vector<std::int32_t> mLastArgmax;
+    // Scoring scratch (device): per-position log-probs and top-1 ids for no-grad passes; grown on demand.
+    float* mScoreLpDev = nullptr;
+    std::int32_t* mScoreArgmaxDev = nullptr;
+    std::size_t mScoreCap = 0;
+    void ensure_score_scratch(std::size_t tokens);
+    float* mMoeActScalesDev = nullptr;
     float mDispatchPpLastLoss = 0.0f;         // mean loss stashed by the dispatch backward's forward
     int mDispatchPpLossValidTokens = 0;       // valid (non-pad) target tokens the loss stage counted
                                               // for the current microbatch (read back per microbatch)
