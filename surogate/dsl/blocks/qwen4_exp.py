@@ -189,6 +189,17 @@ class _Qwen4ExpMoEMixin:
     """The MoE tail shared by both block types: routed softmax top-k (renormalised)
     plus the sigmoid-gated shared expert, fed by the ffn-side hyper-connection mix."""
 
+    def _block_residual(self, residual):
+        """The block's output residual streams as a block activation (``blocks[L].res_out``): the tensor a
+        dispatch-PP stage hands to the next (the model's ``stage_boundary_fields``), and whose gradient comes back."""
+        self._register_activation(
+            "res_out",
+            ("B", "T", self.SC),
+            share_policy="per_layer",
+            description="Residual streams leaving the block (dispatch-PP stage boundary)",
+        )
+        return self._view(residual, [B, T, self.SC], name="res_out")
+
     def _moe_tail(self, h_flat):
         moe_out = self.moe(h_flat)
         shared_out = self.shared_expert(h_flat)
@@ -301,7 +312,7 @@ class Qwen4ExpAttentionBlock(nn.Block, _Qwen4ExpMoEMixin):
         h_flat = self._view(h2, [B * T, self.C], name="moe_in_flat")
         out = self._moe_tail(h_flat)
         residual = self.hc_ffn_combine(residual, out, inject_f)
-        return out, residual
+        return out, self._block_residual(residual)
 
 
 class Qwen4ExpLinearBlock(nn.Block, _Qwen4ExpMoEMixin):
@@ -399,7 +410,7 @@ class Qwen4ExpLinearBlock(nn.Block, _Qwen4ExpMoEMixin):
         h_flat = self._view(h2, [B * T, self.C], name="moe_in_flat")
         out = self._moe_tail(h_flat)
         residual = self.hc_ffn_combine(residual, out, inject_f)
-        return out, residual
+        return out, self._block_residual(residual)
 
 
 class Qwen4ExpPleLinearBlock(Qwen4ExpLinearBlock):

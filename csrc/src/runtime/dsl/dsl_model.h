@@ -156,6 +156,13 @@ public:
     // debug readers (debug_read_residual_bytes / last_block_hidden_f32).
     // include_head=false stops the last stage at its last block (no final norm, lm-head or
     // loss), for a chunked backward's KV sweep, which only rebuilds the blocks' chunk state.
+    /// dispatch-PP stage boundary: the two tensors of block `layer` that the next stage reads (its residual and its
+    /// sublayer output); their gradients, backward, are the same names with a "d_" prefix. Default
+    /// blocks[L].res_att / blocks[L].mlp_down; a model may declare others in its IR config as
+    /// "stage_boundary_fields" = "<residual template>,<output template>" with {L} for the layer index (qwen4_exp:
+    /// "layer{L}.res_out,blocks[{L}].mlp_down", its wide hyper-connection residual).
+    [[nodiscard]] std::pair<std::string, std::string> stage_boundary_names(int layer) const;
+
     void dispatch_pp_forward_stage(Tensor inputs,
                                    Tensor position_ids,
                                    NCCLCommunicator& comm,

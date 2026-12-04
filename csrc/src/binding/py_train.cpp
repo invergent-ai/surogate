@@ -2713,8 +2713,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_hidden_multigpu(const 
                 if (is_last) {
                     final_hidden = ge->last_block_hidden_f32();
                 } else {
-                    const std::string res_name = "blocks[" + std::to_string(hi) + "].res_att";
-                    const std::string x_name = "blocks[" + std::to_string(hi) + "].mlp_down";
+                    const auto [res_name, x_name] = model->stage_boundary_names(hi);
                     next_boundary.emplace_back(res_name, ge->read_named_bytes(res_name));
                     next_boundary.emplace_back(x_name, ge->read_named_bytes(x_name));
                     // Drop the preserved stage's stack allocations now that the
@@ -2777,8 +2776,9 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_grad_norms_multigpu(const std:
                 auto* ge = model->graph_executor();
                 stage_norms = ge->block_grad_norms();
                 if (lo > 0) {
-                    const std::string rn = "d_blocks[" + std::to_string(lo - 1) + "].res_att";
-                    const std::string xn = "d_blocks[" + std::to_string(lo - 1) + "].mlp_down";
+                    const auto [res_fwd, x_fwd] = model->stage_boundary_names(lo - 1);
+                    const std::string rn = "d_" + res_fwd;
+                    const std::string xn = "d_" + x_fwd;
                     next_boundary.emplace_back(rn, ge->read_named_bytes(rn));
                     next_boundary.emplace_back(xn, ge->read_named_bytes(xn));
                 }
@@ -3066,8 +3066,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                     const bool is_loss = (s == num_stages - 1);
                     std::vector<Boundary>* my_out = &(*fwd_outp)[static_cast<std::size_t>(s)];
                     std::vector<Boundary>* up_out = (s > 0) ? &(*fwd_outp)[static_cast<std::size_t>(s - 1)] : nullptr;
-                    const std::string rn = "blocks[" + std::to_string(hi) + "].res_att";
-                    const std::string xn = "blocks[" + std::to_string(hi) + "].mlp_down";
+                    const auto [rn, xn] = model->stage_boundary_names(hi);
                     const int u = (*orderp)[k];
                     const int m = u / C;
                     const int c = u % C;
@@ -3294,8 +3293,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                     auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
                     if (!model) throw std::runtime_error("dispatch_pp_train_step_multigpu: DSL model required");
                     auto* ge = model->graph_executor();
-                    const std::string rn = "blocks[" + std::to_string(hi) + "].res_att";
-                    const std::string xn = "blocks[" + std::to_string(hi) + "].mlp_down";
+                    const auto [rn, xn] = model->stage_boundary_names(hi);
                     for (int m = 0; m < M; ++m) {
                         for (int c = 0; c < (*occ)[static_cast<std::size_t>(m)]; ++c) {
                             const int u = m * C + c;
@@ -3412,8 +3410,9 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                         std::vector<Boundary>* up_g =
                             (s < num_stages - 1) ? &(*grad_outp)[static_cast<std::size_t>(s + 1)] : nullptr;
                         std::vector<Boundary>* sin = &(*stage_inputsp)[static_cast<std::size_t>(s)];
-                        const std::string rn = "d_blocks[" + std::to_string(lo - 1) + "].res_att";
-                        const std::string xn = "d_blocks[" + std::to_string(lo - 1) + "].mlp_down";
+                        const auto [res_fwd, x_fwd] = model->stage_boundary_names(lo - 1);
+                        const std::string rn = "d_" + res_fwd;
+                        const std::string xn = "d_" + x_fwd;
                         const int u = (*orderp)[k];
                         const int m = u / C;
                         const int c = u % C;

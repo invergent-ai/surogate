@@ -598,7 +598,12 @@ void CompiledExecutor::apply_named_inject() {
         t.Rank = 3;
         t.Sizes[0] = mB;
         t.Sizes[1] = mT;
-        t.Sizes[2] = H;
+        // [B, T, width] BF16: the width is whatever the boundary carries -- H for the usual residual / sublayer
+        // output, hc_count * H for a hyper-connected model's residual streams.
+        const long tokens = static_cast<long>(mB) * static_cast<long>(mT);
+        t.Sizes[2] = tokens > 0 && bytes.size() % (static_cast<std::size_t>(tokens) * 2) == 0
+                         ? static_cast<long>(bytes.size() / (static_cast<std::size_t>(tokens) * 2))
+                         : H;
         t.Device = dev;
         t.Data = static_cast<std::byte*>(buf);
         bind_tensor(name, t);

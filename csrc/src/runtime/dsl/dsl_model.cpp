@@ -1978,4 +1978,26 @@ ITensorContainer& DslModel::opt_variance_scales() {
     return mEmpty;
 }
 
+std::pair<std::string, std::string> DslModel::stage_boundary_names(int layer) const {
+    std::string res = "blocks[{L}].res_att", out = "blocks[{L}].mlp_down";
+    if (mModule != nullptr) {
+        if (auto v = get_string_attr(mModule->config, "stage_boundary_fields")) {
+            const auto comma = v->find(',');
+            if (comma == std::string::npos || comma == 0 || comma + 1 >= v->size()) {
+                throw std::runtime_error("stage_boundary_fields must be \"<residual>,<output>\", got \"" + *v + "\"");
+            }
+            res = v->substr(0, comma);
+            out = v->substr(comma + 1);
+        }
+    }
+    const std::string index = std::to_string(layer);
+    auto fill = [&](std::string name) {
+        for (std::size_t at = name.find("{L}"); at != std::string::npos; at = name.find("{L}", at + index.size())) {
+            name.replace(at, 3, index);
+        }
+        return name;
+    };
+    return {fill(res), fill(out)};
+}
+
 }  // namespace dsl

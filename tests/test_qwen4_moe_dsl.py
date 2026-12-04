@@ -149,6 +149,10 @@ class TestQwen4MoeMini:
         assert op["attrs"]["int_params"] == [4, 3, 8, 128, 4, 4, 7, 1]
         mapping = mod.get("hf_mapping") or {}
         assert mapping["blocks[1].ple_conv_weight"] == "model.layers.1.ple.conv1d.weight"
+        # dispatch-PP boundary: the wide residual each block leaves, by the names the graph uses.
+        assert mod["config"].get("stage_boundary_fields") == "layer{L}.res_out,blocks[{L}].mlp_down"
+        names = json.dumps(ops)
+        assert '"layer0.res_out"' in names and '"blocks[0].mlp_down"' in names
         consumers = [o for o in ops if "blocks[1].ple_out" in o.get("inputs", [])]
         assert consumers, "the PLE output must feed layer 1"
         flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}

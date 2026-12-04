@@ -301,6 +301,8 @@ class _Qwen4ExpBase(nn.Model):
 
         self.hc_count = hc_count
         self.hc_lowrank = hc_lowrank
+        # dispatch-PP hands the wide residual between stages (csrc DslModel::stage_boundary_fields).
+        self.stage_boundary_fields = "layer{L}.res_out,blocks[{L}].mlp_down"
         self.output_gate_type = output_gate_type
         self.gdn_gate_sigmoid = output_gate_type == "sigmoid"
 
