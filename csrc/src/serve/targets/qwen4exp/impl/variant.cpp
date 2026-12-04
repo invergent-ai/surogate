@@ -170,9 +170,28 @@ void dump_tensor(const Tensor& tensor, const std::string& name, int forward, cud
 int g_dump_layer = -1;
 int g_dump_block = 0; // mixes seen in the current layer: 0 = mixer block, 1 = MLP block
 
+// SUROGATE_SERVE_DUMP_MIN_COLUMNS=N: forwards narrower than N columns (warmup and captured decode steps) are not
+// counted or written. A forward under CUDA graph capture is never counted (the dump synchronises the stream).
+int dump_min_columns() {
+    static const int min = [] {
+        const char* raw = std::getenv("SUROGATE_SERVE_DUMP_MIN_COLUMNS");
+        return raw != nullptr && *raw ? std::atoi(raw) : 0;
+    }();
+    return min;
+}
+
+bool stream_capturing(cudaStream_t stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone;
+}
+
 void maybe_dump_layer(int layer, const Tensor& residual, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
     if (dump.dir.empty() || residual.ne[1] > 64) { return; }
+    if (residual.ne[1] < dump_min_columns() || stream_capturing(stream)) {
+        if (layer == 0) { g_dump_layer = -1; }
+        return;
+    }
     if (layer == 0) { dump.forward += 1; }
     g_dump_layer = layer;
     g_dump_block = 0;
@@ -184,7 +203,7 @@ void maybe_dump_layer(int layer, const Tensor& residual, cudaStream_t stream) {
 void maybe_dump_block(const char* tag, const Tensor& tensor, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
     if (dump.dir.empty() || tensor.ne[1] > 64 || dump.forward > dump.limit || dump.forward <= dump.skip ||
-        g_dump_layer < 0 || (g_dump_layer > 1 && !dump_all_blocks())) {
+        g_dump_layer < 0 || (g_dump_layer > 1 && !dump_all_blocks()) || stream_capturing(stream)) {
         return;
     }
     dump_tensor(tensor,
@@ -195,7 +214,10 @@ void maybe_dump_block(const char* tag, const Tensor& tensor, cudaStream_t stream
 
 void maybe_dump_final(const Tensor& hidden, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
-    if (dump.dir.empty() || hidden.ne[1] > 64 || dump.forward > dump.limit || dump.forward <= dump.skip) { return; }
+    if (dump.dir.empty() || hidden.ne[1] > 64 || dump.forward > dump.limit || dump.forward <= dump.skip ||
+        hidden.ne[1] < dump_min_columns() || stream_capturing(stream)) {
+        return;
+    }
     dump_tensor(hidden, "f" + std::to_string(dump.forward) + "_final", dump.forward, stream);
 }
 
@@ -419,7 +441,7 @@ void Variant::layer_prologue(const ModelView& model, int layer, Tensor& residual
 void Variant::debug_probe(const char* tag, const Tensor& tensor, std::int32_t /*layer_count*/, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
     if (dump.dir.empty() || dump.forward > dump.limit || dump.forward <= dump.skip || g_dump_layer < 0 ||
-        (g_dump_layer > 1 && !dump_all_blocks())) {
+        (g_dump_layer > 1 && !dump_all_blocks()) || stream_capturing(stream)) {
         return;
     }
     // Flatten to [ne0, rest] so the dump header describes the payload.
