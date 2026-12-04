@@ -48,6 +48,18 @@ NumericFormat folded_gain_format(const artifact::Binder& binder, const std::stri
     return NumericFormat::BF16;
 }
 
+// The n-gram table's bank entry. The table is read as it lies (no requantisation), so every
+// engine on the host can map one shared tmpfs copy of its file stretch instead of pinning a
+// private 20 GB copy (HostObjectPlan::shared_file; opt-in: SUROGATE_SERVE_SHARED_HOST_FILES=1).
+family::HostObjectPlan shared_table_plan(artifact::Binder& binder, artifact::ObjectHandle handle,
+                                         const char* name) {
+    const artifact::PayloadSpan span = binder.payload(handle);
+    family::HostObjectPlan table{handle, span.data, name};
+    table.shared_file        = binder.reader().source_path(span.source).string();
+    table.shared_file_offset = span.absolute_offset;
+    return table;
+}
+
 artifact::LinearBinding linear(artifact::Binder& binder, const std::string& name,
                                std::int32_t rows, std::int32_t columns) {
     return artifact::bind_linear(binder, name, rows, columns, g_layer_placement);
@@ -512,7 +524,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, family::StartupFeatures
             }
             out.ple_table_format       = ops::NgramPleTableFormat::Fp8RowBf16;
             out.ple_table_scale_offset = static_cast<std::int64_t>(geometry.scale_plane_offset);
-            out.host_bank.objects.push_back({out.ple_table, payload, "text/ple/table.fp8"});
+            out.host_bank.objects.push_back(shared_table_plan(binder, out.ple_table, "text/ple/table.fp8"));
         } else {
             // A tensor rather than a raw resource: as IQ4_NL blocks it is describable, so the artifact
             // points at the GGUF's 28.8 GB instead of copying them.
@@ -526,7 +538,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, family::StartupFeatures
                 throw artifact::ArtifactError("PLE table has " + std::to_string(payload.size()) +
                                               " bytes, expected " + std::to_string(expected));
             }
-            out.host_bank.objects.push_back({out.ple_table, payload, "text/ple/table.iq4nl"});
+            out.host_bank.objects.push_back(shared_table_plan(binder, out.ple_table, "text/ple/table.iq4nl"));
         }
 
     }
