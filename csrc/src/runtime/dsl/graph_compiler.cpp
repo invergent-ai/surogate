@@ -3473,6 +3473,29 @@ void compute_layout(CompiledGraph& graph, bool is_backward, bool fwd_per_layer_s
     // SUROGATE_DEBUG_FRAME_OWNERS=L1,L2,...: name the owners of the working buffers of the listed layers -- the
     // tensors of each layer's FwdStack frame, its SaveForBwd block and (backward graph) its BwdStack frame, largest
     // first, with the frame totals. Printed on every layout pass; the last pass of each graph is the one in use.
+    // SUROGATE_DEBUG_OPS_MATCHING=<substring>: list every op of this graph that reads or writes a tensor whose name
+    // contains the substring (index, op id, inputs -> outputs), once per distinct listing.
+    if (const char* match = std::getenv("SUROGATE_DEBUG_OPS_MATCHING"); match && *match) {
+        std::ostringstream os;
+        os << "[ops-matching] " << (is_backward ? "bwd" : "fwd") << " '" << match << "':\n";
+        for (std::size_t i = 0; i < graph.ops.size(); ++i) {
+            const auto& op = graph.ops[i];
+            bool hit = false;
+            for (const auto& r : op.inputs) hit = hit || r.name.find(match) != std::string::npos;
+            for (const auto& r : op.outputs) hit = hit || r.name.find(match) != std::string::npos;
+            if (!hit) continue;
+            os << "  #" << i << " " << op.op_id << ":";
+            for (const auto& r : op.inputs) os << " " << r.name;
+            os << " ->";
+            for (const auto& r : op.outputs) os << " " << r.name;
+            os << "\n";
+        }
+        static std::mutex ops_mu;
+        static std::set<std::string> ops_seen;
+        std::lock_guard<std::mutex> lk(ops_mu);
+        if (ops_seen.insert(os.str()).second) std::cerr << os.str() << std::flush;
+    }
+
     if (const char* owners = std::getenv("SUROGATE_DEBUG_FRAME_OWNERS"); owners && *owners) {
         std::vector<std::size_t> layers;
         for (std::string_view rest(owners); !rest.empty();) {

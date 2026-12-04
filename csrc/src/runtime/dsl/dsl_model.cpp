@@ -2047,7 +2047,10 @@ std::vector<std::pair<std::string, std::size_t>> DslModel::memory_report() {
         out.emplace_back("params.blocks", blocks);
         out.emplace_back("params.global", rest);
     }
-    if (mRunState) out.emplace_back("runstate.stack_capacity", mRunState->Stack.capacity());
+    if (mRunState) {
+        out.emplace_back("runstate.stack_capacity", mRunState->Stack.capacity());
+        out.emplace_back("runstate.stack_max_used", mRunState->Stack.max_utilization());
+    }
     if (mLoRAWeights) out.emplace_back("lora.weights_persistent", mLoRAWeights->total_persistent_bytes());
     if (const GraphExecutor* exec = graph_executor()) {
         const PhaseArenas& a = exec->phase_arenas();

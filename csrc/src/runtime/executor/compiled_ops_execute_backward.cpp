@@ -820,6 +820,23 @@ void CompiledExecutor::execute_backward(const CompiledGraph& graph,
         if (op.attrs.layer_idx >= 0) {
             detected_any = std::max(detected_any, op.attrs.layer_idx);
         }
+        // A model-declared stage-boundary tensor "layer{L}.*" (Qwen4: layer{L}.res_out, the wide residual between
+        // blocks L and L+1) is read by several ops of block L+1, so its gradient arrives in parts
+        // (d_layer{L}.res_out, d_layer{L}.res_out_from_N) that an add_grad op sums. That op names only d_layer{L}.*
+        // tensors and would be attributed to block L, i.e. to the stage BELOW the boundary, which never sees the
+        // parts (dispatch-PP: "tensor not found: d_layer34.res_out_from_4553"). It belongs to block L+1, whose stage
+        // produces the parts and hands the sum across the boundary.
+        if (detected_any >= 0 && !op.inputs.empty()) {
+            auto is_boundary_grad = [](const std::string& n) {
+                return n.size() > 8 && n.compare(0, 7, "d_layer") == 0 && n[7] >= '0' && n[7] <= '9';
+            };
+            bool all_boundary = true;
+            for (const auto& ref : op.inputs)
+                all_boundary = all_boundary && is_boundary_grad(ref.name);
+            for (const auto& ref : op.outputs)
+                all_boundary = all_boundary && (ref.name.empty() || is_boundary_grad(ref.name));
+            if (all_boundary) detected_any += 1;
+        }
         return detected_any;
     };
 
@@ -1703,9 +1720,56 @@ void CompiledExecutor::execute_backward(const CompiledGraph& graph,
                 op_profile_counts[op_name] += 1;
             }
 
+            // An output that aliases a persisted cross-layer buffer (add_backward exposes its d_out as-is) holds a
+            // reference to it too. Without it, the input's last use released the buffer and nulled the alias
+            // before its own consumer ran (Qwen4 hyper-connection combine: "tensor not found:
+            // d_blocks[38].hc_ffn_combine_scatter2").
+            if (!persisted_backward_refcount.empty()) {
+                for (const auto& ref : op.outputs) {
+                    const int tid = ref.tensor_id;
+                    if (tid < 0 || static_cast<std::size_t>(tid) >= mTensors.size()) continue;
+                    std::byte* ptr = mTensors[static_cast<std::size_t>(tid)].Data;
+                    if (!ptr) continue;
+                    auto rc = persisted_backward_refcount.find(ptr);
+                    if (rc == persisted_backward_refcount.end()) continue;
+                    auto [pit, inserted] = persisted_backward_by_tid.try_emplace(tid, ptr);
+                    if (inserted) {
+                        rc->second += 1;
+                    } else if (pit->second != ptr) {
+                        // the tid held another persisted buffer: drop that reference, take this one
+                        std::byte* old = pit->second;
+                        pit->second = ptr;
+                        rc->second += 1;
+                        if (old) {
+                            auto orc = persisted_backward_refcount.find(old);
+                            if (orc != persisted_backward_refcount.end() && --orc->second == 0) {
+                                release_persisted_backward_ptr(old);
+                            }
+                        }
+                    }
+                }
+            }
+
             // Memory management - prune tensors after last use, then restore stack at layer boundaries.
             // If live cross-layer tensors exist on the stack, persist them to allocated memory first.
             prune_by_last_use(idx);
+            if (bwd_filter_enabled && bwd_filter_matched) {
+                for (const auto& ref : op.outputs) {
+                    const int tid = ref.tensor_id;
+                    std::byte* ptr = (tid >= 0 && static_cast<std::size_t>(tid) < mTensors.size())
+                                         ? mTensors[static_cast<std::size_t>(tid)].Data
+                                         : nullptr;
+                    auto rc = ptr ? persisted_backward_refcount.find(ptr) : persisted_backward_refcount.end();
+                    auto lu = last_use.find(ref.name);
+                    std::cerr << "[BWD_FILTER_POST] idx=" << idx << " " << ref.name << " tid=" << tid
+                              << " ptr=" << static_cast<void*>(ptr) << " persisted_rc="
+                              << (rc == persisted_backward_refcount.end() ? -1 : rc->second)
+                              << " last_use=" << (lu == last_use.end() ? -1L : static_cast<long>(lu->second))
+                              << " stack_owned=" << (ptr && mRunState.Stack.owns(ptr))
+                              << " stack_live=" << (ptr && mRunState.Stack.owns(ptr) && mRunState.Stack.is_live(ptr))
+                              << std::endl;
+                }
+            }
             if (op.layer_end >= 0 && op.layer_end != last_layer_restored) {
                 bwd_layer_end_cleanup(op.layer_end, idx, bwd_stream_capturing);
             }

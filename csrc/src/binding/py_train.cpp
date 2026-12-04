@@ -647,6 +647,9 @@ void MultiGPUPyTrainer::step(const std::int32_t* inputs,
 
 namespace {
 
+// Defined beside dpp_stage_window below.
+std::string dpp_boundary_grad_name(const dsl::GraphExecutor* ge, const std::string& base);
+
 /// Slice one chunk out of [rows, B, N*T] host arrays into the per-model
 /// input/target/position buffers. Position ids get the chunk's global offset
 /// so RoPE sees absolute positions.
@@ -2779,8 +2782,8 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_grad_norms_multigpu(const std:
                 stage_norms = ge->block_grad_norms();
                 if (lo > 0) {
                     const auto [res_fwd, x_fwd] = model->stage_boundary_names(lo - 1);
-                    const std::string rn = "d_" + res_fwd;
-                    const std::string xn = "d_" + x_fwd;
+                    const std::string rn = dpp_boundary_grad_name(model->graph_executor(), "d_" + res_fwd);
+                    const std::string xn = dpp_boundary_grad_name(model->graph_executor(), "d_" + x_fwd);
                     next_boundary.emplace_back(rn, ge->read_named_bytes(rn));
                     next_boundary.emplace_back(xn, ge->read_named_bytes(xn));
                 }
@@ -2937,6 +2940,26 @@ void dpp_run_stages_interleaved(const std::vector<int>& mine, const std::vector<
 
 // Stage one window into a GPU's input buffers: B rows of T tokens from `inputs` (and `targets`
 // when given), rows row_tokens apart, absolute positions pos0 .. pos0 + T - 1.
+// The name under which the stage above a boundary leaves the COMPLETE gradient of a boundary tensor. When the
+// tensor is read by several ops above the boundary (Qwen4's wide residual layer{L}.res_out), its gradient arrives
+// in parts (d_<name>, d_<name>_from_N) summed by add_grad ops (d_<name>_accum_N); the complete one is the part the
+// first op below the boundary reads. A single-consumer boundary keeps its plain d_<name>.
+std::string dpp_boundary_grad_name(const dsl::GraphExecutor* ge, const std::string& base) {
+    const auto* bwd = ge ? ge->compiled_backward() : nullptr;
+    if (!bwd) return base;
+    auto is_part = [&](const std::string& n) { return n == base || n.rfind(base + "_", 0) == 0; };
+    for (const auto& op : bwd->ops) {
+        std::string read;
+        bool writes_part = false;
+        for (const auto& r : op.inputs)
+            if (is_part(r.name)) read = r.name;
+        for (const auto& r : op.outputs)
+            writes_part = writes_part || is_part(r.name);
+        if (!read.empty() && !writes_part) return read;
+    }
+    return base;
+}
+
 template <class Ctx>
 void dpp_stage_window(Ctx& ctx,
                       const std::int32_t* inputs,
@@ -3444,8 +3467,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                             (s < num_stages - 1) ? &(*grad_outp)[static_cast<std::size_t>(s + 1)] : nullptr;
                         std::vector<Boundary>* sin = &(*stage_inputsp)[static_cast<std::size_t>(s)];
                         const auto [res_fwd, x_fwd] = model->stage_boundary_names(lo - 1);
-                        const std::string rn = "d_" + res_fwd;
-                        const std::string xn = "d_" + x_fwd;
+                        const std::string rn = dpp_boundary_grad_name(ge, "d_" + res_fwd);
+                        const std::string xn = dpp_boundary_grad_name(ge, "d_" + x_fwd);
                         const int u = (*orderp)[k];
                         const int m = u / C;
                         const int c = u % C;
