@@ -115,6 +115,18 @@ public:
     void ensure_banks();
     /// A graph-stable device directory for projections selected by a device expert id.
     void register_bank_table(const void* key, const std::vector<ModuleBinding>& bindings);
+    /// A mixture whose routed adapters run on the W4A4 (TRT-LLM) expert route asks for the scratch
+    /// those rounds need (`moe_scratch`), before ensure_banks. Only such a mixture pays for it.
+    void request_moe_scratch() {
+        if (banks_built_) { throw std::logic_error("LoRA MoE scratch must be requested before capture"); }
+        moe_scratch_requested_ = true;
+    }
+    /// Device scratch for a routed adapter round on the W4A4 expert route: the low-rank
+    /// intermediates of every routed path and their tile map, sized by ensure_banks for rounds of
+    /// up to the configured token count at top-k <= 16. Null unless requested, and when the store's
+    /// rank is one that route does not serve. Graph-stable, like `scratch`.
+    [[nodiscard]] void* moe_scratch() const noexcept { return moe_scratch_; }
+    [[nodiscard]] std::size_t moe_scratch_bytes() const noexcept { return moe_scratch_bytes_; }
     [[nodiscard]] const LoraBank* bank_table(const void* key) const noexcept;
     [[nodiscard]] const LoraBank* host_bank_table(const void* key) const noexcept;
     struct AutoProjection { std::int32_t port = 0, offset = 0, rows = 0; };
@@ -372,6 +384,9 @@ private:
     /// pointer.
     int device_ = -1;
     void* scratch_              = nullptr;
+    bool moe_scratch_requested_ = false;
+    void* moe_scratch_          = nullptr;
+    std::size_t moe_scratch_bytes_ = 0;
     std::int32_t* uniform_cell_ = nullptr;
     bool raw_round_state_       = false; ///< scratch/cell cudaMalloc'd (directory-less use)
     using ModuleParts = std::vector<ModuleBinding>;

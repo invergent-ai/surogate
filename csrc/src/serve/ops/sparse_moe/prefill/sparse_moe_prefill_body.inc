@@ -1919,6 +1919,11 @@ void prefill_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
     if (x.ne[1] != plan.tokens || destination.ne[1] != plan.tokens || plan.slice_tokens < 1) {
         throw std::invalid_argument("sparse_moe prefill: launch plan does not match tensors");
     }
+    if (all_weights.routed_adapters.banks != nullptr &&
+        (!plan.routed_trtllm || kActivation != GatedActivation::Silu)) {
+        throw std::invalid_argument(
+            "sparse_moe prefill: routed adapters run on the W4A4 (TRT-LLM) SwiGLU route only");
+    }
 
     const auto* router = static_cast<const __nv_bfloat16*>(all_weights.router_shared_gate.qdata);
     const auto* routed_gate_codes = static_cast<const std::uint8_t*>(all_weights.routed_gate_up.qdata);
@@ -2019,9 +2024,29 @@ void prefill_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
                 }
             }
 
+            // An adapter round adds its routed deltas between the runner's GEMMs; the slice's
+            // tokens carry their own slots (PreparedSparseMoeWeights::slice).
+            trtllm_moe::RoutedAdapterCall adapter_call;
+            trtllm_moe::RoutedAdapterHook adapter_hook;
+            const trtllm_moe::RoutedAdapterHook* adapted = nullptr;
+            if (weights.routed_adapters.banks != nullptr) {
+                adapter_call.banks         = weights.routed_adapters.banks;
+                adapter_call.slots         = weights.routed_adapters.slots;
+                adapter_call.slot_stride   = weights.routed_adapters.slot_stride;
+                adapter_call.slot_count    = weights.routed_adapters.slot_count;
+                adapter_call.rank          = weights.routed_adapters.rank;
+                adapter_call.x             = input;
+                adapter_call.hidden        = kHidden;
+                adapter_call.intermediate  = kIntermediate;
+                adapter_call.experts       = kExperts;
+                adapter_call.scratch       = weights.routed_adapters.scratch;
+                adapter_call.scratch_bytes = weights.routed_adapters.scratch_bytes;
+                adapter_hook               = trtllm_moe::adapter_hook(adapter_call);
+                adapted                    = &adapter_hook;
+            }
             trtllm_moe::run(trtllm_geometry, input, tokens, ids, alpha,
                             trtllm_experts(weights), workspace.trtllm_workspace.data,
-                            workspace.trtllm_workspace.bytes, routed_sum, stream);
+                            workspace.trtllm_workspace.bytes, routed_sum, stream, adapted);
 
             if constexpr (kHasShared) {
                 const dim3 shared_down_grid(kHidden / kExpertBM,

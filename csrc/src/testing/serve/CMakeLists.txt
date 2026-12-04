@@ -796,6 +796,12 @@ sinfer_add_op_test(sinfer_hyper_connection_test
 sinfer_add_op_test(sinfer_sparse_moe_test
     SOURCES ops/test_sparse_moe.cpp
     LIBRARIES sinfer_ops)
+# Routed-expert LoRA beside a native (BF16) shared expert, Qwen4's mixture: a zero adapter is a base
+# round bit for bit on the W4A4 and W4A16 routes, a random one matches an FP64 reference of
+# W + scale * B A. `--artifact PATH --layer N` runs it on a converted artifact's layer.
+sinfer_add_op_test(sinfer_sparse_moe_routed_lora_test
+    SOURCES ops/test_sparse_moe_routed_lora.cpp
+    LIBRARIES sinfer_ops sinfer_artifact)
 # The router's top-k on NaN logits, which once selected expert id 0x7fffffff (an illegal address
 # in every consumer), and on finite ones, which must select the reference top-k exactly.
 sinfer_add_op_test(sinfer_sparse_moe_route_test
