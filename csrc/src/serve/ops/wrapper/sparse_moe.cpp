@@ -418,7 +418,16 @@ void validate_weights(const SparseMoeWeights& weights, const SparseMoeGeometry& 
     }
     if (geometry.has_shared()) {
         const auto shared = [&](const Weight& weight, int rows, int columns, const char* name) {
-            if (detail::ggml::is_ggml_qtype(weight.qtype)) {
+            if (weight.qtype == QType::BF16_CTRL) {
+                // A release's BF16 shared expert (the native route's cuBLASLt projections).
+                require_matrix_metadata(weight, rows, columns, name);
+                const std::size_t bytes = static_cast<std::size_t>(rows) * columns * 2;
+                if (weight.layout != QuantLayout::Contiguous || weight.qdata == nullptr ||
+                    weight.qhigh != nullptr || weight.payload_bytes < bytes || !aligned_to(weight.qdata, 16)) {
+                    throw std::invalid_argument(std::string("sparse_moe: invalid BF16 ") + name);
+                }
+                ranges.push_back(address_range(weight.qdata, bytes, name));
+            } else if (detail::ggml::is_ggml_qtype(weight.qtype)) {
                 require_matrix_metadata(weight, rows, columns, name);
                 detail::ggml::require_ggml_weight(weight, name);
                 if (weight.segment_count) {
