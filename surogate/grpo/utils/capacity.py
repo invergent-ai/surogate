@@ -204,13 +204,19 @@ def _rollout_demand(orch_config: GRPOOrchestratorConfig) -> int:
     # Online eval fans out on the same server, and by default it does not stop
     # the training rollouts first (`cancel_inflight_rollouts_on_eval` is False),
     # so the two bursts overlap. This is the burst that lost the weight update.
+    #
+    # The eval sends at most `eval.max_concurrent` at once, so that cap is the
+    # burst. A negative `num_examples` means "the whole set", whose size config
+    # cannot know: before the cap existed that case added nothing here, and a
+    # guard run sent 1,928 eval prompts at a bound sized for training alone
+    # (10,713 of its 10,913 refusals came during evals).
     evaluation = orch_config.eval
     if evaluation is not None and not evaluation.cancel_inflight_rollouts_on_eval:
         examples = evaluation.num_examples or 0
-        # A negative count means "the whole set", whose size is not knowable
-        # from config alone; the clamp below is what covers that case.
-        if examples > 0:
-            demand += examples * (evaluation.rollouts_per_example or 1)
+        burst = examples * (evaluation.rollouts_per_example or 1) if examples > 0 else None
+        known = [n for n in (burst, evaluation.max_concurrent) if n]
+        if known:
+            demand += min(known)
 
     # A judge only competes for this server when it dials this server. Split
     # mode spawns one on its own port and GPUs (`_validate_judge_args` refuses

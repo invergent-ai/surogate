@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import multiprocessing as mp
 import queue as _queue_mod
@@ -278,6 +279,7 @@ async def generate(
     state_columns: list[str] = DEFAULT_STATE_COLUMNS,
     pbar_description: str = "Generating rollouts",
     deferred_tasks: set[str] | None = None,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> list[vf.RolloutOutput]:
     """
     Wrapper for vf.Environment.generate().
@@ -304,8 +306,16 @@ async def generate(
     pbar = ProgressTracker(total=total_rollouts, desc=pbar_description)
 
     async def run_group_with_progress(example):
+        # Held only while the group generates: scoring does not call the server.
+        async with semaphore or contextlib.nullcontext():
+            result = await _run_group(example)
+        scored = await score_group_best_effort(env, result, deferred_tasks or set())
+        pbar.update(rollouts_per_example)
+        return scored
+
+    async def _run_group(example):
         client = await get_client()
-        result = await run_group(
+        return await run_group(
             env=env,
             client=client,
             model_name=model_name,
@@ -315,12 +325,9 @@ async def generate(
             state_columns=state_columns,
             sampling_args=sampling_args,
         )
-        # Scored here, where the group still is one, and concurrently with the
-        # other groups' generation rather than after all of them. A group that
+        # Scored by the caller, where the group still is one, and concurrently with
+        # the other groups' generation rather than after all of them. A group that
         # could not be scored comes back empty and drops out of the flatten below.
-        scored = await score_group_best_effort(env, result, deferred_tasks or set())
-        pbar.update(rollouts_per_example)
-        return scored
 
     try:
         group_outputs_list: list[list[vf.RolloutOutput]] = await asyncio.gather(
@@ -342,6 +349,7 @@ async def evaluate(
     get_client: Callable[[], Awaitable[vf.ClientConfig]] | None = None,
     max_retries: int = DEFAULT_RETRIES,
     state_columns: list[str] = DEFAULT_STATE_COLUMNS,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> list[vf.RolloutOutput]:
     """
     Wrapper for vf.Environment.evaluate().
@@ -365,6 +373,7 @@ async def evaluate(
         sampling_args=sampling_args,
         max_retries=max_retries,
         state_columns=state_columns,
+        semaphore=semaphore,
     )
     return outputs
 

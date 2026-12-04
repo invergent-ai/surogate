@@ -11,7 +11,7 @@ import yaml
 import psutil
 
 from surogate.grpo.orchestrator.advantage import compute_advantages
-from surogate.grpo.orchestrator.eval_utils import compute_eval_ckpt_step, get_eval_sampling_args
+from surogate.grpo.orchestrator.eval_utils import eval_semaphore, compute_eval_ckpt_step, get_eval_sampling_args
 from surogate.grpo.orchestrator.event_loop_lag import EventLoopLagMonitor
 from surogate.grpo.orchestrator.depth_controller import DepthObservation, RolloutDepthController
 from surogate.grpo.orchestrator.patches import (
@@ -615,6 +615,7 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
                     logger.info("Cancelling in-flight training rollouts before starting evals to avoid congestion.")
                     await scheduler.cancel_inflight_rollouts()
 
+                round_semaphore = eval_semaphore(config.eval)  # one cap for every env of this round
                 results = await asyncio.gather(
                     *[
                         evaluate_env(
@@ -629,6 +630,7 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
                             max_retries=eval_env_config.max_retries,
                             ckpt_step=ckpt_step,
                             step=progress.step,
+                            semaphore=round_semaphore,
                         )
                         for eval_env, eval_env_name, eval_env_config in zip(eval_envs, eval_env_names, config.eval.env)
                     ]
@@ -1022,6 +1024,7 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
 
         if config.eval:
             logger.info("Running final evals")
+            round_semaphore = eval_semaphore(config.eval)
             results = await asyncio.gather(
                 *[
                     evaluate_env(
@@ -1035,6 +1038,7 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
                         max_retries=eval_env_config.max_retries,
                         ckpt_step=ckpt_step,
                         step=progress.step,
+                        semaphore=round_semaphore,
                     )
                     for eval_env, eval_env_name, eval_env_config in zip(eval_envs, eval_env_names, config.eval.env)
                 ]

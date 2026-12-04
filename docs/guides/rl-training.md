@@ -1102,6 +1102,7 @@ too large for one GPU, and it is many times slower for rollouts
 | `eval.eval_base_model`                  | `true`     | Also evaluate the unmodified base model  |
 | `eval.skip_eval_on_resume`              | `true`     | Skip eval immediately after resuming     |
 | `eval.cancel_inflight_rollouts_on_eval` | `false`    | Cancel in-flight rollouts before eval    |
+| `eval.max_concurrent` | `128` | Most eval rollouts in flight at once, shared by all eval envs; the server's pending queue is sized for it. `null` sends the whole set at once |
 
 **Reporting** (`report_to.*`):
 
