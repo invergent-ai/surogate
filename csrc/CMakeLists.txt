@@ -871,6 +871,7 @@ if (BUILD_TESTS OR BUILD_TESTS_INTEGRATION)
         src/testing/kernels/test-spark-numerics.cu
         src/testing/kernels/test-qwen35-shared.cu
         src/testing/kernels/test-kv-fp4-round-trip.cu
+        src/testing/kernels/test-qwen4-ple.cu
         src/testing/kernels/test-vector-add.cu
         src/testing/tokenizer/test-chat-template.cpp
     )
