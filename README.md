@@ -219,7 +219,7 @@ Training and serving have different architecture coverage. Model dimensions come
 | **Laguna** | Laguna-S-2.1 | [FP8 LoRA](examples/sft/laguna) |
 | **LFM2 / LFM2.5** | LFM2: 350M, 700M, 1.2B, 2.6B; LFM2.5-350M example | [BF16 & FP8 LoRA](examples/sft/lfm2) |
 
-Additional architecture definitions include [Gemma 3](surogate/dsl/models/gemma3.py), [LFM2-MoE](surogate/dsl/models/lfm2_moe.py), and [LFM2-VL](surogate/dsl/models/lfm2_vl.py). Check their implementation and validation coverage before using a new checkpoint. DeepSeek-V4, Flash-Next, and GLM-5.3-Flash training definitions still have deferred components and are not listed as ready-to-train models.
+Additional architecture definitions include [Gemma 3](surogate/dsl/models/gemma3.py), [LFM2-MoE](surogate/dsl/models/lfm2_moe.py), and [LFM2-VL](surogate/dsl/models/lfm2_vl.py). Check their implementation and validation coverage before using a new checkpoint. DeepSeek-V4, Flash-Next, and GLM-5.3-Flash training definitions still have deferred components and are not listed as ready-to-train models. Qwen4-35B-A3B trains routed-expert LoRA on its NVFP4 release (from a copy without the release's Python files) under [dispatch-PP](docs/guides/dispatch-pp.md) (the PLE n-gram layer frozen, the K/V FP4 round trip with a straight-through gradient); shared-model GRPO does not take it yet, and packed documents are refused on its n-gram layer.
 
 ### Serving
 

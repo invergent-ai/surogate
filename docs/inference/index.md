@@ -128,6 +128,7 @@ Surogate detects the family automatically. Available formats and optional featur
 | Qwen3.5/3.6/3.8 | Includes BF16 and NVFP4 exports |
 | Qwen3.5/3.6 MoE | Includes 35B-A3B and 122B-A10B; ModelOpt mixed-precision exports (weight-only NVFP4 experts and head, FP8 attention) such as Ornith-1.5-122B-NVFP4; optional speculative decoding |
 | Qwen3.8 Flash-Next | GGUF; supports CPU offload |
+| Qwen4-35B-A3B | NVFP4 release (W4A4 routed experts), converted once; text only; routed-expert LoRA. See [Qwen4-35B-A3B](serving-models.md#qwen4-35b-a3b-in-nvfp4) |
 | GLM-5.3-Flash | GGUF; supports CPU offload, multiple GPUs, and MTP |
 | EmbeddingGemma 300M | Embeddings on GPU or CPU |
 
