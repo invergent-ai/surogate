@@ -2338,7 +2338,10 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         Tensor normalized = work_.alloc(DType::BF16, {width, tokens});
         Tensor heads      = queries.view({geometry.head_dim, geometry.heads, tokens});
         Tensor heads_norm = normalized.view({geometry.head_dim, geometry.heads, tokens});
-        ops::rmsnorm(heads, indexer.query_norm, geometry.rms_eps, true, heads_norm, s);
+        // The indexer gains are stored folded (`1 + w`: the GGUF's form, and what the checkpoint
+        // converter writes, unit_offset_objects); qsa_indexer_append reads key_norm as the gain
+        // itself, so the query side must too. A unit offset here would scale by `2 + w`.
+        ops::rmsnorm(heads, indexer.query_norm, geometry.rms_eps, false, heads_norm, s);
         if (indexer_positions.ne[1] == 3) {
             auto position_scope = work_.scope();
             // A packed segment can be a strided slice of all three position axes.
