@@ -400,3 +400,85 @@ class Qwen4ExpLinearBlock(nn.Block, _Qwen4ExpMoEMixin):
         out = self._moe_tail(h_flat)
         residual = self.hc_ffn_combine(residual, out, inject_f)
         return out, residual
+
+
+class Qwen4ExpPleLinearBlock(Qwen4ExpLinearBlock):
+    """The GDN block that carries the PLE n-gram layer as its prologue (Qwen4-35B-A3B: layers.1).
+
+    Before the block's attention mix, ``qwen4_ple`` (csrc runtime/ops/qwen4_ple.cpp) adds the n-gram update to
+    the 4-stream residual, exactly as the serving engine's layer prologue does. The table (FP8, read from the
+    checkpoint named by SUROGATE_PLE_MODEL_DIR), its projections, norms and convolution are frozen; gradients
+    pass through the layer to the residual (the gate reads it), so adapters in layer 0 still train.
+    """
+
+    _name_remap_ = QWEN4_EXP_LINEAR_BLOCK_REMAP
+    schema = Qwen4ExpLinearBlock.schema
+
+    def __init__(
+        self,
+        *args,
+        ple_layer: int = 1,
+        ngram_size: int = 3,
+        heads_per_ngram: int = 8,
+        ple_embed_dim: int = 2048,
+        ple_conv_kernel_size: int = 4,
+        table_parts: int = 128,
+        eos_token: int = 248044,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.ple_layer = int(ple_layer)
+        self.ngram_size = int(ngram_size)
+        self.heads_per_ngram = int(heads_per_ngram)
+        self.ple_embed_dim = int(ple_embed_dim)
+        self.ple_conv_kernel_size = int(ple_conv_kernel_size)
+        self.table_parts = int(table_parts)
+        self.eos_token = int(eos_token)
+        self.ple_heads = (self.ngram_size - 1) * self.heads_per_ngram
+
+    def forward(self, x, residual, position_ids):
+        from ..graph_builder import GraphNode
+        from ..nn import Proxy, _current_tracer
+
+        tracer = _current_tracer.get()
+        g = tracer.graph
+        S, E, K = self.SC, self.ple_embed_dim, self.ple_conv_kernel_size
+        frozen = dict(frozen=True, quantizable=False)
+        names = [
+            tracer.register_param("ple_key_weight", (S, E), **frozen),
+            tracer.register_param("ple_value_weight", (self.d_model, E), **frozen),
+            tracer.register_param("ple_norm_key", (S,), **frozen),
+            tracer.register_param("ple_norm_query", (S,), **frozen),
+            tracer.register_param("ple_norm_conv", (S,), **frozen),
+            tracer.register_param("ple_conv_weight", (S, 1, K), **frozen),
+        ]
+        out_slot = tracer.register_activation(
+            "ple_out", ("B", "T", S), share_policy="per_layer", description="Residual after the PLE n-gram layer"
+        )
+        rows_slot = tracer.register_activation(
+            "ple_rows",
+            ("B", "T", self.ple_heads),
+            dtype="int32",
+            save=True,
+            share_policy="per_layer",
+            description="PLE n-gram table rows of the window (kept for the backward)",
+        )
+        g._add_node(
+            GraphNode(
+                op="qwen4_ple",
+                inputs=[g._resolve_input(residual.ref)] + [g._resolve_input(tracer.prefixed(n)) for n in (
+                    "ple_key_weight", "ple_value_weight", "ple_norm_key", "ple_norm_query", "ple_norm_conv",
+                    "ple_conv_weight")],
+                outputs=[out_slot, rows_slot],
+                attrs={
+                    "int_params": [
+                        self.S, self.ngram_size, self.heads_per_ngram, E, K, self.table_parts, self.eos_token,
+                        self.ple_layer,
+                    ],
+                    "eps": self.eps,
+                },
+            )
+        )
+        del names
+        residual = Proxy(out_slot, g._make_output(out_slot))
+        return super().forward(x, residual, position_ids)

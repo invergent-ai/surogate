@@ -112,6 +112,7 @@ def build_dsl_ir_for_model(
     config_json = load_hf_config(model_dir)
     architecture = resolve_architecture(config_json)
     ir_json = build_dsl_ir_from_python(architecture, config_json, extra_config=extra_config)
+    _export_ple_table_dir(ir_json, model_dir)
     names = _checkpoint_tensor_names(model_dir)
     if names is None:
         return ir_json
@@ -119,6 +120,19 @@ def build_dsl_ir_for_model(
     if not _stack_per_expert_checkpoint(result, names):
         return ir_json
     return json.dumps(result)
+
+
+def _export_ple_table_dir(ir_json: str, model_dir: str) -> None:
+    """A graph with Qwen4's PLE n-gram layer reads its frozen table from the checkpoint (csrc runtime/ops/
+    qwen4_ple.cpp, once per process): name the checkpoint for it unless the caller already did."""
+    import os
+
+    try:
+        modules = json.loads(ir_json).get("modules") or []
+    except ValueError:
+        return
+    if any((m.get("config") or {}).get("ple_in_graph") for m in modules):
+        os.environ.setdefault("SUROGATE_PLE_MODEL_DIR", str(Path(model_dir).resolve()))
 
 
 def _checkpoint_tensor_names(model_dir: str) -> set[str] | None:

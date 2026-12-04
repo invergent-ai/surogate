@@ -500,6 +500,8 @@ CompiledOpType op_type_from_string(const std::string& op_type) {
         {"glm_dsa_attention", CompiledOpType::GlmDsaAttention},
         {"glm_dsa_attention_backward", CompiledOpType::GlmDsaAttentionBackward},
         {"kv_fp4_round_trip", CompiledOpType::KvFp4RoundTrip},
+        {"qwen4_ple", CompiledOpType::Qwen4Ple},
+        {"qwen4_ple_backward", CompiledOpType::Qwen4PleBackward},
         {"qwen3_5_decay", CompiledOpType::Qwen3_5Decay},
         {"repeat_interleave_heads", CompiledOpType::RepeatInterleaveHeads},
         // Qwen3.5 gated delta rule backward operations
@@ -1701,6 +1703,12 @@ GraphCompiler::resolve_attrs(const Operation& op, CompiledOpType type, const Sha
     if (auto* acc_attr = find_attr(op.attrs, "compute_accuracy")) {
         if (auto v = attr_bool(*acc_attr)) {
             attrs.compute_accuracy = *v;
+        }
+    }
+
+    if (auto* ip_attr = find_attr(op.attrs, "int_params")) {
+        if (auto list = attr_list_int(*ip_attr)) {
+            attrs.int_params.assign(list->begin(), list->end());
         }
     }
 

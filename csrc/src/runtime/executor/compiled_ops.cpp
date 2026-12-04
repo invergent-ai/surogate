@@ -366,6 +366,8 @@ const char* op_type_to_string(CompiledOpType type) {
         case CompiledOpType::GlmDsaAttention: return "glm_dsa_attention";
         case CompiledOpType::GlmDsaAttentionBackward: return "glm_dsa_attention_backward";
         case CompiledOpType::KvFp4RoundTrip: return "kv_fp4_round_trip";
+        case CompiledOpType::Qwen4Ple: return "qwen4_ple";
+        case CompiledOpType::Qwen4PleBackward: return "qwen4_ple_backward";
         case CompiledOpType::Clamp: return "clamp";
         case CompiledOpType::ClampBackward: return "clamp_backward";
         case CompiledOpType::Qwen3_5Decay: return "qwen3_5_decay";

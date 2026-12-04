@@ -462,6 +462,7 @@ target_sources(surogate-common PRIVATE
     src/runtime/ops/qkv_qk_norm_rope.cpp
     src/runtime/ops/mrope.cpp
     src/runtime/ops/kv_fp4_round_trip.cpp
+    src/runtime/ops/qwen4_ple.cpp
     src/runtime/ops/mask_scatter.cpp
     src/runtime/ops/deepstack_inject.cpp
     src/runtime/ops/gelu.cpp
@@ -585,6 +586,7 @@ target_sources(surogate-common PRIVATE
     src/kernels/column_scale.cu
     src/kernels/rope.cu
     src/kernels/kv_fp4_round_trip.cu
+    src/kernels/qwen4_ple.cu
     src/kernels/mrope.cu
     src/kernels/mask_scatter.cu
     src/kernels/rmsnorm.cu

@@ -63,6 +63,9 @@ def _mini_text_config() -> dict:
         "ngram_size": 3,
         "heads_per_ngram": 8,
         "ple_conv_kernel_size": 4,
+        "ple_embed_dim": 128,
+        "split_ngram_parts": 4,
+        "eos_token_id": 7,
         "indexer_n_heads": 4,
         "indexer_kv_heads": 1,
         "indexer_head_dim": 8,
@@ -112,7 +115,9 @@ class TestQwen4MoeMini:
         ir = _compile("Qwen4MoeForConditionalGeneration", cfg)
         mod = _module(ir)
         config, mapping = mod.get("config") or {}, mod.get("hf_mapping") or {}
-        assert config.get("n_mamba_blocks") == 3 and config.get("n_attn_blocks") == 1
+        # The PLE layer (one-based ple_layer_ids [2] -> layer 1) is a GDN block of its own type.
+        assert config.get("n_mamba_blocks") == 2 and config.get("n_ple_mamba_blocks") == 1
+        assert config.get("n_attn_blocks") == 1 and config.get("ple_layer") == 1
         assert bool(config.get("gdn_gate_sigmoid"))
         assert mapping.get("hc_attn_norm") == "model.language_model.layers.{layer}.attn_hyper_connection.hc_norm.weight"
         assert mapping.get("embedding") == "model.language_model.embed_tokens.weight"
@@ -130,6 +135,25 @@ class TestQwen4MoeMini:
         flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}
         flash_ops = _module(_compile("Qwen4ExpForCausalLM", flash))["forward"]["operations"]
         assert not [op for op in flash_ops if op.get("kernel_type") == "kv_fp4_round_trip"]
+
+    def test_ple_layer_prologue(self):
+        """layer 1's block starts with qwen4_ple on the residual layer 0 left; its weights map to layers.1.ple."""
+        cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_mini_text_config()}
+        mod = _module(_compile("Qwen4MoeForCausalLM", cfg))
+        ops = mod["forward"]["operations"]
+        ple = [op for op in ops if op.get("kernel_type") == "qwen4_ple"]
+        assert len(ple) == 1
+        op = ple[0]
+        assert op["inputs"][0].startswith("layer0.") and op["outputs"] == ["blocks[1].ple_out", "blocks[1].ple_rows"]
+        # streams, ngram, heads_per_ngram, embed_dim, conv_kernel, table_parts, eos_token, ple_layer
+        assert op["attrs"]["int_params"] == [4, 3, 8, 128, 4, 4, 7, 1]
+        mapping = mod.get("hf_mapping") or {}
+        assert mapping["blocks[1].ple_conv_weight"] == "model.layers.1.ple.conv1d.weight"
+        consumers = [o for o in ops if "blocks[1].ple_out" in o.get("inputs", [])]
+        assert consumers, "the PLE output must feed layer 1"
+        flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}
+        flash_ops = _module(_compile("Qwen4ExpForCausalLM", flash))["forward"]["operations"]
+        assert not [o for o in flash_ops if o.get("kernel_type") == "qwen4_ple"]
 
     def test_causal_names(self):
         cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_mini_text_config()}
@@ -154,7 +178,8 @@ class TestQwen4MoeRelease:
         cfg = _module(ir).get("config") or {}
         assert (cfg.get("d_model"), cfg.get("n_layers")) == (2048, 40)
         assert (cfg.get("num_experts"), cfg.get("num_experts_per_tok")) == (256, 8)
-        assert (cfg.get("n_mamba_blocks"), cfg.get("n_attn_blocks")) == (30, 10)
+        assert (cfg.get("n_mamba_blocks"), cfg.get("n_ple_mamba_blocks"), cfg.get("n_attn_blocks")) == (29, 1, 10)
+        assert cfg.get("ple_layer") == 1
         assert (cfg.get("hc_count"), cfg.get("hc_lowrank")) == (4, 256)
         assert cfg.get("linear_num_value_heads") == 32 and cfg.get("rotary_dim") == 64
 
@@ -216,8 +241,8 @@ class TestQwen4MoeRelease:
                     continue
                 for layer in range(40) if "{layer}" in source else [None]:
                     name = source.replace("{layer}", str(layer)).replace("{expert}", "0")
-                    if name not in names:
-                        continue  # attention names on GDN layers and the reverse
+                    if name not in names or "norm" in name.rsplit(".", 2)[-2]:
+                        continue  # attention names on GDN layers and the reverse; 1-D gammas are never quantized
                     if _glob_ignored(name, ignore) == (".mlp.experts." in name):
                         wrong.append(name)
         assert not wrong, wrong[:10]

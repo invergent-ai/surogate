@@ -205,6 +205,8 @@ enum class CompiledOpType : std::uint8_t {
     GlmDsaAttention,
     GlmDsaAttentionBackward,
     KvFp4RoundTrip,
+    Qwen4Ple,
+    Qwen4PleBackward,
     // Sentinel
     Unknown
 };
@@ -247,6 +249,8 @@ struct CompiledAttrs {
     int rotary_dim = 0;
     bool compute_accuracy = false;
     std::array<int, 3> mrope_section{0, 0, 0};
+    /// Integer parameters of ops that need several (attr "int_params"; e.g. qwen4_ple's geometry).
+    std::vector<long> int_params;
     int window_size = 0;
 
     // Shape info

@@ -694,6 +694,8 @@ public:
     void dispatch_glm5_backward(const CompiledOp& op);
     void dispatch_glm_dsa(const CompiledOp& op);
     void dispatch_kv_fp4_round_trip(const CompiledOp& op);
+    void dispatch_qwen4_ple(const CompiledOp& op);
+    void dispatch_qwen4_ple_backward(const CompiledOp& op);
     void backward_moe_base_weights(const CompiledOp& op,
                                    const Tensor& dout,
                                    const Tensor& input,
@@ -910,6 +912,20 @@ private:
     };
     std::unordered_map<int, ChunkConvState> mChunkConv;  ///< by layer_idx
     ChunkConvState& chunk_conv_state(long elems, ETensorDType dtype, int key);
+
+    /// Chunked-sequence carry for Qwen4's PLE layer (ops/qwen4_ple.cpp): per-chunk token history (slot c = the
+    /// ngram-1 ids before chunk c, oldest first; slot 0 all -1), per-chunk tails of the dilated convolution's
+    /// normalised input (slot c = the (kernel-1)*dilation columns before chunk c; slot 0 zero), and the reverse
+    /// d-tail carry (FP32).
+    struct ChunkPleState {
+        int* ids = nullptr;              ///< [(num_chunks+1) * id_elems]
+        nv_bfloat16* tails = nullptr;    ///< [(num_chunks+1) * tail_elems]
+        float* d_tail = nullptr;         ///< [tail_elems]
+        std::size_t id_elems = 0;        ///< B*(ngram-1)
+        std::size_t tail_elems = 0;      ///< B*width*hist
+    };
+    std::unordered_map<int, ChunkPleState> mChunkPle;  ///< by layer_idx
+    ChunkPleState& chunk_ple_state(long id_elems, long tail_elems, int key);
 
     struct ChunkAttnState {
         nv_bfloat16* k = nullptr;
