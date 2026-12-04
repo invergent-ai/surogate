@@ -35,7 +35,8 @@ class HfConfigFactory:
 
     @staticmethod
     def get_torch_dtype(config: PretrainedConfig | dict[str, Any], quant_info: dict[str, Any]) -> torch.dtype | None:
-        for key in ["torch_dtype", "params_dtype"]:
+        # transformers 5 writes the weights' dtype as `dtype` (e.g. Qwen4's text_config); older configs `torch_dtype`.
+        for key in ["torch_dtype", "dtype", "params_dtype"]:
             torch_dtype = HfConfigFactory.get_config_attr(config, key)
             if torch_dtype is not None:
                 break
