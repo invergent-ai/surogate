@@ -295,12 +295,14 @@ TEST_CASE("qwen4_ple: rows, forward, window carry and backward", "[qwen4_ple]") 
     std::vector<double> r(f.residual.size());
     for (std::size_t i = 0; i < r.size(); ++i) r[i] = __bfloat162float(f.residual[i]);
     const auto ref = reference(f, r, key, value);
+    // residual' = bf16(r + gv + silu(a)) with |r| ~ 1: the output's rounding (and gv / n stored in BF16) scale with
+    // the summands, not with the sum, which may cancel. Bound: 2^-7 (1 + |r|) + 1e-3 per value.
     double worst = 0;
     for (std::size_t i = 0; i < ref.size(); ++i) {
-        const double err = std::fabs(__bfloat162float(one.out[i]) - ref[i]) / (1e-2 + std::fabs(ref[i]));
-        worst = std::max(worst, err);
+        const double err = std::fabs(__bfloat162float(one.out[i]) - ref[i]);
+        worst = std::max(worst, err / (std::ldexp(1.0, -7) * (1.0 + std::fabs(r[i])) + 1e-3));
     }
-    CHECK(worst < 2e-2);
+    CHECK(worst < 1.0);
 
     // Two windows with the carries == one window: forward bit for bit, backward within float rounding.
     std::vector<int> rows_two;
