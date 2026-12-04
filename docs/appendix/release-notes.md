@@ -4,6 +4,20 @@ Here is what changed in each Surogate Engine release, newest first.
 
 The full list of changes in every release is on the [GitHub Releases](https://github.com/invergent-ai/surogate/releases) page.
 
+## December 4, 2026: Surogate Engine 1.5.17
+
+### GRPO
+
+- **The kits run on a released engine.** 1.5.17 has both fixes the [GRPO kits](../examples/kits/index.md) needed after 1.5.16: evaluation with `chat_template_kwargs` in `extra_body` no longer crashes, and the engine no longer dies with `prefill lane set overflow` when more than 64 prompts are staged with 128 lanes.
+- **Evals are no longer refused.** A whole-set eval (`num_examples: -1`) used to send every prompt at once, past the rollout server's queue, and most came back 429. `eval.max_concurrent` (default 128) caps eval requests in flight, and the server's queue is sized for them. See the eval options in [RL training](../guides/rl-training.md).
+- **The mcp kit's reward can't be gamed by a list of names.** A name must appear as whole words with no other candidate answer next to it. Rescored, the published result holds.
+
+### Serving
+
+- **Community Qwen3.5-MoE GGUFs that keep their MTP layer** now load and serve.
+- **Inkling-2**: image input, a DFlash 2 drafter beside DSpark, decision adapters on `/v1/decisions`, and lossless decode-speed options, all opt-in.
+- **Per-request reasoning budgets** are enforced across a whole request, and reusable inference prefixes are scoped to a gateway-authenticated tenant.
+
 ## December 3, 2026: MCP agent kit
 
 - **A fifth GRPO kit, [mcp](../examples/kits/mcp.md)**: Qwen3.5-2B learns to answer questions by calling the tools of an MCP server (a read-only SQLite music store), from 48.4% to 81.5% on 184 held-out questions in 30 steps on one L40S. Point the environment at your own stdio MCP server to train against it.

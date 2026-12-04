@@ -32,10 +32,11 @@ Datasets download from Hugging Face on first use. You'll find the scores in the
 orchestrator log (`Evaluated ... Avg@1=`) and the adapter in
 `outputs/kits/<kit>/`. Use a fresh output directory for each run.
 
-Engine version: the kits need two fixes from December 2026: evaluation with
+Engine version: 1.5.17 or later. It has the two fixes the kits need, evaluation with
 `chat_template_kwargs` ([#379](https://github.com/invergent-ai/surogate/pull/379)) and 128
-rollouts in flight on one GPU ([#381](https://github.com/invergent-ai/surogate/pull/381)).
-Use a build that includes both.
+rollouts in flight on one GPU ([#381](https://github.com/invergent-ai/surogate/pull/381)),
+and it caps eval requests in flight so a whole-set eval isn't refused
+([#387](https://github.com/invergent-ai/surogate/pull/387)).
 
 Hardware: the published numbers are from one 48 GB L40S. Any single supported GPU
 with room for the model (0.8B, or 2B for mcp), its LoRA and 128 rollout slots works; lower
