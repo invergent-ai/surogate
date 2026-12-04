@@ -38,17 +38,18 @@ rollouts in flight on one GPU ([#381](https://github.com/invergent-ai/surogate/p
 Use a build that includes both.
 
 Hardware: the published numbers are from one 48 GB L40S. Any single supported GPU
-with room for the 0.8B model, its LoRA and 128 rollout slots works; lower
+with room for the model (0.8B, or 2B for mcp), its LoRA and 128 rollout slots works; lower
 `max_num_seqs` in `infer.yaml` ([inference config](../../reference/config.md#inference-server-config-inferyaml)) on a smaller card.
 
 ## What every kit does the same way
 
 - Held-out evaluation before step 0 and every 20 steps (every 10 for mcp), on rows the
   model never trains on (`eval_base_model: true`).
-- LoRA rank 16 on all attention and MLP projections, BF16. Learning rate 1e-4, constant,
+- LoRA rank 16 on the attention and MLP projections (`q/k/v/o_proj`, `gate/up/down_proj`), BF16.
+  On Qwen3.5 that leaves the Gated DeltaNet mixers frozen; `lora_target_modules: ["all"]` adapts them too. Learning rate 1e-4, constant,
   except mcp: 5e-5 with cosine decay (see the next section).
-- Online difficulty filtering: prompts where all 8 rollouts score the same teach
-  nothing, so they are resampled. When the base model is already good (phone, extract),
+- Online difficulty filtering: prompts where all 8 rollouts score 0, or all score 1,
+  teach nothing, so they are resampled. When the base model is already good (phone, extract),
   later steps get slower, because most prompts are already solved.
 - A reward you can read: each environment is one short Python file.
 

@@ -35,8 +35,9 @@ training in two ways:
 **Reward:** 1 when the answer is right, else 0: numbers to the cent, names ignoring case
 and spacing. The prompt asks for `<answer>...</answer>`, and when the final reply has
 one, only its text counts. A plain reply counts too, but only if it can't be hedging: a
-name must appear in a reply of at most 300 characters, and a number must be the only
-number in the reply besides those in the question. So the reward measures finding the
+name must appear as whole words in a reply of at most 300 characters, with no other
+answer from the question set in it (names the question itself mentions are fine), and a
+number must be the only number in the reply besides those in the question. So the reward measures finding the
 answer, not the format, and listing guesses earns nothing. Logged but not rewarded:
 whether the model used the tag, and how many tool calls it made.
 
@@ -66,8 +67,8 @@ before step 0 and every 10 steps, and keeps a checkpoint every 10 steps. About 5
 minutes to the step-30 evaluation on one L40S, 71 minutes to step 40.
 
 Every rollout talks to the same server process, so the server must be read-only or safe
-to share. Here the database file itself is read-only, so a write query fails instead of
-changing the data under other rollouts.
+to share. Here the model is shown only the three read tools, and `read_query` runs SELECT
+statements only, so nothing can change the data under other rollouts.
 
 ## Measure again
 
@@ -83,8 +84,8 @@ Greedy decoding, the same prompt and budget as training, one run. Step 30 is the
 keep.
 
 We checked the result outside the training run too: the model served on its own, with
-the same 184 questions run through the environment. The base model scores 53.3% and the
-step-30 adapter 89.1%. It fixed 66 answers and broke none. It also makes fewer tool calls
+the same 184 questions run through the environment. The base model scores 52.7% and the
+step-30 adapter 89.1%. It fixed 67 answers and broke none. It also makes fewer tool calls
 (4.7 a question against 5.8), and runs out of turns on 14 questions instead of 68.
 
 ## What changed
@@ -124,6 +125,13 @@ And it makes fewer slips on the way:
 finding the right answer most of the time, in a plain sentence, so the 0% measured the
 tag format, and training mostly taught the tag. Accepting plain answers, with the guards
 above so a list of guesses still earns nothing, gave an honest baseline of 48.4%.
+
+The guards needed one more pass. The first plain-answer scorer only checked that the name
+appeared somewhere in a short reply, so a short list of guesses, or "Rock And Roll" when
+the answer is "Rock", still scored. A reviewer caught it. The scorer now requires the name
+as whole words and no other answer next to it. We rescored the outside check's saved
+replies with it: the base model lost one hedged answer (53.3% → 52.7%) and the trained
+model lost none (89.1%). It had not learned to hedge, and the result stands.
 
 **A reward that pays only the final answer can starve it.** That first version, with the
 kits' usual constant learning rate of 1e-4, peaked at step 20 and then collapsed: the
