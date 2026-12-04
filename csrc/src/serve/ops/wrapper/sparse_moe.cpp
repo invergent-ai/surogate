@@ -336,11 +336,17 @@ void validate_weights(const SparseMoeWeights& weights, const SparseMoeGeometry& 
             "caller expects a router this geometry is not");
     }
     if (geometry.has_shared()) {
+        // The native route computes the shared expert with the general projections: GGML blocks,
+        // or a release's own BF16 (cuBLASLt), each rounded to BF16 before the routing kernels gate
+        // and add it -- the shared MLP as the reference runtimes compute it.
+        const bool ggml_pair = detail::ggml::is_ggml_qtype(weights.shared_gate_up.qtype) &&
+                               detail::ggml::is_ggml_qtype(weights.shared_down.qtype);
+        const bool bf16_pair = weights.shared_gate_up.qtype == QType::BF16_CTRL &&
+                               weights.shared_down.qtype == QType::BF16_CTRL;
         if (detail::native_shared(weights) &&
-            (!detail::ggml::is_ggml_qtype(weights.shared_gate_up.qtype) ||
-             !detail::ggml::is_ggml_qtype(weights.shared_down.qtype) ||
+            ((!ggml_pair && !bf16_pair) ||
              geometry.activation != GatedActivation::Silu || geometry.swiglu_limit != 0)) {
-            throw std::invalid_argument("sparse_moe: shared weights require paired W8 or GGML SwiGLU projections");
+            throw std::invalid_argument("sparse_moe: shared weights require paired W8, BF16 or GGML SwiGLU projections");
         }
     } else if (weights.shared_gate_up.qdata != nullptr || weights.shared_down.qdata != nullptr) {
         // A routed-only geometry with shared weights attached is a caller that thinks this
