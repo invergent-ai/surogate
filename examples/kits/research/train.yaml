@@ -1,0 +1,30 @@
+# research kit: train configuration. See README.md in this directory.
+model: Qwen/Qwen3.5-2B
+output_dir: ./outputs/kits/research
+gpus: 1
+per_device_train_batch_size: 1
+sequence_len: 4096
+max_steps: 40
+save_steps: 10
+logging_steps: 1
+# The mcp kit's schedule: there a constant 1e-4 collapsed after step 20 into ever longer tool loops. Half the rate,
+# decayed to a tenth by step 40.
+learning_rate: 0.00005
+lr_scheduler_type: cosine
+final_lr_fraction: 0.1
+recipe: bf16
+lora: true
+lora_rank: 16
+lora_alpha: 32
+lora_dropout: 0
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+report_to:
+- surogate
+surogate_metrics_path: ./outputs/kits/research/metrics.jsonl

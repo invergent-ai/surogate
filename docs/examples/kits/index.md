@@ -1,6 +1,6 @@
 # GRPO kits: one small model, one job, one GPU
 
-A kit is a task, a reward and three configs. Each one teaches a small Qwen3.5 model (0.8B, or 2B for the agent kit) a single job
+A kit is a task, a reward and three configs. Each one teaches a small Qwen3.5 model (0.8B, or 2B for the two agent kits) a single job
 with [GRPO](../../appendix/glossary.md) on one GPU ([`surogate grpo-colocate`](../../guides/rl-colocate.md)). Before training, it scores the untouched
 model on a held-out set the model never trains on, so you get the before and after
 numbers from the run itself.
@@ -12,6 +12,7 @@ numbers from the run itself.
 | [guard](guard.md) | Say whether a message breaks a written safety policy (Aegis 2.0) | 54.4% | **78.1%** | 1,928 prompts, right verdict | 25 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-policy-guard-grpo) |
 | [extract](extract.md) | Read a document and fill the JSON its schema asks for (30 types, 16 languages) | 67.6% | **87.8%** | 500 documents, fields right | 27 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-0.8b-doc-extract-grpo) |
 | [mcp](mcp.md) | Answer questions by calling an MCP server's tools: a 2B agent over a SQLite music store | 48.4% | **81.5%** | 184 questions, right answer | 55 min | [Hub ↗](https://huggingface.co/cetusian/qwen3.5-2b-mcp-sqlite-grpo) |
+| [research](research.md) | Answer multi-hop questions by searching a private document collection: a 2B pocket researcher | 26.0% | **63.6%** | 300 questions, answer F1 | about 1 h | [Hub ↗](https://huggingface.co/cetusian/sonorca-2b) |
 
 Scores are greedy, thinking off, with the same prompt and token budget as training.
 Each is one run, not an average over seeds.
@@ -39,16 +40,16 @@ and it caps eval requests in flight so a whole-set eval isn't refused
 ([#387](https://github.com/invergent-ai/surogate/pull/387)).
 
 Hardware: the published numbers are from one 48 GB L40S. Any single supported GPU
-with room for the model (0.8B, or 2B for mcp), its LoRA and 128 rollout slots works; lower
+with room for the model (0.8B, or 2B for mcp and research), its LoRA and 128 rollout slots works; lower
 `max_num_seqs` in `infer.yaml` ([inference config](../../reference/config.md#inference-server-config-inferyaml)) on a smaller card.
 
 ## What every kit does the same way
 
-- Held-out evaluation before step 0 and every 20 steps (every 10 for mcp), on rows the
+- Held-out evaluation before step 0 and every 20 steps (every 10 for mcp and research), on rows the
   model never trains on (`eval_base_model: true`).
 - LoRA rank 16 on the attention and MLP projections (`q/k/v/o_proj`, `gate/up/down_proj`), BF16.
   On Qwen3.5 that leaves the Gated DeltaNet mixers frozen; `lora_target_modules: ["all"]` adapts them too. Learning rate 1e-4, constant,
-  except mcp: 5e-5 with cosine decay (see the next section).
+  except mcp and research: 5e-5 with cosine decay (see the next section).
 - Online difficulty filtering: prompts where all 8 rollouts score 0, or all score 1,
   teach nothing, so they are resampled. When the base model is already good (phone, extract),
   later steps get slower, because most prompts are already solved.
