@@ -540,12 +540,22 @@ void Variant::mtp_fold(const ModelView& model, const Tensor& embedding, const Te
     const std::int32_t tokens = embedding.ne[1];
     auto scope = workspace.scope();
 
-    // The two inputs, each under its own norm. `hidden` is the wide residual, so its norm is
-    // per stream -- the same first line the layer mixers run.
+    // The two inputs, each under its own norm. `hidden` is the wide residual, and its norm
+    // (`pre_fc_norm_hidden`, a [streams * hidden] gain) takes ONE mean square over all of it:
+    // the reference flattens the streams before the norm (SGLang qwen4_exp_mtp.py
+    // `_fuse_residual_linear_shared`, vLLM qwen4_exp mtp.py `pre_fc_norm_hidden(...flatten(-2))`),
+    // unlike the layer mixers' per-stream norms. A per-stream norm here rescaled each stream by
+    // its own RMS and cost the draft head acceptance, the most on its autoregressive steps.
     Tensor e = workspace.alloc(DType::BF16, {g.hidden, tokens});
     Tensor h = workspace.alloc(DType::BF16, {g.residual, tokens});
     ops::rmsnorm(embedding, head.embedding_norm, g.rms_epsilon, false, e, stream);
-    ops::hyper_connection_norm(hidden, head.hidden_norm, g.hc_streams, g.rms_epsilon, h, stream);
+    static const bool stream_norm = std::getenv("SUROGATE_SERVE_QWEN4_MTP_STREAM_NORM") != nullptr;
+    if (stream_norm) {
+        // The earlier per-stream form, kept only to measure the difference.
+        ops::hyper_connection_norm(hidden, head.hidden_norm, g.hc_streams, g.rms_epsilon, h, stream);
+    } else {
+        ops::rmsnorm(hidden.view({g.residual, tokens}), head.hidden_norm, g.rms_epsilon, false, h, stream);
+    }
 
     // One matmul over [e; h_s] per stream. The pack puts the stream fastest, so the result
     // read as [kHcWidth, tokens] is already stream-major within each column.
