@@ -204,8 +204,11 @@ void bind_lora_hybrid(const Runtime& runtime, const EngineOptions& options, IsFu
 }
 
 /// The hybrid MoE directory includes full/linear attention, routers and experts.
+/// require_input_norm: a layer without an input norm is skipped (an absent layer of a pruned student). Targets
+/// whose blocks read hyper-connection mixes instead of an input norm (qwen4exp) pass false.
 template <class Runtime, class IsFull>
-void bind_lora_moe_hybrid(const Runtime& runtime, const EngineOptions& options, IsFull&& is_full) {
+void bind_lora_moe_hybrid(const Runtime& runtime, const EngineOptions& options, IsFull&& is_full,
+                          bool require_input_norm = true) {
     if (!options.lora_enable && options.lora_payloads.empty()) { return; }
     ops::LoraStore& store = ops::lora_store_for_current_device();
     configure_lora_store(store, options);
@@ -216,7 +219,7 @@ void bind_lora_moe_hybrid(const Runtime& runtime, const EngineOptions& options, 
     for (int layer = 0; layer < g.layers; ++layer) {
         if (g.attention_schedule_declared ? g.layer_attends(layer) : is_full(layer)) {
             const auto& full = runtime.full_layers.at(full_index++);
-            if (full.input_norm.data == nullptr) { continue; }
+            if (require_input_norm && full.input_norm.data == nullptr) { continue; }
             bind_lora_gated_attention(store, layer, full.projection, g);
             store.register_module(layer, "o_proj", {full.output.qdata, kOutputPort, g.query_size(), g.hidden});
             bind_lora_moe(store, layer, [&]() -> const ops::SparseMoeWeights& {
@@ -225,7 +228,7 @@ void bind_lora_moe_hybrid(const Runtime& runtime, const EngineOptions& options, 
             }());
         } else {
             const auto& linear = runtime.gdn_layers.at(linear_index++);
-            if (linear.input_norm.data == nullptr) { continue; }
+            if (require_input_norm && linear.input_norm.data == nullptr) { continue; }
             bind_lora_gdn(store, layer, linear, g);
             bind_lora_moe(store, layer, [&]() -> const ops::SparseMoeWeights& {
                 if constexpr (requires { linear.post_mixer.op; }) { return linear.post_mixer.op; }

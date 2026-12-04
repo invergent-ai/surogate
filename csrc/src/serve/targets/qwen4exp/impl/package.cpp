@@ -127,9 +127,10 @@ SINFER_TARGET_CONSTRUCT_LOADED_MODEL();
 namespace {
 
 void bind_lora(const detail::RuntimeModelView& runtime, const EngineOptions& options) {
+    // Qwen4 blocks read hyper-connection mixes, not an input norm: every layer binds.
     family::bind_lora_moe_hybrid(runtime, options, [&](std::size_t layer) {
         return runtime.geometry.layer_attends(static_cast<int>(layer));
-    });
+    }, /*require_input_norm=*/false);
 }
 
 } // namespace
