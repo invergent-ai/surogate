@@ -319,6 +319,7 @@ class GRPOEvalConfig:
         eval_base_model: Whether to evaluate the base model we are training on.
         skip_eval_on_resume: If True and resuming the orchestrator from a checkpoint, skip the (potentially redundant) online eval that would otherwise run immediately at the resumed checkpoint step.
         cancel_inflight_rollouts_on_eval: Whether to cancel in-flight training rollouts before starting online evals. This is useful to avoid congestion (e.g. do not have training + eval rollouts happening at the same time) but leads to slower training steps as rollouts get cancelled and the pipeline has to fill up after each eval.
+        max_concurrent: Most eval rollouts in flight at once, shared by all eval environments of one eval round. The rest wait in the orchestrator. Without a cap the whole held-out set is sent at once, and past the server's admission bound every request is refused (429). The rollout server's pending queue is sized to hold this many on top of the training rollouts. ``None`` sends everything at once.
     """
 
     env: list[GRPOEvalEnvConfig] | None = None
@@ -329,6 +330,7 @@ class GRPOEvalConfig:
     eval_base_model: bool | None = True
     skip_eval_on_resume: bool | None = True
     cancel_inflight_rollouts_on_eval: bool | None = False
+    max_concurrent: int | None = 128
 
     def __init__(self, cfg: DictDefault):
         env_cfgs = cfg.get("env", [])
@@ -342,6 +344,9 @@ class GRPOEvalConfig:
         self.cancel_inflight_rollouts_on_eval = cfg.get(
             "cancel_inflight_rollouts_on_eval", self.cancel_inflight_rollouts_on_eval
         )
+        self.max_concurrent = cfg.get("max_concurrent", self.max_concurrent)
+        if self.max_concurrent is not None and self.max_concurrent < 1:
+            raise ValueError(f"eval.max_concurrent must be >= 1 or null (got {self.max_concurrent})")
 
 
 @dataclass

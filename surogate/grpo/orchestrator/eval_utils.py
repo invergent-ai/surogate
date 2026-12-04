@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -7,7 +8,7 @@ import numpy as np
 import pandas as pd
 import verifiers as vf
 
-from surogate.core.config.grpo_orch_config import GRPOEvalSamplingConfig
+from surogate.core.config.grpo_orch_config import GRPOEvalConfig, GRPOEvalSamplingConfig
 from surogate.grpo.orchestrator.vf_utils import evaluate, get_completion_len
 from surogate.grpo.utils.logger import get_logger
 from surogate.grpo.utils.monitor import get_monitor
@@ -94,6 +95,11 @@ def compute_pass_at_k(rewards: list[float]) -> dict[str, float]:
     return {f"pass@{k}": _pass_at_k(n, c, k) for k in ks}
 
 
+def eval_semaphore(eval_config: GRPOEvalConfig) -> asyncio.Semaphore | None:
+    """The cap on eval rollouts in flight, shared by every env of one eval round."""
+    return asyncio.Semaphore(eval_config.max_concurrent) if eval_config.max_concurrent else None
+
+
 async def evaluate_env(
     env: vf.Environment,
     env_name: str,
@@ -105,6 +111,7 @@ async def evaluate_env(
     ckpt_step: int,
     step: int,
     get_client: Callable[[], Awaitable[vf.ClientConfig]],
+    semaphore: asyncio.Semaphore | None = None,
 ) -> dict[str, Any]:
     """Run evaluation against ``env`` and return the per-env eval metrics.
 
@@ -123,6 +130,7 @@ async def evaluate_env(
         rollouts_per_example=rollouts_per_example,
         get_client=get_client,
         max_retries=max_retries,
+        semaphore=semaphore,
     )
     eval_time = time.perf_counter() - eval_start_time
 

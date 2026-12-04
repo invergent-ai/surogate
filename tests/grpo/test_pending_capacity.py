@@ -114,12 +114,27 @@ def test_a_spawned_judge_server_is_sized_for_judge_calls():
     assert judge.max_num_seqs + judge.max_pending_requests >= 32
 
 
-def test_an_eval_over_the_whole_set_does_not_shrink_the_bound():
-    """`num_examples` defaults to -1, meaning "all of them", a size config
-    cannot know. Multiplied out it would subtract from the demand instead of
-    adding to it; the clamp below is what covers the unknown."""
+def test_an_eval_over_the_whole_set_counts_its_cap():
+    """`num_examples` defaults to -1, "all of them", a size config cannot know.
+    The eval never has more than `eval.max_concurrent` in flight, so that is
+    the burst to hold. It used to add nothing, and a guard run's whole-set eval
+    (1,928 prompts) was refused 10,713 times against a training-sized bound."""
     infer = _infer(max_num_seqs=8)
-    size_pending_capacity(infer, _orch(batch_size=128, eval={"rollouts_per_example": 4}))
+    size_pending_capacity(infer, _orch(batch_size=128, eval={"rollouts_per_example": 4, "max_concurrent": 64}))
+    assert infer.max_pending_requests == 128 + 64 - 8
+
+
+def test_a_small_eval_counts_only_what_it_sends():
+    """75 x 4 = 300 eval rollouts, but no more than the cap is ever in flight."""
+    infer = _infer(max_num_seqs=8)
+    size_pending_capacity(infer, _orch(batch_size=128, eval={"num_examples": 10, "rollouts_per_example": 2}))
+    assert infer.max_pending_requests == 128 + 20 - 8
+
+
+def test_an_uncapped_whole_set_eval_cannot_be_sized():
+    """`max_concurrent: null` opts out of the cap; the size is then unknowable."""
+    infer = _infer(max_num_seqs=8)
+    size_pending_capacity(infer, _orch(batch_size=128, eval={"max_concurrent": None}))
     assert infer.max_pending_requests == 128 - 8
 
 
