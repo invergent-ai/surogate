@@ -693,6 +693,7 @@ public:
     void dispatch_glm5(const CompiledOp& op);
     void dispatch_glm5_backward(const CompiledOp& op);
     void dispatch_glm_dsa(const CompiledOp& op);
+    void dispatch_kv_fp4_round_trip(const CompiledOp& op);
     void backward_moe_base_weights(const CompiledOp& op,
                                    const Tensor& dout,
                                    const Tensor& input,

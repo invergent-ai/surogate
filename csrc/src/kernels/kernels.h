@@ -1020,6 +1020,13 @@ void mrope_forward(Tensor& out,
                    int head_dim,
                    int rotary_dim,
                    cudaStream_t stream);
+/// The K/V FP4 round trip of Qwen4 checkpoints (the serving engine's ops::kv_fp4_round_trip, the same arithmetic):
+/// every block of 16 consecutive values in channels [region_start, region_start + region_len) of each of `rows` rows
+/// of `row_channels` BF16 values is replaced, in place, by its FP4 E2M1 value times the block's E4M3 scale
+/// (scale = e4m3_rne(clamp(amax * fp32(1/6), 2^-9, 448)); rounding half to even). region_start and region_len are
+/// multiples of 16. Each value depends only on its own block.
+void kv_fp4_round_trip(nv_bfloat16* x, long rows, int row_channels, int region_start, int region_len,
+                       cudaStream_t stream);
 void mrope_backward(Tensor& dinp,
                     const Tensor& dout,
                     const Tensor& freqs_cis,

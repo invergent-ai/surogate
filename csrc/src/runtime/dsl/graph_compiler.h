@@ -204,6 +204,7 @@ enum class CompiledOpType : std::uint8_t {
     GlmDsaIndexer,
     GlmDsaAttention,
     GlmDsaAttentionBackward,
+    KvFp4RoundTrip,
     // Sentinel
     Unknown
 };

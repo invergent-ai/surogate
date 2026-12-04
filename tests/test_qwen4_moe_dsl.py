@@ -118,6 +118,19 @@ class TestQwen4MoeMini:
         assert mapping.get("embedding") == "model.language_model.embed_tokens.weight"
         assert "final_norm" not in mapping
 
+    def test_kv_fp4_round_trip_feeds_attention(self):
+        """Qwen4 attention reads K / V after the FP4 round trip; Flash-Next (qwen4_exp) does not."""
+        cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_mini_text_config()}
+        ir = _compile("Qwen4MoeForCausalLM", cfg)
+        ops = _module(ir)["forward"]["operations"]
+        rt = [op for op in ops if op.get("kernel_type") == "kv_fp4_round_trip"]
+        assert len(rt) == 1 and rt[0]["inputs"] == ["blocks[3].qkv_rope"]
+        attn = [op for op in ops if op.get("kernel_type") == "flash_attention"]
+        assert len(attn) == 1 and attn[0]["inputs"] == rt[0]["outputs"]
+        flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}
+        flash_ops = _module(_compile("Qwen4ExpForCausalLM", flash))["forward"]["operations"]
+        assert not [op for op in flash_ops if op.get("kernel_type") == "kv_fp4_round_trip"]
+
     def test_causal_names(self):
         cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_mini_text_config()}
         mapping = _module(_compile("Qwen4MoeForCausalLM", cfg)).get("hf_mapping") or {}

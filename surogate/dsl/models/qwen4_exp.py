@@ -192,6 +192,11 @@ def _with_text_config_prefix(mapping: dict[str, str]) -> dict[str, str]:
 class _Qwen4ExpBase(nn.Model):
     """Shared constructor/forward for the CausalLM and ConditionalGeneration variants."""
 
+    #: Whether full attention reads K / V after the FP4 round trip. Qwen4 checkpoints are trained and served that
+    #: way (SGLang applies it for source model type qwen4_moe only; our engine's geometry.kv_fp4_round_trip);
+    #: Flash-Next is not. SUROGATE_TRAIN_KV_FP4_ROUND_TRIP=0 switches the rounding off at run time.
+    _kv_fp4_round_trip_: bool = False
+
     #: How a serving artifact stores this model. Per-layer objects live on the
     #: block schemas; these are the ones outside the stack, plus the group that
     #: exists only on the layer carrying the n-gram memory.
@@ -376,6 +381,7 @@ class _Qwen4ExpBase(nn.Model):
                         partial_rotary_factor=partial_rotary_factor,
                         mrope_section=mrope_section,
                         ep_size=ep_size,
+                        kv_fp4_round_trip=type(self)._kv_fp4_round_trip_,
                     ),
                 )
             )
@@ -608,6 +614,8 @@ class Qwen4ExpConditionalModel(_Qwen4ExpBase):
 class Qwen4MoeCausalModel(Qwen4ExpCausalModel):
     """Qwen4 (`qwen4_moe_text`) text model for ``Qwen4MoeForCausalLM``."""
 
+    _kv_fp4_round_trip_ = True
+
 
 @nn.hf_config(
     architecture="Qwen4MoeForConditionalGeneration",
@@ -620,3 +628,5 @@ class Qwen4MoeConditionalModel(Qwen4ExpConditionalModel):
 
     Text-only, like Flash-Next's declaration: the vision tower, the MTP block and the QSA
     indexer tensors are present in the checkpoint and unused here."""
+
+    _kv_fp4_round_trip_ = True

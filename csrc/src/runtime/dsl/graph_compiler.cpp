@@ -499,6 +499,7 @@ CompiledOpType op_type_from_string(const std::string& op_type) {
         {"glm_dsa_indexer", CompiledOpType::GlmDsaIndexer},
         {"glm_dsa_attention", CompiledOpType::GlmDsaAttention},
         {"glm_dsa_attention_backward", CompiledOpType::GlmDsaAttentionBackward},
+        {"kv_fp4_round_trip", CompiledOpType::KvFp4RoundTrip},
         {"qwen3_5_decay", CompiledOpType::Qwen3_5Decay},
         {"repeat_interleave_heads", CompiledOpType::RepeatInterleaveHeads},
         // Qwen3.5 gated delta rule backward operations

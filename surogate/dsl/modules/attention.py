@@ -596,6 +596,7 @@ class Qwen3_5Attention(Module):
         eps: float = 1e-6,
         partial_rotary_factor: float = 0.25,
         mrope_section: tuple[int, int, int] | list[int] = (11, 11, 10),
+        kv_fp4_round_trip: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -609,6 +610,9 @@ class Qwen3_5Attention(Module):
         if mrope_section is None or len(mrope_section) < 3:
             mrope_section = (11, 11, 10)
         self.mrope_section = list(mrope_section)
+        # Qwen4: attention reads K and V after an FP4 round trip (one E4M3 scale per 16 values, after the key
+        # norm and RoPE), as the model was trained and is served; straight-through in the backward.
+        self.kv_fp4_round_trip = bool(kv_fp4_round_trip)
 
         self.C = Dim("C")
         self.Hq = Dim("Hq")
@@ -796,6 +800,16 @@ class Qwen3_5Attention(Module):
             mrope_section=self.mrope_section,
             out_name=qkv_rope_slot,
         )
+
+        if self.kv_fp4_round_trip:
+            qkv_fp4_slot = tracer.register_activation(
+                "qkv_fp4",
+                ("B", "T", "QKV"),
+                save=True,
+                share_policy="when_recomputed",
+                description="QKV with K and V after the FP4 round trip (attention input)",
+            )
+            qkv_rope = g.custom("kv_fp4_round_trip", qkv_rope, out_name=qkv_fp4_slot)
 
         # Flash Attention
         attn_out, lse = g.flash_attention(

@@ -231,6 +231,7 @@ class Qwen4ExpAttentionBlock(nn.Block, _Qwen4ExpMoEMixin):
         partial_rotary_factor: float = 0.25,
         mrope_section: tuple[int, int, int] | list[int] = (11, 11, 10),
         ep_size: int = 1,
+        kv_fp4_round_trip: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -275,6 +276,7 @@ class Qwen4ExpAttentionBlock(nn.Block, _Qwen4ExpMoEMixin):
             eps=eps,
             partial_rotary_factor=partial_rotary_factor,
             mrope_section=mrope_section,
+            kv_fp4_round_trip=kv_fp4_round_trip,
         )
         self.hc_ffn = HyperConnection(d_model, hc_count, hc_lowrank, eps=eps)
         self.hc_ffn_combine = HyperConnectionCombine(d_model, hc_count)
