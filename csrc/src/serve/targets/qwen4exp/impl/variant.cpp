@@ -121,6 +121,7 @@ struct ResidualDump {
     std::string dir;
     int forward = 0;
     int limit   = 0;
+    int skip    = 0;
 };
 
 ResidualDump& residual_dump() {
@@ -129,10 +130,25 @@ ResidualDump& residual_dump() {
         if (const char* raw = std::getenv("SUROGATE_SERVE_DUMP_RESIDUAL"); raw != nullptr && *raw) {
             out.dir   = raw;
             out.limit = 2;
+            // SUROGATE_SERVE_DUMP_SKIP=N: the first N qualifying forwards (the server's warmup ones) are
+            // not written, the next two are.
+            if (const char* skip = std::getenv("SUROGATE_SERVE_DUMP_SKIP"); skip != nullptr && *skip) {
+                out.skip = std::atoi(skip);
+                out.limit += out.skip;
+            }
         }
         return out;
     }();
     return dump;
+}
+
+// SUROGATE_SERVE_DUMP_ALL_BLOCKS=1: the per-block intermediates of every layer, not only layers 0-1.
+bool dump_all_blocks() {
+    static const bool all = [] {
+        const char* raw = std::getenv("SUROGATE_SERVE_DUMP_ALL_BLOCKS");
+        return raw != nullptr && raw[0] == '1';
+    }();
+    return all;
 }
 
 void dump_tensor(const Tensor& tensor, const std::string& name, int forward, cudaStream_t stream) {
@@ -160,15 +176,15 @@ void maybe_dump_layer(int layer, const Tensor& residual, cudaStream_t stream) {
     if (layer == 0) { dump.forward += 1; }
     g_dump_layer = layer;
     g_dump_block = 0;
-    if (dump.forward > dump.limit) { return; }
+    if (dump.forward > dump.limit || dump.forward <= dump.skip) { return; }
     dump_tensor(residual, "f" + std::to_string(dump.forward) + "_layer" + std::to_string(layer),
                 dump.forward, stream);
 }
 
 void maybe_dump_block(const char* tag, const Tensor& tensor, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
-    if (dump.dir.empty() || tensor.ne[1] > 64 || dump.forward > dump.limit || g_dump_layer < 0 ||
-        g_dump_layer > 1) {
+    if (dump.dir.empty() || tensor.ne[1] > 64 || dump.forward > dump.limit || dump.forward <= dump.skip ||
+        g_dump_layer < 0 || (g_dump_layer > 1 && !dump_all_blocks())) {
         return;
     }
     dump_tensor(tensor,
@@ -179,7 +195,7 @@ void maybe_dump_block(const char* tag, const Tensor& tensor, cudaStream_t stream
 
 void maybe_dump_final(const Tensor& hidden, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
-    if (dump.dir.empty() || hidden.ne[1] > 64 || dump.forward > dump.limit) { return; }
+    if (dump.dir.empty() || hidden.ne[1] > 64 || dump.forward > dump.limit || dump.forward <= dump.skip) { return; }
     dump_tensor(hidden, "f" + std::to_string(dump.forward) + "_final", dump.forward, stream);
 }
 
@@ -402,7 +418,8 @@ void Variant::layer_prologue(const ModelView& model, int layer, Tensor& residual
 
 void Variant::debug_probe(const char* tag, const Tensor& tensor, std::int32_t /*layer_count*/, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
-    if (dump.dir.empty() || dump.forward > dump.limit || g_dump_layer < 0 || g_dump_layer > 1) {
+    if (dump.dir.empty() || dump.forward > dump.limit || dump.forward <= dump.skip || g_dump_layer < 0 ||
+        (g_dump_layer > 1 && !dump_all_blocks())) {
         return;
     }
     // Flatten to [ne0, rest] so the dump header describes the payload.
