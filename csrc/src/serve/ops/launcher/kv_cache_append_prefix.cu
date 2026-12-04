@@ -85,6 +85,9 @@ void kv_cache_append_prefix_launch(const Tensor& k, const Tensor& v, const Tenso
                                    const Tensor& counts, const Tensor& table_rows,
                                    PagedKVBatchLayerView cache, const KVCacheAppendPrefixPlan& plan,
                                    cudaStream_t stream) {
+    if (cache.dtype == kPagedKVFp4Dtype) {
+        throw std::invalid_argument("kv_cache_append_prefix: a packed FP4 KV cache is not served here");
+    }
     if (cache.dtype == DType::FP8_E4M3FN) {
         launch_paged<std::uint8_t>(k, v, positions, counts, table_rows, cache, plan, stream);
     } else {

@@ -57,7 +57,7 @@ can run together.
 | `--max-model-len N\|auto` | `auto` | Context limit per request; `auto` fits available GPU memory up to the model's maximum |
 | `--rope-scaling JSON` | off | Extend the context with YaRN (see [Context past the model's native length](#context-past-the-models-native-length)) |
 | `--kv-capacity N\|auto` | follows context | Total cache capacity in tokens; `auto` sizes from free GPU memory, leaving 1024 MiB |
-| `--kv-cache-dtype auto\|fp8\|bf16\|int8` | `auto` | Choose cache precision automatically for the model, or force a specific format |
+| `--kv-cache-dtype auto\|fp8\|bf16\|fp4\|int8` | `auto` | Choose cache precision automatically for the model, or force a specific format. `fp4` stores the model's own FP4 K/V packed (E2M1 codes + one E4M3 scale per 16 values, 0.28x BF16's bytes) and is only accepted for checkpoints that read their K/V through the FP4 round trip (Qwen4-35B-A3B); outputs are the same bits as BF16 storage |
 | `--kv-cache-dtype-skip-layers L,...` | none | Keep the listed attention layers' cache at BF16 |
 | `--elastic-kv` | on | Grow cache memory use with demand |
 | `--no-elastic-kv` | off | Reserve the full cache in GPU memory instead of growing memory use with demand |

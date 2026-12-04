@@ -36,6 +36,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -235,6 +236,7 @@ DType kv_storage_dtype(KvCacheStorage storage) {
     case KvCacheStorage::BFloat16: return DType::BF16;
     case KvCacheStorage::Int8Group64: return DType::I8;
     case KvCacheStorage::Fp8E4M3: return DType::FP8_E4M3FN;
+    case KvCacheStorage::Fp4E2M1: return kPagedKVFp4Dtype;
     case KvCacheStorage::Auto: break; // resolved against the geometry before this
     }
     throw std::invalid_argument("KV cache storage must be resolved before it is a dtype");
@@ -1516,6 +1518,25 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         throw std::invalid_argument("vision planning requires the checkpoint's vision geometry");
     }
     const KvCacheStorage kv_storage = resolve_kv_storage(options.kv_cache, geometry, device.sm());
+    if (kv_storage == KvCacheStorage::Fp4E2M1) {
+        // The packed rows hold FP4 values exactly; values that never went through the round trip
+        // would be rounded on the way in and read back different from the round's own keys.
+        const char* forced = std::getenv("SUROGATE_SERVE_KV_FP4_ROUND_TRIP");
+        const bool round_trip = forced != nullptr ? std::string_view(forced) == "1"
+                                                  : geometry.kv_fp4_round_trip != 0;
+        if (!round_trip) {
+            throw std::invalid_argument(
+                "--kv-cache-dtype fp4 stores the model's own FP4 K/V; this checkpoint does not read "
+                "its K/V through the FP4 round trip (geometry.kv_fp4_round_trip)");
+        }
+        if (geometry.head_dim % 16 != 0) {
+            throw std::invalid_argument("--kv-cache-dtype fp4 needs a head dim that is a multiple of 16");
+        }
+        // Hopper prefills through FA3, which reads no packed rows.
+        if (device.sm() == 90) {
+            throw std::invalid_argument("--kv-cache-dtype fp4 is not served on Hopper (sm_90)");
+        }
+    }
     SequencePlanningInputs inputs{
         .weights_profile = weights_profile,
         .geometry        = geometry,

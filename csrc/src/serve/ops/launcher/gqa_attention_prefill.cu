@@ -299,6 +299,32 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
         } else {
             launch_sparse.template operator()<false>();
         }
+    } else if (cache.dtype == kPagedKVFp4Dtype) {
+        // Packed FP4 rows take the BF16 kernel's tiles and MMAs, widened as they land.
+        if constexpr (!kGqaKvFp4Served<Geometry>) {
+            gqa_kv_fp4_refuse<Geometry>();
+        } else {
+            const dim3 attention_grid(static_cast<unsigned>(div_up(tokens, kGqaPrefillBr)),
+                                      static_cast<unsigned>(q.ne[1]),
+                                      static_cast<unsigned>(kGqaPrefillOutSplit<Geometry::HeadDim>));
+            const auto launch = [&]<bool Sparse>() {
+                const auto kernel =
+                    gqa_attention_prefill_bf16_kernel<Geometry, Metadata, GqaKvFp4, Sparse, 4>;
+                CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+                kernel<<<attention_grid, kGqaPrefillThreads, kSmemBytes, stream>>>(
+                    static_cast<const __nv_bfloat16*>(q.data),
+                    static_cast<const GqaKvFp4*>(cache_k.data),
+                    static_cast<const GqaKvFp4*>(cache_v.data), metadata,
+                    static_cast<const std::int32_t*>(positions.data), scale,
+                    static_cast<__nv_bfloat16*>(out.data), tokens, selection);
+            };
+            if (selection.words != nullptr) {
+                launch.template operator()<true>();
+            } else {
+                launch.template operator()<false>();
+            }
+        }
     } else {
         const dim3 attention_grid(static_cast<unsigned>(div_up(tokens, kGqaPrefillBr)),
                                   static_cast<unsigned>(q.ne[1]),
@@ -384,7 +410,23 @@ void gqa_kv_append_launch_for(const Tensor& k, const Tensor& v, const Tensor& po
                                          (Geometry::HeadDim / kFillVecElems);
         const int fill_grid =
             static_cast<int>(div_up(kv_elements, static_cast<std::int64_t>(kBlock)));
-        if (cache.dtype == DType::FP8_E4M3FN) {
+        if (cache.dtype == kPagedKVFp4Dtype) {
+            // One thread a block of 16 values: the block shares its scale.
+            const std::int64_t blocks = static_cast<std::int64_t>(tokens) * Geometry::KVHeads *
+                                        (Geometry::HeadDim / kGqaKvFp4Block);
+            if constexpr (Geometry::HeadDim % kGqaKvFp4Block != 0) {
+                gqa_kv_fp4_refuse<Geometry>();
+            } else {
+                gqa_attention_prefill_fill_bf16_kernel<Geometry, Metadata, GqaKvFp4>
+                    <<<static_cast<int>(div_up(blocks, static_cast<std::int64_t>(kBlock))), kBlock, 0,
+                       stream>>>(
+                        static_cast<const __nv_bfloat16*>(k.data),
+                        static_cast<const __nv_bfloat16*>(v.data),
+                        static_cast<const std::int32_t*>(positions.data), metadata,
+                        static_cast<GqaKvFp4*>(cache_k.data), static_cast<GqaKvFp4*>(cache_v.data),
+                        tokens);
+            }
+        } else if (cache.dtype == DType::FP8_E4M3FN) {
             gqa_attention_prefill_fill_bf16_kernel<Geometry, Metadata, std::uint8_t>
                 <<<fill_grid, kBlock, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(k.data),

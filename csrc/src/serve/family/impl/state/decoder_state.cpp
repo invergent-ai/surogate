@@ -41,8 +41,13 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
     // I8 carries a per-group scale plane pair; FP8_E4M3FN stores raw e4m3 codes
     // with no side planes, so it has the same plane count as BF16 and can be
     // mixed with it layer by layer.
+    // A packed FP4 cache (kPagedKVFp4Dtype) is two byte planes a layer as well: its block scales
+    // ride in each row.
     const bool grouped = dtype == DType::I8;
-    const bool codes   = dtype == DType::FP8_E4M3FN;
+    const bool codes   = dtype == DType::FP8_E4M3FN || dtype == kPagedKVFp4Dtype;
+    if (dtype == kPagedKVFp4Dtype && head_dim % 16 != 0) {
+        throw std::invalid_argument("a packed FP4 KV cache needs a head dim that is a multiple of 16");
+    }
     if ((!grouped && !codes && (dtype != DType::BF16 || quant_group != 0)) ||
         (codes && quant_group != 0) ||
         (grouped && (quant_group != kKvQuantGroup || head_dim % quant_group != 0))) {
@@ -115,8 +120,9 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         const std::int32_t window = layer_windows.empty() ? 0 : layer_windows[layer];
         if (window < 0) { throw std::invalid_argument("Paged KV layer window must not be negative"); }
         any_window = any_window || window > 0;
-        pool_spec.planes.push_back({layer_dtype, width, heads, 256, window});
-        pool_spec.planes.push_back({layer_dtype, width, heads, 256, window});
+        const std::int32_t row = paged_kv_row_extent(layer_dtype, width);
+        pool_spec.planes.push_back({layer_dtype, row, heads, 256, window});
+        pool_spec.planes.push_back({layer_dtype, row, heads, 256, window});
         if (grouped) {
             pool_spec.planes.push_back({DType::FP16, width / quant_group, heads, 256, window});
             pool_spec.planes.push_back({DType::FP16, width / quant_group, heads, 256, window});

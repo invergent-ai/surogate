@@ -44,6 +44,12 @@ enum class KvCacheStorage : std::uint8_t {
     BFloat16,
     Int8Group64,
     Fp8E4M3,
+    /// The model's own FP4 K/V, packed: E2M1 codes and one E4M3 scale per 16 values in a row of
+    /// D/2 + D/16 bytes (ops/kernel/gqa_attention_kv_fp4.cuh). Only for a checkpoint that reads its
+    /// K/V after the FP4 round trip (geometry.kv_fp4_round_trip): its values are FP4 already, so
+    /// the packed rows hold them exactly and attention computes what it computes over BF16 storage
+    /// of them, at 0.28x the bytes. Never chosen by Auto.
+    Fp4E2M1,
     /// Resolved per target once its geometry is known: BFloat16 where every layer is
     /// attention, Fp8E4M3 where linear-attention layers carry the stack. Measured on the
     /// perplexity gate (2026-09-04): e4m3's three mantissa bits put ~2 % of noise on every

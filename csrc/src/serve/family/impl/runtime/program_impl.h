@@ -5969,6 +5969,7 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
     out.kv_capacity = kv_capacity;
     out.kv_cache = kv_dtype == DType::BF16        ? KvCacheStorage::BFloat16
                    : kv_dtype == DType::FP8_E4M3FN ? KvCacheStorage::Fp8E4M3
+                   : kv_dtype == kPagedKVFp4Dtype  ? KvCacheStorage::Fp4E2M1
                                                    : KvCacheStorage::Int8Group64;
     DeviceArena& weights = *model.weights_arena;
     out.weights = ArenaMemorySummary{weights.capacity(), weights.used(), weights.peak_used()};

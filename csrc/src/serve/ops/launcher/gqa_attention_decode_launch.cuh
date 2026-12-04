@@ -464,6 +464,15 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
                                        decltype(input), std::uint8_t>(                             \
                     q, input, pos, scale, cache, invocation, logical_capacity, splits,             \
                     partial_acc, partial_m, partial_l, stream);                                    \
+            } else if (cache.dtype == kPagedKVFp4Dtype) {                                          \
+                if constexpr (!kGqaKvFp4Served<Geometry>) {                                        \
+                    gqa_kv_fp4_refuse<Geometry>();                                                 \
+                } else {                                                                           \
+                    launch_tc_partial_bf16<Geometry, (TOKENS), (WARPS), MultiBatch, Masked,        \
+                                           decltype(input), GqaKvFp4>(                             \
+                        q, input, pos, scale, cache, invocation, logical_capacity, splits,         \
+                        partial_acc, partial_m, partial_l, stream);                                \
+                }                                                                                  \
             } else {                                                                               \
                 launch_tc_partial_bf16<Geometry, (TOKENS), (WARPS), MultiBatch, Masked>(           \
                     q, input, pos, scale, cache, invocation, logical_capacity, splits,             \

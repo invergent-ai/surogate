@@ -23,6 +23,17 @@ static_assert(kKvWindowPageTokens == static_cast<std::uint32_t>(kPagedKVPageSize
 // the device's actual granularity when it reserves.
 inline constexpr std::size_t kElasticKvGranuleBytes = std::size_t{2} << 20;
 
+/// The K/V dtype of a packed FP4 cache (KvCacheStorage::Fp4E2M1): its planes are bytes, a row of
+/// a head's D values being D/2 bytes of E2M1 codes then D/16 E4M3 block scales
+/// (ops/kernel/gqa_attention_kv_fp4.cuh). U8 is no other cache's dtype.
+inline constexpr DType kPagedKVFp4Dtype = DType::U8;
+
+/// Leading extent of a K or V plane row of `head_dim` values stored as `dtype`: the values
+/// themselves, or the packed FP4 row's bytes.
+[[nodiscard]] constexpr std::int32_t paged_kv_row_extent(DType dtype, std::int32_t head_dim) noexcept {
+    return dtype == kPagedKVFp4Dtype ? head_dim / 2 + head_dim / 16 : head_dim;
+}
+
 /**
  * Non-owning, single-sequence view consumed by growing-cache Ops.
  *

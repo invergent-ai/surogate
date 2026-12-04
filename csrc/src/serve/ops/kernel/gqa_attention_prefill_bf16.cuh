@@ -25,6 +25,7 @@
 #include <math_constants.h>
 
 #include "ops/kernel/gqa_attention_prefill_common.cuh"
+#include "ops/kernel/gqa_attention_kv_fp4.cuh"
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
 
 // ldmatrix .m16n16 .trans .b8, which the e4m3 P V product reads V's codes with, is an sm_12x
@@ -43,8 +44,10 @@ __global__ void gqa_attention_prefill_fill_bf16_kernel(
     const std::int32_t* __restrict__ positions, Metadata metadata,
     CacheT* __restrict__ cache_k, CacheT* __restrict__ cache_v, std::int32_t width) {
     constexpr bool kFp8Cache = GqaKvIsFp8<CacheT>::value;
+    constexpr bool kFp4Cache = GqaKvIsFp4<CacheT>::value;
     constexpr int D        = Geometry::HeadDim;
-    constexpr int VecElems = 8; // 8 bf16 == 16 B, matching the cache row alignment.
+    // 8 bf16 == 16 B, matching the cache row alignment; a packed FP4 row encodes whole blocks.
+    constexpr int VecElems = kFp4Cache ? kGqaKvFp4Block : 8;
     const int tokens       = metadata.valid_tokens(width);
     const std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t n =
@@ -75,6 +78,9 @@ __global__ void gqa_attention_prefill_fill_bf16_kernel(
     if constexpr (kFp8Cache) {
         gqa_kv_store_fp8x8(&cache_k[cache_off], &k[src_off]);
         gqa_kv_store_fp8x8(&cache_v[cache_off], &v[src_off]);
+    } else if constexpr (kFp4Cache) {
+        gqa_kv_fp4_store16<D>(cache_k, cache_off, &k[src_off]);
+        gqa_kv_fp4_store16<D>(cache_v, cache_off, &v[src_off]);
     } else {
         store_vec(&cache_k[cache_off], load_vec<int4>(&k[src_off]));
         store_vec(&cache_v[cache_off], load_vec<int4>(&v[src_off]));
@@ -95,6 +101,23 @@ __device__ __forceinline__ void gqa_prefill_stage_kv(__nv_bfloat16* dst, const C
     constexpr int Threads   = kGqaPrefillThreads;
     constexpr int VecPerRow = Cols / 8; // 8 bf16 per 16B cp.async
     const bool full_tile    = (k0 + Bc - 1) <= max_query_abs;
+    if constexpr (GqaKvIsFp4<CacheT>::value) {
+        // Packed FP4 rows widen to the BF16 values they hold, into the same swizzled slots.
+        const std::int64_t base = paged_kv_element_offset<D, Geometry::KVHeads>(
+                                      physical_page, kv_head, k0 & kPagedKVPageMask, 0) + col0;
+#pragma unroll
+        for (int chunk = tid; chunk < Bc * VecPerRow; chunk += Threads) {
+            const int key_l  = chunk / VecPerRow;
+            const int d      = (chunk % VecPerRow) * 8;
+            __nv_bfloat16* p = &dst[key_l * Cols + gqa_prefill_swz(key_l, d)];
+            if (full_tile || (k0 + key_l) <= max_query_abs) {
+                store_vec(p, gqa_kv_fp4_dequant8<D>(cache, base + key_l * D + d));
+            } else {
+                store_vec(p, make_int4(0, 0, 0, 0));
+            }
+        }
+        return;
+    }
     // Block base pointer computed once (int64); per-element offsets stay 32-bit.
     constexpr bool kFp8Cache = GqaKvIsFp8<CacheT>::value;
     const CacheT* cache_block =
@@ -378,6 +401,8 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     static_assert(VWidenChunks * 8 * Threads == Bc * DOut);
     static_assert(!Gather || (Sparse && Bc % SparseBlock == 0 && SparseBlock % 2 == 0),
                   "a gathered key block holds whole selection blocks, and a key pair one block");
+    static_assert(!GqaKvIsFp4<CacheT>::value || (!Gather && !kQk8 && !kPv8),
+                  "packed FP4 rows take the BF16 cache's tiles: no gathered blocks, no e4m3 MMA");
 
     extern __shared__ __align__(16) __nv_bfloat16 gqa_smem[];
     __nv_bfloat16* q_s;  // [Br, D] swizzled; e4m3 codes under kQk8
