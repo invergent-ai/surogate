@@ -128,6 +128,27 @@ void CompiledExecutor::dispatch_moe_topk(const CompiledOp& op) {
         }
     }
 
+    // Routing freeze (finite-difference checks, DslRunState::set_routing_freeze): record this window's selection,
+    // or replay the recorded one so a perturbed forward routes every token as the recorded forward did.
+    if (mRunState.routing_freeze_mode() != 0 && correction_bias == nullptr && rounding_scale <= 0.0f &&
+        !sort_by_index) {
+        if (mRunState.routing_freeze_mode() == 1) {
+            std::int16_t* rec = mRunState.routing_freeze_rows(layer_idx_any, num_tokens, top_k, /*create=*/true);
+            moe_topk_capture(rec, indices.get<int>(), static_cast<long>(num_tokens) * top_k, mRunState.MainStream);
+        } else if (const std::int16_t* frozen =
+                       mRunState.routing_freeze_rows(layer_idx_any, num_tokens, top_k, /*create=*/false)) {
+            if (probs.DType == ETensorDType::BF16) {
+                moe_topk_replay(indices.get<int>(), weights.get<nv_bfloat16>(), probs.get<nv_bfloat16>(), frozen,
+                                num_tokens, num_experts, top_k, normalize, softmax, full_softmax,
+                                mRunState.routing_replay_bad_rows_device(), mRunState.MainStream);
+            } else {
+                moe_topk_replay(indices.get<int>(), weights.get<float>(), probs.get<float>(), frozen, num_tokens,
+                                num_experts, top_k, normalize, softmax, full_softmax,
+                                mRunState.routing_replay_bad_rows_device(), mRunState.MainStream);
+            }
+        }
+    }
+
     // Rollout Routing Replay capture (serving/decode forwards only, never with replay): record the experts this
     // forward selected. Reads the indices; the forward's numerics are unchanged.
     if (std::int16_t* capture = mRunState.routing_capture_rows(layer_idx_any, num_tokens, top_k)) {

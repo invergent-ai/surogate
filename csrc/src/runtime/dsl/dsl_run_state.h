@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -540,10 +541,50 @@ public:
         return moe_act_input_scale + (static_cast<long>(layer_idx) * 2 + projection) * moe_act_scale_experts;
     }
 
+    /// Routing freeze, for finite-difference gradient checks of the trainer's own loss: mode 1 records every MoE
+    /// layer's selected experts per forward window, mode 2 makes the top-k op use the recorded experts again (the
+    /// routing weights are recomputed from the current router, as in Rollout Routing Replay), 0 is off and frees the
+    /// records. The window key is set by dispatch-PP before each window forward (a hash of the window's tokens and
+    /// first position), so every pass over the same rows (log-prob pass, train step, backward re-forward) finds them.
+    void set_routing_freeze(int mode) {
+        if (mode == 0) {
+            for (auto& [k, v] : mRoutingFreeze) cudaFree(v);
+            mRoutingFreeze.clear();
+        }
+        mRoutingFreezeMode = mode;
+        mRoutingFreezeMisses = 0;
+    }
+    void set_routing_freeze_key(std::uint64_t key) noexcept { mRoutingFreezeKey = key; }
+    [[nodiscard]] int routing_freeze_mode() const noexcept { return mRoutingFreezeMode; }
+    [[nodiscard]] std::size_t routing_freeze_entries() const noexcept { return mRoutingFreeze.size(); }
+    [[nodiscard]] long routing_freeze_misses() const noexcept { return mRoutingFreezeMisses; }
+    /// The record of `layer_idx` in the current window ([num_tokens][top_k] int16): created when `create`, else
+    /// nullptr (counted as a miss) when that window / layer was never recorded.
+    std::int16_t* routing_freeze_rows(int layer_idx, long num_tokens, int top_k, bool create) {
+        const std::uint64_t key = mRoutingFreezeKey ^ (0x9E3779B97F4A7C15ULL * static_cast<std::uint64_t>(layer_idx + 1)) ^
+                                  (static_cast<std::uint64_t>(num_tokens) << 20) ^ static_cast<std::uint64_t>(top_k);
+        auto it = mRoutingFreeze.find(key);
+        if (it != mRoutingFreeze.end()) return it->second;
+        if (!create) {
+            ++mRoutingFreezeMisses;
+            return nullptr;
+        }
+        std::int16_t* rows = nullptr;
+        if (cudaMalloc(&rows, static_cast<std::size_t>(num_tokens) * top_k * sizeof(std::int16_t)) != cudaSuccess) {
+            throw std::runtime_error("routing freeze: device allocation failed");
+        }
+        mRoutingFreeze.emplace(key, rows);
+        return rows;
+    }
+
 private:
     RoutingCaptureState mRoutingCapture;
     CompiledExecutor* mActiveExecutor = nullptr;  // unowned back-ref
     RoutingReplayState mRoutingReplay;
+    std::unordered_map<std::uint64_t, std::int16_t*> mRoutingFreeze;
+    std::uint64_t mRoutingFreezeKey = 0;
+    int mRoutingFreezeMode = 0;
+    long mRoutingFreezeMisses = 0;
 
     void allocate_non_block_state(const PretrainedConfig& cfg);
     void allocate_simplified_quant_buffers(const PretrainedConfig& cfg, const RuntimeOptions& options);

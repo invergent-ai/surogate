@@ -4,6 +4,7 @@
 // Compiled operation dispatch for DSL Graph executor.
 
 #include <algorithm>
+#include <set>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -3468,6 +3469,55 @@ void compute_layout(CompiledGraph& graph, bool is_backward, bool fwd_per_layer_s
     auto [fwd_naive, fwd_colored] =
         color_frames(fwd_frame, fwd_alias_groups, /*section_per_layer=*/(fwd_per_layer_sections && !is_backward));
     auto [bwd_naive, bwd_colored] = color_frames(bwd_frame, bwd_alias_groups, /*section_per_layer=*/false);
+
+    // SUROGATE_DEBUG_FRAME_OWNERS=L1,L2,...: name the owners of the working buffers of the listed layers -- the
+    // tensors of each layer's FwdStack frame, its SaveForBwd block and (backward graph) its BwdStack frame, largest
+    // first, with the frame totals. Printed on every layout pass; the last pass of each graph is the one in use.
+    if (const char* owners = std::getenv("SUROGATE_DEBUG_FRAME_OWNERS"); owners && *owners) {
+        std::vector<std::size_t> layers;
+        for (std::string_view rest(owners); !rest.empty();) {
+            const std::size_t comma = rest.find(',');
+            layers.push_back(static_cast<std::size_t>(std::atoi(std::string(rest.substr(0, comma)).c_str())));
+            if (comma == std::string_view::npos) break;
+            rest.remove_prefix(comma + 1);
+        }
+        auto name_of = [&](int tid) -> std::string {
+            return static_cast<std::size_t>(tid) < graph.tensor_id_to_name.size()
+                       ? graph.tensor_id_to_name[static_cast<std::size_t>(tid)]
+                       : std::to_string(tid);
+        };
+        std::ostringstream os;
+        auto dump = [&](const char* what, std::size_t L, std::vector<int> tids) {
+            std::sort(tids.begin(), tids.end(), [&](int a, int b) {
+                return info[static_cast<std::size_t>(a)].bytes > info[static_cast<std::size_t>(b)].bytes;
+            });
+            std::size_t sum = 0;
+            for (int t : tids)
+                sum += info[static_cast<std::size_t>(t)].bytes;
+            os << "[frame-owners] " << (is_backward ? "bwd" : "fwd") << " " << what << " layer " << L << ": "
+               << tids.size() << " tensors, " << sum / (1 << 20) << " MiB (sum, before coloring)\n";
+            for (std::size_t i = 0; i < tids.size() && i < 40; ++i) {
+                const int t = tids[i];
+                const std::size_t b = info[static_cast<std::size_t>(t)].bytes;
+                if (b < (1u << 20)) break;
+                os << "    " << b / (1 << 20) << " MiB  " << name_of(t) << "\n";
+            }
+        };
+        for (std::size_t L : layers) {
+            if (!is_backward && L < fwd_frame.size()) dump("FwdStack", L, fwd_frame[L]);
+            if (is_backward && L < bwd_frame.size()) dump("BwdStack", L, bwd_frame[L]);
+            if (L < save_for_bwd.size()) dump("SaveForBwd", L, save_for_bwd[L]);
+        }
+        os << "[frame-owners] " << (is_backward ? "bwd" : "fwd") << " colored FwdStack " << fwd_colored / (1 << 20)
+           << " MiB, BwdStack " << bwd_colored / (1 << 20) << " MiB, SaveForBwd total " << save_for_bwd_bytes / (1 << 20)
+           << " MiB, Persistent " << persistent_bytes / (1 << 20) << " MiB, PersistentActivation "
+           << persistent_activation_bytes / (1 << 20) << " MiB\n";
+        // Every GPU compiles the same graphs: print each distinct layout once, in one piece.
+        static std::mutex owners_mu;
+        static std::set<std::string> owners_seen;
+        std::lock_guard<std::mutex> lk(owners_mu);
+        if (owners_seen.insert(os.str()).second) std::cerr << os.str() << std::flush;
+    }
 
     // Expose peaks for compute_arena_sizes.
     graph.persistent_bytes = persistent_bytes;

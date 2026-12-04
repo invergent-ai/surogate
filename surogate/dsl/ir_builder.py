@@ -124,7 +124,8 @@ def build_dsl_ir_for_model(
 
 def _export_ple_table_dir(ir_json: str, model_dir: str) -> None:
     """A graph with Qwen4's PLE n-gram layer reads its frozen table from the checkpoint (csrc runtime/ops/
-    qwen4_ple.cpp, once per process): name the checkpoint for it unless the caller already did."""
+    qwen4_ple.cpp, once per process): name the checkpoint for it unless the caller already did, and turn on the
+    memory switches the Qwen4 trainer runs with (each stays as the caller set it)."""
     import os
 
     try:
@@ -133,6 +134,10 @@ def _export_ple_table_dir(ir_json: str, model_dir: str) -> None:
         return
     if any((m.get("config") or {}).get("ple_in_graph") for m in modules):
         os.environ.setdefault("SUROGATE_PLE_MODEL_DIR", str(Path(model_dir).resolve()))
+        # Qwen4's memory switches, opt-in for every other model (a value the caller set wins): dispatch-PP stage
+        # residency, no-grad dispatch-PP scoring, and recycling a scored layer's buffers once the next layer ran.
+        for name in ("SUROGATE_DISPATCH_STAGE_RESIDENCY", "SUROGATE_LOGPROB_NO_GRAD", "SUROGATE_NO_GRAD_RETIRE"):
+            os.environ.setdefault(name, "1")
 
 
 def _checkpoint_tensor_names(model_dir: str) -> set[str] | None:

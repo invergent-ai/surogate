@@ -247,6 +247,8 @@ public:
     // and the slot count. Proves the dispatch-PP memory invariant — GPU weight
     // residency is bounded by the slot count, not the layer count.
     std::unordered_map<std::string, std::size_t> dispatch_pp_weight_residency();
+    std::unordered_map<std::string, std::size_t> memory_report(int gpu);
+    std::vector<std::pair<long, long>> set_routing_freeze(int mode);
     // One full single-GPU dispatch-PP training step (forward -> loss, backward ->
     // grads, optimizer update) through the sub-range executor. Returns the loss.
     float dispatch_pp_train_step(const std::int32_t* inputs,

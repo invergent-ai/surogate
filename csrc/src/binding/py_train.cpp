@@ -2176,6 +2176,8 @@ void MultiGPUPyTrainer::main_loop(NCCLCommunicator& comm) {
                     mod_lora.targets.insert(modules::LoRATarget::UP_PROJ);
                 else if (name == "down_proj")
                     mod_lora.targets.insert(modules::LoRATarget::DOWN_PROJ);
+                else if (name == "no_shared_expert")
+                    mod_lora.shared_expert = false;
             }
         }
 
@@ -2955,6 +2957,19 @@ void dpp_stage_window(Ctx& ctx,
                         targets + static_cast<std::size_t>(b) * row_tokens,
                         static_cast<std::size_t>(T) * sizeof(std::int32_t));
     }
+    // Routing freeze (finite-difference checks): key this window's MoE records by its tokens and first position.
+    if (auto* frs = dynamic_cast<dsl::DslRunState*>(&ctx.Model->get_run_state());
+        frs && frs->routing_freeze_mode() != 0) {
+        std::uint64_t h = 1469598103934665603ULL ^ static_cast<std::uint64_t>(pos0);
+        for (int b = 0; b < B; ++b) {
+            const std::int32_t* row = inputs + static_cast<std::size_t>(b) * row_tokens;
+            for (int t = 0; t < T; ++t) {
+                h ^= static_cast<std::uint32_t>(row[t]);
+                h *= 1099511628211ULL;
+            }
+        }
+        frs->set_routing_freeze_key(h);
+    }
     Tensor pos = ctx.Model->get_position_ids_buffer();
     auto* pb = pos.template get<std::int32_t>();
     const int planes = (pos.Rank == 3) ? static_cast<int>(pos.Sizes[0]) : 1;
@@ -3684,9 +3699,23 @@ void MultiGPUPyTrainer::dispatch_pp_apply_grads_(
 void MultiGPUPyTrainer::check_lora_stage_plan(const std::vector<int>& los,
                                               const std::vector<int>& his,
                                               const char* caller) {
-    if (!dispatch_pp_lora_stage_local() || his.empty()) return;
-    const std::vector<int> stage_of = dsl::dispatch_pp_layer_stages(his.back() + 1);
     const int ngpu = static_cast<int>(mContexts.size());
+    // Stage residency (each GPU holds only its own stages' weights) needs the same GPU for a layer as stage-local
+    // LoRA, also when no adapter is attached.
+    const bool resident = dsl::dispatch_pp_stage_residency(ngpu);
+    if ((!dispatch_pp_lora_stage_local() && !resident) || his.empty()) return;
+    const std::vector<int> stage_of = dsl::dispatch_pp_layer_stages(his.back() + 1);
+    if (stage_of.empty()) {
+        throw std::runtime_error(fmt::format("{}: stage residency / stage-local LoRA need the stage plan "
+                                             "(SUROGATE_DISPATCH_STAGE_PLAN or SUROGATE_DISPATCH_STAGE_BLOCKS)",
+                                             caller));
+    }
+    const int num_stages = stage_of.back() + 1;
+    if (resident && static_cast<int>(los.size()) != num_stages) {
+        throw std::runtime_error(fmt::format("{}: {} stages requested, the plan the weights were placed with has {} "
+                                             "(the embedding / lm-head sit on the GPUs of its first / last stage)",
+                                             caller, los.size(), num_stages));
+    }
     for (std::size_t si = 0; si < los.size(); ++si) {
         const int gpu = static_cast<int>(si) % ngpu;
         for (int L = los[si]; L <= his[si]; ++L) {
@@ -3714,6 +3743,36 @@ bool MultiGPUPyTrainer::dispatch_pp_lora_stage_local() {
         mDispatchPpLoraStageLocal = local ? 1 : 0;
     }
     return mDispatchPpLoraStageLocal == 1;
+}
+
+std::vector<std::pair<long, long>> MultiGPUPyTrainer::set_routing_freeze(int mode) {
+    std::vector<std::pair<long, long>> out(static_cast<std::size_t>(local_world_size()));
+    for (int i = 0; i < local_world_size(); ++i) {
+        run_work(
+            [&, i](sThreadContext& ctx) {
+                auto* rs = dynamic_cast<dsl::DslRunState*>(&ctx.Model->get_run_state());
+                if (!rs) throw std::runtime_error("set_routing_freeze: needs the DSL runtime");
+                CUDA_CHECK(cudaStreamSynchronize(rs->MainStream));
+                out[static_cast<std::size_t>(i)] = {static_cast<long>(rs->routing_freeze_entries()),
+                                                    rs->routing_freeze_misses()};
+                rs->set_routing_freeze(mode);
+            },
+            i);
+    }
+    return out;
+}
+
+std::unordered_map<std::string, std::size_t> MultiGPUPyTrainer::memory_report(int gpu) {
+    std::unordered_map<std::string, std::size_t> out;
+    run_work(
+        [&](sThreadContext& ctx) {
+            auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
+            if (!model) throw std::runtime_error("memory_report: DSL model required");
+            for (auto& [k, v] : model->memory_report())
+                out[k] = v;
+        },
+        gpu);
+    return out;
 }
 
 std::unordered_map<std::string, std::size_t> MultiGPUPyTrainer::dispatch_pp_weight_residency() {

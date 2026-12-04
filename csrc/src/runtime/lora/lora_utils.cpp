@@ -38,7 +38,8 @@ std::size_t lora_num_parameters(const ModelConfig& model_config, const ModularLo
     const std::size_t q_out = Hq * Hs;
     const std::size_t kv_out = Hkv * Hs;
     const std::size_t q_lora_out = lora_config.fused_qkv ? q_out + 2 * kv_out : (is_qwen3_5 ? 2 * q_out : q_out);
-    const bool use_shared_expert = model_config.moe_config.has_value() && model_config.moe_config->use_shared_expert;
+    const bool use_shared_expert = model_config.moe_config.has_value() && model_config.moe_config->use_shared_expert &&
+                                   lora_config.shared_expert;
     const std::size_t shared_D =
         use_shared_expert && model_config.moe_config->shared_expert_size > 0
             ? static_cast<std::size_t>(model_config.moe_config->shared_expert_size)

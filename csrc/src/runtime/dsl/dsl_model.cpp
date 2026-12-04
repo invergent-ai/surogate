@@ -87,6 +87,13 @@ std::vector<int> dispatch_pp_layer_stages(int num_layers) {
     return stage_of;
 }
 
+bool dispatch_pp_stage_residency(int gpus) {
+    const char* on = std::getenv("SUROGATE_DISPATCH_STAGE_RESIDENCY");
+    if (!on || std::string_view(on) != "1") return false;
+    const char* local = std::getenv("SUROGATE_DISPATCH_LORA_LOCAL");
+    return local && std::string_view(local) == "1" && gpus > 1;
+}
+
 namespace {
 
 /// dispatch-PP stage-local LoRA (SUROGATE_DISPATCH_LORA_LOCAL=1, set by the trainers beside the stage plan): stage s
@@ -104,6 +111,14 @@ std::vector<std::uint8_t> dispatch_pp_lora_local_layers(int num_layers, int rank
     for (int l = 0; l < num_layers; ++l)
         local[static_cast<std::size_t>(l)] = (stage_of[static_cast<std::size_t>(l)] % gpus) == rank ? 1 : 0;
     return local;
+}
+
+/// dispatch-PP stage residency (see create_dsl_qlora_provider): the layers whose weights this GPU imports and keeps.
+/// Same plan as stage-local LoRA (a GPU runs exactly the stages whose adapters it holds); empty = every layer
+/// (residency off: SUROGATE_DISPATCH_STAGE_RESIDENCY not 1, no stage-local plan, or one GPU).
+std::vector<std::uint8_t> dispatch_pp_resident_layers(int num_layers, int rank, int gpus) {
+    if (!dispatch_pp_stage_residency(gpus)) return {};
+    return dispatch_pp_lora_local_layers(num_layers, rank, gpus);
 }
 
 std::string_view trim_optional(std::string_view name) {
@@ -1156,16 +1171,87 @@ create_dsl_qlora_provider(const Module& module,
         }
     }
 
+    // dispatch-PP stage residency: a GPU imports only the weights of the stages it runs (stage s runs on GPU
+    // s % gpus, the stage-local LoRA plan), and keeps them resident: its layers' block weights (dense BF16 and the
+    // routed experts), the embedding if it runs stage 0, the lm-head if it runs the last stage. Everything else is
+    // never loaded, so a GPU no longer holds every layer's BF16 projections (Qwen4: 4.6 GB) and the
+    // embedding + lm-head (1.9 GB), and nothing streams per step. A weight of another stage stays a provider name
+    // without storage: touching it throws ("weight ... not found"), it is never silently zero.
+    // Opt-in with SUROGATE_DISPATCH_STAGE_RESIDENCY=1 (the IR builder sets it for Qwen4 graphs): without it every GPU
+    // registers every layer and offload_master streams the quantized ones, as before (residency keeps each GPU's
+    // stages resident and turns streaming off, so it needs those stages to fit on the GPU).
+    std::size_t resident_dropped_bytes = 0;
+    int resident_dropped = 0;
+    const std::vector<std::uint8_t> resident = dispatch_pp_resident_layers(model_cfg.NumLayers, shard_idx, num_shards);
+    if (!resident.empty()) {
+        const std::vector<int> stage_of = dispatch_pp_layer_stages(model_cfg.NumLayers);
+        const int num_stages = stage_of.back() + 1;
+        const bool tied = pt_config.TiedWordEmbeddings;
+        const bool runs_first = (0 % num_shards) == shard_idx;
+        const bool runs_last = ((num_stages - 1) % num_shards) == shard_idx;
+        std::vector<qlora::WeightLoadSpec> kept;
+        kept.reserve(config.weight_specs.size());
+        for (auto& spec : config.weight_specs) {
+            const std::string_view clean = trim_optional(spec.name);
+            int layer = -1;
+            std::string field;
+            bool keep = true;
+            if (internal::parse_block_param(clean, layer, field)) {
+                keep = layer >= 0 && layer < static_cast<int>(resident.size()) &&
+                       resident[static_cast<std::size_t>(layer)] != 0;
+            } else if (clean == "embedding" || clean == "embeddings" || clean == "embed_tokens") {
+                keep = runs_first || (tied && runs_last);
+            } else if (clean == "lm_head" || clean == "lm_head_weight") {
+                keep = runs_last || (tied && runs_first);
+            }
+            if (!keep) {
+                ++resident_dropped;
+                long elems = 1;
+                for (long d : spec.shape)
+                    elems *= d;
+                resident_dropped_bytes += static_cast<std::size_t>(elems) *
+                                          (spec.quantize ? 1u : get_dtype_size(spec.target_dtype));
+                continue;
+            }
+            spec.offload_group = -1;  // resident on this GPU for the whole run
+            kept.push_back(std::move(spec));
+        }
+        config.weight_specs = std::move(kept);
+        config.weight_manager_config.enable_offloading = false;
+        config.weight_manager_config.offload_config.max_resident_groups = 0;
+        std::string layers;
+        for (int l = 0; l < static_cast<int>(resident.size()); ++l) {
+            if (!resident[static_cast<std::size_t>(l)]) continue;
+            layers += (layers.empty() ? "" : ",") + std::to_string(l);
+        }
+        fprintf(stderr,
+                "[dispatch_pp] stage residency GPU %d/%d: layers [%s]%s%s resident; %d weight specs of other stages "
+                "not loaded (~%.2f GB at their stored width, quantized counted at 1 byte / element)\n",
+                shard_idx,
+                num_shards,
+                layers.c_str(),
+                runs_first ? " + embedding" : "",
+                runs_last ? " + lm_head" : "",
+                resident_dropped,
+                static_cast<double>(resident_dropped_bytes) / 1e9);
+    }
+
     // Use pooled dequant buffers to limit peak GPU memory.
     // Only one layer's weights are needed at a time (forward or backward),
     // so cache_size=4 (one per weight type: QKV, Out, GateUp, Down) matches
     // the old provider's shared-buffer approach.
+    // Under stage residency only the routed experts dequantize (the BF16 dense layers are used in place): two slots
+    // hold one layer's gate_up + down stacks (Qwen4: 1.07 + 0.54 GB); four kept two layers' stacks (3.2 GB).
+    // SUROGATE_QLORA_DEQUANT_SLOTS overrides the slot count.
     const int num_quantizable = static_cast<int>(
         std::count_if(config.weight_specs.begin(), config.weight_specs.end(), [](const qlora::WeightLoadSpec& s) {
             return s.quantize;
         }));
     if (num_quantizable > 4) {
-        config.weight_manager_config.max_dequant_cache_size = 4;
+        config.weight_manager_config.max_dequant_cache_size = resident.empty() ? 4 : 2;
+    }
+    if (const char* slots = std::getenv("SUROGATE_QLORA_DEQUANT_SLOTS"); slots && *slots) {
+        config.weight_manager_config.max_dequant_cache_size = std::max(0, std::atoi(slots));
     }
 
     const char* format_label = qlora_cfg.is_bnb()                                                  ? "BnB-NF4"
@@ -1944,6 +2030,41 @@ void DslModel::calculate_gradient_norm(NCCLCommunicator& comm,
 }
 
 // Checkpoint container accessors — delegate to the active optimizer.
+std::vector<std::pair<std::string, std::size_t>> DslModel::memory_report() {
+    std::vector<std::pair<std::string, std::size_t>> out;
+    std::size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    out.emplace_back("cuda.used", total_b - free_b);
+    out.emplace_back("cuda.total", total_b);
+    if (auto* p = dynamic_cast<qlora::GenericQLoRAProvider*>(mQLoRAProvider.get())) {
+        if (const auto* wm = p->weight_manager()) {
+            for (auto& [k, v] : wm->memory_report())
+                out.emplace_back("wm." + k, v);
+        }
+    }
+    if (mParams) {
+        const auto [blocks, rest] = mParams->local_device_bytes();
+        out.emplace_back("params.blocks", blocks);
+        out.emplace_back("params.global", rest);
+    }
+    if (mRunState) out.emplace_back("runstate.stack_capacity", mRunState->Stack.capacity());
+    if (mLoRAWeights) out.emplace_back("lora.weights_persistent", mLoRAWeights->total_persistent_bytes());
+    if (const GraphExecutor* exec = graph_executor()) {
+        const PhaseArenas& a = exec->phase_arenas();
+        out.emplace_back("arena.persistent", a.persistent_bytes);
+        out.emplace_back("arena.persistent_activation", a.persistent_activation_bytes);
+        out.emplace_back("arena.model_scope_persistent", a.model_scope_persistent_bytes);
+        out.emplace_back("arena.accumulator", a.accumulator_bytes);
+        out.emplace_back("arena.fwd_stack", a.fwd_stack_bytes);
+        out.emplace_back("arena.bwd_stack", a.bwd_stack_bytes);
+        out.emplace_back("arena.save_for_bwd", a.save_for_bwd_bytes);
+        out.emplace_back("arena.unified_stack", a.unified_stack_bytes);
+        out.emplace_back("arena.bwd_cross_layer", a.bwd_cross_layer_bytes);
+        out.emplace_back("arena.moe_saved", a.moe_saved_bytes);
+    }
+    return out;
+}
+
 ITensorContainer& DslModel::weights() {
     if (lora_enabled()) {
         return *mLoRAWeights;

@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -385,6 +386,11 @@ public:
     /// full_precision. Skips offloaded weights (backing tensors on pinned
     /// CPU) and any tensor still unallocated. Dedups aliased pointers.
     [[nodiscard]] std::size_t total_persistent_bytes() const;
+
+    /// Device / host bytes by owner, for memory reports: quantized storage on the device and on the host, full
+    /// precision split into embedding / lm-head / block weights / other, dequant buffers in use and idle in the pool,
+    /// the offload manager's resident groups, the transpose scratch and the self arena.
+    [[nodiscard]] std::vector<std::pair<std::string, std::size_t>> memory_report() const;
 
     /// Route every device-resident owned Tensor through a slab at
     /// `arena_base`. Walks `mWeights` in deterministic order,

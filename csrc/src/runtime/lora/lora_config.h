@@ -66,6 +66,10 @@ struct ModularLoRAConfig {
     /// Train MoE router gate weights during LoRA fine-tuning
     bool train_router = false;
 
+    /// With up_proj / down_proj targeted, also adapt the shared expert's up / down projections. false = routed
+    /// experts only (target name "no_shared_expert"; the shape the serving engine binds beside a native shared expert: mlp.experts.E.*).
+    bool shared_expert = true;
+
     /// Native fused QKV uses the Q adapter storage for all three projections.
     bool fused_qkv = false;
     bool all_targets = false;

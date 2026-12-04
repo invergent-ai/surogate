@@ -1626,6 +1626,26 @@ NB_MODULE(_surogate, m) {
             "Debug-only dispatch-PP: round-robin backward dispatch of contiguous block stages across "
             "the GPU pool with a CPU-boundary gradient handoff; returns per-block weight-grad L2 norms.")
         .def(
+            "set_routing_freeze",
+            [](MultiGPUPyTrainer* trainer, int mode) {
+                nb::list out;
+                for (const auto& [records, misses] : trainer->set_routing_freeze(mode)) {
+                    out.append(nb::make_tuple(records, misses));
+                }
+                return out;
+            },
+            nb::arg("mode"),
+            "Routing freeze for finite-difference checks on the dispatch-PP pipeline: 1 records each MoE layer's "
+            "selected experts per window, 2 replays the records, 0 frees them. Returns per GPU (records, replay "
+            "misses) before the switch.")
+        .def(
+            "memory_report",
+            [](MultiGPUPyTrainer* trainer, int gpu) { return trainer->memory_report(gpu); },
+            nb::arg("gpu"),
+            "Device memory of one GPU by owner (bytes): quantized-base weight manager (wm.*), the parameter "
+            "store's own parameters (params.*), phase arenas (arena.*), run-state stack, LoRA weights, "
+            "cudaMemGetInfo used / total.")
+        .def(
             "dispatch_pp_weight_residency",
             [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_weight_residency(); },
             "Debug-only dispatch-PP: per-GPU weight-residency snapshot (total device-resident weight "

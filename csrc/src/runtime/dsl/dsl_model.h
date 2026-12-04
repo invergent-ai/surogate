@@ -389,6 +389,11 @@ public:
     [[nodiscard]] const GraphExecutor* graph_executor() const;
     [[nodiscard]] GraphExecutor* graph_executor();
 
+    /// Device memory of this GPU by owner (bytes): the quantized-base weight manager's report ("wm.*"), the
+    /// parameters the store keeps itself ("params.blocks" / "params.global": HC mixers, routers, ...), the phase
+    /// arenas ("arena.*"), the run-state stack, LoRA weights / gradients, and cudaMemGetInfo's used bytes.
+    std::vector<std::pair<std::string, std::size_t>> memory_report();
+
     modules::ModularLoRAWeightsManager& lora_weights();
     modules::ModularLoRAGradsManager& lora_grads();
     modules::LoRARunState& lora_run_state();

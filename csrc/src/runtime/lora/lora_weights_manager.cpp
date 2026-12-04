@@ -100,7 +100,8 @@ void ModularLoRAWeightsManager::allocate_block_weights(int layer_idx) {
     }
     int q_lora_out = q_out;
     const bool use_shared_expert = mConfig.model_config && mConfig.model_config->moe_config.has_value() &&
-                                   mConfig.model_config->moe_config->use_shared_expert;
+                                   mConfig.model_config->moe_config->use_shared_expert &&
+                                   mConfig.lora_config.shared_expert;
     const int shared_D = use_shared_expert && mConfig.model_config->moe_config->shared_expert_size > 0
                              ? mConfig.model_config->moe_config->shared_expert_size
                              : mConfig.effective_moe_intermediate();
@@ -396,7 +397,8 @@ void ModularLoRAWeightsManager::random_init(int seed, NCCLCommunicator& comm) {
     const int D = mConfig.intermediate_size;
     const int D_moe = mConfig.effective_moe_intermediate();
     const bool use_shared_expert = mConfig.model_config && mConfig.model_config->moe_config.has_value() &&
-                                   mConfig.model_config->moe_config->use_shared_expert;
+                                   mConfig.model_config->moe_config->use_shared_expert &&
+                                   mConfig.lora_config.shared_expert;
     const int shared_D = use_shared_expert && mConfig.model_config->moe_config->shared_expert_size > 0
                              ? mConfig.model_config->moe_config->shared_expert_size
                              : D_moe;
@@ -823,7 +825,8 @@ std::size_t ModularLoRAWeightsManager::num_parameters() const {
     const std::size_t kv_out = Hkv * Hs;
     const std::size_t E = static_cast<std::size_t>(mConfig.num_experts);
     const bool use_shared_expert = mConfig.model_config && mConfig.model_config->moe_config.has_value() &&
-                                   mConfig.model_config->moe_config->use_shared_expert;
+                                   mConfig.model_config->moe_config->use_shared_expert &&
+                                   mConfig.lora_config.shared_expert;
     const std::size_t shared_D = use_shared_expert && mConfig.model_config->moe_config->shared_expert_size > 0
                                      ? static_cast<std::size_t>(mConfig.model_config->moe_config->shared_expert_size)
                                      : D_moe;
