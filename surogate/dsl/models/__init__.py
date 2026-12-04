@@ -16,7 +16,12 @@ from .qwen3_5 import Qwen3_5CausalModel, Qwen3_5ConditionalModel
 from .qwen3_5_moe import Qwen3_5MoECausalModel, Qwen3_5MoEConditionalModel
 from .qwen3_moe import Qwen3MoEModel
 from .qwen3_vl import Qwen3VLModel
-from .qwen4_exp import Qwen4ExpCausalModel, Qwen4ExpConditionalModel
+from .qwen4_exp import (
+    Qwen4ExpCausalModel,
+    Qwen4ExpConditionalModel,
+    Qwen4MoeCausalModel,
+    Qwen4MoeConditionalModel,
+)
 from .spark2_5 import Spark2_5Model
 
 __all__ = [
@@ -28,6 +33,8 @@ __all__ = [
     "Qwen3_5MoEConditionalModel",
     "Qwen4ExpCausalModel",
     "Qwen4ExpConditionalModel",
+    "Qwen4MoeCausalModel",
+    "Qwen4MoeConditionalModel",
     "Qwen3VLModel",
     "Qwen3MoEModel",
     "Glm5NextConditionalModel",

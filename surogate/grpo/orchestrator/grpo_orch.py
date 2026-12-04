@@ -152,6 +152,9 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
 
     # Load tokenizer and processor (processor only for VLM models)
     logger.info(f"Initializing tokenizer for {config.model.name}")
+    from surogate.core.model.registry import check_no_remote_code
+
+    check_no_remote_code(config.model.name)
     tokenizer = AutoTokenizer.from_pretrained(config.model.name, trust_remote_code=True)
 
     # Setup teacher inference pools if configured. Each training env's samples go to its own teacher_model, else

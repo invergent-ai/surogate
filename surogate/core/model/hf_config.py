@@ -8,6 +8,27 @@ from transformers import PretrainedConfig
 from surogate.utils.utils import deep_getattr
 
 
+def _modelopt_mixed_nvfp4(quantization_config: dict[str, Any]) -> bool:
+    """Whether a ModelOpt MIXED_PRECISION config quantizes its linears as NVFP4 only.
+
+    `quantized_layers` maps each quantized module to its algorithm. Every entry must be NVFP4, except
+    embedding tables (a Qwen4 release stores its PLE n-gram table as FP8: not a linear, and loaded by the model's
+    own n-gram layer, never by the qlora loader). Any other algorithm makes the answer False, so such a checkpoint
+    is refused rather than misread.
+    """
+    layers = quantization_config.get("quantized_layers")
+    if not isinstance(layers, dict) or not layers:
+        return False
+    nvfp4 = 0
+    for name, entry in layers.items():
+        algo = entry.get("quant_algo") if isinstance(entry, dict) else None
+        if algo == "NVFP4":
+            nvfp4 += 1
+        elif "embedding" not in str(name):
+            return False
+    return nvfp4 > 0
+
+
 class HfConfigFactory:
     llm_keys = ["language_config", "llm_config", "text_config"]
     vision_keys = ["vit_config", "vision_config", "audio_config"]
@@ -142,7 +163,16 @@ class HfConfigFactory:
             )
         elif quant_method == "modelopt":
             quant_algo = quantization_config.get("quant_algo", "")
-            if quant_algo == "NVFP4":
+            if quant_algo == "MIXED_PRECISION" and _modelopt_mixed_nvfp4(quantization_config):
+                # ModelOpt MIXED_PRECISION whose quantized linears are all NVFP4 (e.g. a release with NVFP4 routed
+                # experts and BF16 everything else). Non-linear FP8 entries -- the PLE n-gram table of a Qwen4
+                # release -- are not weights the qlora loader reads; the model that owns them does.
+                res["quant_method"] = "prequant_nvfp4"
+                res["quant_bits"] = 4
+                res["modules_to_not_convert"] = quantization_config.get(
+                    "ignore", quantization_config.get("modules_to_not_convert", [])
+                )
+            elif quant_algo == "NVFP4":
                 # NVIDIA ModelOpt NVFP4: packed FP4 + FP8 block scales + FP32 global
                 res["quant_method"] = "prequant_nvfp4"
                 res["quant_bits"] = 4

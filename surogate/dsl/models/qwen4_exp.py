@@ -587,3 +587,36 @@ class Qwen4ExpConditionalModel(_Qwen4ExpBase):
             indexer_budget, indexer_compress_ratio, mtp_num_hidden_layers,
             chunk_size, ep_size, use_visual_inputs,
         )
+
+
+# ---------------------------------------------------------------------------------------
+# Qwen4 (`qwen4_moe`): Qwen4-35B-A3B and its releases. The same architecture family as
+# Flash-Next (SGLang serves it through its qwen4_exp model; our engine's target is
+# qwen4exp), under its own architecture / model_type names. Differences from Flash-Next are
+# geometry only (hidden 2048, 40 layers, 256 experts top-8, hc_lowrank 256, 32 GDN value
+# heads), all read from the config. The release's routed experts are stored one tensor per
+# expert and projection; the IR builder maps them onto stacked experts
+# (ir_builder._stack_per_expert_checkpoint).
+# ---------------------------------------------------------------------------------------
+
+
+@nn.hf_config(
+    architecture="Qwen4MoeForCausalLM",
+    model_type="qwen4_moe_text",
+    **_QWEN4_EXP_TEXT_CONFIG_MAPPING,
+)
+class Qwen4MoeCausalModel(Qwen4ExpCausalModel):
+    """Qwen4 (`qwen4_moe_text`) text model for ``Qwen4MoeForCausalLM``."""
+
+
+@nn.hf_config(
+    architecture="Qwen4MoeForConditionalGeneration",
+    model_type="qwen4_moe",
+    **_with_text_config_prefix(_QWEN4_EXP_TEXT_CONFIG_MAPPING),
+    use_visual_inputs="vision_config",
+)
+class Qwen4MoeConditionalModel(Qwen4ExpConditionalModel):
+    """Qwen4-35B-A3B (`qwen4_moe`) text model for ``Qwen4MoeForConditionalGeneration``.
+
+    Text-only, like Flash-Next's declaration: the vision tower, the MTP block and the QSA
+    indexer tensors are present in the checkpoint and unused here."""
