@@ -118,16 +118,23 @@ __global__ void qsa_append_raw_kernel(const __nv_bfloat16* __restrict__ keys,
     }
 }
 
+// The block key's RMSNorm gain as stored: BF16, or FP32 for a folded `1 + w` BF16 cannot hold.
+__device__ __forceinline__ float qsa_key_gain(const __nv_bfloat16* gain, int d) {
+    return __bfloat162float(gain[d]);
+}
+__device__ __forceinline__ float qsa_key_gain(const float* gain, int d) { return gain[d]; }
+
 // One warp per new column: if the column completed a block, folds that block's raw keys into the
 // separate block key — mean, RMSNorm, rope at the first position. A
 // separate launch from the raw writes above: a block's cells can be written by warps of other
 // CTAs, and only a launch boundary orders those against this read.
+template <typename Gain>
 __global__ void qsa_append_fold_kernel(const std::int32_t* __restrict__ positions,
                                        const std::int32_t* __restrict__ table_rows,
                                        std::int32_t columns_per_row,
                                        const std::int32_t* __restrict__ block_tables,
                                        std::int32_t table_stride,
-                                       const __nv_bfloat16* __restrict__ key_norm,
+                                       const Gain* __restrict__ key_norm,
                                        __nv_bfloat16* __restrict__ plane, int tokens,
                                        int rotary_dim, float theta, float eps,
                                        int height_pairs, int width_pairs, RopeYarn yarn,
@@ -161,7 +168,7 @@ __global__ void qsa_append_fold_kernel(const std::int32_t* __restrict__ position
     square            = __shfl_sync(0xFFFFFFFFU, square, 0);
     const float scale = rsqrtf(square / static_cast<float>(kHeadDim) + eps);
 #pragma unroll
-    for (int i = 0; i < kPerLane; ++i) { value[i] *= scale * __bfloat162float(key_norm[d0 + i]); }
+    for (int i = 0; i < kPerLane; ++i) { value[i] *= scale * qsa_key_gain(key_norm, d0 + i); }
 
     // Split-half NeoX rope at the block's first position; the partner dimension lives in this
     // warp, so a shuffle fetches it.
@@ -707,7 +714,10 @@ void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tenso
             "rotary_dim must be even and within the head");
     require(geometry.yarn == nullptr || geometry.rotary_dim == 2 * RopeYarn::kPairs,
             "YaRN block keys need rotary_dim 64");
-    require(keys.dtype == DType::BF16 && key_norm.dtype == DType::BF16, "keys must be BF16");
+    require(keys.dtype == DType::BF16 &&
+                (key_norm.dtype == DType::BF16 || key_norm.dtype == DType::FP32) &&
+                key_norm.ne[0] == kHeadDim && key_norm.data != nullptr,
+            "keys must be BF16 and the key gain BF16 or FP32 [head_dim]");
     require(positions.dtype == DType::I32, "positions must be I32");
     require(keys.ne[0] == kHeadDim, "keys must be [head_dim, T]");
     require(cache.indexer_pages.data != nullptr, "the cache carries no indexer plane");
@@ -739,14 +749,20 @@ void qsa_indexer_append(const Tensor& keys, const Tensor& positions, const Tenso
         static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
         static_cast<__nv_bfloat16*>(cache.indexer_pages.data), tokens,
         static_cast<const std::int32_t*>(rope.data), rope.nb[1] / sizeof(std::int32_t), rope.ne[1]);
-    qsa_append_fold_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const std::int32_t*>(positions.data),
-        static_cast<const std::int32_t*>(table_rows.data), columns_per_row,
-        static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
-        static_cast<const __nv_bfloat16*>(key_norm.data),
-        static_cast<__nv_bfloat16*>(cache.indexer_pages.data), tokens, geometry.rotary_dim,
-        geometry.rope_theta, geometry.rms_eps, geometry.mrope_height, geometry.mrope_width,
-        geometry.yarn != nullptr ? *geometry.yarn : RopeYarn{}, geometry.yarn != nullptr);
+    const auto fold = [&](const auto* gain) {
+        qsa_append_fold_kernel<<<blocks, kThreads, 0, stream>>>(
+            static_cast<const std::int32_t*>(positions.data),
+            static_cast<const std::int32_t*>(table_rows.data), columns_per_row,
+            static_cast<const std::int32_t*>(cache.block_tables.data), cache.block_tables.ne[0],
+            gain, static_cast<__nv_bfloat16*>(cache.indexer_pages.data), tokens, geometry.rotary_dim,
+            geometry.rope_theta, geometry.rms_eps, geometry.mrope_height, geometry.mrope_width,
+            geometry.yarn != nullptr ? *geometry.yarn : RopeYarn{}, geometry.yarn != nullptr);
+    };
+    if (key_norm.dtype == DType::FP32) {
+        fold(static_cast<const float*>(key_norm.data));
+    } else {
+        fold(static_cast<const __nv_bfloat16*>(key_norm.data));
+    }
 }
 
 void qsa_indexer_select(const Tensor& q, const Tensor& positions, const Tensor& table_rows,

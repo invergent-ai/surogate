@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace sinfer::targets::qwen4exp::detail {
@@ -32,6 +33,19 @@ thread_local TensorPlacement g_layer_placement = TensorPlacement::Device;
 artifact::ObjectHandle device(artifact::Binder& binder, const std::string& name,
                               NumericFormat format, std::initializer_list<std::uint64_t> shape) {
     return artifact::bind_tensor(binder, name, format, shape, g_layer_placement);
+}
+
+// A folded zero-centred gain (`1 + w`, unit_offset_objects in the converter): FP32 in artifacts
+// converted with the FP32 gain storage, BF16 in older ones (bf16(1 + w), up to 0.38 % off for
+// Qwen4's indexer gains). Bound in whichever the artifact stores; the kernels read both.
+NumericFormat folded_gain_format(const artifact::Binder& binder, const std::string& name) {
+    if (const auto* object = binder.reader().find(name); object != nullptr) {
+        if (const auto* tensor = std::get_if<artifact::TensorDescriptor>(object);
+            tensor != nullptr && tensor->format == NumericFormat::FP32) {
+            return NumericFormat::FP32;
+        }
+    }
+    return NumericFormat::BF16;
 }
 
 artifact::LinearBinding linear(artifact::Binder& binder, const std::string& name,
@@ -106,9 +120,11 @@ void bind_full_attention(const family::TextGeometry& g, artifact::Binder& binder
                 g.hidden});
     out.indexer.key = device(binder, prefix + "indexer/key", NumericFormat::BF16,
                              {g.indexer_head_dim, g.hidden});
-    out.indexer.query_norm = device(binder, prefix + "indexer/query_norm", NumericFormat::BF16,
+    out.indexer.query_norm_format = folded_gain_format(binder, prefix + "indexer/query_norm");
+    out.indexer.key_norm_format   = folded_gain_format(binder, prefix + "indexer/key_norm");
+    out.indexer.query_norm = device(binder, prefix + "indexer/query_norm", out.indexer.query_norm_format,
                                     {g.indexer_head_dim});
-    out.indexer.key_norm   = device(binder, prefix + "indexer/key_norm", NumericFormat::BF16,
+    out.indexer.key_norm   = device(binder, prefix + "indexer/key_norm", out.indexer.key_norm_format,
                                     {g.indexer_head_dim});
 }
 
@@ -436,7 +452,8 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, family::StartupFeatures
         // ...and on a pipeline, only on the stage that runs the head: the last one.
         mtp.resident      = features.mtp() && (!staged || stage_last >= out.geometry.layers);
         g_layer_placement = mtp.resident ? TensorPlacement::Device : TensorPlacement::ValidateOnly;
-        mtp.embedding_norm = device(binder, "mtp/embedding_norm", NumericFormat::BF16, {g.hidden});
+        mtp.embedding_norm_format = folded_gain_format(binder, "mtp/embedding_norm");
+        mtp.embedding_norm = device(binder, "mtp/embedding_norm", mtp.embedding_norm_format, {g.hidden});
         mtp.hidden_norm    = device(binder, "mtp/hidden_norm", NumericFormat::FP32, {g.residual});
         // fc_embedding and fc_hidden fused side by side, so one matmul over
         // concat(embedding_norm(e), hidden_norm(h)) is fc_embedding@e + fc_hidden@h.
@@ -573,9 +590,9 @@ void load_full_attention(const family::TextGeometry& g, artifact::MaterializedAr
         backing, attention.indexer.key, NumericFormat::BF16, g.indexer_head_dim,
         static_cast<std::int32_t>(g.hidden));
     target.projection.indexer.query_norm = artifact::materialized_tensor(
-        backing, attention.indexer.query_norm, NumericFormat::BF16, {g.indexer_head_dim});
+        backing, attention.indexer.query_norm, attention.indexer.query_norm_format, {g.indexer_head_dim});
     target.projection.indexer.key_norm = artifact::materialized_tensor(
-        backing, attention.indexer.key_norm, NumericFormat::BF16, {g.indexer_head_dim});
+        backing, attention.indexer.key_norm, attention.indexer.key_norm_format, {g.indexer_head_dim});
     target.output = artifact::materialized_linear(backing, attention.output,
                                                   static_cast<std::int32_t>(g.hidden),
                                                   g.query_size());
@@ -685,7 +702,7 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     if (runtime.mtp_head.present) {
         MtpHeadWeights& head = runtime.mtp_head;
         head.embedding_norm  = artifact::materialized_tensor(
-            backing, plan.mtp.embedding_norm, NumericFormat::BF16,
+            backing, plan.mtp.embedding_norm, plan.mtp.embedding_norm_format,
             {static_cast<std::int32_t>(g.hidden)});
         head.hidden_norm = artifact::materialized_tensor(
             backing, plan.mtp.hidden_norm, NumericFormat::FP32,

@@ -18,6 +18,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace sinfer;
@@ -569,6 +570,65 @@ void run_tile_union_case() {
     }
 }
 
+
+// The block key's gain stored FP32 (a folded `1 + w`, Qwen4's k_layernorm): an FP32 gain holding
+// BF16 values gives the BF16 gain's plane bit for bit; an off-grid folded gain stays within the
+// reference's BF16 tolerance.
+void run_fp32_gain_case() {
+    std::mt19937 rng(23);
+    std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+    const int tokens = 64;
+    const int pages  = (tokens + kPageSize - 1) / kPageSize + 1;
+    std::vector<float> raw(static_cast<std::size_t>(tokens) * kHeadDim);
+    for (auto& v : raw) { v = dist(rng); }
+    std::vector<float> gain(kHeadDim), folded(kHeadDim);
+    for (auto& v : gain) { v = bf16_to_f32(f32_to_bf16(0.5F + 0.5F * dist(rng))); }
+    for (auto& v : folded) { v = 1.0F + 0.3F * dist(rng); } // off the BF16 grid
+    std::vector<int> positions(tokens);
+    std::iota(positions.begin(), positions.end(), 0);
+    DeviceBuffer d_keys = to_device_bf16(raw);
+    DeviceBuffer d_pos  = to_device_i32(positions);
+    DeviceBuffer d_rows = to_device_i32(std::vector<int>(1, 0));
+    const auto plane_with = [&](const DeviceBuffer& g, DType dtype) {
+        Cache cache(pages);
+        Tensor keys(d_keys.p, DType::BF16, {kHeadDim, tokens});
+        Tensor pos_t(d_pos.p, DType::I32, {tokens});
+        Tensor rows_t(d_rows.p, DType::I32, {1});
+        Tensor gain_t(g.p, dtype, {kHeadDim});
+        auto geo = geometry(2048);
+        sinfer::ops::qsa_indexer_append(keys, pos_t, rows_t, tokens, gain_t, geo, cache.batch_view(), nullptr);
+        cudaStreamSynchronize(nullptr);
+        return std::make_pair(from_device_bf16(cache.plane, cache.plane.bytes / 2),
+                              std::vector<std::size_t>{cache.cell_offset(0)});
+    };
+    DeviceBuffer g_bf16 = to_device_bf16(gain);
+    DeviceBuffer g_fp32 = to_device_f32(gain);
+    const auto a = plane_with(g_bf16, DType::BF16);
+    const auto b = plane_with(g_fp32, DType::FP32);
+    expect(a.first == b.first, "an FP32 key gain holding BF16 values gives the BF16 gain's plane");
+
+    DeviceBuffer g_folded = to_device_f32(folded);
+    Cache cache(pages);
+    Tensor keys(d_keys.p, DType::BF16, {kHeadDim, tokens});
+    Tensor pos_t(d_pos.p, DType::I32, {tokens});
+    Tensor rows_t(d_rows.p, DType::I32, {1});
+    Tensor gain_t(g_folded.p, DType::FP32, {kHeadDim});
+    auto geo = geometry(2048);
+    sinfer::ops::qsa_indexer_append(keys, pos_t, rows_t, tokens, gain_t, geo, cache.batch_view(), nullptr);
+    cudaStreamSynchronize(nullptr);
+    const std::vector<double> plane = from_device_bf16(cache.plane, cache.plane.bytes / 2);
+    double worst = 0.0;
+    for (int blk = 0; blk * kBlock + kBlock <= tokens; ++blk) {
+        const std::vector<float> want = reference_block_key(raw, blk * kBlock, folded, false, nullptr, 0);
+        const std::size_t base        = cache.cell_offset(blk * kBlock);
+        for (int d = 0; d < kHeadDim; ++d) {
+            worst = std::max(worst, std::abs(plane[base + d] - want[d]) / (0.008 * std::abs(want[d]) + 0.004));
+        }
+    }
+    std::cout << "block keys, folded FP32 gain: worst " << worst << " of one BF16 tolerance\n";
+    expect(worst < 1.0, "block keys with an FP32 folded gain match the reference");
+}
+
 int main(int argc, char** argv) {
     if (cuda_unavailable()) { return 77; }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
@@ -584,5 +644,6 @@ int main(int argc, char** argv) {
     run_case(true, &yarn);
     run_long_case();
     run_tile_union_case();
+    run_fp32_gain_case();
     return failures ? 1 : 0;
 }

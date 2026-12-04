@@ -114,9 +114,11 @@ def test_release_converts_nextn_head(tmp_path):
         # The two input projections are the engine's [e; h] matmul's column halves.
         fold = _w8(artifact, "mtp/input_projection")
         assert _close(fold, torch.cat([stored["mtp.fc_embedding.weight"], stored["mtp.fc_hidden.weight"]], 1).float())
-        # Zero-centred norms fold; the attention q norm stays as HF stores it.
-        assert torch.equal(_direct(artifact, "mtp/embedding_norm").float(),
-                           (stored["mtp.pre_fc_norm_embedding.weight"].float() + 1).bfloat16().float())
+        # Zero-centred norms fold, stored FP32 (`1 + w` is not a BF16 value); the attention q norm
+        # stays as HF stores it.
+        assert artifact.find("mtp/embedding_norm").format == inv.FP32
+        assert torch.equal(_direct(artifact, "mtp/embedding_norm"),
+                           stored["mtp.pre_fc_norm_embedding.weight"].float() + 1)
         assert torch.equal(_direct(artifact, "mtp/hidden_norm"), stored["mtp.pre_fc_norm_hidden.weight"].float() + 1)
         assert torch.equal(_direct(artifact, "mtp/head_hc/norm"),
                            stored["mtp.hyper_connection_mixer.hc_norm.weight"].float() + 1)
@@ -185,8 +187,10 @@ def test_release_converts(tmp_path):
         attn = f"model.language_model.layers.{g.full_attention_layers[0]}.self_attn."
         prefix = f"text/layers/{g.full_attention_layers[0]}/attention/"
         assert torch.equal(direct(prefix + "query_norm").float(), stored[attn + "q_norm.weight"].float())
-        assert torch.equal(direct(prefix + "indexer/key_norm").float(),
-                           (stored[attn + "indexer.k_layernorm.weight"].float() + 1).bfloat16().float())
+        assert torch.equal(direct(prefix + "indexer/key_norm"),
+                           stored[attn + "indexer.k_layernorm.weight"].float() + 1)
+        assert torch.equal(direct(prefix + "indexer/query_norm"),
+                           stored[attn + "indexer.q_layernorm.weight"].float() + 1)
         qk = stored[attn + "indexer.index_qk_proj.weight"]
         assert torch.equal(direct(prefix + "indexer/key"), qk[g.indexer_heads * g.indexer_head_dim:])
 

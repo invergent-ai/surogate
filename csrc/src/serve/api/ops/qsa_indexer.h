@@ -62,7 +62,7 @@ struct QsaIndexerGeometry {
 /// columns complete.
 ///   keys      BF16 [head_dim, T]   raw indexer keys, in column order
 ///   positions I32  [T]             absolute cache position of each column, ascending
-///   key_norm  BF16 [head_dim]      RMSNorm gain of the block key
+///   key_norm  BF16 or FP32 [head_dim]  RMSNorm gain of the block key (FP32 for a folded `1 + w`)
 ///   cache     the layer's view; `indexer_pages` and `block_table` are read and written
 ///   table_rows I32 [S]  block-table row per sequence; column c belongs to sequence
 ///                       `c / columns_per_row` (one sequence for the whole call when

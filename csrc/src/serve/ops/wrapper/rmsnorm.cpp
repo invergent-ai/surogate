@@ -52,9 +52,12 @@ void rmsnorm_impl(const Tensor& x, const Tensor& weight, float eps, bool unit_of
                   GatedRmsGate gate = GatedRmsGate::Silu, bool accumulate = false,
                   bool validate_only = false) {
     const bool fp32_input = x.dtype == DType::FP32 && z == nullptr && !accumulate;
-    if ((!fp32_input && x.dtype != DType::BF16) || weight.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+    // The gain may be stored FP32: a folded `1 + w` of a zero-centred norm is not a BF16 value
+    // (Qwen4's indexer gains), and both widths widen to the same FP32 arithmetic.
+    if ((!fp32_input && x.dtype != DType::BF16) ||
+        (weight.dtype != DType::BF16 && weight.dtype != DType::FP32) || out.dtype != DType::BF16 ||
         (z != nullptr && z->dtype != DType::BF16)) {
-        throw std::invalid_argument("rmsnorm: x/weight/z/out must be BF16");
+        throw std::invalid_argument("rmsnorm: x/z/out must be BF16 and weight BF16 or FP32");
     }
     if (!(eps > 0.0f) || !std::isfinite(eps)) {
         throw std::invalid_argument("rmsnorm: eps must be positive and finite");
@@ -146,6 +149,10 @@ void rmsnorm_add_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& ne
                          cudaStream_t stream) {
     if (x.dtype != DType::BF16 || residual.dtype != DType::BF16 || next_weight.dtype != DType::BF16) {
         throw std::invalid_argument("rmsnorm_add_rmsnorm: x/residual/next_weight must be BF16");
+    }
+    if (weight.dtype != DType::BF16) {
+        // The fused route reads the first gain as BF16 pairs; FP32 gains are for the plain rmsnorm only.
+        throw std::invalid_argument("rmsnorm_add_rmsnorm: weight must be BF16");
     }
     require_same_shape(x, residual, "residual");
     if (next_weight.ne[0] != x.ne[0] || next_weight.ne[1] != 1 || next_weight.ne[2] != 1 ||

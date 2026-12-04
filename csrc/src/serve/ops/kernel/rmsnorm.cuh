@@ -41,21 +41,37 @@ enum class RmsEpilogue {
 template <RmsEpilogue Epilogue>
 inline constexpr bool kRmsEpilogueReadsWeight = Epilogue != RmsEpilogue::Unweighted;
 
-/// The gain for one BF16 pair, or one, for an epilogue that has no weight.
-template <RmsEpilogue Epilogue>
-__device__ __forceinline__ float2 rmsnorm_gain2(const __nv_bfloat162* weight, int pair) {
+/// One pair of gains as stored: BF16 (the usual form) or FP32 (a gain whose stored value is not
+/// representable in BF16, e.g. a folded `1 + w` of a zero-centred norm). Both widen to FP32
+/// exactly, so a FP32 gain that holds BF16 values gives the BF16 path's bits.
+__device__ __forceinline__ float2 rmsnorm_load_gain2(const __nv_bfloat162* weight, int pair) {
+    return __bfloat1622float2(weight[pair]);
+}
+__device__ __forceinline__ float2 rmsnorm_load_gain2(const float2* weight, int pair) {
+    return weight[pair];
+}
+__device__ __forceinline__ float rmsnorm_load_gain(const __nv_bfloat16* weight, std::int64_t index) {
+    return __bfloat162float(weight[index]);
+}
+__device__ __forceinline__ float rmsnorm_load_gain(const float* weight, std::int64_t index) {
+    return weight[index];
+}
+
+/// The gain for one pair, or one, for an epilogue that has no weight.
+template <RmsEpilogue Epilogue, typename GainPair>
+__device__ __forceinline__ float2 rmsnorm_gain2(const GainPair* weight, int pair) {
     if constexpr (kRmsEpilogueReadsWeight<Epilogue>) {
-        return __bfloat1622float2(weight[pair]);
+        return rmsnorm_load_gain2(weight, pair);
     } else {
         return float2{1.0F, 1.0F};
     }
 }
 
 /// The same, one channel at a time, for the generic path.
-template <RmsEpilogue Epilogue>
-__device__ __forceinline__ float rmsnorm_gain(const __nv_bfloat16* weight, std::int64_t index) {
+template <RmsEpilogue Epilogue, typename Gain>
+__device__ __forceinline__ float rmsnorm_gain(const Gain* weight, std::int64_t index) {
     if constexpr (kRmsEpilogueReadsWeight<Epilogue>) {
-        return __bfloat162float(weight[index]);
+        return rmsnorm_load_gain(weight, index);
     } else {
         return 1.0F;
     }
@@ -87,9 +103,9 @@ __device__ __forceinline__ float rmsnorm_epilogue(float x, float inv, float weig
 // Fast geometry for D in {64, 128, 192, 256}. One warp owns one row, keeps the input in
 // registers, and uses only warp shuffles for the reduction. Block is a scheduling choice rather
 // than part of the row geometry.
-template <RmsEpilogue Epilogue, int Block>
+template <RmsEpilogue Epilogue, int Block, typename GainPair = __nv_bfloat162>
 __launch_bounds__(Block) __global__
-    void rmsnorm_warp_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
+    void rmsnorm_warp_bf16x2_kernel(const __nv_bfloat162* x, const GainPair* weight,
                                     const __nv_bfloat162* z, __nv_bfloat162* out, std::int32_t d,
                                     std::int64_t rows, float eps) {
     static_assert(Block % kWarpSize == 0);
@@ -143,9 +159,9 @@ __launch_bounds__(Block) __global__
 // Implements: include/sinfer/ops/rmsnorm.h
 // Match: aligned contiguous BF16, plain epilogue, D=128, sm_120a.
 // Algorithm assumptions: exactly two BF16x2 values per lane; one warp owns one logical row.
-template <RmsEpilogue Epilogue, int Block>
+template <RmsEpilogue Epilogue, int Block, typename GainPair = __nv_bfloat162>
 __launch_bounds__(Block) __global__
-    void rmsnorm_d128_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
+    void rmsnorm_d128_bf16x2_kernel(const __nv_bfloat162* x, const GainPair* weight,
                                     const __nv_bfloat162* z, __nv_bfloat162* out, std::int64_t rows,
                                     float eps) {
     static_assert(Block % kWarpSize == 0);
@@ -187,9 +203,9 @@ __launch_bounds__(Block) __global__
 
 // Fast geometry for wide rows. One CTA owns one row and keeps up to MaxPairsPerThread BF16x2
 // values per lane. A width the CTA vector span does not divide leaves the last pass partly idle.
-template <RmsEpilogue Epilogue, int Block, int MaxPairsPerThread>
+template <RmsEpilogue Epilogue, int Block, int MaxPairsPerThread, typename GainPair = __nv_bfloat162>
 __launch_bounds__(Block) __global__
-    void rmsnorm_cta_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
+    void rmsnorm_cta_bf16x2_kernel(const __nv_bfloat162* x, const GainPair* weight,
                                    const __nv_bfloat162* z, __nv_bfloat162* out, std::int32_t d,
                                    std::int64_t rows, float eps) {
     static_assert(Block % kWarpSize == 0);
@@ -325,9 +341,9 @@ __launch_bounds__(Block) __global__
 // Implements: include/sinfer/ops/rmsnorm.h
 // Match: aligned contiguous BF16, plain epilogue, D=2048, sm_120a.
 // Algorithm assumptions: exactly two BF16x2 values per thread; one 512-thread CTA owns one row.
-template <RmsEpilogue Epilogue>
+template <RmsEpilogue Epilogue, typename GainPair = __nv_bfloat162>
 __launch_bounds__(512) __global__
-    void rmsnorm_d2048_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
+    void rmsnorm_d2048_bf16x2_kernel(const __nv_bfloat162* x, const GainPair* weight,
                                      const __nv_bfloat162* z, __nv_bfloat162* out,
                                      std::int64_t rows, float eps) {
     constexpr int kBlock       = 512;
@@ -370,9 +386,9 @@ __launch_bounds__(512) __global__
 
 // Functional fallback outside the aligned fast domains. It intentionally favors a simple complete
 // implementation over another family of shape-specific paths.
-template <RmsEpilogue Epilogue>
+template <RmsEpilogue Epilogue, typename Gain = __nv_bfloat16>
 __launch_bounds__(256) __global__
-    void rmsnorm_generic_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
+    void rmsnorm_generic_kernel(const __nv_bfloat16* x, const Gain* weight,
                                 const __nv_bfloat16* z, __nv_bfloat16* out, std::int32_t d,
                                 std::int64_t rows, float eps) {
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
