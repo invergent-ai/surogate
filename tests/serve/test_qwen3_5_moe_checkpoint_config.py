@@ -559,3 +559,14 @@ def test_mixed_nvfp4_fp8_export_keeps_every_stored_word(tmp_path, monkeypatch):
         assert artifact.find("text/layers/1/moe/shared_gate_up").format == inv.W8
         # The MTP block, which the export leaves in BF16, keeps the base converter's W8.
         assert artifact.find("mtp/layer/attention/output").format == inv.W8
+
+
+def test_mtp_input_projection_is_kept_off_the_native_kquant_path():
+    """The target binds the MTP input projection as W8 only, so a GGUF ingest must requantise it
+    rather than serve the file's K-quant. The exclusion is a name-suffix match (plan_native): it
+    must hit exactly that object, or a rename would silently send it down the native path."""
+    g = inv.geometry_from_config(config_for(), token_domain=500)
+    names = [s.name for s in inv.build_tensor_specs(g)]
+    hit = [n for n in names if n.endswith("mtp/input_projection")]
+    assert hit == ["mtp/input_projection"]
+    assert "mtp/input_projection" in recipe.NATIVE_EXCLUDE_SUFFIXES

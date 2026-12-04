@@ -215,7 +215,9 @@ def _family_or_generic(fam, gguf_name: str, n_main: int, name_map: dict[str, str
     without a single hand-written line. A generic name for a layer past the main stack is the
     MTP block's, so the family re-roots it (a MoE's MTP experts reach here).
     """
-    return fam.hf_name_for(gguf_name, n_main) or fam.mtp_reroot(name_map.get(gguf_name), n_main)
+    # Only qwen35 re-roots today; a family without the hook keeps the generic name, as before #380.
+    reroot = getattr(fam, "mtp_reroot", lambda name, _n: name)
+    return fam.hf_name_for(gguf_name, n_main) or reroot(name_map.get(gguf_name), n_main)
 
 
 def _first_scalar(value, default: int) -> int:

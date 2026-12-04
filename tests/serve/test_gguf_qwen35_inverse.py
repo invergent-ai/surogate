@@ -188,3 +188,14 @@ def test_hf_names_moe_mtp_block_tensors_the_family_table_leaves_to_gguf_py():
     assert name("blk.40.nextn.eh_proj.weight") == "mtp.fc.weight"
     assert name("blk.40.attn_q.weight") == "mtp.layers.0.self_attn.q_proj.weight"
     assert name("token_embd.weight") == "model.embed_tokens.weight"
+
+
+def test_a_family_without_an_mtp_hook_keeps_the_generic_name():
+    """Only qwen35 re-roots MTP tensors; any other family falls through to gguf-py's name."""
+    from types import SimpleNamespace
+    from surogate.serve.gguf import bridge
+
+    fam = SimpleNamespace(hf_name_for=lambda gguf_name, n_main: None)
+    name_map = {"blk.3.ffn_up.weight": "model.layers.3.mlp.up_proj.weight"}
+    assert bridge._family_or_generic(fam, "blk.3.ffn_up.weight", 3, name_map) == "model.layers.3.mlp.up_proj.weight"
+    assert bridge._family_or_generic(fam, "blk.9.unknown.weight", 3, name_map) is None
