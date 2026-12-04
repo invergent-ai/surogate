@@ -352,6 +352,10 @@ void CompiledExecutor::zero_sequence_chunk_dkv(int lo, int hi) {
         if (st.d_tail)
             CUDA_CHECK(cudaMemsetAsync(st.d_tail, 0, st.elems * get_dtype_size(st.dtype), mRunState.MainStream));
     }
+    for (auto& [layer, st] : mChunkPle) {
+        if (layer < lo || layer > hi) continue;
+        if (st.d_tail) CUDA_CHECK(cudaMemsetAsync(st.d_tail, 0, st.tail_elems * sizeof(float), mRunState.MainStream));
+    }
 }
 
 namespace {
@@ -391,6 +395,13 @@ void CompiledExecutor::save_sequence_chunk_state(int lo, int hi, int slot, int c
         if (layer < lo || layer > hi || !st.states) continue;
         parts.push_back(
             {chunk_snapshot_key(slot, layer, 2), st.states, static_cast<std::size_t>(chunks + 1) * st.elems * sizeof(float)});
+    }
+    for (const auto& [layer, st] : mChunkPle) {
+        if (layer < lo || layer > hi || !st.tails) continue;
+        parts.push_back({chunk_snapshot_key(slot, layer, 4), st.ids,
+                         static_cast<std::size_t>(chunks + 1) * st.id_elems * sizeof(int)});
+        parts.push_back({chunk_snapshot_key(slot, layer, 5), st.tails,
+                         static_cast<std::size_t>(chunks + 1) * st.tail_elems * sizeof(nv_bfloat16)});
     }
     for (const auto& [layer, st] : mChunkConv) {
         if (layer < lo || layer > hi || !st.tails) continue;
@@ -467,6 +478,11 @@ bool CompiledExecutor::restore_sequence_chunk_state(int lo, int hi, int slot, in
         if (layer < lo || layer > hi || !st.tails) continue;
         add(layer, 3, st.tails, static_cast<std::size_t>(chunks + 1) * st.elems * get_dtype_size(st.dtype));
     }
+    for (auto& [layer, st] : mChunkPle) {
+        if (layer < lo || layer > hi || !st.tails) continue;
+        add(layer, 4, st.ids, static_cast<std::size_t>(chunks + 1) * st.id_elems * sizeof(int));
+        add(layer, 5, st.tails, static_cast<std::size_t>(chunks + 1) * st.tail_elems * sizeof(nv_bfloat16));
+    }
     if (!complete) return false;
     for (const auto& p : parts)
         CUDA_CHECK(cudaMemcpyAsync(p.dst, p.sn->host, p.bytes, cudaMemcpyHostToDevice, mRunState.MainStream));
@@ -491,6 +507,28 @@ CompiledExecutor::ChunkGdnState& CompiledExecutor::chunk_gdn_state(long elems, i
         CUDA_CHECK(cudaMemsetAsync(st.states, 0, slots * need * sizeof(float), stream));
         CUDA_CHECK(cudaMemsetAsync(st.d_state, 0, need * sizeof(float), stream));
         st.elems = need;
+    }
+    return st;
+}
+
+CompiledExecutor::ChunkPleState& CompiledExecutor::chunk_ple_state(long id_elems, long tail_elems, int key) {
+    auto& st = mChunkPle[key];
+    const std::size_t ids = static_cast<std::size_t>(id_elems), tails = static_cast<std::size_t>(tail_elems);
+    if (st.id_elems < ids || st.tail_elems < tails) {
+        cudaStream_t stream = mRunState.MainStream;
+        if (st.ids) CUDA_CHECK(cudaFreeAsync(st.ids, stream));
+        if (st.tails) CUDA_CHECK(cudaFreeAsync(st.tails, stream));
+        if (st.d_tail) CUDA_CHECK(cudaFreeAsync(st.d_tail, stream));
+        const std::size_t slots = static_cast<std::size_t>(mChunkCount) + 1;
+        CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&st.ids), slots * ids * sizeof(int), stream));
+        CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&st.tails), slots * tails * sizeof(nv_bfloat16), stream));
+        CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&st.d_tail), tails * sizeof(float), stream));
+        // Slot 0 (before chunk 0): no history (-1 = all bytes 0xFF) and a zero tail.
+        CUDA_CHECK(cudaMemsetAsync(st.ids, 0xFF, slots * ids * sizeof(int), stream));
+        CUDA_CHECK(cudaMemsetAsync(st.tails, 0, slots * tails * sizeof(nv_bfloat16), stream));
+        CUDA_CHECK(cudaMemsetAsync(st.d_tail, 0, tails * sizeof(float), stream));
+        st.id_elems = ids;
+        st.tail_elems = tails;
     }
     return st;
 }
@@ -532,6 +570,11 @@ void CompiledExecutor::free_sequence_chunk_state() {
             if (st.tails) cudaFreeAsync(st.tails, mRunState.MainStream);
             if (st.d_tail) cudaFreeAsync(st.d_tail, mRunState.MainStream);
         }
+        for (auto& [layer, st] : mChunkPle) {
+            if (st.ids) cudaFreeAsync(st.ids, mRunState.MainStream);
+            if (st.tails) cudaFreeAsync(st.tails, mRunState.MainStream);
+            if (st.d_tail) cudaFreeAsync(st.d_tail, mRunState.MainStream);
+        }
         cudaStreamSynchronize(mRunState.MainStream);
         for (auto& [key, sn] : mChunkSnapshots)
             if (sn.host) cudaFreeHost(sn.host);
@@ -541,6 +584,7 @@ void CompiledExecutor::free_sequence_chunk_state() {
     mChunkAttn.clear();
     mChunkGdn.clear();
     mChunkConv.clear();
+    mChunkPle.clear();
     mChunkSnapshots.clear();
     mChunkSnapshotSaved.clear();
     mChunkSnapshotBytes = 0;

@@ -77,6 +77,16 @@ inline std::size_t tensor_shape_nelem(const std::vector<long>& shape) {
     return nelem;
 }
 
+/// SUROGATE_TRAIN_W4A4_EMULATION=1: routed NVFP4 experts read their inputs after the serving runner's FP4 activation
+/// quantization (moe_nvfp4_act_fake_quant) instead of BF16 (W4A16, the default). Read once per process.
+inline bool moe_w4a4_emulation_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("SUROGATE_TRAIN_W4A4_EMULATION");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
 inline Tensor make_persistent_tensor(DslRunState& run_state,
                                      SavedTensorCache& cache,
                                      const std::string& key,

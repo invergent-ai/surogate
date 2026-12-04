@@ -316,13 +316,52 @@ tkc::QuantParams quant_params_of(const Nvfp4RoutedExperts& experts) {
         /*fc1_use_per_expert_act_scale*/ true, /*fc2_use_per_expert_act_scale*/ true);
 }
 
+/// The vendored runner's view of a caller's RoutedAdapterHook: the two trampolines hand the
+/// call's maps over in the engine's terms. Installed for one runMoe on this thread and removed
+/// when it returns or throws, so a tuning launch or another geometry never sees it.
+struct AdapterTrampoline {
+    const RoutedAdapterHook* adapters = nullptr;
+    tkc::MoeAdapterHook hook{};
+
+    static AdapterRows rows_of(const tkc::MoeAdapterHook& hook) {
+        AdapterRows rows;
+        rows.expert_first_token_offset = hook.expert_first_token_offset;
+        rows.permuted_to_unpermuted    = hook.permuted_row_to_unpermuted_row;
+        rows.rows                      = hook.expanded_num_rows;
+        rows.tokens                    = static_cast<std::int32_t>(hook.num_rows);
+        return rows;
+    }
+    static void fc1(const tkc::MoeAdapterHook& hook, void* product, cudaStream_t stream) {
+        const auto* self = static_cast<const AdapterTrampoline*>(hook.context);
+        self->adapters->fc1(self->adapters->context, rows_of(hook), static_cast<__nv_bfloat16*>(product), stream);
+    }
+    static void fc2(const tkc::MoeAdapterHook& hook, void* product, cudaStream_t stream) {
+        const auto* self = static_cast<const AdapterTrampoline*>(hook.context);
+        self->adapters->fc2(self->adapters->context, rows_of(hook), static_cast<__nv_bfloat16*>(product), stream);
+    }
+};
+
+class ScopedAdapterHook {
+public:
+    explicit ScopedAdapterHook(tkc::MoeAdapterHook* hook) : previous_(tkc::moeAdapterHook()) {
+        tkc::moeAdapterHook() = hook;
+    }
+    ~ScopedAdapterHook() { tkc::moeAdapterHook() = previous_; }
+    ScopedAdapterHook(const ScopedAdapterHook&)            = delete;
+    ScopedAdapterHook& operator=(const ScopedAdapterHook&) = delete;
+
+private:
+    tkc::MoeAdapterHook* previous_;
+};
+
 /// Runs the two grouped GEMMs with `gemm1`/`gemm2` already selected. Leaves the BF16 result in
 /// `output`; the caller converts it.
 void launch(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
             const std::int32_t* ids, const float* final_scales,
             const Nvfp4RoutedExperts& experts, char* runner_workspace,
             std::size_t runner_workspace_bytes, __nv_bfloat16* output,
-            std::int32_t* permutation_map, cudaStream_t stream) {
+            std::int32_t* permutation_map, cudaStream_t stream,
+            const RoutedAdapterHook* adapters = nullptr) {
     // The runner slices this buffer against the *tactic* it is about to run, not against the
     // dimensions alone: `configureWsPtrs` asks `getWorkspaceDeviceBufferSizes` for a layout that
     // depends on the selected GEMM configs' epilogue fusion. The reservation was made when the
@@ -343,6 +382,22 @@ void launch(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t token
     }
     tk::LoraParams lora_params{};
     tkc::MoeMinLatencyParams min_latency_params{};
+    AdapterTrampoline trampoline;
+    if (adapters != nullptr) {
+        if (adapters->fc1 == nullptr || adapters->fc2 == nullptr) {
+            throw std::invalid_argument("trtllm_moe: a routed adapter hook needs both deltas");
+        }
+        if (fused_finalize()) {
+            throw std::invalid_argument(
+                "trtllm_moe: routed adapters need the unfused finalize; unset "
+                "SUROGATE_SERVE_MOE_TRTLLM_FUSED_FINALIZE");
+        }
+        trampoline.adapters     = adapters;
+        trampoline.hook.fc1     = &AdapterTrampoline::fc1;
+        trampoline.hook.fc2     = &AdapterTrampoline::fc2;
+        trampoline.hook.context = &trampoline;
+    }
+    const ScopedAdapterHook installed(adapters != nullptr ? &trampoline.hook : nullptr);
     state(geometry).runner.runMoe(
         x, /*input_sf*/ nullptr, /*swizzled_input_sf*/ false, ids, final_scales,
         experts.gate_up_codes, /*fc1_expert_biases*/ nullptr,
@@ -641,7 +696,8 @@ void prepare(const Geometry& geometry, const Nvfp4RoutedExperts& sample, std::in
 
 void run(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
          const std::int32_t* ids, const float* final_scales, const Nvfp4RoutedExperts& experts,
-         void* workspace, std::size_t workspace_capacity, float* routed_sum, cudaStream_t stream) {
+         void* workspace, std::size_t workspace_capacity, float* routed_sum, cudaStream_t stream,
+         const RoutedAdapterHook* adapters) {
     require_geometry(geometry);
     const std::int32_t bucket = bucket_of(tokens);
 
@@ -678,7 +734,7 @@ void run(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
     auto* permutation_map = reinterpret_cast<std::int32_t*>(base + layout.map_offset);
     state(geometry).runner.setTactic(gemm1->second, gemm2->second);
     launch(geometry, x, tokens, ids, final_scales, experts, base + layout.runner_offset,
-           layout.runner_bytes, output, permutation_map, stream);
+           layout.runner_bytes, output, permutation_map, stream, adapters);
     widen(output, routed_sum, static_cast<std::int64_t>(tokens) * geometry.hidden, stream);
 }
 

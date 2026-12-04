@@ -30,7 +30,12 @@ from __future__ import annotations
 
 from .. import nn
 from ..block_schema import ServeObject
-from ..blocks.qwen4_exp import _PLE_SERVE_OBJECTS, Qwen4ExpAttentionBlock, Qwen4ExpLinearBlock
+from ..blocks.qwen4_exp import (
+    _PLE_SERVE_OBJECTS,
+    Qwen4ExpAttentionBlock,
+    Qwen4ExpLinearBlock,
+    Qwen4ExpPleLinearBlock,
+)
 from ..hf import expand_module_mapping
 from ..modules import Embedding, HyperConnection, LMHead, StreamBroadcast
 from ..modules.attention import _resolve_rotary_dim
@@ -121,6 +126,13 @@ def _build_qwen4_exp_block_mappings(layer_prefix: str, model_prefix: str) -> dic
         "lin_dt_bias": f"{layer_prefix}.linear_attn.dt_bias",
         "lin_norm_weight": f"{layer_prefix}.linear_attn.norm.weight",
         "lin_out_weight": f"{layer_prefix}.linear_attn.out_proj.weight",
+        # PLE n-gram layer (its one layer only; Qwen4ExpPleLinearBlock). Frozen.
+        "ple_key_weight": f"{layer_prefix}.ple.key_proj.weight",
+        "ple_value_weight": f"{layer_prefix}.ple.value_proj.weight",
+        "ple_norm_key": f"{layer_prefix}.ple.norm_key.weight",
+        "ple_norm_query": f"{layer_prefix}.ple.norm_query.weight",
+        "ple_norm_conv": f"{layer_prefix}.ple.norm_conv.weight",
+        "ple_conv_weight": f"{layer_prefix}.ple.conv1d.weight",
         # MoE: batched pre-fused experts (Qwen3-Next-style layout, passthrough)
         "router_weight": f"{moe_prefix}.gate.weight",
         "experts_gate_up": f"{moe_prefix}.experts.gate_up_proj",
@@ -182,6 +194,7 @@ _QWEN4_EXP_TEXT_CONFIG_MAPPING: dict[str, str] = {
     "indexer_budget": "indexer_budget",
     "indexer_compress_ratio": "indexer_compress_ratio",
     "mtp_num_hidden_layers": "mtp_num_hidden_layers",
+    "ple_eos_token_id": "eos_token_id",
 }
 
 
@@ -191,6 +204,14 @@ def _with_text_config_prefix(mapping: dict[str, str]) -> dict[str, str]:
 
 class _Qwen4ExpBase(nn.Model):
     """Shared constructor/forward for the CausalLM and ConditionalGeneration variants."""
+
+    #: Whether full attention reads K / V after the FP4 round trip. Qwen4 checkpoints are trained and served that
+    #: way (SGLang applies it for source model type qwen4_moe only; our engine's geometry.kv_fp4_round_trip);
+    #: Flash-Next is not. SUROGATE_TRAIN_KV_FP4_ROUND_TRIP=0 switches the rounding off at run time.
+    _kv_fp4_round_trip_: bool = False
+    #: Whether the PLE n-gram layer is part of the training graph (Qwen4ExpPleLinearBlock on its layer). Qwen4: yes
+    #: (FP8 table, ops/qwen4_ple.cpp). Flash-Next keeps the earlier declaration (no PLE in the graph).
+    _ple_in_graph_: bool = False
 
     #: How a serving artifact stores this model. Per-layer objects live on the
     #: block schemas; these are the ones outside the stack, plus the group that
@@ -247,6 +268,7 @@ class _Qwen4ExpBase(nn.Model):
         chunk_size: int,
         ep_size: int,
         use_visual_inputs: bool | dict | None = False,
+        ple_eos_token_id: int = 248044,
     ) -> None:
         if output_gate_type not in ("silu", "sigmoid"):
             raise ValueError(f"qwen4_exp output_gate_type must be 'silu' or 'sigmoid', got {output_gate_type!r}")
@@ -279,6 +301,8 @@ class _Qwen4ExpBase(nn.Model):
 
         self.hc_count = hc_count
         self.hc_lowrank = hc_lowrank
+        # dispatch-PP hands the wide residual between stages (csrc DslModel::stage_boundary_fields).
+        self.stage_boundary_fields = "layer{L}.res_out,blocks[{L}].mlp_down"
         self.output_gate_type = output_gate_type
         self.gdn_gate_sigmoid = output_gate_type == "sigmoid"
 
@@ -317,6 +341,20 @@ class _Qwen4ExpBase(nn.Model):
             if layer_types is not None
             else ["linear_attention" if t == "mamba" else "full_attention" for t in self.block_types]
         )
+        # PLE in the graph: its layer becomes a "ple_mamba" block (Qwen4ExpPleLinearBlock). ple_layer_ids are
+        # one-based (Qwen4: [2] -> the checkpoint's layers.1, as the engine's geometry.ple_layer).
+        self.ple_in_graph = bool(type(self)._ple_in_graph_ and self.has_ple)
+        self.ple_layer = -1
+        if self.ple_in_graph:
+            if len(self.ple_layer_ids) != 1:
+                raise ValueError(f"qwen4: one PLE layer expected, got ple_layer_ids={self.ple_layer_ids}")
+            ple_layer = int(self.ple_layer_ids[0]) - 1
+            if not 0 <= ple_layer < n_layers or self.block_types[ple_layer] != "mamba":
+                raise ValueError(f"qwen4: the PLE layer {ple_layer} must be a linear-attention layer")
+            self.block_types = list(self.block_types)
+            self.block_types[ple_layer] = "ple_mamba"
+            self.ple_layer = ple_layer
+        self.n_ple_mamba_blocks = 1 if self.ple_in_graph else 0
         self.n_linear_blocks = sum(1 for t in self.block_types if t == "mamba")
         self.n_attn_blocks = sum(1 for t in self.block_types if t == "attention")
         self.has_linear_blocks = self.n_linear_blocks > 0
@@ -353,6 +391,27 @@ class _Qwen4ExpBase(nn.Model):
                     ),
                 )
             )
+        if self.ple_in_graph:
+            linear_kwargs = dict(block_configs[0][3]) if block_configs and block_configs[0][0] == "mamba_blocks" else None
+            if linear_kwargs is None:
+                raise ValueError("qwen4: the PLE layer needs the linear-attention block configuration")
+            block_configs.append(
+                (
+                    "ple_mamba_blocks",
+                    Qwen4ExpPleLinearBlock,
+                    1,
+                    dict(
+                        linear_kwargs,
+                        ple_layer=self.ple_layer,
+                        ngram_size=ngram_size,
+                        heads_per_ngram=heads_per_ngram,
+                        ple_embed_dim=ple_embed_dim,
+                        ple_conv_kernel_size=ple_conv_kernel_size,
+                        table_parts=split_ngram_parts,
+                        eos_token=ple_eos_token_id,
+                    ),
+                )
+            )
         if self.n_attn_blocks > 0:
             block_configs.append(
                 (
@@ -376,6 +435,7 @@ class _Qwen4ExpBase(nn.Model):
                         partial_rotary_factor=partial_rotary_factor,
                         mrope_section=mrope_section,
                         ep_size=ep_size,
+                        kv_fp4_round_trip=type(self)._kv_fp4_round_trip_,
                     ),
                 )
             )
@@ -494,6 +554,7 @@ class Qwen4ExpCausalModel(_Qwen4ExpBase):
         chunk_size: int = 64,
         ep_size: int = 1,
         use_visual_inputs: bool | dict | None = False,
+        ple_eos_token_id: int = 248044,
     ):
         super().__init__()
         self._init_qwen4_exp(
@@ -508,6 +569,7 @@ class Qwen4ExpCausalModel(_Qwen4ExpBase):
             split_ngram_parts, indexer_n_heads, indexer_kv_heads, indexer_head_dim,
             indexer_budget, indexer_compress_ratio, mtp_num_hidden_layers,
             chunk_size, ep_size, use_visual_inputs,
+            ple_eos_token_id=ple_eos_token_id,
         )
 
 
@@ -572,6 +634,7 @@ class Qwen4ExpConditionalModel(_Qwen4ExpBase):
         chunk_size: int = 64,
         ep_size: int = 1,
         use_visual_inputs: bool | dict | None = False,
+        ple_eos_token_id: int = 248044,
     ):
         super().__init__()
         self._init_qwen4_exp(
@@ -586,4 +649,44 @@ class Qwen4ExpConditionalModel(_Qwen4ExpBase):
             split_ngram_parts, indexer_n_heads, indexer_kv_heads, indexer_head_dim,
             indexer_budget, indexer_compress_ratio, mtp_num_hidden_layers,
             chunk_size, ep_size, use_visual_inputs,
+            ple_eos_token_id=ple_eos_token_id,
         )
+
+
+# ---------------------------------------------------------------------------------------
+# Qwen4 (`qwen4_moe`): Qwen4-35B-A3B and its releases. The same architecture family as
+# Flash-Next (SGLang serves it through its qwen4_exp model; our engine's target is
+# qwen4exp), under its own architecture / model_type names. Differences from Flash-Next are
+# geometry only (hidden 2048, 40 layers, 256 experts top-8, hc_lowrank 256, 32 GDN value
+# heads), all read from the config. The release's routed experts are stored one tensor per
+# expert and projection; the IR builder maps them onto stacked experts
+# (ir_builder._stack_per_expert_checkpoint).
+# ---------------------------------------------------------------------------------------
+
+
+@nn.hf_config(
+    architecture="Qwen4MoeForCausalLM",
+    model_type="qwen4_moe_text",
+    **_QWEN4_EXP_TEXT_CONFIG_MAPPING,
+)
+class Qwen4MoeCausalModel(Qwen4ExpCausalModel):
+    """Qwen4 (`qwen4_moe_text`) text model for ``Qwen4MoeForCausalLM``."""
+
+    _kv_fp4_round_trip_ = True
+    _ple_in_graph_ = True
+
+
+@nn.hf_config(
+    architecture="Qwen4MoeForConditionalGeneration",
+    model_type="qwen4_moe",
+    **_with_text_config_prefix(_QWEN4_EXP_TEXT_CONFIG_MAPPING),
+    use_visual_inputs="vision_config",
+)
+class Qwen4MoeConditionalModel(Qwen4ExpConditionalModel):
+    """Qwen4-35B-A3B (`qwen4_moe`) text model for ``Qwen4MoeForConditionalGeneration``.
+
+    Text-only, like Flash-Next's declaration: the vision tower, the MTP block and the QSA
+    indexer tensors are present in the checkpoint and unused here."""
+
+    _kv_fp4_round_trip_ = True
+    _ple_in_graph_ = True

@@ -135,6 +135,7 @@ public:
     void set_execution_request_context(const ExecutionRequest* request) {
         mExecutionRequest = request;
         mLogprobsGpu = request ? request->logprobs_gpu : nullptr;
+        mArgmaxGpu = request ? request->argmax_gpu : nullptr;
         mInvTemperatureGpu = request ? request->inv_temperature_gpu : nullptr;
         mCustomDLossGpu = request ? request->custom_dloss_gpu : nullptr;
         mSkippedBackwardTensors = request ? &request->skipped_backward_tensors : nullptr;
@@ -321,6 +322,17 @@ public:
     }
     void clear_inject_named();  // frees the device buffers
     void apply_named_inject();  // bind staged named tensors (fwd + bwd boundary handoff)
+    // The dispatch-PP boundary tensors the model declares (IR config "stage_boundary_fields":
+    // "<residual>,<output>" with {L} for the layer index); empty when it declares none.
+    void set_stage_boundary_fields(const std::string& fields) {
+        mStageBoundaryTemplates.clear();
+        for (std::size_t start = 0; start < fields.size();) {
+            std::size_t comma = fields.find(',', start);
+            if (comma == std::string::npos) comma = fields.size();
+            if (comma > start) mStageBoundaryTemplates.push_back(fields.substr(start, comma - start));
+            start = comma + 1;
+        }
+    }
     // Restore the stack to the stage's post-init base, dropping the (preserved)
     // stage's block allocations after the boundary read — so a GPU reused for a
     // later stage starts clean. No-op if no base was captured.
@@ -392,9 +404,11 @@ public:
     bool mBwdLayerLoss = false;
     bool mBwdLayerEmbed = false;
     StageBoundary mInjectNamed;
-    std::vector<void*> mInjectBuffers;  // device buffers backing mInjectNamed binds (active)
-    std::vector<void*> mInjectPool;     // recycled inject buffers -> no per-call cudaMalloc/cudaFree
-    std::size_t mInjectBufBytes = 0;    // size of the pooled inject buffers (all boundaries are equal)
+    // Device buffers backing mInjectNamed binds (active), with their byte sizes.
+    std::vector<std::pair<void*, std::size_t>> mInjectBuffers;
+    // Recycled inject buffers by byte size (boundaries may differ in width) -> no per-call cudaMalloc/cudaFree.
+    std::unordered_map<std::size_t, std::vector<void*>> mInjectPool;
+    std::vector<std::string> mStageBoundaryTemplates;  // see set_stage_boundary_fields
     DeviceMemoryStack::Checkpoint mStageBase{};
     bool mStageBaseValid = false;
     DeviceMemoryStack::Checkpoint mDispatchStepBase{};
@@ -693,6 +707,9 @@ public:
     void dispatch_glm5(const CompiledOp& op);
     void dispatch_glm5_backward(const CompiledOp& op);
     void dispatch_glm_dsa(const CompiledOp& op);
+    void dispatch_kv_fp4_round_trip(const CompiledOp& op);
+    void dispatch_qwen4_ple(const CompiledOp& op);
+    void dispatch_qwen4_ple_backward(const CompiledOp& op);
     void backward_moe_base_weights(const CompiledOp& op,
                                    const Tensor& dout,
                                    const Tensor& input,
@@ -855,6 +872,7 @@ private:
 
     // Log-prob extraction context (null in training mode)
     float* mLogprobsGpu = nullptr;
+    std::int32_t* mArgmaxGpu = nullptr;
 
     // Custom per-token d_loss for GRPO backward (null = standard d_loss=1 seeding)
     float* mCustomDLossGpu = nullptr;
@@ -909,6 +927,20 @@ private:
     };
     std::unordered_map<int, ChunkConvState> mChunkConv;  ///< by layer_idx
     ChunkConvState& chunk_conv_state(long elems, ETensorDType dtype, int key);
+
+    /// Chunked-sequence carry for Qwen4's PLE layer (ops/qwen4_ple.cpp): per-chunk token history (slot c = the
+    /// ngram-1 ids before chunk c, oldest first; slot 0 all -1), per-chunk tails of the dilated convolution's
+    /// normalised input (slot c = the (kernel-1)*dilation columns before chunk c; slot 0 zero), and the reverse
+    /// d-tail carry (FP32).
+    struct ChunkPleState {
+        int* ids = nullptr;              ///< [(num_chunks+1) * id_elems]
+        nv_bfloat16* tails = nullptr;    ///< [(num_chunks+1) * tail_elems]
+        float* d_tail = nullptr;         ///< [tail_elems]
+        std::size_t id_elems = 0;        ///< B*(ngram-1)
+        std::size_t tail_elems = 0;      ///< B*width*hist
+    };
+    std::unordered_map<int, ChunkPleState> mChunkPle;  ///< by layer_idx
+    ChunkPleState& chunk_ple_state(long id_elems, long tail_elems, int key);
 
     struct ChunkAttnState {
         nv_bfloat16* k = nullptr;

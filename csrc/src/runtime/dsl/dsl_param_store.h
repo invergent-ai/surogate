@@ -61,6 +61,9 @@ public:
 
     Tensor& get(const std::string& name);
     const Tensor& get(const std::string& name) const;
+    /// Device bytes of the parameters the store holds itself (not provider- or weight-manager-backed):
+    /// {block parameters ("blocks[N]..."), the rest}.
+    [[nodiscard]] std::pair<std::size_t, std::size_t> local_device_bytes() const;
     bool has(const std::string& name) const;
     bool is_trainable(const std::string& name) const;
     bool is_external(const std::string& name) const;

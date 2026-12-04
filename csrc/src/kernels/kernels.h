@@ -1020,6 +1020,64 @@ void mrope_forward(Tensor& out,
                    int head_dim,
                    int rotary_dim,
                    cudaStream_t stream);
+/// Qwen4's PLE n-gram hash (kernels/qwen4_ple.cu; the serving engine's ngram_ple rows): head h of an n-gram of order
+/// n selects row (ctx0*m0 ^ ctx1*m1 (^ ctx2*m2)) % head_vocab_sizes[h] + head_offsets[h]; ctx0 is the token, ctxk its
+/// k-th predecessor; a missing or EOS predecessor cuts the context.
+struct Qwen4PleHash {
+    std::uint64_t multipliers[3] = {};
+    std::int32_t head_offsets[32] = {};
+    std::int32_t head_vocab_sizes[32] = {};
+    std::int32_t ngram = 0;
+    std::int32_t heads = 0;
+    std::int32_t eos_token = 0;
+};
+
+/// rows [B*T, heads] of a window of ids [B, T]; `history` [B, ngram-1] holds each row's tokens before the window
+/// (oldest first, -1 none; null = the window starts its rows). `history_out` (optional) receives the history the
+/// next window needs.
+void qwen4_ple_rows(int* rows, const int* ids, const int* history, int* history_out, int B, int T,
+                    const Qwen4PleHash& hash, cudaStream_t stream);
+/// emb [N, heads*head_dim] = bf16(float(fp8 code) * multiplier) of the table rows (row-major [rows, head_dim]).
+void qwen4_ple_gather_fp8(nv_bfloat16* emb, const int* rows, const std::uint8_t* table, float multiplier, long N,
+                          int heads, int head_dim, cudaStream_t stream);
+/// Per token the per-stream gates; gated = g*value, normalized = its normalisation. Norm weights are the checkpoint's
+/// zero-centred BF16 gammas (the kernels apply 1 + w). stats (optional) FP32 [N, 2*streams + 2].
+void qwen4_ple_gate_forward(nv_bfloat16* gated, nv_bfloat16* normalized, float* stats, const nv_bfloat16* residual,
+                            const nv_bfloat16* key, const nv_bfloat16* value, const nv_bfloat16* norm_key,
+                            const nv_bfloat16* norm_query, const nv_bfloat16* norm_conv, long N, int hidden,
+                            int streams, float eps, cudaStream_t stream);
+/// residual_out = residual_in + gated + silu(dilated causal conv of normalized); `tail` [B, width, hist] (time
+/// fastest; null = zeros) holds the hist = (kernel-1)*dilation normalized columns before the window. Optional:
+/// pre (FP32 [B*T, width], the conv output before silu), tail_out (the next window's tail).
+void qwen4_ple_conv_forward(nv_bfloat16* residual_out, float* pre, nv_bfloat16* tail_out,
+                            const nv_bfloat16* residual_in, const nv_bfloat16* gated, const nv_bfloat16* normalized,
+                            const nv_bfloat16* tail, const nv_bfloat16* weight, int B, int T, int width, int kernel,
+                            int dilation, cudaStream_t stream);
+/// d_residual = d_out + the query-path gradient. d_n (FP32 scratch [B*T, width]); d_tail_in (optional, FP32
+/// [B, width, hist]) is the next window's gradient of this window's last hist normalized columns; d_tail_out
+/// (optional) receives this window's tail gradient for the previous window.
+void qwen4_ple_backward(nv_bfloat16* d_residual, float* d_n, float* d_tail_out, const nv_bfloat16* d_out,
+                        const float* pre, const float* d_tail_in, const nv_bfloat16* residual, const nv_bfloat16* key,
+                        const nv_bfloat16* value, const float* stats, const nv_bfloat16* norm_key,
+                        const nv_bfloat16* norm_query, const nv_bfloat16* norm_conv, const nv_bfloat16* weight,
+                        int B, int T, int hidden, int streams, int kernel, int dilation, float eps,
+                        cudaStream_t stream);
+
+/// The K/V FP4 round trip of Qwen4 checkpoints (the serving engine's ops::kv_fp4_round_trip, the same arithmetic):
+/// every block of 16 consecutive values in channels [region_start, region_start + region_len) of each of `rows` rows
+/// of `row_channels` BF16 values is replaced, in place, by its FP4 E2M1 value times the block's E4M3 scale
+/// (scale = e4m3_rne(clamp(amax * fp32(1/6), 2^-9, 448)); rounding half to even). region_start and region_len are
+/// multiples of 16. Each value depends only on its own block.
+void kv_fp4_round_trip(nv_bfloat16* x, long rows, int row_channels, int region_start, int region_len,
+                       cudaStream_t stream);
+/// W4A4 emulation for routed NVFP4 experts (the serving engine's TRT-LLM MoE runner quantizes the expert inputs to
+/// FP4 before its block-scaled GEMMs). `in` holds `rows` expert-sorted rows of K BF16 values (row r belongs to the
+/// expert e with expert_offsets[e] <= r < expert_offsets[e + 1]); each block of 16 is quantized as the runner does
+/// it (global scale gs = fp32(1 / input_scale[e]), block scale e4m3(gs * (amax * rcp(6))), value e2m1_rne(x *
+/// rcp(scale * rcp(gs)))) and written dequantized, bf16(e2m1 * block scale * input_scale[e]), to `out`.
+/// input_scale: [num_experts] FP32, the checkpoint's per-expert ModelOpt `input_scale`.
+void moe_nvfp4_act_fake_quant(nv_bfloat16* out, const nv_bfloat16* in, const int* expert_offsets, int num_experts,
+                              const float* input_scale, long rows, int K, cudaStream_t stream);
 void mrope_backward(Tensor& dinp,
                     const Tensor& dout,
                     const Tensor& freqs_cis,
@@ -1787,6 +1845,15 @@ void extract_logprobs(const Tensor& logits,
                       int V,
                       int P,
                       cudaStream_t stream);
+
+/// The top-1 token of every row: argmax[t] = the lowest index of the largest of logits[t, 0..V). Masked rows
+/// (target == -100) receive -1. Read with extract_logprobs on the same logits (scoring passes).
+void extract_argmax(const float* logits, int* argmax, const int* targets, int BT, int V, int P,
+                    cudaStream_t stream);
+void extract_argmax(const nv_bfloat16* logits, int* argmax, const int* targets, int BT, int V, int P,
+                    cudaStream_t stream);
+void extract_argmax(const Tensor& logits, int* argmax, const Tensor& targets, int BT, int V, int P,
+                    cudaStream_t stream);
 
 void compute_grpo_custom_dloss(float* custom_dloss,
                                float* metrics,

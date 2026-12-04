@@ -285,7 +285,10 @@ def init_mm_helpers(config):
     import torch as _torch
     from transformers import AutoConfig, AutoProcessor, AutoTokenizer
 
+    from surogate.core.model.registry import check_no_remote_code
+
     model_dir = config.model_dir
+    check_no_remote_code(model_dir)
     hf_config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
 
     if os.path.exists(os.path.join(model_dir, "preprocessor_config.json")):

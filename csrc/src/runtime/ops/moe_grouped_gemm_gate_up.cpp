@@ -284,18 +284,40 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_gate_up(const CompiledOp& op) {
             }
         }
     }
+    // W4A4 emulation (see moe_nvfp4_act_fake_quant): the base GEMM reads the FP4-quantized input.
+    Tensor base_inp = inp;
+    if (moe_w4a4_emulation_enabled() && inp.DType == ETensorDType::BF16 && total_tokens > 0) {
+        const float* act_scales = mRunState.moe_act_input_scales_for(layer_idx_any, 0);
+        if (!act_scales) {
+            throw std::runtime_error("moe_grouped_gemm_gate_up: SUROGATE_TRAIN_W4A4_EMULATION=1 needs the experts' input scales "
+                                     "(set_moe_act_input_scales) for layer " + std::to_string(layer_idx_any));
+        }
+        // The kernel reads input_scale[e] for the rows of offsets slot e: the slots must be the global experts.
+        if (mOptions.EPSize > 1 || is_llep_active || num_experts != mRunState.moe_act_scale_experts) {
+            throw std::runtime_error("moe_grouped_gemm_gate_up: SUROGATE_TRAIN_W4A4_EMULATION=1 needs every expert on "
+                                     "this rank, numbered globally 0.." +
+                                     std::to_string(mRunState.moe_act_scale_experts - 1) +
+                                     " (no expert parallelism, no LLEP); this layer routes over " +
+                                     std::to_string(num_experts) + " experts with EP " +
+                                     std::to_string(mOptions.EPSize));
+        }
+        base_inp = mRunState.temp_alloc(inp.DType, {total_tokens, static_cast<long>(hidden_size)}, "moe_grouped_gemm_gate_up_w4a4_in");
+        mTemps.push_back(base_inp);
+        moe_nvfp4_act_fake_quant(base_inp.get<nv_bfloat16>(), inp.get<nv_bfloat16>(), expert_offsets.get<int>(),
+                                 num_experts, act_scales, total_tokens, hidden_size, mRunState.MainStream);
+    }
     // Use weights dtype to determine compute precision (QLoRA may return FP32 dequantized weights)
     if (weight_is_compact && compact.active_experts.empty()) {
         fill_zero(out, mRunState.MainStream);
     } else if (mOptions.rollout_parity() && mGlmMatmulKernels.is_ready() && !weight_is_compact && !is_llep_active &&
                mOptions.EPSize == 1) {
-        if (inp.DType != weights.DType || out.DType != inp.DType)
+        if (base_inp.DType != weights.DType || out.DType != base_inp.DType)
             throw std::runtime_error("GLM rollout parity requires matching expert activation and weight dtypes");
         mGlmMatmulKernels.grouped(out.Data,
-                                  inp.Data,
+                                  base_inp.Data,
                                   weights.Data,
                                   expert_offsets.get<int>(),
-                                  inp.DType,
+                                  base_inp.DType,
                                   num_experts,
                                   total_tokens,
                                   gate_up_dim,
@@ -309,7 +331,7 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_gate_up(const CompiledOp& op) {
         // gate_up weight is (E, 2*D, C) → N=2*D, K=C
         modules::MoeMatmulContext ctx;
         ctx.out = out.get<nv_bfloat16>();
-        ctx.inp = inp.get<nv_bfloat16>();
+        ctx.inp = base_inp.get<nv_bfloat16>();
         ctx.weights = weights.get<nv_bfloat16>();
         ctx.expert_offsets = expert_offsets.get<int>();
         ctx.num_experts = num_experts;
@@ -336,7 +358,7 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_gate_up(const CompiledOp& op) {
         mRecipe->forward_moe_matmul(ctx);
     } else if (weights.DType == ETensorDType::BF16) {
         moe_grouped_gemm_gate_up(out.get<nv_bfloat16>(),
-                                 inp.get<nv_bfloat16>(),
+                                 base_inp.get<nv_bfloat16>(),
                                  weights.get<nv_bfloat16>(),
                                  expert_offsets.get<int>(),
                                  num_experts,
@@ -351,7 +373,7 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_gate_up(const CompiledOp& op) {
                                  llep_weight_ptrs);
     } else {
         moe_grouped_gemm_gate_up(out.get<float>(),
-                                 inp.get<float>(),
+                                 base_inp.get<float>(),
                                  weights.get<float>(),
                                  expert_offsets.get<int>(),
                                  num_experts,

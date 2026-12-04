@@ -740,6 +740,8 @@ int GenericWeightManager::num_active_dequant_buffers() const {
 
 namespace {
 
+constexpr std::size_t kPersistentSlotAlign = 256;
+
 bool is_device_resident(const Tensor& t) {
     return t.Data != nullptr && t.Device >= 0;
 }
@@ -749,10 +751,11 @@ bool is_device_resident(const Tensor& t) {
 std::size_t GenericWeightManager::total_persistent_bytes() const {
     std::size_t total = 0;
     std::unordered_set<const std::byte*> seen;
+    // Every slot starts on a kPersistentSlotAlign boundary (see rebind_to_persistent_arena).
     auto count = [&](const Tensor& t) {
         if (!is_device_resident(t)) return;
         if (!seen.insert(t.Data).second) return;
-        total += t.bytes();
+        total += (t.bytes() + kPersistentSlotAlign - 1) / kPersistentSlotAlign * kPersistentSlotAlign;
     };
     for (const auto& kv : mWeights) {
         const ManagedWeight& entry = kv.second;
@@ -767,6 +770,62 @@ std::size_t GenericWeightManager::total_persistent_bytes() const {
         count(entry.full_precision);
     }
     return total;
+}
+
+std::vector<std::pair<std::string, std::size_t>> GenericWeightManager::memory_report() const {
+    std::size_t q_dev = 0, q_host = 0, fp_emb = 0, fp_head = 0, fp_blocks = 0, fp_other = 0, dq_active = 0;
+    std::size_t q_dev_experts = 0;
+    auto add_q = [&](const Tensor& t, bool expert) {
+        if (t.Data == nullptr) return;
+        if (t.Device >= 0) {
+            q_dev += t.bytes();
+            if (expert) q_dev_experts += t.bytes();
+        } else {
+            q_host += t.bytes();
+        }
+    };
+    for (const auto& [name, entry] : mWeights) {
+        if (entry.is_quantized_weight) {
+            const bool expert = name.find("experts") != std::string::npos;
+            add_q(entry.quantized.data, expert);
+            add_q(entry.quantized.scales, expert);
+            add_q(entry.quantized.meta, expert);
+            add_q(entry.quantized.meta2, expert);
+            add_q(entry.quantized.component_scales, expert);
+            if (!entry.dequant_buffer.is_null() && entry.dequant_buffer.Device >= 0) {
+                dq_active += entry.dequant_buffer.bytes();
+            }
+            continue;
+        }
+        if (entry.full_precision.is_null() || entry.full_precision.Device < 0) continue;
+        const std::size_t b = entry.full_precision.bytes();
+        if (name == "embedding" || name == "embeddings" || name == "embed_tokens") {
+            fp_emb += b;
+        } else if (name == "lm_head" || name == "lm_head_weight") {
+            fp_head += b;
+        } else if (name.find("blocks[") != std::string::npos) {
+            fp_blocks += b;
+        } else {
+            fp_other += b;
+        }
+    }
+    std::vector<std::pair<std::string, std::size_t>> out{
+        {"quantized_device", q_dev},
+        {"quantized_device_experts", q_dev_experts},
+        {"quantized_host", q_host},
+        {"full_precision_embedding", fp_emb},
+        {"full_precision_lm_head", fp_head},
+        {"full_precision_blocks", fp_blocks},
+        {"full_precision_other", fp_other},
+        {"dequant_active", dq_active},
+        {"dequant_pool_idle", mBufferPool ? mBufferPool->pooled_bytes() : 0},
+        {"dequant_slots", static_cast<std::size_t>(std::max(0, mConfig.max_dequant_cache_size))},
+        {"offload_gpu", mOffloadManager ? mOffloadManager->gpu_memory_used() : 0},
+        {"offload_cpu", mOffloadManager ? mOffloadManager->cpu_memory_used() : 0},
+        {"transpose_temp", mTransposeTemp.is_null() ? 0 : mTransposeTemp.bytes()},
+        {"self_arena", mSelfArenaBytes},
+    };
+    return out;
 }
 
 std::size_t
@@ -791,20 +850,24 @@ GenericWeightManager::rebind_to_persistent_arena(std::byte* arena_base, std::siz
         }
         const std::size_t bytes = t.bytes();
         if (bytes == 0) return;
-        if (cursor + bytes > max_bytes) {
+        if (cursor + (bytes + kPersistentSlotAlign - 1) / kPersistentSlotAlign * kPersistentSlotAlign > max_bytes) {
             throw std::runtime_error("GenericWeightManager::rebind_to_persistent_arena: slab capacity " +
                                      std::to_string(max_bytes) + " exhausted at cursor " + std::to_string(cursor) +
                                      " needing " + std::to_string(bytes));
         }
         std::byte* slot = arena_base + cursor;
         CUDA_CHECK(cudaMemcpyAsync(slot, orig, bytes, cudaMemcpyDeviceToDevice, stream));
+        // Slots stay aligned: packing tensors back to back put every tensor after one whose size is not a multiple
+        // of 16 bytes at a misaligned address (cuBLASLt refuses it). Found with dispatch-PP stage residency, where a
+        // GPU's resident expert stacks and dense layers share the arena.
+        const std::size_t padded = (bytes + kPersistentSlotAlign - 1) / kPersistentSlotAlign * kPersistentSlotAlign;
         float* preserved_stats = t.Stats;
         const int device = t.Device;
         mAllocator->free(t);
         t.Data = slot;
         t.Device = device;
         t.Stats = preserved_stats;
-        cursor += bytes;
+        cursor += padded;
         rebind_map.emplace(orig, slot);
         ++counter;
     };

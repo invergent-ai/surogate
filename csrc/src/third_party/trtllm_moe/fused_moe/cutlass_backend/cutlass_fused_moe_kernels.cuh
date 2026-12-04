@@ -13,6 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+/*
+ * Modified for the surogate serving engine (2026): MoeAdapterHook, through which the engine adds
+ * routed LoRA deltas between the runner's GEMMs; the changes are marked "Serving-engine addition".
+ * See csrc/src/third_party/trtllm_moe/NOTICE.
+ */
 
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -3074,6 +3079,12 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
   bool const is_gated_activation = isGatedActivation(fc1_activation_type);
   bool const use_ampere_activation_fusion = gemm_runner.isFusedGatedActivation(
       config, fc1_activation_type.activation_type, inter_size, hidden_size);
+  // Serving-engine addition: an adapter hook needs the gated product materialised before the
+  // activation, which only the TMA warp-specialised branch below guarantees.
+  MoeAdapterHook const* adapter_hook = moeAdapterHook();
+  TLLM_CHECK_WITH_INFO(adapter_hook == nullptr || adapter_hook->fc1 == nullptr ||
+                           (using_tma_ws_gemm1 && is_gated_activation && !min_latency_mode),
+                       "MOE adapter hook needs the TMA warp-specialised gated FC1");
   size_t const fc1_out_size =
       ((!use_ampere_activation_fusion) && is_gated_activation) ? inter_size * 2 : inter_size;
 
@@ -3130,6 +3141,12 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
     gemm_runner.moeGemm(universal_input, tma_ws_input);
 
     sync_check_cuda_error(stream);
+
+    if (adapter_hook != nullptr && adapter_hook->fc1 != nullptr) {
+      static_assert(std::is_same_v<UnfusedGemmOutputType, __nv_bfloat16>, "the adapter hook reads a BF16 product");
+      adapter_hook->fc1(*adapter_hook, gemm_output, stream);
+      sync_check_cuda_error(stream);
+    }
 
     // TODO: when bias_is_broadcast is false, fuse bias to gemm
     using GatedActOutputType = std::conditional_t<use_w4afp8, BackBoneType, T>;
@@ -3366,6 +3383,20 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
   sync_check_cuda_error(stream);
 
   if (min_latency_mode) return;
+
+  // Serving-engine addition: the adapter's down deltas onto the unweighted per-row product,
+  // before the finalize weights and sums it -- which a fused-finalize epilogue would already
+  // have done inside the GEMM.
+  if (MoeAdapterHook const* adapter_hook = moeAdapterHook();
+      adapter_hook != nullptr && adapter_hook->fc2 != nullptr) {
+    TLLM_CHECK_WITH_INFO(
+        using_tma_ws_gemm2 &&
+            tma_ws_input.fusion != TmaWarpSpecializedGroupedGemmInput::EpilogueFusion::FINALIZE,
+        "MOE adapter hook needs the unfused finalize");
+    static_assert(std::is_same_v<UnfusedGemmOutputType, __nv_bfloat16>, "the adapter hook reads a BF16 product");
+    adapter_hook->fc2(*adapter_hook, gemm_output, stream);
+    sync_check_cuda_error(stream);
+  }
 
   if (use_lora && !fuse_lora_bias) {
     auto loraBiasApplyFunc =
@@ -3804,6 +3835,16 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
       needs_num_valid ? expert_first_token_offset_ + num_experts_per_node : nullptr;
 
   auto expanded_num_rows = num_rows * experts_per_token;
+
+  // Serving-engine addition: the adapter hook reads this call's maps (see MoeAdapterHook).
+  if (MoeAdapterHook* adapter_hook = moeAdapterHook(); adapter_hook != nullptr) {
+    TLLM_CHECK_WITH_INFO(!min_latency_mode && !use_lora && parallelism_config.ep_size == 1,
+                         "MOE adapter hook needs the plain single-rank path");
+    adapter_hook->expert_first_token_offset = expert_first_token_offset_;
+    adapter_hook->permuted_row_to_unpermuted_row = permuted_row_to_unpermuted_row_;
+    adapter_hook->expanded_num_rows = expanded_num_rows;
+    adapter_hook->num_rows = num_rows;
+  }
 
   if (min_latency_mode) {
     TLLM_CHECK(use_lora == false);

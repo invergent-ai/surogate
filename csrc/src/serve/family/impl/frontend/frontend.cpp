@@ -355,13 +355,17 @@ bool channel_token_syntax(const Json& config, fi::ReasoningSyntax& syntax) {
 }
 
 /// The special tokens a stated pair is spelled with; see `ReasoningSyntax::marker_tokens`.
-/// Only a pair the model opens itself is looked at: the `<think>` default and every family
-/// served before Gemma 4 spell theirs with ordinary added tokens, which decode as they always did.
+/// A pair the model opens itself contributes both markers. A pair the prompt opens contributes
+/// its closer only: the `<think>` default of every family served before Gemma 4 spells it with an
+/// ordinary added token, which decodes as it always did (so nothing changes for them), while
+/// Qwen4's vocabulary makes `</think>` a special token, which an answer decoded with special
+/// tokens skipped would lose -- and with it the end of the thought.
 std::vector<int> special_marker_tokens(const fi::Tokenizer& tokenizer,
                                        const fi::ReasoningSyntax& syntax) {
     std::vector<int> out;
-    if (syntax.muse_glimmer || !syntax.model_opens) { return out; }
-    for (const std::string* marker : {&syntax.open, &syntax.close}) {
+    if (syntax.muse_glimmer) { return out; }
+    const std::string none;
+    for (const std::string* marker : {syntax.model_opens ? &syntax.open : &none, &syntax.close}) {
         if (marker->empty()) { continue; }
         std::vector<int> ids;
         try {

@@ -7,6 +7,7 @@
 #include "core/device.h"
 #include "core/engine_context.h"
 #include "ops/kernel/lora_fused_limits.h"
+#include "ops/sparse_moe/trtllm/trtllm_moe_lora.h"
 
 #include <algorithm>
 #include <chrono>
@@ -445,6 +446,15 @@ void LoraStore::ensure_banks() {
                      sizeof(std::uint16_t) +
                  512; // the cell, and the alignment each of the two allocations may waste
     }
+    // Routed adapter rounds on the W4A4 expert route: every routed path's low-rank intermediates
+    // (top-k <= 16) and the tile map, for the widest round this store was configured for.
+    const bool need_moe_scratch = moe_scratch_requested_ && moe_scratch_ == nullptr &&
+                                  max_rank_ <= detail::trtllm_moe::kAdapterMaxRank && max_rank_ % 8 == 0;
+    const std::size_t moe_scratch_bytes =
+        need_moe_scratch ? detail::trtllm_moe::adapter_scratch_bytes(
+                               static_cast<std::int64_t>(scratch_tokens_) * 16, 1024, max_rank_)
+                         : 0;
+    if (need_moe_scratch) { total += moe_scratch_bytes + 256; }
     struct Planned {
         Key key;
         std::size_t a_bytes;
@@ -485,7 +495,7 @@ void LoraStore::ensure_banks() {
         if (replacements_.contains(key)) { total += slots_ * sizeof(void*) + 256; }
       }
     }
-    if (planned.empty() && !need_round_state) { return; }
+    if (planned.empty() && !need_round_state && !need_moe_scratch) { return; }
 
     auto arena = std::make_unique<DeviceArena>(total);
     CUDA_CHECK(cudaMemset(arena->base(), 0, arena->capacity()));
@@ -496,6 +506,10 @@ void LoraStore::ensure_banks() {
         uniform_cell_ = static_cast<std::int32_t*>(arena->alloc_bytes(sizeof(std::int32_t)).data);
         const std::int32_t none = -1;
         CUDA_CHECK(cudaMemcpy(uniform_cell_, &none, sizeof(none), cudaMemcpyHostToDevice));
+    }
+    if (need_moe_scratch) {
+        moe_scratch_       = arena->alloc_bytes(moe_scratch_bytes, 256).data;
+        moe_scratch_bytes_ = moe_scratch_bytes;
     }
     for (const Planned& item : planned) {
         const ModuleBinding& binding = *item.binding;
@@ -1186,6 +1200,9 @@ void lora_auto_bias(const Tensor& base_bias, Tensor& out, cudaStream_t stream) {
     for (const auto& entry : *entries) {
         if (entry.port < kLoraBiasPort) { continue; }
         const auto* bank = store.find(base_bias.data, entry.port);
+        // A bias whose module SUROGATE_SERVE_LORA_MODULES leaves unserved has no bank (as
+        // lora_auto_linear already allows): nothing to shift.
+        if (!bank) { continue; }
         Tensor output(static_cast<std::byte*>(out.data) + entry.offset * 2, DType::BF16,
                       {entry.rows, static_cast<int>(out.numel() / out.ne[0])});
         output.nb[1] = out.nb[1];

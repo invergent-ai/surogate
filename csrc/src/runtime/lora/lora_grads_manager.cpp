@@ -94,7 +94,8 @@ void ModularLoRAGradsManager::allocate_gradients() {
                                  contains_ci(mConfig.model_config->ArchitectureName, "qwen3_5") ||
                                  contains_ci(mConfig.model_config->ArchitectureName, "qwen3.5"));
     const bool use_shared_expert = mConfig.model_config && mConfig.model_config->moe_config.has_value() &&
-                                   mConfig.model_config->moe_config->use_shared_expert;
+                                   mConfig.model_config->moe_config->use_shared_expert &&
+                                   mConfig.lora_config.shared_expert;
     const int shared_D = use_shared_expert && mConfig.model_config->moe_config->shared_expert_size > 0
                              ? mConfig.model_config->moe_config->shared_expert_size
                              : D_moe;

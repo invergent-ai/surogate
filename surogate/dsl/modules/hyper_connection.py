@@ -106,6 +106,12 @@ class HyperConnection(Module):
         )
         # HF stores the gamma zero-centred; effective gain is 1 + w (see module docstring).
         ones_ref = g.ones(shape=[self.SC], dtype="bf16")
+        # The effective gains are read again by the RMSNorm backward. Saved like the rstd: the output mix
+        # (model scope, before the LM head) otherwise loses them before the backward on the dispatch-PP loss stage
+        # ("tensor not found: output_hc_gamma3"); 2 x hc*D BF16, negligible.
+        tracer.register_activation("norm_eff", (self.SC,), save=True)
+        for i in range(self.S):
+            tracer.register_activation(f"gamma{i}", (self.d_model,), save=True)
         gamma_eff = g.add(tracer.prefixed("norm"), ones_ref, out_name=tracer.prefixed("norm_eff"))
         gammas = g.split(
             gamma_eff,

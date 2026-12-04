@@ -283,6 +283,10 @@ public:
     /// runs has no single payload span, but each of its runs does.
     std::span<const std::byte> run_span(const PayloadRun& run) const;
     const std::vector<ExternalFile>& external_files() const noexcept;
+    /// The file a payload source names: zero is the artifact itself (as opened, made absolute),
+    /// one and up the external files (a relative declared path resolved against the artifact's
+    /// directory).
+    [[nodiscard]] const std::filesystem::path& source_path(std::uint32_t source) const;
     /// The artifact's declared dimensions, keyed as `family::TextGeometry` names them; empty
     /// for an artifact written without a `geometry` member.
     const std::map<std::string, double>& geometry() const noexcept;

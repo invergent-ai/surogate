@@ -74,14 +74,37 @@ struct Nvfp4RoutedExperts {
 void prepare(const Geometry& geometry, const Nvfp4RoutedExperts& sample, std::int32_t max_tokens,
              cudaStream_t stream);
 
+/// The rows a routed adapter's deltas land on: the runner's permuted rows, sorted by expert.
+/// Expert e owns rows [expert_first_token_offset[e], expert_first_token_offset[e + 1]), and row p
+/// came from token `permuted_to_unpermuted[p] % tokens` (its top-k rank is the quotient).
+struct AdapterRows {
+    const std::int64_t* expert_first_token_offset = nullptr; ///< device, [experts + 1]
+    const std::int32_t* permuted_to_unpermuted    = nullptr; ///< device, [rows]
+    std::int64_t rows                             = 0;
+    std::int32_t tokens                           = 0;
+};
+
+/// A caller's routed-adapter deltas between the runner's two GEMMs (the vendored runner's
+/// MoeAdapterHook). `fc1` adds onto the gated product, BF16 [rows][2 * intermediate] in the
+/// runner's [up; gate] order, before the activation reads it; `fc2` adds onto the unweighted down
+/// product, BF16 [rows][hidden], before the top-k reduction weights and sums it. Both launch on
+/// `stream` and must be capturable. With no hook the runner computes exactly what it did before.
+struct RoutedAdapterHook {
+    void (*fc1)(void* context, const AdapterRows& rows, __nv_bfloat16* product, cudaStream_t stream) = nullptr;
+    void (*fc2)(void* context, const AdapterRows& rows, __nv_bfloat16* product, cudaStream_t stream) = nullptr;
+    void* context = nullptr;
+};
+
 /// routed_sum[t][:] = sum_k final_scales[t][k] * expert_{ids[t][k]}(x[t]), written as FP32
 /// row-major [tokens][hidden]. `x` is BF16 [tokens][hidden]; `ids` int32 and `final_scales`
 /// FP32, both [tokens][experts_per_token]. `workspace` holds at least
 /// workspace_bytes(geometry, tokens). A bucket that was never prepared is tuned here when the
 /// stream is not capturing; when it is capturing this throws std::logic_error, so a captured
-/// graph never freezes an untuned tactic.
+/// graph never freezes an untuned tactic. `adapters`, when given, adds a routed adapter's deltas
+/// (RoutedAdapterHook); it needs the unfused finalize (the default) and throws without it.
 void run(const Geometry& geometry, const __nv_bfloat16* x, std::int32_t tokens,
          const std::int32_t* ids, const float* final_scales, const Nvfp4RoutedExperts& experts,
-         void* workspace, std::size_t workspace_capacity, float* routed_sum, cudaStream_t stream);
+         void* workspace, std::size_t workspace_capacity, float* routed_sum, cudaStream_t stream,
+         const RoutedAdapterHook* adapters = nullptr);
 
 } // namespace sinfer::ops::detail::trtllm_moe

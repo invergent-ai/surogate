@@ -5594,3 +5594,89 @@ strict / full) and `max_loops` are its request extensions.
 - `sinfer_decisions_test` now builds with `-ffp-contract=off`, like the library source it checks: on aarch64 its copy
   of the pre-temperature readout was contracted into FMAs and failed bit-identity on a DGX Spark. The failure predates
   this change.
+
+## 158
+
+**Qwen4-35B-A3B: its NVFP4 release on the qwen4exp target, and routed-expert adapters beside a native shared
+expert (2026-12-04).** Qwen4-35B-A3B (`qwen4_moe`) is the Qwen3.8-Flash-Next architecture (GDN, gated QSA attention
+with an indexer, 4-stream hyper-connections, the PLE n-gram memory, a shared-expert mixture, NextN) under its own
+names. Its ModelOpt release (NVFP4 W4A4 routed experts, an FP8 n-gram table, BF16 everything else) is served by the
+`qwen4exp` target.
+
+- **Converter** (`convert/qwen4exp/checkpoint.py`). Accepts `qwen4_moe` configs. `--dense bf16` keeps the release's
+  BF16 dense projections and hyper-connection mixers byte for byte; `--ple-table fp8` keeps the n-gram table's FP8
+  codes with the release's scale, rounded to BF16, as a per-row multiplier (`FP8_E4M3FN_ROW_BF16S`). NextN experts
+  stored fused (`experts.gate_up_proj` / `experts.down_proj`) are read. The defaults (W8 dense, IQ4_NL table) are
+  unchanged. For `qwen4_moe` the artifact declares `geometry.kv_fp4_round_trip` (`--kv-fp4-round-trip auto|0|1`).
+- **K/V FP4 round trip** (`ops/kv_fp4_round_trip`). Qwen4 is trained to read its full-attention K and V after an FP4
+  round trip: E2M1 with one E4M3 scale per 16 values, after the key norm and RoPE (SGLang and vLLM compute it the
+  same way). An artifact that declares the flag applies it on every full-attention path (prompt, packed prompts,
+  mixed rounds, decode, the NextN head) before attending or caching. `SUROGATE_SERVE_KV_FP4_ROUND_TRIP=0/1`
+  overrides the artifact for A/B reads. Artifacts without the flag are unchanged.
+- **FP8 n-gram rows** (`ops/ngram_ple`). A lookup in an FP8 table computes `bf16(fp8 * bf16(scale))`, the
+  reference runtimes' arithmetic. IQ4_NL tables are unchanged.
+- **BF16 shared expert** (`ops/wrapper/sparse_moe.cpp`). A release's BF16 shared expert runs on the native shared
+  route with cuBLASLt projections, validated as contiguous BF16. W8 and GGML shared experts are unchanged.
+- **QSA indexer query norm.** Both converters store the indexer RMS-norm gains folded (`1 + w`); the query side
+  added the unit offset again (`2 + w`). The fix changes block selection past the 2,048-cell budget, for every
+  qwen4exp checkpoint (Flash-Next included). On Qwen4, positions before 2,048 are bit-identical to the old binary;
+  past it the paired NLL is -0.041 [-0.062, -0.020] nats per token (99,013 positions of 20 multi-turn agent prompts).
+- **Reasoning closer.** Qwen4's `</think>` is a special token; decoding with special tokens skipped dropped it and
+  the whole reply stayed in `reasoning_content`. A closer made of special tokens is now decoded like a stated pair's
+  markers. Vocabularies whose closer is an ordinary added token keep the old behaviour.
+- **minja** (`cmake/patch_minja.sh`). Jinja2's `sort` filter (stable, `attribute`, `reverse`, `case_sensitive`);
+  Qwen4's template orders tool results with it.
+- **Adapters.** qwen4exp layers read hyper-connection mixes and have no input norm, so the hybrid binder skipped every
+  layer; it now binds them. A mixture whose shared expert runs on the native route accepts routed-expert LoRA (each
+  routed expert's `gate_proj`, `up_proj`, `down_proj`). An adapter round runs the base round's kernels and adds the
+  deltas: on the W4A4 route (rounds of two or more tokens) through a hook between the vendored TRT-LLM runner's GEMMs
+  (`MoeAdapterHook`, `ops/sparse_moe/trtllm/trtllm_moe_lora.cu`; the runner's NOTICE records the change), on the
+  decode kernels by adding the routing-weighted delta to the base product. The adapter's inputs are BF16; an adapter
+  round keeps the base round's width. Router, shared-gate and shared-expert modules are refused by name, and so,
+  at bind time, are ranks the W4A4 route does not serve (multiples of 8 up to 32) and the fused finalize. A zero
+  adapter gives a base round bit for bit on the default route at every width; on `--moe-route w4a16` rounds of two or
+  more tokens it differs at rounding level (decode vs small-T kernels). Mixtures whose shared expert is not native keep
+  their decode kernels' adapter arithmetic, so their adapter rounds are unchanged bit for bit
+  (`sinfer_lora_coverage_test`).
+- `lora_auto_bias` skips a registered bias that has no bank, as `lora_auto_linear` does (an engine whose
+  `SUROGATE_SERVE_LORA_MODULES` left the GDN `dt_bias` unserved crashed at its first adapter-round capture).
+- **Folded norm gains in FP32.** The converter stores Qwen4's 22 indexer query / key gains and the NextN embedding-norm
+  gain as FP32 `1 + w`, like the model's other folded norms (they were `bf16(1 + w)`, up to 0.38 % off). The loader
+  binds either width, so older artifacts keep loading; the rmsnorm kernels (every route, the FP32-input and
+  accumulating forms) and the indexer's block-key fold read FP32 or BF16 gains. An FP32 gain holding BF16 values gives
+  the BF16 gain's bits (`sinfer_rmsnorm_test`, `sinfer_qsa_indexer_test`). Artifacts with FP32 gains need this engine.
+  The GGUF converter shares the inventory, so new Qwen3.8-Flash-Next artifacts store these gains FP32 too. The fused
+  `rmsnorm_add_rmsnorm` keeps requiring BF16 gains.
+- **NextN hidden-state norm.** `pre_fc_norm_hidden` is one gain over the flattened streams in the references; the
+  NextN head now normalises the 4-stream residual with one mean square over all streams instead of per stream. Drafts
+  only: the served tokens are the target's either way. Qwen3.8-Flash-Next's draft head takes the same form.
+  `SUROGATE_SERVE_QWEN4_MTP_STREAM_NORM=1` restores the per-stream form for measurement.
+- **One host copy of the n-gram table per host (opt-in, `SUROGATE_SERVE_SHARED_HOST_FILES=1`).** Each engine pins its
+  own 20.5 GB copy, which holds a host to four engines. With the switch the host bank maps one shared tmpfs copy of the table's stretch of the artifact (or of an external
+  `--ple-table` file) per host and registers that mapping: the first engine makes the copy under a creation lock,
+  every engine holds a shared `flock` while it maps it, and the last one out removes it. A copy is used only if it is
+  the same user's regular file that no other user can write, with the artifact's bytes at both ends, under this user's
+  own lock file (waited for at most ten minutes); the copy is allocated before it is filled; any refusal falls back to
+  the private copy. `SUROGATE_SERVE_SHARED_HOST_DIR` moves it from `/dev/shm`. Qwen3.8-Flash-Next's n-gram tables
+  take the same path. The last engine that stops cleanly removes the copy; a killed engine can leave it (and a partial
+  `.tmp` copy) in the directory, which then holds RAM until removed by hand: `rm /dev/shm/surogate-host-*` with no
+  engine running. Shared and private copies give identical outputs (40 prompts, top-5 log-probs and 256
+  greedy tokens); eight engines start on one host.
+- **Parity dumps** (qwen4exp, debug only, off unless `SUROGATE_SERVE_DUMP_RESIDUAL` names a directory):
+  `SUROGATE_SERVE_DUMP_SKIP=N` skips the first N forwards, `SUROGATE_SERVE_DUMP_ALL_BLOCKS=1` dumps every layer's
+  blocks, `SUROGATE_SERVE_DUMP_MIN_COLUMNS=N` skips forwards narrower than N columns and forwards under graph capture.
+- **Checked** on RTX 5090 cards. Artifact: every object equals the release's bytes (BF16) or codes and scales (NVFP4,
+  FP8), and the 23 folded indexer / NextN norm gains equal `fp32(1 + w)` of the release exactly. Rendering:
+  token-exact against the release's reference encoder (Qwen4's compatibility chat template through minja) on 300
+  Romanian prompts and 570 of 574 multi-turn agent requests (tools, several turns, reasoning sent back); the other 4 carry
+  an empty tool result, whose `\n\n` the template's string tokenizes as one token where the encoder splits it.
+  The parity and Romanian reads below were taken with the earlier BF16-gain artifact (identical below position 2,048).
+  Prompt log-probs against SGLang's Qwen4 support (W4A4 experts, BF16 indexer, FP4 K/V round trip): inside SGLang's
+  band against itself (only its prefill chunk changed: paired NLL +0.030 [+0.013, +0.051], top-1 0.665). Ours vs
+  SGLang: short prompts +0.012 [-0.012, +0.034], top-1 0.661; 20k-87k-token transcripts +0.027 [-0.006, +0.054],
+  top-1 0.765; model-written text +0.006 [-0.006, +0.016], top-1 0.895. Sampled Romanian replies (200 prompts) show
+  the same error rates as SGLang's. `sinfer_sparse_moe_routed_lora_test` (synthetic and real layers): zero adapter
+  bit-identical at widths 1 to 1,024; a random adapter against an FP64 `W + 2BA` reference 0.24-0.34 % relative
+  (W4A16), the W4A4 route within the base round's own error against the reference; mixed rounds and graph replay
+  bit-exact. Model: a zero adapter is identical to the base on 64,584 prompt log-probs and 1,093 greedy tokens; an
+  adapter trained on 64 rows reproduces its 64 targets.

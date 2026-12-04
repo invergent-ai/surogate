@@ -257,3 +257,53 @@ PY
   grep -q 'python_float_repr' "$header" || {
     echo "patch_minja: the float repr patch did not apply" >&2; exit 1; }
 fi
+
+# 4. Jinja2's `sort` filter. Qwen4's chat template orders a run of tool results by their call
+#    position with `| sort(attribute='position')`; minja has `dictsort` but no `sort`, so the
+#    render failed ("Value is not callable: null"). Jinja2 semantics: a stable ascending sort of
+#    the items, keyed on an attribute when one is named, strings compared case-insensitively
+#    unless case_sensitive, reversed when reverse.
+if ! grep -q 'globals.set("sort"' "$header"; then
+  python3 - "$header" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+anchor = '  globals.set("join", simple_function("join", { "items", "d" }'
+assert text.count(anchor) == 1, "patch_minja: the join anchor was not found"
+sort_filter = r'''  globals.set("sort", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+    if (args.args.size() != 1) throw std::runtime_error("sort expects one positional argument");
+    auto & items = args.args[0];
+    if (!items.is_array()) throw std::runtime_error("sort expects a list");
+    bool reverse = false, case_sensitive = false;
+    Value attribute;
+    for (auto & [name, value] : args.kwargs) {
+      if (name == "reverse") reverse = value.to_bool();
+      else if (name == "case_sensitive") case_sensitive = value.to_bool();
+      else if (name == "attribute") attribute = value;
+      else throw std::runtime_error("sort: unknown argument " + name);
+    }
+    std::vector<Value> values;
+    for (size_t i = 0, n = items.size(); i < n; ++i) values.push_back(items.at(i));
+    auto key = [&](Value item) -> Value {
+      Value k = attribute.is_null() ? item : item.get(attribute);
+      if (!case_sensitive && k.is_string()) {
+        auto s = k.get<std::string>();
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+        return Value(s);
+      }
+      return k;
+    };
+    std::stable_sort(values.begin(), values.end(), [&](const Value & a, const Value & b) {
+      return reverse ? key(b) < key(a) : key(a) < key(b);
+    });
+    auto res = Value::array();
+    for (auto & v : values) res.push_back(v);
+    return res;
+  }));
+'''
+text = text.replace(anchor, sort_filter + anchor, 1)
+open(path, "w").write(text)
+PY
+  grep -q 'globals.set("sort"' "$header" || {
+    echo "patch_minja: the sort filter patch did not apply" >&2; exit 1; }
+fi

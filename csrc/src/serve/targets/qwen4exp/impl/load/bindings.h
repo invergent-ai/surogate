@@ -81,6 +81,9 @@ struct IndexerPlan {
     artifact::ObjectHandle key;        // [indexer_head_dim, hidden]
     artifact::ObjectHandle query_norm; // [indexer_head_dim]
     artifact::ObjectHandle key_norm;
+    // The gains are folded (`1 + w`): FP32 where the artifact stores them so, BF16 in older ones.
+    artifact::NumericFormat query_norm_format = artifact::NumericFormat::BF16;
+    artifact::NumericFormat key_norm_format   = artifact::NumericFormat::BF16;
 };
 
 struct FullAttentionPlan {
@@ -135,6 +138,7 @@ struct MtpPlan {
     bool present = false;  ///< the artifact carries a head
     bool resident = false; ///< ...and this run asked for one, so its weights are on the device
     artifact::ObjectHandle embedding_norm;   // [hidden]
+    artifact::NumericFormat embedding_norm_format = artifact::NumericFormat::BF16; // folded `1 + w`: FP32 or (older) BF16
     artifact::ObjectHandle hidden_norm;      // [residual]
     artifact::LinearBinding input_projection; // [hidden, 2 * hidden]
     TextLayerPlan layer;
@@ -156,6 +160,9 @@ struct BindingPlan {
     artifact::LinearBinding draft_head{};
     artifact::ObjectHandle draft_head_token_ids{};
     artifact::ObjectHandle ple_table;
+    /// The table's row format (IQ4_NL, or the release's FP8 codes with BF16 row multipliers).
+    ops::NgramPleTableFormat ple_table_format = ops::NgramPleTableFormat::Iq4Nl;
+    std::int64_t ple_table_scale_offset = 0;
     // The hash constants are read out of the artifact at bind time (the reader is gone by
     // the time the model is constructed).
     std::vector<std::uint64_t> ple_multipliers{};

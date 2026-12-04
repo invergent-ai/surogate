@@ -1,3 +1,4 @@
+#include "api/ops/kv_fp4_round_trip.h"
 #include "api/ops/ngram_ple.h"
 #include <cuda.h>
 #include "family/impl/runtime/instance.h"
@@ -291,10 +292,24 @@ TextContext::TextContext(DeviceContext& ctx, const LoadedModelData& weights, Wor
         throw std::invalid_argument("MTP TextContext requires MTP round state");
     }
     set_linear_state_slots(0, state_.slot_count() > 1 ? 1 : 0);
+    kv_fp4_round_trip_ = weights.geometry.kv_fp4_round_trip != 0;
+    if (const char* forced = std::getenv("SUROGATE_SERVE_KV_FP4_ROUND_TRIP")) {
+        const std::string_view value(forced);
+        if (value != "0" && value != "1") {
+            throw std::invalid_argument("SUROGATE_SERVE_KV_FP4_ROUND_TRIP must be 0 or 1");
+        }
+        kv_fp4_round_trip_ = value == "1";
+    }
     bind();
 }
 
 TextContext::~TextContext() = default;
+
+void TextContext::round_trip_kv(Tensor& key, Tensor& value, cudaStream_t stream) const {
+    if (!kv_fp4_round_trip_) { return; }
+    ops::kv_fp4_round_trip(key, stream);
+    ops::kv_fp4_round_trip(value, stream);
+}
 
 namespace {
 [[nodiscard]] bool stage_trace_enabled() {
@@ -511,6 +526,7 @@ void TextContext::mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& po
     if constexpr (applies_rotary<Variant>()) {
         rope_text(cfg_, rope_for_op, cfg_.rotary_dim, cfg_.rope_theta, qn, kn, s);
     }
+    round_trip_kv(kn, v, s);
 
     Tensor a = results.attention.view({cfg_.head_dim, cfg_.n_q, T});
     const auto selection = mtp_indexer_selection(ah, positions, envelope.max_visible_keys);
@@ -690,8 +706,9 @@ void TextContext::mtp_prefill_trunk_block(const Tensor& ids, const Tensor& hidde
             ops::rmsnorm(keys, block.key_norm, cfg_.rms_eps, norm_unit_offset<V>(), kn, s);
             Tensor rope = contiguous_positions(text_rope_positions<V>(rope_positions), s);
             rope_text(cfg_, rope, cfg_.rotary_dim, cfg_.rope_theta, kn, s);
-            ops::gqa_kv_append(kn, v.view({cfg_.head_dim, cfg_.n_kv, tokens}), positions,
-                               mtp_kv_.layer_view(0), s);
+            Tensor values = v.view({cfg_.head_dim, cfg_.n_kv, tokens});
+            round_trip_kv(kn, values, s);
+            ops::gqa_kv_append(kn, values, positions, mtp_kv_.layer_view(0), s);
             if (!final_hidden) { return; }
 
             Tensor query = q.slice(1, tokens - 1, 1).view({cfg_.head_dim, cfg_.n_q, 1});
@@ -787,6 +804,7 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
         if constexpr (applies_rotary<Variant>()) {
             rope_text(cfg_, rope_positions, cfg_.rotary_dim, cfg_.rope_theta, kn, s);
         }
+        round_trip_kv(kn, v, s);
         ops::gqa_kv_append(kn, v, positions, mtp_kv_.layer_view(0), s);
         (void)mtp_indexer_selection(ah, positions, envelope.max_visible_keys, true);
 
@@ -1472,6 +1490,7 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
     }
     debug_probe<Variant>("q_post_rope", qn.view({layer_q_size, T}), cfg_.n_layers, s);
     debug_probe<Variant>("k_post_rope", kn.view({layer_kv_size, T}), cfg_.n_layers, s);
+    if (owns_kv) { round_trip_kv(kn, v, s); }
 
     Tensor a = results.attention.view({layer_head_dim, cfg_.n_q, T});
     const Tensor& kv_table_rows =
@@ -2319,7 +2338,10 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         Tensor normalized = work_.alloc(DType::BF16, {width, tokens});
         Tensor heads      = queries.view({geometry.head_dim, geometry.heads, tokens});
         Tensor heads_norm = normalized.view({geometry.head_dim, geometry.heads, tokens});
-        ops::rmsnorm(heads, indexer.query_norm, geometry.rms_eps, true, heads_norm, s);
+        // The indexer gains are stored folded (`1 + w`: the GGUF's form, and what the checkpoint
+        // converter writes, unit_offset_objects); qsa_indexer_append reads key_norm as the gain
+        // itself, so the query side must too. A unit offset here would scale by `2 + w`.
+        ops::rmsnorm(heads, indexer.query_norm, geometry.rms_eps, false, heads_norm, s);
         if (indexer_positions.ne[1] == 3) {
             auto position_scope = work_.scope();
             // A packed segment can be a strided slice of all three position axes.
@@ -2829,6 +2851,7 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                 const std::int32_t layer_window = layer_sliding_window(layer, weights_.geometry);
                 debug_probe<Variant>("q_post_rope", qn.view({layer_q_size, total}), cfg_.n_layers, s);
                 debug_probe<Variant>("k_post_rope", kn.view({layer_kv_size, total}), cfg_.n_layers, s);
+                if (owns_kv) { round_trip_kv(kn, v, s); }
 
                 Tensor a = results.attention.view({layer_head_dim, cfg_.n_q, total});
                 // Several prompts in one round (#14): the ones on the plain prompt route share
@@ -3550,6 +3573,7 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
                 prefill_layer_envelope.sliding_window                = layer_window;
                 ops::GqaExecutionEnvelope decode_layer_envelope = decode_envelope;
                 decode_layer_envelope.sliding_window            = layer_window;
+                if (owns_kv) { round_trip_kv(kn, v, s); }
 
                 Tensor a = results.attention.view({layer_head_dim, cfg_.n_q, total});
                 {

@@ -18,6 +18,8 @@
  */
 
 #include <cassert>
+#include <climits>
+#include <stdexcept>
 
 #include "kernel_utils.cuh"
 #include "kernels.h"
@@ -1665,6 +1667,79 @@ void extract_logprobs(const nv_bfloat16* logits,
                       cudaStream_t stream) {
     const int block_size = 256;
     extract_logprobs_kernel<<<BT, block_size, 0, stream>>>(logits, logprobs, targets, BT, V, P);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ----------------------------------------------------------------------------
+// Per-token top-1 (argmax) extraction for scoring passes
+
+template <class floatX>
+__global__ void extract_argmax_kernel(const floatX* logits, int* argmax, const int* targets, int BT, int V, int P) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x);
+    if (idx >= static_cast<int64_t>(BT)) {
+        return;
+    }
+    if (targets != nullptr && targets[idx] == -100) {
+        if (threadIdx.x == 0) {
+            argmax[idx] = -1;
+        }
+        return;
+    }
+    const floatX* row = logits + idx * static_cast<int64_t>(P);
+    float best = -INFINITY;
+    int best_i = INT_MAX;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) {
+        const float v = static_cast<float>(row[i]);
+        if (v > best || (v == best && i < best_i)) {
+            best = v;
+            best_i = i;
+        }
+    }
+    // Ties resolve to the lowest index, so the result does not depend on the reduction order.
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, off);
+        const int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best || (ov == best && oi < best_i)) {
+            best = ov;
+            best_i = oi;
+        }
+    }
+    __shared__ float s_best[32];
+    __shared__ int s_idx[32];
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    if (lane == 0) {
+        s_best[warp] = best;
+        s_idx[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int warps = static_cast<int>(blockDim.x / 32);
+        best = lane < warps ? s_best[lane] : -INFINITY;
+        best_i = lane < warps ? s_idx[lane] : INT_MAX;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (ov > best || (ov == best && oi < best_i)) {
+                best = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            argmax[idx] = best_i == INT_MAX ? -1 : best_i;
+        }
+    }
+}
+
+void extract_argmax(const float* logits, int* argmax, const int* targets, int BT, int V, int P,
+                    cudaStream_t stream) {
+    extract_argmax_kernel<<<BT, 256, 0, stream>>>(logits, argmax, targets, BT, V, P);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void extract_argmax(const nv_bfloat16* logits, int* argmax, const int* targets, int BT, int V, int P,
+                    cudaStream_t stream) {
+    extract_argmax_kernel<<<BT, 256, 0, stream>>>(logits, argmax, targets, BT, V, P);
     CUDA_CHECK(cudaGetLastError());
 }
 

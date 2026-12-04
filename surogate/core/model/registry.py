@@ -17,6 +17,122 @@ from surogate.utils.logger import get_logger
 logger = get_logger()
 
 
+#: JSON files whose ``auto_map`` makes transformers import Python shipped with the checkpoint.
+_AUTO_MAP_FILES = (
+    "config.json",
+    "tokenizer_config.json",
+    "processor_config.json",
+    "preprocessor_config.json",
+    "video_preprocessor_config.json",
+)
+
+
+def remote_code_entries(model_dir: str) -> list[str]:
+    """The checkpoint-shipped Python a transformers load of ``model_dir`` would import.
+
+    One entry per ``auto_map`` value of the model directory's JSON configs whose module file lies in the directory
+    (``tokenization_qwen4.Qwen4Tokenizer`` -> ``tokenization_qwen4.py``), and one per value that names code in
+    another Hub repository (``org/repo--module.Class``: transformers downloads and imports it). Empty for a
+    directory without such code.
+    """
+    import json
+
+    if not os.path.isdir(model_dir):
+        return []
+    found = []
+    for name in _AUTO_MAP_FILES:
+        path = os.path.join(model_dir, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path) as f:
+                auto_map = (json.load(f) or {}).get("auto_map") or {}
+        except (OSError, ValueError):
+            continue
+        values = []
+        for value in auto_map.values():
+            values.extend(value if isinstance(value, (list, tuple)) else [value])
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            if "--" in value:
+                found.append(f"{name}: {value}")
+                continue
+            module = value.rsplit(".", 1)[0]
+            if os.path.isfile(os.path.join(model_dir, module.replace(".", os.sep) + ".py")):
+                found.append(f"{name}: {value}")
+    return found
+
+
+#: Model types whose checkpoints ship Python the trainer never needs (Qwen4: its tokenizer and processor; the
+#: release also carries the tokenizer as tokenizer.json). Refused by default; see check_no_remote_code.
+_REFUSE_REMOTE_CODE_MODEL_TYPES = frozenset({"qwen4", "qwen4_moe", "qwen4_moe_text"})
+
+
+def _config_model_type(model_dir: str) -> str | None:
+    import json
+
+    try:
+        with open(os.path.join(model_dir, "config.json")) as f:
+            value = (json.load(f) or {}).get("model_type")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _hub_model_type(repo_id: str) -> str | None:
+    """model_type of a Hub repository's config.json (fetched alone, or read from the local cache); None if it
+    cannot be read."""
+    import json
+
+    try:
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(repo_id, "config.json")
+        with open(path) as f:
+            value = (json.load(f) or {}).get("model_type")
+    except Exception:  # noqa: BLE001 -- not a repository id, offline, gated: the type is unknown
+        return None
+    return value if isinstance(value, str) else None
+
+
+def check_no_remote_code(model_dir: str) -> None:
+    """Refuse a model directory whose configs would make transformers run Python shipped with it.
+
+    Our loads pass ``trust_remote_code=True``; with a checkpoint that maps its tokenizer, processor or config to
+    its own ``*.py`` (or to another Hub repository's code) that means executing third-party code on the training
+    host. Train from a directory without those files and ``auto_map`` entries (for example a copy of the
+    checkpoint's configs with the shards linked).
+
+    ``SUROGATE_ALLOW_REMOTE_CODE``: ``1`` never refuses (code you have reviewed); ``0`` refuses every such
+    directory; unset refuses it for the model types in ``_REFUSE_REMOTE_CODE_MODEL_TYPES`` and leaves other
+    checkpoints to transformers' remote-code loading, as before.
+    """
+    policy = os.environ.get("SUROGATE_ALLOW_REMOTE_CODE")
+    if policy == "1":
+        return
+    if not os.path.isdir(model_dir):
+        # A Hub repository id: transformers would fetch the repository's code and run it. Nothing here can see
+        # which Python the repository ships, so refuse it under the strict policy, and for the model types above
+        # whenever their config.json (only that file is fetched; nothing is imported) names one of them.
+        if policy == "0" or _hub_model_type(model_dir) in _REFUSE_REMOTE_CODE_MODEL_TYPES:
+            raise RuntimeError(
+                f"{model_dir} is not a local directory, so the Python its repository ships cannot be checked. "
+                "Download it, load it from a directory without the auto_map entries and *.py files, "
+                "or set SUROGATE_ALLOW_REMOTE_CODE=1 after reviewing that code."
+            )
+        return
+    if policy != "0" and _config_model_type(model_dir) not in _REFUSE_REMOTE_CODE_MODEL_TYPES:
+        return
+    entries = remote_code_entries(model_dir)
+    if entries:
+        raise RuntimeError(
+            f"{model_dir} ships Python that transformers would import ({'; '.join(entries)}). "
+            "Load it from a directory without the auto_map entries and *.py files, "
+            "or set SUROGATE_ALLOW_REMOTE_CODE=1 after reviewing that code."
+        )
+
+
 @dataclass
 class ModelInfo:
     """Metadata about a model, derived from config.json."""
@@ -53,6 +169,7 @@ class ModelInfo:
 
         from surogate.core.model.hf_config import HfConfigFactory
 
+        check_no_remote_code(model_dir)
         try:
             config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
         except Exception:
@@ -87,6 +204,7 @@ def _load_tokenizer(model_dir: str):
     """Load tokenizer (or processor for multimodal) from model_dir."""
     from transformers import AutoTokenizer
 
+    check_no_remote_code(model_dir)
     if os.path.exists(os.path.join(model_dir, "preprocessor_config.json")):
         from transformers import AutoProcessor
 
@@ -96,9 +214,20 @@ def _load_tokenizer(model_dir: str):
 
 def _load_config(model_dir: str):
     """Load HF config from model_dir."""
-    from transformers import AutoConfig
+    from transformers import AutoConfig, PretrainedConfig
 
-    return AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+    check_no_remote_code(model_dir)
+    try:
+        return AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+    except (KeyError, ValueError) as exc:
+        # A model_type this transformers does not know yet (e.g. `qwen4_moe` before its modeling code lands).
+        # The trainer builds the model from config.json through the DSL, so a plain config object carries all
+        # it needs; ModelInfo.create already falls back the same way. Only for those model types: any other
+        # model keeps the AutoConfig error.
+        if _config_model_type(model_dir) not in _REFUSE_REMOTE_CODE_MODEL_TYPES:
+            raise
+        logger.warning(f"AutoConfig cannot read {model_dir} ({exc}); using its config.json as a plain config")
+        return PretrainedConfig.from_dict(PretrainedConfig.get_config_dict(model_dir)[0])
 
 
 def _postprocess_config(model_info: ModelInfo, config, rope_scaling=None, max_model_len=None):

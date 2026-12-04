@@ -954,6 +954,7 @@ void GraphExecutor::init_compiled_execution() {
     }
     mCompiledExecutor->set_hook_context(mHookContext);
     mCompiledExecutor->set_schema_hook_registry(mSchemaHookRegistry);
+    mCompiledExecutor->set_stage_boundary_fields(get_string_attr(mModule.config, "stage_boundary_fields"));
     mCompiledExecutor->set_recompute_fn([this](int layer_idx, long B, long T, bool /*use_graph*/) {
         if (mCompiledForward) {
             // LoRA replay is slice-driven (see ``CompiledAttrs::lora_slices``).

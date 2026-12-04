@@ -461,6 +461,8 @@ target_sources(surogate-common PRIVATE
     src/runtime/ops/qkv_qk_norm.cpp
     src/runtime/ops/qkv_qk_norm_rope.cpp
     src/runtime/ops/mrope.cpp
+    src/runtime/ops/kv_fp4_round_trip.cpp
+    src/runtime/ops/qwen4_ple.cpp
     src/runtime/ops/mask_scatter.cpp
     src/runtime/ops/deepstack_inject.cpp
     src/runtime/ops/gelu.cpp
@@ -583,6 +585,9 @@ target_sources(surogate-common PRIVATE
     src/kernels/mamba_kernels.cu
     src/kernels/column_scale.cu
     src/kernels/rope.cu
+    src/kernels/kv_fp4_round_trip.cu
+    src/kernels/moe_nvfp4_act_quant.cu
+    src/kernels/qwen4_ple.cu
     src/kernels/mrope.cu
     src/kernels/mask_scatter.cu
     src/kernels/rmsnorm.cu
@@ -866,6 +871,8 @@ if (BUILD_TESTS OR BUILD_TESTS_INTEGRATION)
         src/testing/kernels/test-chunked-attention.cu
         src/testing/kernels/test-spark-numerics.cu
         src/testing/kernels/test-qwen35-shared.cu
+        src/testing/kernels/test-kv-fp4-round-trip.cu
+        src/testing/kernels/test-qwen4-ple.cu
         src/testing/kernels/test-vector-add.cu
         src/testing/tokenizer/test-chat-template.cpp
     )
@@ -1513,6 +1520,7 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/sparse_moe/marlin/marlin_moe_nvfp4_kernels_generated.cu
   ${SERVE_ROOT}/ops/sparse_moe/marlin/marlin_moe_repack.cu
   ${SERVE_ROOT}/ops/sparse_moe/marlin/marlin_moe_lora.cu
+  ${SERVE_ROOT}/ops/sparse_moe/trtllm/trtllm_moe_lora.cu
   ${SERVE_ROOT}/ops/sparse_moe/marlin/sparse_moe_nvfp4.cu
   ${SERVE_ROOT}/ops/sparse_moe/decode/sparse_moe_decode_kernels.cu
   ${SERVE_ROOT}/ops/sparse_moe/decode/sparse_moe_decode_plan.cpp
@@ -1531,6 +1539,7 @@ ${SERVE_ROOT}/ops/launcher/head_linear.cu
   ${SERVE_ROOT}/ops/hyper_connection/hyper_connection.cu
   ${SERVE_ROOT}/ops/hyper_connection/manifold.cu
   ${SERVE_ROOT}/ops/ngram_ple/ngram_ple.cu
+  ${SERVE_ROOT}/ops/kv_fp4_round_trip/kv_fp4_round_trip.cu
   ${SERVE_ROOT}/ops/qsa_indexer/qsa_indexer.cu
   ${SERVE_ROOT}/ops/glm_indexer/glm_indexer.cu
   ${SERVE_ROOT}/ops/expert_slot_cache/expert_slot_cache.cu
@@ -1630,6 +1639,17 @@ set_source_files_properties(${SERVE_ROOT}/ops/inkling_mix/inkling_mix.cu
 set_source_files_properties(${SERVE_ROOT}/ops/inkling_mix/inkling_cert_head.cu
   PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
 set_source_files_properties(${SERVE_ROOT}/ops/inkling_mix/inkling_lora.cu
+  PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
+# K/V FP4 round trip (api/ops/kv_fp4_round_trip.h): reproduces the reference's per-block arithmetic
+# exactly, so nothing may be contracted or flushed differently from one build to another.
+set_source_files_properties(${SERVE_ROOT}/ops/kv_fp4_round_trip/kv_fp4_round_trip.cu
+  PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
+# The trainer's copy of the same arithmetic (kernels/kv_fp4_round_trip.cu): bit-equal to the engine's.
+set_source_files_properties(src/kernels/kv_fp4_round_trip.cu
+  PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
+# W4A4 emulation of the routed NVFP4 experts (kernels/moe_nvfp4_act_quant.cu): the TRT-LLM runner's activation
+# quantization, product for product.
+set_source_files_properties(src/kernels/moe_nvfp4_act_quant.cu
   PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fmad=false>")
 # Inkling-2-Mini DSpark drafter ops (api/ops/dspark.h). -fmad=false: unfused like
 # the Python reference (dspark_ref.py); only the inkling2 target calls them.

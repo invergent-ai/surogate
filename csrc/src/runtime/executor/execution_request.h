@@ -95,6 +95,8 @@ struct ExecutionRequest {
     const modules::BackwardHook* backward_hook = nullptr;
 
     float* logprobs_gpu = nullptr;
+    // Scoring passes: the top-1 token of every position (-1 where the target is masked), beside logprobs_gpu.
+    std::int32_t* argmax_gpu = nullptr;
     // Generation selects one position per batch row. Sampling can consume
     // these logits directly on GPU, or callers can request host logits.
     const std::int32_t* generation_positions_cpu = nullptr;

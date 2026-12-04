@@ -98,6 +98,32 @@ __device__ float moe_lora_adjust(const LoraBank* banks, int index, const int* sl
     return value * (bank.gain ? 1.0F + bank.gain[offset] : 1.0F) + (bank.bias ? bank.bias[offset] : 0.0F);
 }
 
+// moe_lora_adjust for the exact adapter paths of a mixture whose shared expert runs on the native
+// route (see the D3 / D4 kernels): a plain LoRA bank's gain and bias are zero and the value comes
+// back as it went in, bit for bit (multiplying by one and adding zero would turn a -0 into +0).
+__device__ float moe_lora_adjust_exact(const LoraBank* banks, int index, const int* slot, int row, float value) {
+    if (!banks || !slot || *slot < 0) { return value; }
+    const auto bank = banks[index];
+    const auto offset = static_cast<std::int64_t>(*slot) * bank.n + row;
+    const float gain = bank.gain ? bank.gain[offset] : 0.0F;
+    const float bias = bank.bias ? bank.bias[offset] : 0.0F;
+    if (gain == 0.0F && bias == 0.0F) { return value; }
+    return value * (1.0F + gain) + bias;
+}
+
+/// Whether the bank adjusts this row of a path affinely (moe_lora_adjust_exact does more than return).
+__device__ bool moe_lora_affine(const LoraBank* banks, int index, const int* slot, int row) {
+    if (!banks || !slot || *slot < 0) { return false; }
+    const auto bank = banks[index];
+    const auto offset = static_cast<std::int64_t>(*slot) * bank.n + row;
+    return (bank.gain && bank.gain[offset] != 0.0F) || (bank.bias && bank.bias[offset] != 0.0F);
+}
+
+/// value + delta, where a zero delta leaves value's bits alone.
+__device__ __forceinline__ float moe_lora_add(float value, float delta) {
+    return delta != 0.0F ? value + delta : value;
+}
+
 __global__ void moe_lora_router_kernel(const __nv_bfloat16* x, const LoraBank* banks,
                                         const int* slot, float* scores, int slot_stride) {
     const int token = blockIdx.y;
@@ -824,7 +850,7 @@ __global__ void sparse_moe_d3_nine_warp_kernel(
     const int* __restrict__ slot_of_expert, const float* __restrict__ routed_gate_up_scale,
     const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales, float* __restrict__ act,
-    const LoraBank* adapters, const int* adapter_slot, const float* lora_low, int slot_stride) {
+    const LoraBank* adapters, const int* adapter_slot, const float* lora_low, int slot_stride, bool exact) {
     const int token = blockIdx.y;
     x += token * kHidden;
     ids += token * kTopK;
@@ -874,12 +900,17 @@ __global__ void sparse_moe_d3_nine_warp_kernel(
     if (lane == 0) {
         if (adapters && (warp >= kTopK || !slot_of_expert || slot_of_expert[ids[warp]] >= 0)) {
             const int expert = warp < kTopK ? ids[warp] : kExperts;
-            gate += moe_lora_expand(adapters, 2 + 3 * expert, adapter_slot, j,
-                                     lora_low + (warp * 2) * kMoeLoraMaxRank);
-            up += moe_lora_expand(adapters, 3 + 3 * expert, adapter_slot, j,
-                                   lora_low + (warp * 2 + 1) * kMoeLoraMaxRank);
-            gate = moe_lora_adjust(adapters, 2 + 3 * expert, adapter_slot, j, gate);
-            up = moe_lora_adjust(adapters, 3 + 3 * expert, adapter_slot, j, up);
+            const float gate_delta = moe_lora_expand(adapters, 2 + 3 * expert, adapter_slot, j,
+                                                     lora_low + (warp * 2) * kMoeLoraMaxRank);
+            const float up_delta = moe_lora_expand(adapters, 3 + 3 * expert, adapter_slot, j,
+                                                   lora_low + (warp * 2 + 1) * kMoeLoraMaxRank);
+            if (exact) {   // a native shared expert's mixture: a zero delta keeps the base value's bits
+                gate = moe_lora_adjust_exact(adapters, 2 + 3 * expert, adapter_slot, j, moe_lora_add(gate, gate_delta));
+                up = moe_lora_adjust_exact(adapters, 3 + 3 * expert, adapter_slot, j, moe_lora_add(up, up_delta));
+            } else {       // every other mixture: the expert-major kernels' arithmetic, unchanged
+                gate = moe_lora_adjust(adapters, 2 + 3 * expert, adapter_slot, j, gate + gate_delta);
+                up = moe_lora_adjust(adapters, 3 + 3 * expert, adapter_slot, j, up + up_delta);
+            }
         }
         act[static_cast<std::int64_t>(warp) * kIntermediate + j] = gated_clamped(gate, up, kSwigluLimit, kActivation);
     }
@@ -1058,14 +1089,19 @@ __global__ void sparse_moe_d4_nine_warp_kernel(
         float dot[Rows];
         // NVFP4's per-expert second level rides along with the routing weight: both are constant
         // over the path, so the epilogue costs the same multiply it already did.
-        float weight = alpha[warp];
+        // exact: a mixture whose shared expert runs on the native route (shared_output), the only one
+        // that takes adapters through these lines with the base path kept bit for bit (below). Every
+        // other mixture keeps the arithmetic of the expert-major adapter kernels.
+        const bool exact         = shared_output != nullptr;
+        const float route_weight = alpha[warp];
+        float weight             = route_weight;
         if (block >= 0) {
             dot_fp32_rows<RoutedCodec, Rows>(routed_codes, routed_high, routed_scales,
                                              block * kHidden + row_base,
                                              act + static_cast<std::int64_t>(warp) * kIntermediate,
                                              0, kIntermediate / RoutedCodec::kGroupK, dot);
             if (routed_down_scale != nullptr) {
-                if (!adapters) { weight *= routed_down_scale[block]; }
+                if (!adapters || exact) { weight *= routed_down_scale[block]; }
                 else if (lane == 0) { for (int r = 0; r < Rows; ++r) { dot[r] *= routed_down_scale[block]; } }
             }
         } else {
@@ -1074,10 +1110,28 @@ __global__ void sparse_moe_d4_nine_warp_kernel(
         if (lane == 0) {
 #pragma unroll
             for (int row = 0; row < Rows; ++row) {
-                if (adapters && block >= 0) { dot[row] += moe_lora_expand(adapters, 4 + 3 * expert, adapter_slot,
-                    row_base + row, lora_low + warp * kMoeLoraMaxRank);
-                    dot[row] = moe_lora_adjust(adapters, 4 + 3 * expert, adapter_slot, row_base + row, dot[row]); }
-                paths[warp][row] = weight * dot[row];
+                // The base path exactly as a base round computes it; an adapter's down delta is
+                // added on top, weighted by the routing weight alone (the second-level scale is the
+                // base weight's). A zero delta leaves the path's bits as a base round has them. A
+                // bank with an affine adjustment scales the adapted path as a whole.
+                if (adapters && block >= 0 && !exact) {
+                    dot[row] += moe_lora_expand(adapters, 4 + 3 * expert, adapter_slot, row_base + row,
+                                                lora_low + warp * kMoeLoraMaxRank);
+                    dot[row] = moe_lora_adjust(adapters, 4 + 3 * expert, adapter_slot, row_base + row, dot[row]);
+                }
+                float path = weight * dot[row];
+                if (adapters && block >= 0 && exact) {
+                    const int bank    = 4 + 3 * expert;
+                    const float delta = moe_lora_expand(adapters, bank, adapter_slot, row_base + row,
+                                                        lora_low + warp * kMoeLoraMaxRank);
+                    if (moe_lora_affine(adapters, bank, adapter_slot, row_base + row)) {
+                        const float base = routed_down_scale != nullptr ? dot[row] * routed_down_scale[block] : dot[row];
+                        path = route_weight * moe_lora_adjust_exact(adapters, bank, adapter_slot, row_base + row, base + delta);
+                    } else if (delta != 0.0F) {
+                        path += route_weight * delta;
+                    }
+                }
+                paths[warp][row] = path;
             }
         }
     } else if constexpr (kHasShared) {
@@ -1765,7 +1819,8 @@ void launch_d3_dependent_codec(const Tensor& x, const PreparedSparseMoeWeights& 
         sparse_moe_d3_nine_warp_kernel<Codec>,
         input, ids, routed_codes, routed_high, routed_scales, weights.slot_of_expert,
         weights.routed_gate_up_scale, shared_codes, shared_scales, act,
-        adapters, adapter_slot, static_cast<const float*>(workspace.lora_low.data), workspace.slot_stride));
+        adapters, adapter_slot, static_cast<const float*>(workspace.lora_low.data), workspace.slot_stride,
+        weights.shared_output.data != nullptr));
 }
 
 // How long the routed expert kernels run (SUROGATE_SERVE_D3_PROBE=1). This is the whole of

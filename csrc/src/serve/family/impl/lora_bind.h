@@ -17,9 +17,13 @@
 #include "api/types.h"
 #include "api/ops/sparse_moe.h"
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
+#include "ops/sparse_moe/trtllm/trtllm_moe_lora.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <variant>
 
 namespace sinfer::family {
@@ -110,6 +114,81 @@ inline void bind_lora_moe(ops::LoraStore& store, int layer, const ops::SparseMoe
     const auto* key = weights.router_shared_gate.qdata;
     using Binding = ops::LoraStore::ModuleBinding;
     std::vector<Binding> table;
+    // A shared expert on the native route (a release's BF16 one, Qwen4's; or GGML blocks) is
+    // computed outside the routing kernels and takes no delta, and the W4A4 expert route that
+    // serves an NVFP4 mixture's adapter rounds applies no router delta. Such a mixture binds its
+    // routed experts only: the router, the shared gate and the shared expert are refused by name
+    // and their table entries stay empty, so every route reads "no bank" for them.
+    if (ops::detail::native_shared(weights)) {
+        const std::string reason =
+            "this mixture's shared expert runs on the native route and its adapter rounds apply "
+            "routed-expert deltas only; adapt the routed experts (mlp.experts.N.*)";
+        for (const std::string name : {"gate", "router.proj", "router", "mlp.gate", "feed_forward.router",
+                                       "feed_forward.gate", "shared_expert_gate", "mlp.shared_expert_gate"}) {
+            store.register_layer_refusal(layer, name, reason);
+        }
+        for (const std::string prefix : {"mlp.shared_expert.", "mlp.shared_experts."}) {
+            for (const std::string part : {"gate_proj", "up_proj", "down_proj", "gate_up_proj"}) {
+                store.register_layer_refusal(layer, prefix + part, reason);
+            }
+        }
+        table.push_back({});
+        table.push_back({});
+        if (weights.routed_gate_up.qtype == QType::NVFP4 && weights.routed_down.qtype == QType::NVFP4) {
+            // Rounds of two or more tokens run these adapters on the W4A4 expert route (its runner's
+            // hook): refuse what that route cannot serve now, not at the first wide adapter round.
+            const std::int32_t rank = store.max_rank();
+            if (rank <= 0 || rank > ops::detail::trtllm_moe::kAdapterMaxRank || rank % 8 != 0) {
+                throw std::invalid_argument(
+                    "--max-lora-rank " + std::to_string(rank) + ": routed-expert adapters beside a native shared "
+                    "expert run on the W4A4 expert route, which serves ranks that are multiples of 8 up to " +
+                    std::to_string(ops::detail::trtllm_moe::kAdapterMaxRank));
+            }
+            if (const char* fused = std::getenv("SUROGATE_SERVE_MOE_TRTLLM_FUSED_FINALIZE"); fused && std::string(fused) == "1") {
+                throw std::invalid_argument(
+                    "routed-expert adapters beside a native shared expert need the W4A4 route's unfused finalize; "
+                    "unset SUROGATE_SERVE_MOE_TRTLLM_FUSED_FINALIZE");
+            }
+            store.request_moe_scratch();
+        }
+        for (int expert = 0; expert < g.experts; ++expert) {
+            const int width = g.intermediate;
+            const std::string prefix = "mlp.experts." + std::to_string(expert) + ".";
+            const Binding gate{key, 100 + expert * 3, g.hidden, width};
+            const Binding up{key, 101 + expert * 3, g.hidden, width};
+            const Binding down{key, 102 + expert * 3, width, g.hidden};
+            auto gate_part = gate;
+            gate_part.source_out = 2 * width;
+            gate_part.row_offset = width;
+            auto up_part = up;
+            up_part.source_out = 2 * width;
+            for (const std::string& p : {prefix, "experts." + std::to_string(expert) + "."}) {
+                store.register_module(layer, p + "gate_proj", gate);
+                store.register_module(layer, p + "up_proj", up);
+                store.register_module(layer, p + "down_proj", down);
+                store.register_module(layer, p + "gate_up_proj", up_part);
+                store.register_module(layer, p + "gate_up_proj", gate_part);
+            }
+            const std::string ffn = "feed_forward.experts." + std::to_string(expert) + ".";
+            store.register_module(layer, ffn + "w1", gate);
+            store.register_module(layer, ffn + "w3", up);
+            store.register_module(layer, ffn + "w2", down);
+            const auto& gu = weights.routed_gate_up;
+            const bool up_first = gu.qtype == QType::NVFP4;
+            const int first = expert * 2 * width;
+            const auto multiplier = [&](int half) -> const float* {
+                return weights.routed_gate_up_scale ? weights.routed_gate_up_scale + expert * 2 + half : nullptr;
+            };
+            store.register_base(key, gate.port, {{gu, first + (up_first ? width : 0), 0, width, false, multiplier(up_first ? 1 : 0)}});
+            store.register_base(key, up.port, {{gu, first + (up_first ? 0 : width), 0, width, false, multiplier(up_first ? 0 : 1)}});
+            store.register_base(key, down.port, {{weights.routed_down, expert * g.hidden, 0, g.hidden, false,
+                weights.routed_down_scale ? weights.routed_down_scale + expert : nullptr}});
+            table.insert(table.end(), {gate, up, down});
+        }
+        if (g.has_shared()) { table.insert(table.end(), {Binding{}, Binding{}, Binding{}}); }
+        store.register_bank_table(key, table);
+        return;
+    }
     const Binding router{key, 32, g.hidden, g.experts};
     store.register_module(layer, "mlp.gate", router);
     store.register_module(layer, "router.proj", router);
@@ -204,8 +283,11 @@ void bind_lora_hybrid(const Runtime& runtime, const EngineOptions& options, IsFu
 }
 
 /// The hybrid MoE directory includes full/linear attention, routers and experts.
+/// require_input_norm: a layer without an input norm is skipped (an absent layer of a pruned student). Targets
+/// whose blocks read hyper-connection mixes instead of an input norm (qwen4exp) pass false.
 template <class Runtime, class IsFull>
-void bind_lora_moe_hybrid(const Runtime& runtime, const EngineOptions& options, IsFull&& is_full) {
+void bind_lora_moe_hybrid(const Runtime& runtime, const EngineOptions& options, IsFull&& is_full,
+                          bool require_input_norm = true) {
     if (!options.lora_enable && options.lora_payloads.empty()) { return; }
     ops::LoraStore& store = ops::lora_store_for_current_device();
     configure_lora_store(store, options);
@@ -216,7 +298,7 @@ void bind_lora_moe_hybrid(const Runtime& runtime, const EngineOptions& options, 
     for (int layer = 0; layer < g.layers; ++layer) {
         if (g.attention_schedule_declared ? g.layer_attends(layer) : is_full(layer)) {
             const auto& full = runtime.full_layers.at(full_index++);
-            if (full.input_norm.data == nullptr) { continue; }
+            if (require_input_norm && full.input_norm.data == nullptr) { continue; }
             bind_lora_gated_attention(store, layer, full.projection, g);
             store.register_module(layer, "o_proj", {full.output.qdata, kOutputPort, g.query_size(), g.hidden});
             bind_lora_moe(store, layer, [&]() -> const ops::SparseMoeWeights& {
@@ -225,7 +307,7 @@ void bind_lora_moe_hybrid(const Runtime& runtime, const EngineOptions& options, 
             }());
         } else {
             const auto& linear = runtime.gdn_layers.at(linear_index++);
-            if (linear.input_norm.data == nullptr) { continue; }
+            if (require_input_norm && linear.input_norm.data == nullptr) { continue; }
             bind_lora_gdn(store, layer, linear, g);
             bind_lora_moe(store, layer, [&]() -> const ops::SparseMoeWeights& {
                 if constexpr (requires { linear.post_mixer.op; }) { return linear.post_mixer.op; }

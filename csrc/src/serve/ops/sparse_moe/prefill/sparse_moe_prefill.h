@@ -6,6 +6,7 @@
 #include "ops/sparse_moe/fp8_sm90/fp8_moe_sm90.h"
 #include "ops/sparse_moe/shared.h"
 #include "ops/sparse_moe/trtllm/trtllm_moe.h"
+#include "ops/sparse_moe/trtllm/trtllm_moe_lora.h"
 
 #include <cuda_runtime.h>
 

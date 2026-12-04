@@ -1671,6 +1671,55 @@ Tensor& CompiledExecutor::resolve_tensor(const TensorRef& ref) {
                                              ref.name);
                 }
             }
+            // A dim-0 piece of a split of a parameter-derived 1-D tensor (Qwen4 hyper-connection mixers: the per-stream
+            // gains gamma_i = split(norm + 1)) is Mapped, not saved: it depends on no activation. On the dispatch-PP
+            // loss stage the model-scope forward temporaries (the output mix before the LM head) are gone when the
+            // backward reads them ("tensor not found: output_hc_gamma3"). Rebuild the piece as a view of its split
+            // input, which resolves itself (a "*_eff" input is re-materialised just above).
+            if (mForwardGraph && !ref.name.empty()) {
+                for (const auto& fop : mForwardGraph->ops) {
+                    if (fop.type != CompiledOpType::Split || fop.inputs.size() != 1 || fop.attrs.split_concat_dim != 0)
+                        continue;
+                    std::size_t piece = fop.outputs.size();
+                    for (std::size_t i = 0; i < fop.outputs.size(); ++i)
+                        if (fop.outputs[i].name == ref.name) piece = i;
+                    if (piece == fop.outputs.size() || fop.attrs.split_sizes.size() != fop.outputs.size()) continue;
+                    TensorRef in = fop.inputs[0];
+                    Tensor whole;
+                    const std::string& iname = in.name;
+                    if (iname.size() > 4 && iname.compare(iname.size() - 4, 4, "_eff") == 0 &&
+                        mWeights.has(iname.substr(0, iname.size() - 4))) {
+                        // param + 1, with the forward's own arithmetic (vector_add of the param and a ones tensor).
+                        Tensor& base = mWeights.get(iname.substr(0, iname.size() - 4));
+                        std::vector<long> shape(base.Sizes.begin(), base.Sizes.begin() + base.Rank);
+                        Tensor ones = mRunState.temp_alloc(base.DType, shape, "ones");
+                        whole = mRunState.temp_alloc(base.DType, shape, "eff");
+                        mTemps.push_back(ones);
+                        mTemps.push_back(whole);
+                        fill_constant(ones, 1.0f, static_cast<std::size_t>(ones.nelem()), mRunState.MainStream);
+                        vector_add(whole, base, ones, 1.0f, static_cast<long>(base.nelem()), mRunState.MainStream);
+                    } else {
+                        if (mCurrentGraph) in.tensor_id = mCurrentGraph->find_tensor_id(in.name);
+                        whole = resolve_tensor(in);
+                    }
+                    if (!whole.Data || whole.Rank != 1) break;
+                    long start = 0;
+                    for (std::size_t i = 0; i < piece; ++i)
+                        start += fop.attrs.split_sizes[i];
+                    const long len = fop.attrs.split_sizes[piece];
+                    if (start + len > whole.nelem()) break;
+                    Tensor view = Tensor::from_pointer(static_cast<std::byte*>(whole.Data) +
+                                                           static_cast<std::size_t>(start) * get_dtype_size(whole.DType),
+                                                       whole.Device,
+                                                       whole.DType,
+                                                       std::vector<long>{len});
+                    if (tid >= 0 && static_cast<std::size_t>(tid) < mTensors.size()) {
+                        mTensors[static_cast<std::size_t>(tid)] = view;
+                        return mTensors[static_cast<std::size_t>(tid)];
+                    }
+                    break;
+                }
+            }
             throw std::runtime_error("CompiledExecutor: tensor not found: " + ref.name);
         }
     }

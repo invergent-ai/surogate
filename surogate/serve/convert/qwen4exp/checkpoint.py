@@ -20,6 +20,13 @@ stores them, so `--spec mtp` runs them through the same device MoE as any W8 lay
 a shortlist head for `--lm-head-draft`, unless `--no-draft-head`: the output head's rows for the
 131,072 tokens the bundled frequency ranking counts most, at Q4, so a draft step reads about a
 quarter of the full head's 675 MB. The vision tower stays in the checkpoint.
+
+Two storage choices keep the release's own numbers instead (`--dense bf16`, `--ple-table fp8`):
+the dense projections and mixers stay BF16 byte for byte, and the n-gram table keeps its FP8
+codes with the release's one scale, rounded to BF16, repeated as a per-row multiplier
+(FP8_E4M3FN_ROW_BF16S): a lookup then computes `bf16(fp8 * bf16(scale))`, the arithmetic of
+the reference runtimes. A release whose NextN experts are stored fused (`experts.gate_up_proj`
+[experts, 2 * intermediate, hidden], gate rows first, and `experts.down_proj`) is read as well.
 """
 
 from __future__ import annotations
@@ -35,11 +42,11 @@ from typing import Iterator, Mapping, Sequence
 import torch
 
 from surogate.serve.artifact.container import ArtifactIdentity, ArtifactWriter
-from surogate.serve.artifact.layouts import encode_direct, encode_nvfp4
+from surogate.serve.artifact.layouts import encode_direct, encode_nvfp4, row_scale_geometry
 from surogate.serve.convert.common import conversion as family_conversion
 from surogate.serve.convert.common import iq4nl
 from surogate.serve.convert.common.checkpoint import tokenizer_domain
-from surogate.serve.convert.common.inventory import Q4, TensorSpec
+from surogate.serve.convert.common.inventory import BF16, Q4, ROW_SCALE_LAYOUT, TensorSpec
 from surogate.serve.convert.common.qwen4exp import geometry_block
 from surogate.serve.convert.common.recipe import (
     Concat, Reshape, Slice, TensorRecipe, Transpose, attention_qproj_part, materialize_recipe,
@@ -67,6 +74,13 @@ MTP_EXPERTS = MTP_BLOCK + "mlp.experts"
 MTP_ROUTED = ("mtp/layer/mlp/routed_gate_up", "mtp/layer/mlp/routed_down")
 _FP8_BLOCK = 128
 _NGRAM_TABLE = re.compile(r"model\.language_model\.layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding")
+#: The n-gram table kept at the release's FP8 codes (`--ple-table fp8`).
+PLE_TABLE_FP8 = "text/ple/table.fp8"
+PLE_TABLE_FP8_FORMAT = "FP8_E4M3FN_ROW_BF16S"
+#: Release model types whose attention reads K/V after the FP4 round trip.
+QWEN4_MODEL_TYPES = ("qwen4_moe", "qwen4")
+#: Every object the IQ4_NL table name can stand for, whichever form the artifact stores.
+PLE_TABLE_OBJECTS = frozenset((inv.PLE_TABLE_RESOURCE, PLE_TABLE_FP8))
 
 
 # --------------------------------------------------------------------------------------------
@@ -182,6 +196,25 @@ def w8_mixer_specs(specs: Sequence) -> tuple:
     """Every hyper-connection mixer's low-rank `down` and `up` stored W8 instead of BF16."""
     return tuple(inv.tensor_spec(spec.name, spec.shape, inv.W8)
                  if isinstance(spec, TensorSpec) and _MIXER_PROJECTION.fullmatch(spec.name) else spec
+                 for spec in specs)
+
+
+def bf16_dense_specs(specs: Sequence) -> tuple:
+    """Every dense projection the inventory plans as W8 kept at the release's BF16 instead.
+
+    The routed experts keep their NVFP4 (they are replaced before this runs) and the NextN
+    head's routed experts stay W8: drafts never change what the target samples.
+    """
+    return tuple(inv.tensor_spec(spec.name, spec.shape, BF16)
+                 if isinstance(spec, TensorSpec) and spec.format == inv.W8 and spec.name not in MTP_ROUTED
+                 else spec
+                 for spec in specs)
+
+
+def fp8_table_specs(specs: Sequence) -> tuple:
+    """The IQ4_NL table object replaced by the release's FP8 codes with BF16 row multipliers."""
+    return tuple(TensorSpec(PLE_TABLE_FP8, spec.shape, PLE_TABLE_FP8_FORMAT, ROW_SCALE_LAYOUT)
+                 if isinstance(spec, TensorSpec) and spec.name == inv.PLE_TABLE_RESOURCE else spec
                  for spec in specs)
 
 
@@ -419,6 +452,37 @@ class NgramTable:
                 print(f"n-gram table: {index + 1}/{len(self.parts)} shards as IQ4_NL "
                       f"({time.perf_counter() - started:.0f} s)", flush=True)
 
+    def bf16_scale(self) -> torch.Tensor:
+        """The release's scale as the reference runtimes multiply it: rounded to BF16."""
+        return torch.tensor([self.scale], dtype=torch.float32).to(torch.bfloat16)
+
+    def fp8_payload(self, rows_per_chunk: int = 1 << 20) -> Iterator[bytes]:
+        """FP8_E4M3FN_ROW_BF16S: the stored codes unchanged, then one BF16 multiplier per row."""
+        geometry = row_scale_geometry(PLE_TABLE_FP8_FORMAT, (self.rows, self.head_dim))
+        started = time.perf_counter()
+        written = 0
+        for index, name in enumerate(self.parts):
+            part = self.reader.get(name)
+            if part.dtype != torch.float8_e4m3fn or part.shape[1] != self.head_dim:
+                raise TypeError(f"{name} is {part.dtype} {tuple(part.shape)}, expected float8_e4m3fn rows")
+            codes = part.view(torch.uint8)
+            for begin in range(0, codes.shape[0], rows_per_chunk):
+                chunk = codes[begin:begin + rows_per_chunk].contiguous().numpy().tobytes()
+                written += len(chunk)
+                yield chunk
+            del part, codes
+            if (index + 1) % 16 == 0 or index + 1 == len(self.parts):
+                print(f"n-gram table: {index + 1}/{len(self.parts)} shards as FP8 codes "
+                      f"({time.perf_counter() - started:.0f} s)", flush=True)
+        if written != geometry.code_plane_bytes:
+            raise ValueError(f"n-gram table codes: {written} bytes, expected {geometry.code_plane_bytes}")
+        if geometry.scale_plane_offset > written:
+            yield b"\x00" * (geometry.scale_plane_offset - written)
+        word = self.bf16_scale().view(torch.int16).item() & 0xFFFF
+        row_bytes = word.to_bytes(2, "little")
+        for begin in range(0, self.rows, rows_per_chunk):
+            yield row_bytes * min(rows_per_chunk, self.rows - begin)
+
 
 # --------------------------------------------------------------------------------------------
 # Routed experts
@@ -552,8 +616,17 @@ class MtpExperts:
     FP8 block-scaled experts are dequantised first (`weight_scale_inv` multiplies its block).
     """
 
+    FUSED_GATE_UP = MTP_EXPERTS + ".gate_up_proj"
+    FUSED_DOWN = MTP_EXPERTS + ".down_proj"
+
     def __init__(self, reader: ShardReader, g: inv.Geometry, quantization: str | None) -> None:
         self.reader, self.g, self.fp8 = reader, g, quantization == "FP8_PB_WO"
+        # Transformers-5 releases store the head's experts fused: gate_up [E, 2I, H] with the
+        # gate rows first, down [E, H, I] (what the reference loaders split with chunk(2, -2)).
+        self.fused = reader.has(self.FUSED_GATE_UP)
+        if self.fused and self.fp8:
+            raise ValueError("fused NextN experts are read only at BF16")
+        self._cache: dict[str, torch.Tensor] = {}
 
     def _leaves(self, expert: int, projection: str) -> tuple[str, ...]:
         base = f"{MTP_EXPERTS}.{expert}.{projection}."
@@ -564,6 +637,15 @@ class MtpExperts:
         return (g.hidden, g.intermediate) if projection == "down_proj" else (g.intermediate, g.hidden)
 
     def preflight(self) -> None:
+        if self.fused:
+            g = self.g
+            metadata = self.reader.metadata([self.FUSED_GATE_UP, self.FUSED_DOWN])
+            for name, shape in ((self.FUSED_GATE_UP, (g.experts, 2 * g.intermediate, g.hidden)),
+                                (self.FUSED_DOWN, (g.experts, g.hidden, g.intermediate))):
+                actual = metadata[name]
+                if tuple(actual.shape) != shape or actual.dtype != "BF16":
+                    raise ValueError(f"{name}: stored {actual.dtype} {actual.shape}, expected BF16 {shape}")
+            return
         names = [leaf for expert in range(self.g.experts)
                  for projection in ("gate_proj", "up_proj", "down_proj")
                  for leaf in self._leaves(expert, projection)]
@@ -582,7 +664,20 @@ class MtpExperts:
                             dtype is None and actual.dtype not in ("BF16", "F16", "F32")):
                         raise ValueError(f"{name}: stored {actual.dtype} {actual.shape}, expected {shape}")
 
+    def _fused(self, name: str) -> torch.Tensor:
+        if name not in self._cache:
+            self._cache[name] = self.reader.get(name)
+        return self._cache[name]
+
     def _projection(self, expert: int, projection: str, device: torch.device) -> torch.Tensor:
+        if self.fused:
+            i = self.g.intermediate
+            if projection == "down_proj":
+                weight = self._fused(self.FUSED_DOWN)[expert]
+            else:
+                stacked = self._fused(self.FUSED_GATE_UP)[expert]
+                weight = stacked[:i] if projection == "gate_proj" else stacked[i:]
+            return weight.to(device).to(torch.float32)
         rows, columns = self._shape(projection)
         leaves = self._leaves(expert, projection)
         weight = self.reader.get(leaves[0]).to(device).to(torch.float32)
@@ -623,13 +718,19 @@ def encode(tensor: torch.Tensor, spec, device: torch.device) -> bytes:
 
 
 def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None = None,
-            mtp: bool = True, draft_head: bool = True) -> Path:
+            mtp: bool = True, draft_head: bool = True, dense: str = "w8",
+            ple_table: str = "iq4nl", kv_fp4_round_trip: str = "auto") -> Path:
+    if dense not in ("w8", "bf16") or ple_table not in ("iq4nl", "fp8"):
+        raise ValueError(f"unknown storage choice dense={dense!r} ple_table={ple_table!r}")
     started = time.perf_counter()
     model_dir = Path(model_dir)
     output = Path(out_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     target = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     config = json.loads((model_dir / "config.json").read_text())
+    # Qwen4 checkpoints are trained to read their K/V after an FP4 round trip (one E4M3 scale per
+    # 16 values, after the key norm and RoPE); Qwen3.8-Flash-Next's are not.
+    round_trip = {"auto": int(config.get("model_type") in QWEN4_MODEL_TYPES), "0": 0, "1": 1}[kv_fp4_round_trip]
     mtp = mtp and int(text_config(config, mtp=True).get("mtp_num_hidden_layers") or 0) > 0
     text = text_config(config, mtp=mtp)
     layers = int(text.get("num_hidden_layers", 0))
@@ -653,8 +754,14 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
         if g.hidden % _NVFP4_BLOCK or g.intermediate % _NVFP4_BLOCK:
             raise ValueError("routed NVFP4 requires hidden and expert widths divisible by 16")
         tensor_specs, object_specs = inv.active_specs(geometry=g, vision=False, mtp=mtp)
-        tensor_specs = w8_mixer_specs(routed_nvfp4_specs(tensor_specs, g))
-        object_specs = w8_mixer_specs(routed_nvfp4_specs(object_specs, g))
+        tensor_specs = routed_nvfp4_specs(tensor_specs, g)
+        object_specs = routed_nvfp4_specs(object_specs, g)
+        if dense == "bf16":
+            tensor_specs, object_specs = bf16_dense_specs(tensor_specs), bf16_dense_specs(object_specs)
+        else:
+            tensor_specs, object_specs = w8_mixer_specs(tensor_specs), w8_mixer_specs(object_specs)
+        if ple_table == "fp8":
+            object_specs = fp8_table_specs(object_specs)
         # The shortlist only serves speculation, so it rides with the NextN head.
         draft = shortlist.compute_shortlist(shortlist.DEFAULT_RANKING, model_dir, geometry=g) \
             if mtp and draft_head else None
@@ -699,7 +806,7 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
             output,
             ArtifactIdentity(inv.MODEL_ID, WEIGHTS_ID, architecture="qwen4exp"),
             plan.specs,
-            geometry=geometry_block(g, draft_vocab=draft_vocab),
+            geometry={**geometry_block(g, draft_vocab=draft_vocab), **({"kv_fp4_round_trip": 1} if round_trip else {})},
             layer_types=g.layer_types,
         ) as writer:
             for index, spec in enumerate(specs, start=1):
@@ -708,6 +815,8 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
                     payload = resources[spec.name]
                 elif spec.name == inv.PLE_TABLE_RESOURCE:
                     payload = table.payload(target)
+                elif spec.name == PLE_TABLE_FP8:
+                    payload = table.fp8_payload()
                 elif spec.name in hashes:
                     payload = hashes[spec.name]
                 elif is_routed_object(spec.name):
@@ -737,9 +846,10 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
 
     report = {
         "recipe_id": RECIPE_ID,
+        "storage": {"dense": dense, "ple_table": ple_table},
         "model_id": inv.MODEL_ID,
         "weights_id": WEIGHTS_ID,
-        "geometry": geometry_block(g, draft_vocab=draft_vocab),
+        "geometry": {**geometry_block(g, draft_vocab=draft_vocab), **({"kv_fp4_round_trip": 1} if round_trip else {})},
         "layer_types": list(g.layer_types),
         "draft_head": None if draft is None else {
             "rows": g.draft_vocab,
@@ -767,9 +877,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-mtp", action="store_true", help="leave the NextN draft head out")
     parser.add_argument("--no-draft-head", action="store_true",
                         help="leave the shortlist head for --lm-head-draft out")
+    parser.add_argument("--dense", choices=("w8", "bf16"), default="w8",
+                        help="dense projections and mixers: W8 (default) or the release's BF16")
+    parser.add_argument("--ple-table", choices=("iq4nl", "fp8"), default="iq4nl",
+                        help="n-gram table: IQ4_NL (default) or the release's FP8 codes")
+    parser.add_argument("--kv-fp4-round-trip", choices=("auto", "0", "1"), default="auto",
+                        help="whether attention reads K/V after the FP4 round trip (auto: Qwen4 configs)")
     args = parser.parse_args(argv)
     convert(args.model, args.out, device=args.device, mtp=not args.no_mtp,
-            draft_head=not args.no_draft_head)
+            draft_head=not args.no_draft_head, dense=args.dense, ple_table=args.ple_table,
+            kv_fp4_round_trip=args.kv_fp4_round_trip)
     return 0
 
 

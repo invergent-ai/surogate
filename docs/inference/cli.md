@@ -520,6 +520,7 @@ LoRA and DoRA adapters support the following modules, where they exist in the ch
 | Gemma 3/4 vision | Patch, attention and MLP projections; Gemma 4 output projection |
 | Routed experts on supported MoE models | Each expert's `gate_proj`, `up_proj`, `down_proj`; LFM2 expert names `w1`, `w3`, `w2` are also accepted |
 | MoE router and shared expert | `mlp.gate` (or the checkpoint's `router.proj` / `feed_forward.gate`), `mlp.shared_expert_gate`, and the shared expert's `gate_proj`, `up_proj`, `down_proj`, where present |
+| Qwen4-35B-A3B | Routed experts only (`mlp.experts.E.gate_proj`, `up_proj`, `down_proj`), ranks that are multiples of 8 up to 32 (`--max-lora-rank`); its BF16 shared expert runs on the native route, and adapters naming the router, the shared gate or the shared expert are refused |
 
 Keep the checkpoint's module paths, including expert numbers. Surogate's fused
 `gate_up_proj` adapter exports are also accepted. Expert adapters use separate A/B matrices
@@ -830,6 +831,9 @@ See [CPU embedding examples](serving-models.md#on-cpu).
 | `SUROGATE_SERVE_ELASTIC_KV_HEADROOM_MIB` | GPU memory kept free when sharing caches across models; default 1024 MiB |
 | `SUROGATE_SERVE_DFLASH_PACKED_PREFILL` | `1` lets a DFlash server prefill several waiting prompts in one round, as a server without speculation does; off by default. See [Preparing a DFlash pair](serving-models.md#preparing-a-dflash-pair) |
 | `SUROGATE_SERVE_MOE_TRTLLM_FUSED_FINALIZE` | `1` lets NVFP4 mixture experts add their outputs in the GEMM epilogue: up to about 3% faster, but the same request can then get slightly different answers from run to run; off by default |
+| `SUROGATE_SERVE_KV_FP4_ROUND_TRIP` | `0` or `1` overrides the artifact's K/V FP4 round trip (Qwen4-35B-A3B's full-attention K and V rounded to FP4 with one E4M3 scale per 16 values, as the model was trained). For A/B reads only; the artifact's own setting is the model's arithmetic |
+| `SUROGATE_SERVE_SHARED_HOST_FILES` | `1`: the engines on a host share one copy of a host-resident n-gram table (Qwen4-35B-A3B, Qwen3.8-Flash-Next) through a tmpfs file instead of pinning one each. The last engine that stops cleanly removes it; after a crash remove `surogate-host-*` from the directory by hand while no engine runs |
+| `SUROGATE_SERVE_SHARED_HOST_DIR` | Directory of those shared copies; default `/dev/shm`. A copy is used only if it is the same user's file that no other user can write |
 | `SUROGATE_SERVE_LORA_MODULES` | Comma-separated fragments of adapter module names, such as `experts.,shared_expert`. Only layer modules whose name contains one get an adapter bank; embeddings, the output head and a mixture's router and expert tables keep theirs. Projections without a bank keep their fused base kernels in adapter rounds and run no delta. An adapter that covers another module then fails to load, naming it. Unset: every module. See [LoRA adapters](#lora-adapters) |
 | `SUROGATE_SERVE_MARLIN_LORA_FAST` | `0` runs `--moe-route marlin`'s wide adapter rounds (more than 1,024 routed rows) on the earlier grouped kernels: the same results, slower prefill (9,836 instead of 14,418 tokens/s in the table under [NVFP4 expert route](#nvfp4-expert-route)). A fallback |
 | `SUROGATE_SERVE_PREFILL_GRAPH_BUDGET_MIB` | GPU memory for prefill and mixed-round CUDA graphs captured while serving; new shapes run without a graph once it is spent; default 512 MiB, 0 captures none |

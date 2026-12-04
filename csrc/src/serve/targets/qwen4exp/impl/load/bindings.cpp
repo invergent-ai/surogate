@@ -1,3 +1,4 @@
+#include <array>
 #include "targets/qwen4exp/impl/load/bindings.h"
 #include "ops/linear/ggml/ggml_dispatch.h"
 
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace sinfer::targets::qwen4exp::detail {
@@ -31,6 +33,31 @@ thread_local TensorPlacement g_layer_placement = TensorPlacement::Device;
 artifact::ObjectHandle device(artifact::Binder& binder, const std::string& name,
                               NumericFormat format, std::initializer_list<std::uint64_t> shape) {
     return artifact::bind_tensor(binder, name, format, shape, g_layer_placement);
+}
+
+// A folded zero-centred gain (`1 + w`, unit_offset_objects in the converter): FP32 in artifacts
+// converted with the FP32 gain storage, BF16 in older ones (bf16(1 + w), up to 0.38 % off for
+// Qwen4's indexer gains). Bound in whichever the artifact stores; the kernels read both.
+NumericFormat folded_gain_format(const artifact::Binder& binder, const std::string& name) {
+    if (const auto* object = binder.reader().find(name); object != nullptr) {
+        if (const auto* tensor = std::get_if<artifact::TensorDescriptor>(object);
+            tensor != nullptr && tensor->format == NumericFormat::FP32) {
+            return NumericFormat::FP32;
+        }
+    }
+    return NumericFormat::BF16;
+}
+
+// The n-gram table's bank entry. The table is read as it lies (no requantisation), so every
+// engine on the host can map one shared tmpfs copy of its file stretch instead of pinning a
+// private 20 GB copy (HostObjectPlan::shared_file; opt-in: SUROGATE_SERVE_SHARED_HOST_FILES=1).
+family::HostObjectPlan shared_table_plan(artifact::Binder& binder, artifact::ObjectHandle handle,
+                                         const char* name) {
+    const artifact::PayloadSpan span = binder.payload(handle);
+    family::HostObjectPlan table{handle, span.data, name};
+    table.shared_file        = binder.reader().source_path(span.source).string();
+    table.shared_file_offset = span.absolute_offset;
+    return table;
 }
 
 artifact::LinearBinding linear(artifact::Binder& binder, const std::string& name,
@@ -105,9 +132,11 @@ void bind_full_attention(const family::TextGeometry& g, artifact::Binder& binder
                 g.hidden});
     out.indexer.key = device(binder, prefix + "indexer/key", NumericFormat::BF16,
                              {g.indexer_head_dim, g.hidden});
-    out.indexer.query_norm = device(binder, prefix + "indexer/query_norm", NumericFormat::BF16,
+    out.indexer.query_norm_format = folded_gain_format(binder, prefix + "indexer/query_norm");
+    out.indexer.key_norm_format   = folded_gain_format(binder, prefix + "indexer/key_norm");
+    out.indexer.query_norm = device(binder, prefix + "indexer/query_norm", out.indexer.query_norm_format,
                                     {g.indexer_head_dim});
-    out.indexer.key_norm   = device(binder, prefix + "indexer/key_norm", NumericFormat::BF16,
+    out.indexer.key_norm   = device(binder, prefix + "indexer/key_norm", out.indexer.key_norm_format,
                                     {g.indexer_head_dim});
 }
 
@@ -435,7 +464,8 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, family::StartupFeatures
         // ...and on a pipeline, only on the stage that runs the head: the last one.
         mtp.resident      = features.mtp() && (!staged || stage_last >= out.geometry.layers);
         g_layer_placement = mtp.resident ? TensorPlacement::Device : TensorPlacement::ValidateOnly;
-        mtp.embedding_norm = device(binder, "mtp/embedding_norm", NumericFormat::BF16, {g.hidden});
+        mtp.embedding_norm_format = folded_gain_format(binder, "mtp/embedding_norm");
+        mtp.embedding_norm = device(binder, "mtp/embedding_norm", mtp.embedding_norm_format, {g.hidden});
         mtp.hidden_norm    = device(binder, "mtp/hidden_norm", NumericFormat::FP32, {g.residual});
         // fc_embedding and fc_hidden fused side by side, so one matmul over
         // concat(embedding_norm(e), hidden_norm(h)) is fc_embedding@e + fc_hidden@h.
@@ -478,13 +508,29 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, family::StartupFeatures
             previous_end = offset + count;
         }
 
-        // A tensor rather than a raw resource: as IQ4_NL blocks it is describable, so the artifact
-        // points at the GGUF's 28.8 GB instead of copying them.
-        out.ple_table = artifact::bind_tensor(
-            binder, "text/ple/table.iq4nl", NumericFormat::IQ4_NL,
-            {static_cast<std::uint64_t>(g.ple_table_rows), static_cast<std::uint64_t>(g.ple_head_dim)},
-            TensorPlacement::ValidateOnly);
-        {
+        const std::array<std::uint64_t, 2> table_shape = {
+            static_cast<std::uint64_t>(g.ple_table_rows), static_cast<std::uint64_t>(g.ple_head_dim)};
+        if (binder.has("text/ple/table.fp8")) {
+            // The release's FP8 codes with one BF16 multiplier per row (converter --ple-table fp8).
+            out.ple_table = artifact::bind_tensor(
+                binder, "text/ple/table.fp8", NumericFormat::FP8_E4M3FN_ROW_BF16S,
+                {table_shape[0], table_shape[1]}, TensorPlacement::ValidateOnly);
+            const artifact::RowScaleGeometry geometry =
+                artifact::row_scale_geometry(NumericFormat::FP8_E4M3FN_ROW_BF16S, table_shape);
+            const auto payload = binder.payload(out.ple_table).data;
+            if (payload.size() != geometry.encoded_bytes) {
+                throw artifact::ArtifactError("PLE table has " + std::to_string(payload.size()) +
+                                              " bytes, expected " + std::to_string(geometry.encoded_bytes));
+            }
+            out.ple_table_format       = ops::NgramPleTableFormat::Fp8RowBf16;
+            out.ple_table_scale_offset = static_cast<std::int64_t>(geometry.scale_plane_offset);
+            out.host_bank.objects.push_back(shared_table_plan(binder, out.ple_table, "text/ple/table.fp8"));
+        } else {
+            // A tensor rather than a raw resource: as IQ4_NL blocks it is describable, so the artifact
+            // points at the GGUF's 28.8 GB instead of copying them.
+            out.ple_table = artifact::bind_tensor(
+                binder, "text/ple/table.iq4nl", NumericFormat::IQ4_NL,
+                {table_shape[0], table_shape[1]}, TensorPlacement::ValidateOnly);
             const auto payload = binder.payload(out.ple_table).data;
             const std::uint64_t expected = static_cast<std::uint64_t>(g.ple_table_rows) *
                                            g.ple_table_row_bytes();
@@ -492,7 +538,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, family::StartupFeatures
                 throw artifact::ArtifactError("PLE table has " + std::to_string(payload.size()) +
                                               " bytes, expected " + std::to_string(expected));
             }
-            out.host_bank.objects.push_back({out.ple_table, payload, "text/ple/table.iq4nl"});
+            out.host_bank.objects.push_back(shared_table_plan(binder, out.ple_table, "text/ple/table.iq4nl"));
         }
 
     }
@@ -556,9 +602,9 @@ void load_full_attention(const family::TextGeometry& g, artifact::MaterializedAr
         backing, attention.indexer.key, NumericFormat::BF16, g.indexer_head_dim,
         static_cast<std::int32_t>(g.hidden));
     target.projection.indexer.query_norm = artifact::materialized_tensor(
-        backing, attention.indexer.query_norm, NumericFormat::BF16, {g.indexer_head_dim});
+        backing, attention.indexer.query_norm, attention.indexer.query_norm_format, {g.indexer_head_dim});
     target.projection.indexer.key_norm = artifact::materialized_tensor(
-        backing, attention.indexer.key_norm, NumericFormat::BF16, {g.indexer_head_dim});
+        backing, attention.indexer.key_norm, attention.indexer.key_norm_format, {g.indexer_head_dim});
     target.output = artifact::materialized_linear(backing, attention.output,
                                                   static_cast<std::int32_t>(g.hidden),
                                                   g.query_size());
@@ -668,7 +714,7 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     if (runtime.mtp_head.present) {
         MtpHeadWeights& head = runtime.mtp_head;
         head.embedding_norm  = artifact::materialized_tensor(
-            backing, plan.mtp.embedding_norm, NumericFormat::BF16,
+            backing, plan.mtp.embedding_norm, plan.mtp.embedding_norm_format,
             {static_cast<std::int32_t>(g.hidden)});
         head.hidden_norm = artifact::materialized_tensor(
             backing, plan.mtp.hidden_norm, NumericFormat::FP32,
@@ -713,8 +759,12 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         const HostObject& table = host_bank->object(plan.ple_table);
         ple.table.rows          = table.device;
         ple.table.row_count     = g.ple_table_rows;
-        ple.table.row_bytes     = g.ple_table_row_bytes();
+        ple.table.format        = plan.ple_table_format;
+        ple.table.row_bytes     = plan.ple_table_format == ops::NgramPleTableFormat::Fp8RowBf16
+                                      ? g.ple_head_dim
+                                      : g.ple_table_row_bytes();
         ple.table.head_dim      = g.ple_head_dim;
+        ple.table.scale_plane_offset = plan.ple_table_scale_offset;
     }
 }
 

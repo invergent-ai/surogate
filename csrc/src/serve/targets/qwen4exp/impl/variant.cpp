@@ -121,6 +121,7 @@ struct ResidualDump {
     std::string dir;
     int forward = 0;
     int limit   = 0;
+    int skip    = 0;
 };
 
 ResidualDump& residual_dump() {
@@ -129,10 +130,25 @@ ResidualDump& residual_dump() {
         if (const char* raw = std::getenv("SUROGATE_SERVE_DUMP_RESIDUAL"); raw != nullptr && *raw) {
             out.dir   = raw;
             out.limit = 2;
+            // SUROGATE_SERVE_DUMP_SKIP=N: the first N qualifying forwards (the server's warmup ones) are
+            // not written, the next two are.
+            if (const char* skip = std::getenv("SUROGATE_SERVE_DUMP_SKIP"); skip != nullptr && *skip) {
+                out.skip = std::atoi(skip);
+                out.limit += out.skip;
+            }
         }
         return out;
     }();
     return dump;
+}
+
+// SUROGATE_SERVE_DUMP_ALL_BLOCKS=1: the per-block intermediates of every layer, not only layers 0-1.
+bool dump_all_blocks() {
+    static const bool all = [] {
+        const char* raw = std::getenv("SUROGATE_SERVE_DUMP_ALL_BLOCKS");
+        return raw != nullptr && raw[0] == '1';
+    }();
+    return all;
 }
 
 void dump_tensor(const Tensor& tensor, const std::string& name, int forward, cudaStream_t stream) {
@@ -154,21 +170,40 @@ void dump_tensor(const Tensor& tensor, const std::string& name, int forward, cud
 int g_dump_layer = -1;
 int g_dump_block = 0; // mixes seen in the current layer: 0 = mixer block, 1 = MLP block
 
+// SUROGATE_SERVE_DUMP_MIN_COLUMNS=N: forwards narrower than N columns (warmup and captured decode steps) are not
+// counted or written. A forward under CUDA graph capture is never counted (the dump synchronises the stream).
+int dump_min_columns() {
+    static const int min = [] {
+        const char* raw = std::getenv("SUROGATE_SERVE_DUMP_MIN_COLUMNS");
+        return raw != nullptr && *raw ? std::atoi(raw) : 0;
+    }();
+    return min;
+}
+
+bool stream_capturing(cudaStream_t stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone;
+}
+
 void maybe_dump_layer(int layer, const Tensor& residual, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
     if (dump.dir.empty() || residual.ne[1] > 64) { return; }
+    if (residual.ne[1] < dump_min_columns() || stream_capturing(stream)) {
+        if (layer == 0) { g_dump_layer = -1; }
+        return;
+    }
     if (layer == 0) { dump.forward += 1; }
     g_dump_layer = layer;
     g_dump_block = 0;
-    if (dump.forward > dump.limit) { return; }
+    if (dump.forward > dump.limit || dump.forward <= dump.skip) { return; }
     dump_tensor(residual, "f" + std::to_string(dump.forward) + "_layer" + std::to_string(layer),
                 dump.forward, stream);
 }
 
 void maybe_dump_block(const char* tag, const Tensor& tensor, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
-    if (dump.dir.empty() || tensor.ne[1] > 64 || dump.forward > dump.limit || g_dump_layer < 0 ||
-        g_dump_layer > 1) {
+    if (dump.dir.empty() || tensor.ne[1] > 64 || dump.forward > dump.limit || dump.forward <= dump.skip ||
+        g_dump_layer < 0 || (g_dump_layer > 1 && !dump_all_blocks()) || stream_capturing(stream)) {
         return;
     }
     dump_tensor(tensor,
@@ -179,7 +214,10 @@ void maybe_dump_block(const char* tag, const Tensor& tensor, cudaStream_t stream
 
 void maybe_dump_final(const Tensor& hidden, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
-    if (dump.dir.empty() || hidden.ne[1] > 64 || dump.forward > dump.limit) { return; }
+    if (dump.dir.empty() || hidden.ne[1] > 64 || dump.forward > dump.limit || dump.forward <= dump.skip ||
+        hidden.ne[1] < dump_min_columns() || stream_capturing(stream)) {
+        return;
+    }
     dump_tensor(hidden, "f" + std::to_string(dump.forward) + "_final", dump.forward, stream);
 }
 
@@ -402,7 +440,8 @@ void Variant::layer_prologue(const ModelView& model, int layer, Tensor& residual
 
 void Variant::debug_probe(const char* tag, const Tensor& tensor, std::int32_t /*layer_count*/, cudaStream_t stream) {
     ResidualDump& dump = residual_dump();
-    if (dump.dir.empty() || dump.forward > dump.limit || g_dump_layer < 0 || g_dump_layer > 1) {
+    if (dump.dir.empty() || dump.forward > dump.limit || dump.forward <= dump.skip || g_dump_layer < 0 ||
+        (g_dump_layer > 1 && !dump_all_blocks()) || stream_capturing(stream)) {
         return;
     }
     // Flatten to [ne0, rest] so the dump header describes the payload.
@@ -501,12 +540,22 @@ void Variant::mtp_fold(const ModelView& model, const Tensor& embedding, const Te
     const std::int32_t tokens = embedding.ne[1];
     auto scope = workspace.scope();
 
-    // The two inputs, each under its own norm. `hidden` is the wide residual, so its norm is
-    // per stream -- the same first line the layer mixers run.
+    // The two inputs, each under its own norm. `hidden` is the wide residual, and its norm
+    // (`pre_fc_norm_hidden`, a [streams * hidden] gain) takes ONE mean square over all of it:
+    // the reference flattens the streams before the norm (SGLang qwen4_exp_mtp.py
+    // `_fuse_residual_linear_shared`, vLLM qwen4_exp mtp.py `pre_fc_norm_hidden(...flatten(-2))`),
+    // unlike the layer mixers' per-stream norms. A per-stream norm here rescaled each stream by
+    // its own RMS and cost the draft head acceptance, the most on its autoregressive steps.
     Tensor e = workspace.alloc(DType::BF16, {g.hidden, tokens});
     Tensor h = workspace.alloc(DType::BF16, {g.residual, tokens});
     ops::rmsnorm(embedding, head.embedding_norm, g.rms_epsilon, false, e, stream);
-    ops::hyper_connection_norm(hidden, head.hidden_norm, g.hc_streams, g.rms_epsilon, h, stream);
+    static const bool stream_norm = std::getenv("SUROGATE_SERVE_QWEN4_MTP_STREAM_NORM") != nullptr;
+    if (stream_norm) {
+        // The earlier per-stream form, kept only to measure the difference.
+        ops::hyper_connection_norm(hidden, head.hidden_norm, g.hc_streams, g.rms_epsilon, h, stream);
+    } else {
+        ops::rmsnorm(hidden.view({g.residual, tokens}), head.hidden_norm, g.rms_epsilon, false, h, stream);
+    }
 
     // One matmul over [e; h_s] per stream. The pack puts the stream fastest, so the result
     // read as [kHcWidth, tokens] is already stream-major within each column.

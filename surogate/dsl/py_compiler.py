@@ -1707,6 +1707,8 @@ def compile_model_spec(
                 "activation",
                 "sliding_rope_type",
                 "full_rope_type",
+                # dispatch-PP boundary names (csrc DslModel::stage_boundary_names), e.g. qwen4_exp's wide residual.
+                "stage_boundary_fields",
             }
             _important_int_attrs = {"d_ff"}
             _important_float_attrs = {

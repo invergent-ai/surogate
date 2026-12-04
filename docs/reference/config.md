@@ -27,6 +27,20 @@ This page lists every configuration option in Surogate, with what it does, its d
 | `rope_scaling`  | string | `null`      | Type of RoPE scaling. Pass a string like `"linear"`, `"dynamic"`, or `"yarn"` along with `max_model_len` to automatically configure rope_scaling. Alternatively, pass a JSON string like `'{"factor": 2.0, "type": "yarn"}'` to directly override the rope_scaling in the model's config. |
 | `torch_dtype`   | string | auto-detect | PyTorch data type for model weights. Options: `"bfloat16"`, `"float16"`, `"float32"`. Automatically detected from model config if not specified.                                                                                                                                          |
 
+### Checkpoints that ship Python
+
+The trainer loads configs, tokenizers and processors with `trust_remote_code=True`, so a checkpoint whose
+`auto_map` points at Python files it ships (or at another Hub repository's code) would run that code. The
+environment variable `SUROGATE_ALLOW_REMOTE_CODE` sets the policy:
+
+| Value | Effect |
+| ----- | ------ |
+| unset | Refuse such a checkpoint for Qwen4 (`qwen4_moe`), whose shipped Python the trainer never needs; other models load as before. |
+| `0`   | Refuse it for every model, including Hub ids, whose shipped Python cannot be checked before download. |
+| `1`   | Allow it (after you have reviewed that code). |
+
+Train a refused checkpoint from a directory that holds its configs and weights without the `*.py` files and `auto_map` entries.
+
 ## Recomputation
 
 Recomputation saves memory at the cost of extra compute: activations are recomputed during the backward pass instead of being stored. The [Memory guide](../guides/memory.md) shows when to reach for it.

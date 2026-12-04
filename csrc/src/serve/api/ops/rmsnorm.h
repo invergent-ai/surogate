@@ -13,8 +13,9 @@ namespace sinfer::ops {
  *   gain[d]  = unit_offset ? 1 + weight[d] : weight[d]
  *   ideal[d,r] = x[d,r] * inv_r * gain[d].
  *
- * `x` is BF16 or FP32 and `out` is BF16 with the same contiguous shape; weight is BF16 [D], and eps
- * is positive and finite. Input, weight, and output must not overlap. The oracle evaluates `ideal`
+ * `x` is BF16 or FP32 and `out` is BF16 with the same contiguous shape; weight is BF16 or FP32 [D]
+ * (FP32 for a gain BF16 cannot hold, such as a folded `1 + w`; a FP32 gain holding BF16 values
+ * gives the BF16 gain's bits), and eps is positive and finite. Input, weight, and output must not overlap. The oracle evaluates `ideal`
  * naively in FP64 from the represented inputs. The BF16 output is promoted and compared directly
  * with that result; output storage rounding belongs to the Op's numerical criterion, not the
  * oracle. Kernel reduction, staging, and accumulator precision are implementation choices. There

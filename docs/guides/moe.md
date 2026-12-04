@@ -11,6 +11,7 @@ Supported models:
 | Qwen3-MoE-30B-A3B       | qwen3_moe    | 128     | 8              |
 | GPT-OSS-20B             | gpt_oss      | 128     | 4              |
 | Nemotron-H (MoE layers) | nemotron_h   | 64      | 4              |
+| Qwen4-35B-A3B (NVFP4 release; LoRA under dispatch-PP) | qwen4_moe | 256 + 1 shared | 8 |
 
 ## Pre-training from Scratch
 
@@ -94,6 +95,12 @@ warmup_ratio: 0.15
 max_grad_norm: 0.5
 use_cuda_graphs: false
 ```
+
+With `gate_proj` / `up_proj` / `down_proj` targeted, a model's shared expert is adapted too. Add the
+pseudo-target `no_shared_expert` to adapt the routed experts only (the exported adapter then holds
+`mlp.experts.N.*` tensors only). Qwen4-35B-A3B needs it for serving: the engine runs its BF16 shared
+expert on the native route and accepts routed-expert adapters only, at ranks that are multiples of 8
+up to 32.
 
 ## QLoRA for MoE Models
 

@@ -723,6 +723,9 @@ private:
     /// the layer doesn't rotate, parity probes are armed or the op declines the geometry -- the
     /// caller then runs ops::rmsnorm and ops::rope as before. A layer that owns no key planes
     /// normalises and rotates its queries alone.
+    /// The checkpoint's K/V FP4 round trip on freshly projected, normalised and rotated keys and
+    /// values, in place, before any attention reads or caches them; nothing when it is off.
+    void round_trip_kv(Tensor& key, Tensor& value, cudaStream_t stream) const;
     bool fused_qk_norm_rope(const Tensor* q_norm, const Tensor* k_norm, int layer, const Tensor& q,
                             const Tensor& k, Tensor& qn, Tensor& kn, const Tensor& rope_positions,
                             bool owns_kv, cudaStream_t stream);
@@ -838,6 +841,9 @@ private:
     Tensor& prefill_hidden_;
     std::uint32_t prefill_chunk_;
     std::uint32_t text_kv_base_;
+    /// Whether keys and values go through the FP4 round trip before they are attended or
+    /// cached (geometry.kv_fp4_round_trip; SUROGATE_SERVE_KV_FP4_ROUND_TRIP=0/1 overrides it).
+    bool kv_fp4_round_trip_                               = false;
     const Tensor* active_cache_positions_                 = nullptr;
     const Tensor* active_rope_positions_                  = nullptr;
     const Tensor* active_kv_table_rows_                   = nullptr;

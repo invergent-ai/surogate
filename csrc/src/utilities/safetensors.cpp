@@ -214,6 +214,17 @@ SafeTensorsReader::SafeTensorsReader(const std::string& file_name) {
     }
 }
 
+namespace {
+/// Item size of safetensors dtypes the trainer reads only as raw bytes; 0 for every other name.
+int opaque_itemsize(std::string_view dtype) {
+    if (dtype == "I64" || dtype == "U64" || dtype == "F64") return 8;
+    if (dtype == "U32") return 4;
+    if (dtype == "I16" || dtype == "U16") return 2;
+    if (dtype == "BOOL") return 1;
+    return 0;
+}
+}  // namespace
+
 /**
  * @brief Parse a single `.safetensors` file and append all tensor entries to this reader.
  *
@@ -235,10 +246,20 @@ void SafeTensorsReader::parse_single_file(const std::string& file_path) {
             continue;
         }
 
-        ETensorDType dtype = dtype_from_str(el.value()["dtype"].get<std::string_view>());
+        const auto dtype_name = el.value()["dtype"].get<std::string_view>();
         auto shape = el.value()["shape"].get<std::vector<long>>();
         auto begin = el.value()["data_offsets"][0].get<std::ptrdiff_t>();
         auto end = el.value()["data_offsets"][1].get<std::ptrdiff_t>();
+        ETensorDType dtype;
+        if (opaque_itemsize(dtype_name) > 0) {
+            // A dtype the trainer has no type for (I64, U64, F64, I16, U16, U32, BOOL; e.g. a Qwen4 release's
+            // n-gram hash constants): a raw byte vector, so the checkpoint still opens and its owner can read the
+            // bytes. No DSL parameter maps to such a tensor.
+            dtype = ETensorDType::BYTE;
+            shape = {static_cast<long>(end - begin)};
+        } else {
+            dtype = dtype_from_str(dtype_name);
+        }
 
         mEntries.emplace_back(
             SafeTensorEntry{name, shape, dtype, file_path, cu_file, this, begin + offset, end + offset});

@@ -1626,6 +1626,26 @@ NB_MODULE(_surogate, m) {
             "Debug-only dispatch-PP: round-robin backward dispatch of contiguous block stages across "
             "the GPU pool with a CPU-boundary gradient handoff; returns per-block weight-grad L2 norms.")
         .def(
+            "set_routing_freeze",
+            [](MultiGPUPyTrainer* trainer, int mode) {
+                nb::list out;
+                for (const auto& [records, misses] : trainer->set_routing_freeze(mode)) {
+                    out.append(nb::make_tuple(records, misses));
+                }
+                return out;
+            },
+            nb::arg("mode"),
+            "Routing freeze for finite-difference checks on the dispatch-PP pipeline: 1 records each MoE layer's "
+            "selected experts per window, 2 replays the records, 0 frees them. Returns per GPU (records, replay "
+            "misses) before the switch.")
+        .def(
+            "memory_report",
+            [](MultiGPUPyTrainer* trainer, int gpu) { return trainer->memory_report(gpu); },
+            nb::arg("gpu"),
+            "Device memory of one GPU by owner (bytes): quantized-base weight manager (wm.*), the parameter "
+            "store's own parameters (params.*), phase arenas (arena.*), run-state stack, LoRA weights, "
+            "cudaMemGetInfo used / total.")
+        .def(
             "dispatch_pp_weight_residency",
             [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_weight_residency(); },
             "Debug-only dispatch-PP: per-GPU weight-residency snapshot (total device-resident weight "
@@ -1753,6 +1773,34 @@ NB_MODULE(_surogate, m) {
             },
             nb::arg("opt_config"),
             "Apply the last deferred (stale) dispatch-PP gradients, if any.")
+        .def(
+            "last_logprob_argmax",
+            [](MultiGPUPyTrainer* trainer) {
+                const auto& am = trainer->last_logprob_argmax();
+                const std::size_t n = am.size();
+                auto* data = new std::int32_t[n];
+                std::copy(am.begin(), am.end(), data);
+                nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<std::int32_t*>(p); });
+                return nb::ndarray<nb::numpy, std::int32_t, nb::ndim<1>>(data, {n}, owner);
+            },
+            "Top-1 token per position of the last scoring pass, flat in the same layout as its log-probs; -1 "
+            "where the target was masked. compute_logprobs fills it only with SUROGATE_LOGPROB_ARGMAX=1 and "
+            "leaves it empty otherwise. dispatch_pp_forward_logprobs_multigpu fills it only with "
+            "SUROGATE_LOGPROB_NO_GRAD=1 (-1 also for the windows the pass did not run) and leaves all -1 "
+            "otherwise.")
+        .def(
+            "set_moe_act_input_scales",
+            [](MultiGPUPyTrainer* trainer, nb::ndarray<float, nb::ndim<3>, nb::c_contig> scales) {
+                if (scales.shape(1) != 2) {
+                    throw std::invalid_argument("set_moe_act_input_scales: expected [layers][2][experts]");
+                }
+                trainer->set_moe_act_input_scales(scales.data(),
+                                                  static_cast<int>(scales.shape(0)),
+                                                  static_cast<int>(scales.shape(2)));
+            },
+            nb::arg("scales"),
+            "W4A4 emulation of routed NVFP4 experts (SUROGATE_TRAIN_W4A4_EMULATION=1): the checkpoint's per-expert "
+            "ModelOpt input_scale as float32 [layers][2][experts] (0 = gate/up input, 1 = down input).")
         .def(
             "dispatch_pp_last_grad_norm",
             [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_last_grad_norm(); },

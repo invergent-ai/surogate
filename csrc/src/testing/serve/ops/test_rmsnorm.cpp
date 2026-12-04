@@ -234,6 +234,95 @@ int run_unweighted_case(const char* label, const Shape& shape, std::uint32_t see
     return failures;
 }
 
+
+/// An FP32 gain (a folded `1 + w` that BF16 cannot hold: Qwen4's indexer and NextN gains).
+///
+/// First, an FP32 gain that holds BF16 values must give the BF16 gain's bits on every route --
+/// the kernels widen both to FP32 and nothing else changes -- for the plain, offset, accumulate
+/// and FP32-input forms. Then a folded gain `1 + w` with w off the BF16 grid, against the FP64
+/// oracle: within the op's criterion, and no further from the oracle than the BF16-rounded gain
+/// the artifacts used to store (the error the FP32 storage removes).
+int run_fp32_gain_case(const char* label, const Shape& shape, bool unit_offset, std::uint32_t seed,
+                       bool accumulate = false, bool fp32_input = false) {
+    const std::size_t count = shape.elements();
+    std::vector<float> input(count), weight(shape.d), prior(count);
+    fill_uniform(input, seed, -4.0F, 4.0F);
+    fill_uniform(weight, seed + 1U, unit_offset ? -0.5F : 0.25F, unit_offset ? 0.5F : 1.75F);
+    fill_uniform(prior, seed + 2U, -8.0F, 8.0F);
+    round_to_bf16(input);
+    round_to_bf16(weight);
+    round_to_bf16(prior);
+    int failures = 0;
+
+    const auto run = [&](const Tensor& gain, std::vector<std::uint16_t>& out_bits) {
+        DeviceInput device_input = make_input(input, false);
+        DeviceBuffer input_fp32  = to_device(input);
+        Tensor input_tensor = fp32_input ? Tensor(input_fp32.p, DType::FP32, {shape.d, shape.rows * shape.tokens})
+                                         : tensor_for(device_input.data, shape);
+        DeviceInput out_storage = make_input(prior, false);
+        Tensor out_tensor = fp32_input ? Tensor(out_storage.data, DType::BF16, {shape.d, shape.rows * shape.tokens})
+                                       : tensor_for(out_storage.data, shape);
+        if (accumulate) {
+            ops::rmsnorm_add(input_tensor, gain, kEps, unit_offset, out_tensor, nullptr);
+        } else {
+            ops::rmsnorm(input_tensor, gain, kEps, unit_offset, out_tensor, nullptr);
+        }
+        cuda_synchronize();
+        out_bits = from_device<std::uint16_t>(out_storage.data, count);
+    };
+
+    // (1) FP32 gain holding BF16 values == BF16 gain, bit for bit.
+    DeviceInput bf16_gain = make_input(weight, false);
+    DeviceBuffer fp32_gain = to_device(weight);
+    std::vector<std::uint16_t> from_bf16, from_fp32;
+    run(Tensor(bf16_gain.data, DType::BF16, {shape.d}), from_bf16);
+    run(Tensor(fp32_gain.p, DType::FP32, {shape.d}), from_fp32);
+    failures += verify_exact((std::string(label) + " FP32 gain == BF16 gain").c_str(), from_fp32, from_bf16);
+
+    if (accumulate || !unit_offset) { return failures; }
+    // (2) A folded gain off the BF16 grid: g = 1 + w in FP32, against the oracle on g, compared
+    // with the stored bf16(g) the artifacts used to carry (unit_offset off, the gain is folded).
+    std::vector<float> folded(shape.d), folded_bf16(shape.d), zero(shape.d, 0.0F);
+    std::vector<float> small(shape.d);
+    fill_uniform(small, seed + 3U, -0.3F, 0.3F);
+    round_to_bf16(small);
+    for (std::int32_t i = 0; i < shape.d; ++i) {
+        folded[i]      = 1.0F + small[i];
+        folded_bf16[i] = bf16_to_f32(f32_to_bf16(folded[i]));
+    }
+    const std::vector<double> reference = rmsnorm_oracle(input, folded, shape, false);
+    const bool saved = unit_offset;
+    unit_offset = false;
+    DeviceBuffer folded_gain = to_device(folded);
+    DeviceInput folded_old   = make_input(folded_bf16, false);
+    std::vector<std::uint16_t> exact_bits, old_bits;
+    run(Tensor(folded_gain.p, DType::FP32, {shape.d}), exact_bits);
+    run(Tensor(folded_old.data, DType::BF16, {shape.d}), old_bits);
+    unit_offset = saved;
+    std::vector<double> exact(count), old(count);
+    double err_exact = 0.0, err_old = 0.0, norm = 0.0;
+    for (std::size_t i = 0; i < count; ++i) {
+        exact[i] = bf16_to_f32(exact_bits[i]);
+        old[i]   = bf16_to_f32(old_bits[i]);
+        err_exact += (exact[i] - reference[i]) * (exact[i] - reference[i]);
+        err_old += (old[i] - reference[i]) * (old[i] - reference[i]);
+        norm += reference[i] * reference[i];
+    }
+    // Relative L2 only: the gross per-value bound is the BF16 output's own half ulp at these
+    // magnitudes (values just above 2 round by up to 0.0078), whatever the gain's width.
+    const double rel_exact = std::sqrt(err_exact / norm), rel_old = std::sqrt(err_old / norm);
+    std::cout << label << ": folded gain rel-L2 vs FP64 oracle: FP32 gain " << rel_exact
+              << ", bf16(1 + w) gain " << rel_old << "\n";
+    if (!(rel_exact <= rmsnorm_bf16_criterion().relative_l2)) {
+        std::cout << "FAIL " << label << ": FP32 folded gain rel-L2 " << rel_exact << " over the op's bound\n";
+        ++failures;
+    }
+    if (!(rel_exact <= rel_old)) {
+        std::cout << "FAIL " << label << ": the FP32 gain is further from the oracle than bf16(1 + w)\n";
+        ++failures;
+    }
+    return failures;
+}
 } // namespace
 
 int main() {
@@ -303,6 +392,19 @@ int main() {
                                     true);
     failures += run_unweighted_case("rmsnorm unweighted near-zero [256,8]", {256, 8}, 1509U,
                                     1.0e-5F);
+    // FP32 gains on every route: d128 (indexer query heads [128, 4, T]), warp (256), d2048 (the
+    // NextN embedding norm), CTA (768), generic (130), unaligned-free FP32 input, and accumulate.
+    failures += run_fp32_gain_case("rmsnorm FP32 gain plain [128,4,9]", {128, 4, 9}, false, 1701U);
+    failures += run_fp32_gain_case("rmsnorm FP32 gain offset [128,4,9]", {128, 4, 9}, true, 1702U);
+    failures += run_fp32_gain_case("rmsnorm FP32 gain offset [256,4,9]", {256, 4, 9}, true, 1703U);
+    failures += run_fp32_gain_case("rmsnorm FP32 gain plain [2048,5]", {2048, 5}, false, 1704U);
+    failures += run_fp32_gain_case("rmsnorm FP32 gain offset [2048,5]", {2048, 5}, true, 1705U);
+    failures += run_fp32_gain_case("rmsnorm FP32 gain offset [768,37]", {768, 37}, true, 1706U);
+    failures += run_fp32_gain_case("rmsnorm FP32 gain offset [130,9]", {130, 9}, true, 1707U);
+    failures += run_fp32_gain_case("rmsnorm FP32 gain fp32-input offset [2048,3]", {2048, 3}, true, 1708U,
+                                   false, true);
+    failures += run_fp32_gain_case("rmsnorm_add FP32 gain plain [2048,5]", {2048, 5}, false, 1709U, true);
+    failures += run_fp32_gain_case("rmsnorm_add FP32 gain offset [128,32]", {128, 32}, true, 1710U, true);
     std::cout << (failures ? "FAIL" : "OK") << " rmsnorm\n";
     return failures ? 1 : 0;
 }

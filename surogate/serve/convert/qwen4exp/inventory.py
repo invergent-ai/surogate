@@ -74,8 +74,8 @@ def build_text_core_specs(g: Geometry) -> tuple[TensorSpec, ...]:
                         BF16,
                     ),
                     tensor_spec(prefix + "attention/indexer/key", (g.indexer_head_dim, g.hidden), BF16),
-                    tensor_spec(prefix + "attention/indexer/query_norm", (g.indexer_head_dim,), BF16),
-                    tensor_spec(prefix + "attention/indexer/key_norm", (g.indexer_head_dim,), BF16),
+                    tensor_spec(prefix + "attention/indexer/query_norm", (g.indexer_head_dim,), FP32),
+                    tensor_spec(prefix + "attention/indexer/key_norm", (g.indexer_head_dim,), FP32),
                 )
             )
         else:
@@ -119,7 +119,7 @@ def build_mtp_specs(g: Geometry) -> tuple[TensorSpec, ...]:
     prefix = "mtp/"
     layer = prefix + "layer/"
     specs: list[TensorSpec] = [
-        tensor_spec(prefix + "embedding_norm", (g.hidden,), BF16),
+        tensor_spec(prefix + "embedding_norm", (g.hidden,), FP32),
         tensor_spec(prefix + "hidden_norm", (g.residual,), FP32),
         tensor_spec(prefix + "input_projection", (g.hidden, 2 * g.hidden), W8),
     ]
@@ -132,8 +132,8 @@ def build_mtp_specs(g: Geometry) -> tuple[TensorSpec, ...]:
             tensor_spec(layer + "attention/output", (g.hidden, g.query_size), W8),
             tensor_spec(layer + "attention/indexer/query", (g.indexer_heads * g.indexer_head_dim, g.hidden), BF16),
             tensor_spec(layer + "attention/indexer/key", (g.indexer_head_dim, g.hidden), BF16),
-            tensor_spec(layer + "attention/indexer/query_norm", (g.indexer_head_dim,), BF16),
-            tensor_spec(layer + "attention/indexer/key_norm", (g.indexer_head_dim,), BF16),
+            tensor_spec(layer + "attention/indexer/query_norm", (g.indexer_head_dim,), FP32),
+            tensor_spec(layer + "attention/indexer/key_norm", (g.indexer_head_dim,), FP32),
         )
     )
     specs.extend(_hyper_connection_specs(g, layer + "hc_ffn/", with_inject=True))

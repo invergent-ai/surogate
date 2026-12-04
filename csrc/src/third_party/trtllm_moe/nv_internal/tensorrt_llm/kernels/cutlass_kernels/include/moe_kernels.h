@@ -13,6 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+/*
+ * Modified for the surogate serving engine (2026): MoeAdapterHook, through which the engine adds
+ * routed LoRA deltas between the runner's GEMMs; the changes are marked "Serving-engine addition".
+ * See csrc/src/third_party/trtllm_moe/NOTICE.
+ */
 
 #pragma once
 #include <algorithm>
@@ -88,6 +93,29 @@ struct LoraParams {
 };
 
 namespace cutlass_kernels {
+// Serving-engine addition (not upstream; see NOTICE): a caller's routed-adapter deltas between
+// the runner's GEMMs. `fc1` runs after the first grouped GEMM has written its gated
+// [rows][2 * inter] product (the gemm's output type, [linear; gate] per row) and before the
+// activation reads it; `fc2` after the second grouped GEMM has written its unweighted
+// [rows][hidden] product and before the finalize kernel weights and sums it. Rows are the
+// runner's permuted (expert-sorted) rows; `runMoe` fills in the call's maps before either fires.
+// Installed per thread around one `runMoe` (the runner's GEMM steps are static members, so a
+// thread-local is how they see it); null everywhere else, which leaves the runner as upstream.
+struct MoeAdapterHook {
+  void (*fc1)(MoeAdapterHook const& hook, void* fc1_output, cudaStream_t stream) = nullptr;
+  void (*fc2)(MoeAdapterHook const& hook, void* fc2_output, cudaStream_t stream) = nullptr;
+  void* context = nullptr;
+  int64_t const* expert_first_token_offset = nullptr;
+  int const* permuted_row_to_unpermuted_row = nullptr;
+  int64_t expanded_num_rows = 0;
+  int64_t num_rows = 0;
+};
+
+inline MoeAdapterHook*& moeAdapterHook() {
+  static thread_local MoeAdapterHook* hook = nullptr;
+  return hook;
+}
+
 static inline size_t pad_to_multiple_of_16(size_t const& input) {
   static constexpr int ALIGNMENT = 16;
   return ALIGNMENT * ((input + ALIGNMENT - 1) / ALIGNMENT);

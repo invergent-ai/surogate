@@ -26,7 +26,7 @@ import torch
 #: whose vision towers the serving engine can bind: a family that cannot reach the engine
 #: tower cannot reach this function either.
 MROPE_FAMILIES = frozenset(
-    {"qwen3_5", "qwen3_5_moe", "qwen3_vl", "qwen3_vl_moe", "qwen4_exp"}
+    {"qwen3_5", "qwen3_5_moe", "qwen3_vl", "qwen3_vl_moe", "qwen4_exp", "qwen4_moe"}
 )
 
 #: The modality codes the processor writes into `mm_token_type_ids`.

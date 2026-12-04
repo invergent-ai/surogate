@@ -550,8 +550,8 @@ void CompiledExecutor::snapshot_forward_execution_state() {
 void CompiledExecutor::clear_inject_named() {
     // Recycle the active inject buffers instead of cudaFree -- cudaFree is a device-wide sync
     // point, and this is called once per dispatch stage (~hundreds of times per step).
-    for (void* p : mInjectBuffers) {
-        if (p) mInjectPool.push_back(p);
+    for (auto& [p, bytes] : mInjectBuffers) {
+        if (p) mInjectPool[bytes].push_back(p);
     }
     mInjectBuffers.clear();
     mInjectNamed.clear();
@@ -564,33 +564,43 @@ void CompiledExecutor::clear_inject_named() {
 void CompiledExecutor::apply_named_inject() {
     if (mInjectNamed.empty()) return;
     // Recycle any still-active buffers (defensive; clear_inject_named normally drains them).
-    for (void* p : mInjectBuffers) {
-        if (p) mInjectPool.push_back(p);
+    for (auto& [p, size] : mInjectBuffers) {
+        if (p) mInjectPool[size].push_back(p);
     }
     mInjectBuffers.clear();
+    // Pooled buffers of a size this inject does not use are stale (the window's token count changed): free them,
+    // so the pool holds only the current boundary sizes.
+    for (auto it = mInjectPool.begin(); it != mInjectPool.end();) {
+        bool used = false;
+        for (const auto& item : mInjectNamed) {
+            used = used || item.second.size() == it->first;
+        }
+        if (used) {
+            ++it;
+            continue;
+        }
+        for (void* p : it->second) {
+            if (p) cudaFree(p);
+        }
+        it = mInjectPool.erase(it);
+    }
     int dev = 0;
     cudaGetDevice(&dev);
     const long H = static_cast<long>(mConfig.HiddenSize);
     for (auto& [name, bytes] : mInjectNamed) {
         if (bytes.empty()) continue;
-        // Boundary tensors are all [B,T,H] bf16 -> identical size. Reuse a pooled device buffer;
-        // only (re)allocate when the pool is empty or the size changed. This removes a per-call
-        // cudaMalloc/cudaFree pair -- each a device-wide sync that serialized the pipeline.
-        if (mInjectBufBytes != bytes.size()) {
-            for (void* p : mInjectPool) {
-                if (p) cudaFree(p);
-            }
-            mInjectPool.clear();
-            mInjectBufBytes = bytes.size();
-        }
+        // Reuse a pooled device buffer of exactly this byte size (boundaries may differ in width, e.g. a wide
+        // residual next to a hidden-wide sublayer output); allocate only when that size's pool is empty. This
+        // removes a per-call cudaMalloc/cudaFree pair -- each a device-wide sync that serialized the pipeline.
         void* buf = nullptr;
-        if (!mInjectPool.empty()) {
-            buf = mInjectPool.back();
-            mInjectPool.pop_back();
+        auto& pool = mInjectPool[bytes.size()];
+        if (!pool.empty()) {
+            buf = pool.back();
+            pool.pop_back();
         } else {
             CUDA_CHECK(cudaMalloc(&buf, bytes.size()));
         }
-        mInjectBuffers.push_back(buf);
+        mInjectBuffers.emplace_back(buf, bytes.size());
         CUDA_CHECK(cudaMemcpyAsync(buf, bytes.data(), bytes.size(), cudaMemcpyHostToDevice,
                                    mRunState.MainStream));
         Tensor t{};
@@ -598,7 +608,12 @@ void CompiledExecutor::apply_named_inject() {
         t.Rank = 3;
         t.Sizes[0] = mB;
         t.Sizes[1] = mT;
-        t.Sizes[2] = H;
+        // [B, T, width] BF16: the width is whatever the boundary carries -- H for the usual residual / sublayer
+        // output, hc_count * H for a hyper-connected model's residual streams.
+        const long tokens = static_cast<long>(mB) * static_cast<long>(mT);
+        t.Sizes[2] = tokens > 0 && bytes.size() % (static_cast<std::size_t>(tokens) * 2) == 0
+                         ? static_cast<long>(bytes.size() / (static_cast<std::size_t>(tokens) * 2))
+                         : H;
         t.Device = dev;
         t.Data = static_cast<std::byte*>(buf);
         bind_tensor(name, t);

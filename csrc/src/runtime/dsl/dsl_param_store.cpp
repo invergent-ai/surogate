@@ -276,6 +276,16 @@ const Tensor& DslParamStore::get(const std::string& name) const {
     return it->second.tensor;
 }
 
+std::pair<std::size_t, std::size_t> DslParamStore::local_device_bytes() const {
+    std::size_t blocks = 0, rest = 0;
+    for (const auto& [name, entry] : mParams) {
+        if (entry.external || entry.managed_by_weight_manager || entry.storage_alias) continue;
+        if (entry.tensor.Data == nullptr || entry.tensor.Device < 0) continue;
+        (name.find("blocks[") != std::string::npos ? blocks : rest) += entry.tensor.bytes();
+    }
+    return {blocks, rest};
+}
+
 bool DslParamStore::has(const std::string& name) const {
     return mParams.find(name) != mParams.end();
 }

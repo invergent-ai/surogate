@@ -316,6 +316,38 @@ can move slightly depending on what else the server is batching. Two runs of a d
 benchmark under load agreed on 99.4% of choices. Measure agreement on your own requests before
 you replace a BF16 deployment.
 
+## Qwen4-35B-A3B in NVFP4
+
+Qwen4-35B-A3B has the Qwen3.8-Flash-Next architecture: hybrid linear and sparse attention, four
+residual streams, an n-gram memory, a shared-expert mixture and an MTP head. Its ModelOpt NVFP4
+release (`MIXED_PRECISION`: NVFP4 routed experts, an FP8 n-gram table, everything else BF16) is
+converted once and then served. One 32 GB card holds the text model at a 262,144-token context;
+the 19 GiB n-gram table stays in host RAM. Each engine pins its own copy; with
+`SUROGATE_SERVE_SHARED_HOST_FILES=1` the engines on a host share one copy in `/dev/shm` (see the
+[CLI reference](cli.md#environment)).
+
+The release ships its reference tokenizer as Python; prepare from a directory that holds the
+release's configs and shards and the files of its `tokenizer-compat/` folder instead, so no
+checkpoint code runs:
+
+```bash
+R=~/models/Qwen4-35B-A3B-NVFP4; S=~/models/qwen4-src; mkdir -p "$S"
+for f in config.json generation_config.json hf_quant_config.json model.safetensors.index.json; do
+  ln -sfn "$R/$f" "$S/$f"; done
+for f in "$R"/model-*.safetensors "$R"/tokenizer-compat/*; do ln -sfn "$f" "$S/"; done
+python -m surogate.serve.convert.qwen4exp.checkpoint --model "$S" --out ~/models/qwen4-35b-a3b.sinfer \
+  --dense bf16 --ple-table fp8 --no-draft-head
+surogate serve ~/models/qwen4-35b-a3b.sinfer --port 8080 --max-model-len 262144 --kv-capacity auto \
+  --enable-auto-tool-choice
+```
+
+`--dense bf16` and `--ple-table fp8` keep the release's own numbers (the defaults, W8 dense
+layers and an IQ4_NL table, save memory at a small accuracy cost). The model reads its
+full-attention K and V after an FP4 round trip (one E4M3 scale per 16 values), as it was
+trained; the converter records this in the artifact and the engine applies it. Reasoning effort
+(`xhigh`, `high`, `low`, `off`) goes in the request's `reasoning_effort` field. Routed-expert
+LoRA adapters are supported (see [LoRA adapters](cli.md#lora-adapters)).
+
 ## A model larger than the card
 
 When a model's weights don't fit in GPU memory, you can keep part of it in system RAM (see

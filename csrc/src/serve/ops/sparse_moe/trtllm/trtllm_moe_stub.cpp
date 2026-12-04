@@ -29,7 +29,8 @@ void prepare(const Geometry&, const Nvfp4RoutedExperts&, std::int32_t, cudaStrea
 }
 
 void run(const Geometry&, const __nv_bfloat16*, std::int32_t, const std::int32_t*, const float*,
-         const Nvfp4RoutedExperts&, void*, std::size_t, float*, cudaStream_t) {
+         const Nvfp4RoutedExperts&, void*, std::size_t, float*, cudaStream_t,
+         const RoutedAdapterHook*) {
     unavailable();
 }
 

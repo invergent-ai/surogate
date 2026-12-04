@@ -628,6 +628,43 @@ void DslModel::reissue_cu_seqlens_for_micro_step(int micro_step) {
     }
 }
 
+void DslModel::ensure_score_scratch(std::size_t tokens, bool with_logprobs) {
+    if (tokens <= mScoreCap && mScoreArgmaxDev && (mScoreLpDev || !with_logprobs)) return;
+    if (mScoreLpDev) CUDA_CHECK(cudaFree(mScoreLpDev));
+    if (mScoreArgmaxDev) CUDA_CHECK(cudaFree(mScoreArgmaxDev));
+    mScoreLpDev = nullptr;
+    mScoreArgmaxDev = nullptr;
+    if (with_logprobs) CUDA_CHECK(cudaMalloc(&mScoreLpDev, tokens * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&mScoreArgmaxDev, tokens * sizeof(std::int32_t)));
+    mScoreCap = tokens;
+}
+
+void DslModel::set_moe_act_input_scales(const float* host, int layers, int experts) {
+    if (!mRunState) {
+        throw std::logic_error("set_moe_act_input_scales called before allocate_run_state()");
+    }
+    if (!host || layers <= 0 || experts <= 0) {
+        throw std::invalid_argument("set_moe_act_input_scales: empty scale table");
+    }
+    if (layers != static_cast<int>(mModelConfig.NumLayers) || experts != static_cast<int>(mModelConfig.NumExperts)) {
+        throw std::invalid_argument("set_moe_act_input_scales: table is [" + std::to_string(layers) + "][2][" +
+                                    std::to_string(experts) + "], the model has " +
+                                    std::to_string(mModelConfig.NumLayers) + " layers x " +
+                                    std::to_string(mModelConfig.NumExperts) + " experts");
+    }
+    const std::size_t n = static_cast<std::size_t>(layers) * 2 * static_cast<std::size_t>(experts);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!(host[i] > 0.0F) || !std::isfinite(host[i])) {
+            throw std::invalid_argument("set_moe_act_input_scales: every input_scale must be positive and finite");
+        }
+    }
+    if (!mMoeActScalesDev) CUDA_CHECK(cudaMalloc(&mMoeActScalesDev, n * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(mMoeActScalesDev, host, n * sizeof(float), cudaMemcpyHostToDevice));
+    mRunState->moe_act_input_scale = mMoeActScalesDev;
+    mRunState->moe_act_scale_layers = layers;
+    mRunState->moe_act_scale_experts = experts;
+}
+
 std::vector<float> DslModel::compute_logprobs(const std::int32_t* input_ids,
                                               const std::int32_t* targets,
                                               int B,
@@ -698,6 +735,16 @@ std::vector<float> DslModel::compute_logprobs(const std::int32_t* input_ids,
     request.reduce_loss_on_completion = false;
     request.disable_forward_saves = true;
     request.logprobs_gpu = logprobs_gpu;
+    // The top-1 token of every position costs an extra vocabulary pass per lm-head chunk: opt-in
+    // (SUROGATE_LOGPROB_ARGMAX=1); otherwise last_argmax() is left empty.
+    static const bool want_argmax = [] {
+        const char* e = std::getenv("SUROGATE_LOGPROB_ARGMAX");
+        return e && e[0] == '1';
+    }();
+    if (want_argmax) {
+        ensure_score_scratch(token_count, /*with_logprobs=*/false);
+        request.argmax_gpu = mScoreArgmaxDev;
+    }
     request.inv_temperature_gpu = inv_temperature_gpu;
     request.forward_hook = hook_ptr;
     // Inline LoRA dispatch uses executor state, not the legacy hook pointer.
@@ -719,6 +766,16 @@ std::vector<float> DslModel::compute_logprobs(const std::int32_t* input_ids,
                                token_bytes,
                                cudaMemcpyDeviceToHost,
                                rs.MainStream));
+    if (want_argmax) {
+        mLastArgmax.resize(token_count);
+        CUDA_CHECK(cudaMemcpyAsync(mLastArgmax.data(),
+                                   mScoreArgmaxDev,
+                                   token_count * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost,
+                                   rs.MainStream));
+    } else {
+        mLastArgmax.clear();
+    }
     CUDA_CHECK(cudaStreamSynchronize(rs.MainStream));
     std::memcpy(result.data(), scratch.host_inference_logprobs[staging_slot].get<float>(), token_bytes);
 
@@ -2071,6 +2128,8 @@ void DslModel::dispatch_pp_forward_stage(Tensor inputs,
     {
         auto request =
             causal_lm_profile().make_forward_request(*mRunState, mModelConfig, mOptions, inputs, position_ids, 0);
+        // A scoring pass keeps nothing for a backward (the train step re-forwards its stages).
+        request.disable_forward_saves = mDispatchPpNoGrad;
         mExecutor->execute_forward(request, comm);
     }
     ge->clear_forward_op_range();
@@ -2600,14 +2659,34 @@ std::vector<float> DslModel::dispatch_pp_forward_loss_stage(
                              /*skip_init=*/false,
                              /*skip_finalize=*/false,
                              /*force_linear=*/true);
+    const std::size_t tokens = static_cast<std::size_t>(B_val) * static_cast<std::size_t>(T_val);
     {
         auto request =
             causal_lm_profile().make_forward_request(*mRunState, mModelConfig, mOptions, inputs, position_ids, 0);
+        if (mDispatchPpNoGrad) {
+            // Scoring: no saves, and the lm-head op's log-prob mode (log p(target) and the top-1 token of every
+            // position, the same kernels as compute_logprobs) instead of the training cross-entropy.
+            ensure_score_scratch(tokens);
+            CUDA_CHECK(cudaMemsetAsync(mScoreLpDev, 0, tokens * sizeof(float), mRunState->MainStream));
+            request.disable_forward_saves = true;
+            request.logprobs_gpu = mScoreLpDev;
+            request.argmax_gpu = mScoreArgmaxDev;
+        }
         mExecutor->execute_forward(request, comm);
     }
     ge->clear_forward_op_range();
     ge->clear_inject_named();
     (void)targets;  // consumed via the model's target buffer, set by the caller
+    if (mDispatchPpNoGrad) {
+        std::vector<float> lp(tokens, 0.0f);
+        mLastArgmax.resize(tokens);
+        CUDA_CHECK(cudaMemcpyAsync(lp.data(), mScoreLpDev, tokens * sizeof(float), cudaMemcpyDeviceToHost,
+                                   mRunState->MainStream));
+        CUDA_CHECK(cudaMemcpyAsync(mLastArgmax.data(), mScoreArgmaxDev, tokens * sizeof(std::int32_t),
+                                   cudaMemcpyDeviceToHost, mRunState->MainStream));
+        CUDA_CHECK(cudaStreamSynchronize(mRunState->MainStream));
+        return lp;
+    }
     return dispatch_pp_read_logprobs();
 }
 

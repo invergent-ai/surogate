@@ -7,4 +7,8 @@ the same kernel vLLM uses on this hardware (`design/35B_VLLM_KERNELS.md`). The
 `cutlass_instantiations/120` files are FlashInfer's generator output
 (`flashinfer/jit/gemm/cutlass/generate_kernels.py`) for architecture 120, captured from the
 JIT cache of a vLLM run on 2026-08-30. Nothing here is modified except
-`cutlass_fused_moe_instantiation.cu`, trimmed to the instantiation the engine uses.
+`cutlass_fused_moe_instantiation.cu`, trimmed to the instantiation the engine uses, and one
+addition marked "Serving-engine addition": `MoeAdapterHook` in `moe_kernels.h`, called from
+`CutlassMoeFCRunner::gemm1` / `gemm2` in `cutlass_fused_moe_kernels.cuh` (and its maps filled in
+`runMoe`), through which the engine adds routed LoRA deltas between the runner's GEMMs. With no
+hook installed the runner is unchanged.

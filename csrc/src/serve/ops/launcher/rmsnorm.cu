@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 
 namespace sinfer::ops::detail {
 
@@ -14,7 +15,8 @@ using sinfer::ops::GatedRmsGate;
 namespace {
 
 // Here rather than in rmsnorm.cuh, which other kernels include, so it has one definition.
-__global__ void rmsnorm_fp32_kernel(const float* x, const __nv_bfloat16* weight,
+template <typename Gain>
+__global__ void rmsnorm_fp32_kernel(const float* x, const Gain* weight,
                                     __nv_bfloat16* out, int d, float eps, bool unit_offset) {
     __shared__ float sums[8];
     const auto base = static_cast<std::int64_t>(blockIdx.x) * d;
@@ -25,7 +27,7 @@ __global__ void rmsnorm_fp32_kernel(const float* x, const __nv_bfloat16* weight,
     if (threadIdx.x == 0) { inv = rsqrtf(total / d + eps); }
     __syncthreads();
     for (int i = threadIdx.x; i < d; i += blockDim.x) {
-        const float gain = __bfloat162float(weight[i]) + (unit_offset ? 1.0F : 0.0F);
+        const float gain = rmsnorm_load_gain(weight, i) + (unit_offset ? 1.0F : 0.0F);
         out[base + i] = __float2bfloat16_rn((x[base + i] * inv) * gain);
     }
 }
@@ -47,14 +49,13 @@ constexpr int rmsnorm_cta_block(std::int32_t d) {
 template <int Block>
 inline constexpr int kRmsCtaMaxPairs = Block == 512 ? 8 : 6;
 
-template <RmsEpilogue Epilogue, int Block>
-void launch_rmsnorm_cta(const __nv_bfloat16* x, const __nv_bfloat16* weight,
+template <RmsEpilogue Epilogue, int Block, typename GainPair>
+void launch_rmsnorm_cta(const __nv_bfloat16* x, const GainPair* weight,
                         const __nv_bfloat16* z, __nv_bfloat16* out, std::int32_t d,
                         std::int64_t rows, float eps, cudaStream_t stream) {
-    rmsnorm_cta_bf16x2_kernel<Epilogue, Block, kRmsCtaMaxPairs<Block>>
+    rmsnorm_cta_bf16x2_kernel<Epilogue, Block, kRmsCtaMaxPairs<Block>, GainPair>
         <<<static_cast<unsigned int>(rows), Block, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat162*>(x),
-            reinterpret_cast<const __nv_bfloat162*>(weight),
+            reinterpret_cast<const __nv_bfloat162*>(x), weight,
             reinterpret_cast<const __nv_bfloat162*>(z), reinterpret_cast<__nv_bfloat162*>(out), d,
             rows, eps);
 }
@@ -89,12 +90,16 @@ void launch_rmsnorm_add_rmsnorm(int block, const Tensor& x, const Tensor& weight
     }
 }
 
-template <RmsEpilogue Epilogue>
-void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tensor& out,
-                    std::int32_t d, std::int64_t rows, float eps, bool aligned2,
-                    cudaStream_t stream) {
+// GainPair is __nv_bfloat162 for a BF16 gain and float2 for an FP32 one (the kernels widen
+// either to FP32 the same way; see rmsnorm_load_gain2). `Gain` is the one-channel type.
+template <RmsEpilogue Epilogue, typename GainPair>
+void launch_rmsnorm_typed(const Tensor& x, const Tensor& weight, const Tensor* z, Tensor& out,
+                          std::int32_t d, std::int64_t rows, float eps, bool aligned2,
+                          cudaStream_t stream) {
+    using Gain = std::conditional_t<std::is_same_v<GainPair, float2>, float, __nv_bfloat16>;
     const auto* x_bf16 = static_cast<const __nv_bfloat16*>(x.data);
-    const auto* w_bf16 = static_cast<const __nv_bfloat16*>(weight.data);
+    const auto* w_one  = static_cast<const Gain*>(weight.data);
+    const auto* w_pair = static_cast<const GainPair*>(weight.data);
     const auto* z_bf16 = z != nullptr ? static_cast<const __nv_bfloat16*>(z->data) : nullptr;
     auto* out_bf16     = static_cast<__nv_bfloat16*>(out.data);
 
@@ -105,39 +110,51 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
         constexpr int kBlock         = 128;
         constexpr int kWarpsPerBlock = kBlock / kWarpSize;
         const auto blocks = static_cast<unsigned int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
-        rmsnorm_d128_bf16x2_kernel<Epilogue, kBlock>
-            <<<blocks, kBlock, 0, stream>>>(reinterpret_cast<const __nv_bfloat162*>(x_bf16),
-                                            reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+        rmsnorm_d128_bf16x2_kernel<Epilogue, kBlock, GainPair>
+            <<<blocks, kBlock, 0, stream>>>(reinterpret_cast<const __nv_bfloat162*>(x_bf16), w_pair,
                                             reinterpret_cast<const __nv_bfloat162*>(z_bf16),
                                             reinterpret_cast<__nv_bfloat162*>(out_bf16), rows, eps);
     } else if (aligned2 && d >= 64 && d <= 256 && d % 64 == 0) {
         constexpr int kBlock         = 512;
         constexpr int kWarpsPerBlock = kBlock / kWarpSize;
         const auto blocks = static_cast<unsigned int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
-        rmsnorm_warp_bf16x2_kernel<Epilogue, kBlock><<<blocks, kBlock, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat162*>(x_bf16),
-            reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+        rmsnorm_warp_bf16x2_kernel<Epilogue, kBlock, GainPair><<<blocks, kBlock, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat162*>(x_bf16), w_pair,
             reinterpret_cast<const __nv_bfloat162*>(z_bf16),
             reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps);
     } else if (aligned2 && d == 2048 &&
                (Epilogue == RmsEpilogue::Plain || Epilogue == RmsEpilogue::PlainAdd)) {
         // The 512-thread CTA is faster than 128/256-thread alternatives at every measured DFlash
         // extent and reaches the same-topology payload floor at the prefill endpoint.
-        rmsnorm_d2048_bf16x2_kernel<Epilogue><<<static_cast<unsigned int>(rows), 512, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat162*>(x_bf16),
-            reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+        rmsnorm_d2048_bf16x2_kernel<Epilogue, GainPair><<<static_cast<unsigned int>(rows), 512, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat162*>(x_bf16), w_pair,
             reinterpret_cast<const __nv_bfloat162*>(z_bf16),
             reinterpret_cast<__nv_bfloat162*>(out_bf16), rows, eps);
     } else if (const int block = aligned2 ? rmsnorm_cta_block(d) : 0; block == 128) {
-        launch_rmsnorm_cta<Epilogue, 128>(x_bf16, w_bf16, z_bf16, out_bf16, d, rows, eps, stream);
+        launch_rmsnorm_cta<Epilogue, 128>(x_bf16, w_pair, z_bf16, out_bf16, d, rows, eps, stream);
     } else if (block == 256) {
-        launch_rmsnorm_cta<Epilogue, 256>(x_bf16, w_bf16, z_bf16, out_bf16, d, rows, eps, stream);
+        launch_rmsnorm_cta<Epilogue, 256>(x_bf16, w_pair, z_bf16, out_bf16, d, rows, eps, stream);
     } else if (block == 512) {
-        launch_rmsnorm_cta<Epilogue, 512>(x_bf16, w_bf16, z_bf16, out_bf16, d, rows, eps, stream);
+        launch_rmsnorm_cta<Epilogue, 512>(x_bf16, w_pair, z_bf16, out_bf16, d, rows, eps, stream);
     } else {
-        rmsnorm_generic_kernel<Epilogue><<<static_cast<unsigned int>(rows), 256, 0, stream>>>(
-            x_bf16, w_bf16, z_bf16, out_bf16, d, rows, eps);
+        rmsnorm_generic_kernel<Epilogue, Gain><<<static_cast<unsigned int>(rows), 256, 0, stream>>>(
+            x_bf16, w_one, z_bf16, out_bf16, d, rows, eps);
     }
+}
+
+// `aligned2` is the BF16-pair alignment of x / z / out; an FP32 gain is read in float2 pairs and
+// also needs its own 8-byte alignment, else the row goes to the generic kernel.
+template <RmsEpilogue Epilogue>
+void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tensor& out,
+                    std::int32_t d, std::int64_t rows, float eps, bool aligned2,
+                    cudaStream_t stream) {
+    if (weight.data != nullptr && weight.dtype == DType::FP32) {
+        const bool gain_aligned = (reinterpret_cast<std::uintptr_t>(weight.data) & (alignof(float2) - 1)) == 0;
+        launch_rmsnorm_typed<Epilogue, float2>(x, weight, z, out, d, rows, eps, aligned2 && gain_aligned,
+                                               stream);
+        return;
+    }
+    launch_rmsnorm_typed<Epilogue, __nv_bfloat162>(x, weight, z, out, d, rows, eps, aligned2, stream);
 }
 
 } // namespace
@@ -245,9 +262,15 @@ void rmsnorm_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_
 
 void rmsnorm_fp32_launch(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
                          Tensor& out, cudaStream_t stream) {
-    rmsnorm_fp32_kernel<<<static_cast<unsigned>(x.numel() / x.ne[0]), 256, 0, stream>>>(
-        static_cast<const float*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
-        static_cast<__nv_bfloat16*>(out.data), x.ne[0], eps, unit_offset);
+    if (weight.dtype == DType::FP32) {
+        rmsnorm_fp32_kernel<float><<<static_cast<unsigned>(x.numel() / x.ne[0]), 256, 0, stream>>>(
+            static_cast<const float*>(x.data), static_cast<const float*>(weight.data),
+            static_cast<__nv_bfloat16*>(out.data), x.ne[0], eps, unit_offset);
+    } else {
+        rmsnorm_fp32_kernel<__nv_bfloat16><<<static_cast<unsigned>(x.numel() / x.ne[0]), 256, 0, stream>>>(
+            static_cast<const float*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
+            static_cast<__nv_bfloat16*>(out.data), x.ne[0], eps, unit_offset);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

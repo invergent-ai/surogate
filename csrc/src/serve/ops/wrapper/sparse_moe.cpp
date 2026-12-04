@@ -336,11 +336,17 @@ void validate_weights(const SparseMoeWeights& weights, const SparseMoeGeometry& 
             "caller expects a router this geometry is not");
     }
     if (geometry.has_shared()) {
+        // The native route computes the shared expert with the general projections: GGML blocks,
+        // or a release's own BF16 (cuBLASLt), each rounded to BF16 before the routing kernels gate
+        // and add it -- the shared MLP as the reference runtimes compute it.
+        const bool ggml_pair = detail::ggml::is_ggml_qtype(weights.shared_gate_up.qtype) &&
+                               detail::ggml::is_ggml_qtype(weights.shared_down.qtype);
+        const bool bf16_pair = weights.shared_gate_up.qtype == QType::BF16_CTRL &&
+                               weights.shared_down.qtype == QType::BF16_CTRL;
         if (detail::native_shared(weights) &&
-            (!detail::ggml::is_ggml_qtype(weights.shared_gate_up.qtype) ||
-             !detail::ggml::is_ggml_qtype(weights.shared_down.qtype) ||
+            ((!ggml_pair && !bf16_pair) ||
              geometry.activation != GatedActivation::Silu || geometry.swiglu_limit != 0)) {
-            throw std::invalid_argument("sparse_moe: shared weights require paired W8 or GGML SwiGLU projections");
+            throw std::invalid_argument("sparse_moe: shared weights require paired W8, BF16 or GGML SwiGLU projections");
         }
     } else if (weights.shared_gate_up.qdata != nullptr || weights.shared_down.qdata != nullptr) {
         // A routed-only geometry with shared weights attached is a caller that thinks this
@@ -412,7 +418,16 @@ void validate_weights(const SparseMoeWeights& weights, const SparseMoeGeometry& 
     }
     if (geometry.has_shared()) {
         const auto shared = [&](const Weight& weight, int rows, int columns, const char* name) {
-            if (detail::ggml::is_ggml_qtype(weight.qtype)) {
+            if (weight.qtype == QType::BF16_CTRL) {
+                // A release's BF16 shared expert (the native route's cuBLASLt projections).
+                require_matrix_metadata(weight, rows, columns, name);
+                const std::size_t bytes = static_cast<std::size_t>(rows) * columns * 2;
+                if (weight.layout != QuantLayout::Contiguous || weight.qdata == nullptr ||
+                    weight.qhigh != nullptr || weight.payload_bytes < bytes || !aligned_to(weight.qdata, 16)) {
+                    throw std::invalid_argument(std::string("sparse_moe: invalid BF16 ") + name);
+                }
+                ranges.push_back(address_range(weight.qdata, bytes, name));
+            } else if (detail::ggml::is_ggml_qtype(weight.qtype)) {
                 require_matrix_metadata(weight, rows, columns, name);
                 detail::ggml::require_ggml_weight(weight, name);
                 if (weight.segment_count) {
@@ -800,16 +815,35 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         ? lora_store_for_current_device().bank_table(weights.router_shared_gate.qdata) : nullptr;
     const std::int32_t resolve_tokens = hook.max_resolve_tokens > 0
         ? hook.max_resolve_tokens : std::numeric_limits<std::int32_t>::max();
+    // A native shared expert (Qwen4's BF16 one) is computed below, outside the routing kernels,
+    // and takes no delta; its mixture binds routed-expert adapters only (family::bind_lora_moe).
+    // Such a round runs the base round's kernels with the routed deltas added: the W4A4 runner's
+    // hook at the widths the runner serves, the decode kernels' adapter path below them.
     if (detail::native_shared(weights) && adapters) {
-        throw std::invalid_argument("sparse_moe: adapters on native shared experts are not supported");
+        if (!nvfp4_routed) {
+            throw std::invalid_argument("sparse_moe: adapters on native shared experts are not supported");
+        }
+        const LoraBank* host = lora_store_for_current_device().host_bank_table(weights.router_shared_gate.qdata);
+        const auto bound = [&](int index) { return host != nullptr && host[index].a != nullptr; };
+        if (host == nullptr || bound(0) || bound(1) ||
+            (geometry.has_shared() && (bound(2 + 3 * geometry.experts) || bound(3 + 3 * geometry.experts) ||
+                                       bound(4 + 3 * geometry.experts)))) {
+            throw std::invalid_argument(
+                "sparse_moe: a mixture with a native shared expert serves routed-expert adapters only, "
+                "but this layer's adapter table binds its router or shared expert");
+        }
     }
+    const bool trtllm_adapters = adapters != nullptr && detail::native_shared(weights) && nvfp4_routed &&
+                                 tokens >= trtllm_min_tokens();
     if (fp8_routed && adapters) {
         // Adapted rounds run on the decode kernels at every width; nothing has measured them
         // against block-FP8 experts, whose wide rounds would leave the grouped GEMM.
         throw std::invalid_argument("sparse_moe: adapters on block-FP8 routed experts are not supported");
     }
     const std::int32_t adapter_slice = std::min(resolve_tokens, detail::kSparseMoeAdapterSlice);
-    if (adapters && tokens > adapter_slice) {
+    // The W4A4 runner's result for a token depends on its round's width, so an adapter round on
+    // that route keeps the base round's width (the prefill family slices it the same way).
+    if (adapters && !trtllm_adapters && tokens > adapter_slice) {
         // Adapter routing is batched too. Keep each hook invocation within the cache's
         // capacity, and each round within the expert-major kernels' slice, and preserve the
         // adapter column IDs when advancing through the request.
@@ -837,10 +871,11 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
     const bool width_invariant = routing == SparseMoeRouting::WidthInvariant && !adapters &&
                                  hook.resolve == nullptr && hook.resolve_experts == nullptr &&
                                  detail::sparse_moe_prefill_routing_admitted_pair(gate_up, down);
-    const bool use_prefill  = !adapters && (width_invariant ? tokens >= 1
+    const bool use_prefill  = trtllm_adapters ||
+                              (!adapters && (width_invariant ? tokens >= 1
                                   : nvfp4_routed
                                   ? tokens >= trtllm_min_tokens()
-                                  : detail::sparse_moe_uses_prefill(tokens, gate_up, down));
+                                  : detail::sparse_moe_uses_prefill(tokens, gate_up, down)));
     // A wide adapter round allocates the expert-major kernels' tiles and partials; the decode
     // launch takes them where the routed codec has those kernels.
     const bool adapter_grouped = adapters && tokens >= detail::kSparseMoeAdapterGroupedMin;
@@ -899,6 +934,21 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                workspace, stream);
     }
     if (use_prefill) {
+        if (trtllm_adapters) {
+            const auto& store = lora_store_for_current_device();
+            detail::SparseMoeRoutedAdapters& routed = prepared.routed_adapters;
+            routed.banks         = adapters;
+            routed.slots         = adapter_round.slots ? static_cast<const std::int32_t*>(adapter_round.slots->data)
+                                                       : adapter_round.uniform_cell;
+            routed.slot_stride   = adapter_round.slots ? 1 : 0;
+            routed.slot_count    = store.slots();
+            routed.rank          = store.max_rank();
+            routed.scratch       = store.moe_scratch();
+            routed.scratch_bytes = store.moe_scratch_bytes();
+            if (routed.slots == nullptr) {
+                throw std::logic_error("sparse_moe: an adapter round without its slot selection");
+            }
+        }
         const detail::SparseMoePrefillPlan plan =
             detail::resolve_sparse_moe_prefill_plan(geometry, tokens, gate_up, down,
                                                     width_invariant);
