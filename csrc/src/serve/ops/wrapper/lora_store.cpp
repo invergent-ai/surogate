@@ -1200,6 +1200,9 @@ void lora_auto_bias(const Tensor& base_bias, Tensor& out, cudaStream_t stream) {
     for (const auto& entry : *entries) {
         if (entry.port < kLoraBiasPort) { continue; }
         const auto* bank = store.find(base_bias.data, entry.port);
+        // A bias whose module SUROGATE_SERVE_LORA_MODULES leaves unserved has no bank (as
+        // lora_auto_linear already allows): nothing to shift.
+        if (!bank) { continue; }
         Tensor output(static_cast<std::byte*>(out.data) + entry.offset * 2, DType::BF16,
                       {entry.rows, static_cast<int>(out.numel() / out.ne[0])});
         output.nb[1] = out.nb[1];
