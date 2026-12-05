@@ -3,6 +3,7 @@
 // serialization shapes, and finish_reason mapping. This is the schema boundary
 // consumed by external OpenAI clients.
 
+#include "serve/generation_service.h"
 #include "serve/openai_schema.h"
 #include "serve/request.h"
 #include "serve/translate.h"
@@ -944,6 +945,42 @@ int test_response_serialization() {
     return failures;
 }
 
+// usage.completion_tokens_details.reasoning_tokens (serve/generation_service.h reasoning_usage): a Qwen4 chat reports
+// the thought's own tokens on every reply, in the response and in the streamed usage chunk; another model reports
+// nothing without a thinking_token_budget and, under one, the budget's count, as before.
+int test_reasoning_usage() {
+    int failures = 0;
+    sinfer::GenerationResult result;
+    result.reasoning_tokens = 7; // six thought tokens and the `</think>` that closed them
+    result.thought_tokens   = 6;
+    const auto usage_of = [&](bool budget, bool thought_count) {
+        GenerationOutcome outcome;
+        outcome.prompt_tokens           = 10;
+        outcome.completion_tokens       = 9;
+        const ReasoningUsage reasoning  = reasoning_usage(result, budget, thought_count);
+        outcome.reasoning_tokens        = reasoning.tokens;
+        outcome.report_reasoning_tokens = reasoning.report;
+        return completion_usage(outcome);
+    };
+    // The reasoning_tokens a usage object carries on the wire, -1 without completion_tokens_details.
+    const auto wire = [](const Json& usage) {
+        return usage.contains("completion_tokens_details")
+                   ? usage.at("completion_tokens_details").at("reasoning_tokens").get<int>()
+                   : -1;
+    };
+    const auto reported = [&](const CompletionUsage& usage) {
+        const Json chat  = Json::parse(make_chat_completion_response("c", "m", 1, "answer", "thought", "stop", usage));
+        const Json chunk = parse_sse(make_chat_chunk_usage("c", "m", 1, usage));
+        const int chat_tokens = wire(chat.at("usage"));
+        return chat_tokens == wire(chunk.at("usage")) ? chat_tokens : -2;
+    };
+    failures += check(reported(usage_of(false, true)) == 6, "Qwen4: the thought's tokens are not reported");
+    failures += check(reported(usage_of(true, true)) == 6, "Qwen4 under a budget: not the thought's tokens");
+    failures += check(reported(usage_of(false, false)) == -1, "another model reports reasoning tokens unasked");
+    failures += check(reported(usage_of(true, false)) == 7, "another model's budget count changed");
+    return failures;
+}
+
 int test_tool_response_serialization() {
     int failures = 0;
     const CompletionUsage usage{12, 6};
@@ -1153,6 +1190,7 @@ int main() {
     failures += test_parse_sampling_carried();
     failures += test_routed_experts_wire();
     failures += test_response_serialization();
+    failures += test_reasoning_usage();
     failures += test_tool_response_serialization();
     failures += test_chunk_serialization();
     failures += test_tool_chunk_serialization();

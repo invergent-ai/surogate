@@ -5761,3 +5761,26 @@ graphs (2026-12-05).** Follow-ups of #158 for the `qwen4exp` target; other targe
   `POST /tokenize` on all 1,198 recorded requests; image prompts match SGLang's prompt ids at every text position,
   with continuation NLL inside SGLang's own prefill-vs-decode band; a zero adapter on every module family equals
   the base on 40 / 40 prompts.
+
+## 160
+
+**Qwen4-35B-A3B: chat replies report their reasoning tokens (2026-12-05).** A Qwen4 reply's usage carried no
+`completion_tokens_details.reasoning_tokens`, although its `reasoning_content` was split: outside Inkling-2, which its
+own parser counts, the field was written only for a request with a `thinking_token_budget`. vLLM's reasoning parsers
+report it on every reply, so a client that reads its thinking-token count from there (a cost record, for example) saw
+0 for every Qwen4 call.
+
+- **Count.** `OutputSession::thought_tokens()` (and `GenerationResult::thought_tokens`) counts the tokens read inside a
+  thought that did not close it and were not a stop token: the thought's own tokens, without the `</think>` that ends
+  it, as vLLM's parsers count them. `reasoning_tokens()` keeps its count (every token read while a thought was open,
+  its closing marker included), which the thinking budget and the thinking guard use. After a thinking-guard close,
+  the inserted note counts as thought and its close token does not.
+- **Reported** for a Qwen4 chat rendered by the native encoder under a reasoning parser (not `/v1/completions`, not
+  `--reasoning-parser none`, not the `SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0` template path): chat completions, streamed
+  or not, report the thought count, with or without a `thinking_token_budget`; the Responses API's
+  `output_tokens_details.reasoning_tokens` is the same number. Every other model's usage is unchanged.
+- **Tests.** `sinfer_family_frontend_test`: a stream whose prompt opens the thought and whose special `</think>` closes
+  it, in rounds of 1, 2, 3 and 8 tokens, counts the thought's own tokens; a stop token inside a thought is not
+  counted; the existing reasoning counts are unchanged. `sinfer_openai_schema_test`: the response and the streamed
+  usage chunk carry the thought count for Qwen4, nothing for another model without a budget, the budget's count
+  with one.

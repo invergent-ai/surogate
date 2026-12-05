@@ -132,6 +132,20 @@ struct DecisionsOutcome {
     std::uint32_t thinking_attempts = 0;
 };
 
+/// The reasoning tokens a reply the output session split reports (Inkling-2's are counted by its own parser). A Qwen4
+/// chat under a reasoning parser (`thought_count`) reports the thought's own tokens on every reply, as vLLM's Qwen4
+/// reasoning parser does; any other model reports them under a thinking_token_budget only, counted as the budget
+/// counts them (closing markers included). The Responses API writes `tokens` either way.
+struct ReasoningUsage {
+    int tokens  = 0;
+    bool report = false;
+};
+[[nodiscard]] inline ReasoningUsage reasoning_usage(const sinfer::GenerationResult& result, bool has_reasoning_budget,
+                                                    bool thought_count) {
+    if (thought_count) { return {.tokens = static_cast<int>(result.thought_tokens), .report = true}; }
+    return {.tokens = static_cast<int>(result.reasoning_tokens), .report = has_reasoning_budget};
+}
+
 /// The usage the Chat Completions, Completions and Anthropic Messages endpoints report.
 [[nodiscard]] inline CompletionUsage completion_usage(const GenerationOutcome& outcome) {
     CompletionUsage usage = completion_usage(outcome.prompt_tokens, outcome.completion_tokens,
@@ -206,6 +220,8 @@ struct PreparedRequest {
     bool return_routed_experts = false;
     std::vector<sinfer::TokenId> prompt_token_ids;
     bool has_reasoning_budget = false;
+    /// A Qwen4 chat under a reasoning parser: usage reports the thought's own tokens on every reply (reasoning_usage).
+    bool report_thought_tokens = false;
     /// Set when the thinking guard is armed for this request (GenerationService::prepare says when).
     std::shared_ptr<ThinkingGuardContinuation> thinking_guard;
     /// Inkling-2: the request as vLLM's request model holds it (PromptCapabilities::inkling2_chat), for reading the

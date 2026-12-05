@@ -354,7 +354,8 @@ Chat prompts are rendered by a port of the release's own encoder (`encoding_qwen
 token, not by the compatibility template. Reasoning effort goes in the request's `reasoning_effort`
 field (`xhigh`, `high`, `low`, or `none` for no thinking) or in `chat_template_kwargs.reasoning_effort`
 (`xhigh`, `high`, `low`, `off`), which wins over the top-level field; `preserve_thinking` defaults to
-true, as in the encoder, and a request's `preserve_thinking: false` turns it off. For images, convert with `--vision` (the
+true, as in the encoder, and a request's `preserve_thinking: false` turns it off. Chat replies report the thought's
+token count in `usage.completion_tokens_details.reasoning_tokens` (without `</think>`), as vLLM does. For images, convert with `--vision` (the
 release's vision tower and processor configs are added; text weights are unchanged) and serve
 with `--vision`; images and video reach the model through `/v1/chat/completions` (the Anthropic and
 Responses endpoints refuse media for it). LoRA adapters on the routed and shared experts and on the attention and

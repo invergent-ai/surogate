@@ -212,6 +212,12 @@ The number equals `prefix_cache_hit_tokens` in the request's `request_done` log 
 `usage.input_tokens_details.cached_tokens`, and Anthropic Messages as
 `usage.cache_read_input_tokens`.
 
+Chat replies from Inkling-2 and Qwen4-35B-A3B also report `completion_tokens_details.reasoning_tokens`, in
+the response and in the streamed usage chunk, as vLLM does for these models: the thought's own tokens, without
+the markers that open or close it. Other models report it only for a request with a `thinking_token_budget`
+(see below). For Qwen4-35B-A3B the Responses API's `usage.output_tokens_details.reasoning_tokens` is the
+same count.
+
 ### Reasoning models
 
 With a matching reasoning parser, non-streaming responses put reasoning in
@@ -241,7 +247,7 @@ closes a thought that loops, or that would leave no room for the answer, instead
 
 Set `thinking_token_budget` to a nonnegative integer to cap the thought spans in one completion. The closing control token counts toward the cap. A later span draws on the same budget. When one reasoning token remains, the sampler allows the tokenizer's closing control and then continues sampling the answer. Zero requests a closed thinking prompt. `max_completion_tokens`, stop conditions, and context capacity still bound the whole reply. Allow enough output tokens for a visible answer.
 
-The extension uses the parsed tokenizer controls, including during speculative verification. It requires a supported thought-span tokenizer, an enabled reasoning parser, and a chat rendered by the server. Parallel field decoding and token-ID inputs use other execution paths. Normal responses and streamed usage report the final accepted count in `completion_tokens_details.reasoning_tokens`. A per-request cap takes precedence over the server's loop-guard continuation for that request.
+The extension uses the parsed tokenizer controls, including during speculative verification. It requires a supported thought-span tokenizer, an enabled reasoning parser, and a chat rendered by the server. Parallel field decoding and token-ID inputs use other execution paths. Normal responses and streamed usage report the final accepted count in `completion_tokens_details.reasoning_tokens` (Qwen4-35B-A3B reports the thought's own tokens there, as without a cap). A per-request cap takes precedence over the server's loop-guard continuation for that request.
 
 With a JSON schema or a tool grammar, the grammar governs the answer: only the thought the prompt opened counts as a thought, and the opener is barred after it. If the grammar cannot accept the closing control when the cap is reached, the grammar takes precedence and the thought continues until it can close, so such a request can exceed the cap; it never fails other requests. Models that open their own thought (Inkling-2) refuse the field with HTTP 400. A capped request is sampled under a token mask in every round, as a JSON schema is; on an engine that chains decode bursts, a batch that holds one runs one token per round.
 

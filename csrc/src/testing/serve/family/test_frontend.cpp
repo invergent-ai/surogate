@@ -150,7 +150,10 @@ nlohmann::json decoder_added(std::string content, bool special = false) {
     return value;
 }
 
-FrontendResources resources(const std::string& chat_template = thinking_toggle_template_source()) {
+// `special_think`: `<think>` / `</think>` are special tokens, as in Qwen4's vocabulary (ordinary added tokens otherwise,
+// as in Qwen3.5's).
+FrontendResources resources(const std::string& chat_template = thinking_toggle_template_source(),
+                            bool special_think = false) {
     FrontendResources result;
     result.chat_template_jinja  = chat_template;
     const nlohmann::json tokens = nlohmann::json::array(
@@ -160,7 +163,7 @@ FrontendResources resources(const std::string& chat_template = thinking_toggle_t
          added(248045, "<|im_start|>", true), added(248046, "<|im_end|>", true),
          added(248053, "<|vision_start|>", true), added(248054, "<|vision_end|>", true),
          added(248056, "<|image_pad|>", true), added(248057, "<|video_pad|>", true),
-         added(248068, "<think>"), added(248069, "</think>")});
+         added(248068, "<think>", special_think), added(248069, "</think>", special_think)});
     result.tokenizer_json = nlohmann::json{
         {"model",
          {{"type", "BPE"},
@@ -1671,6 +1674,8 @@ int test_reasoning_split(const Frontend& frontend) {
                       "content channel did not strip the post-thinking separator");
     failures += check(session.reasoning_tokens() == 2,
                       "reasoning token usage did not count accepted reasoning tokens exactly");
+    // The second token completes the close marker: it is not one of the thought's own tokens.
+    failures += check(session.thought_tokens() == 1, "the token that closed the thought was counted as thought");
     return failures;
 }
 
@@ -1708,6 +1713,7 @@ int test_budgeted_stream(const Frontend& frontend) {
         failures += check(thought == "thought</think>\n\nanswerx" && answer == "xx",
                           "a spelled delimiter switched channels or a second control span leaked");
         failures += check(session.reasoning_tokens() == 5, "usage disagreed with the capped token spans");
+        failures += check(session.thought_tokens() == 3, "the thought count included a control token");
     }
     // A redundant control in the answer must not erase a literal assembled from ordinary pieces.
     const std::array<sinfer::TokenId, 10> repeated{0, close, 0, close, 3, 4, open, 0, close, 0};
@@ -1730,6 +1736,7 @@ int test_budgeted_stream(const Frontend& frontend) {
         failures += check(thought == "xx" && answer == "xthought</think>\n\nanswerx",
                           "redundant dedicated closer published or literal markup changed");
         failures += check(session.reasoning_tokens() == 4, "redundant closer changed reasoning usage");
+        failures += check(session.thought_tokens() == 2, "redundant closer changed the thought count");
     }
     auto raw = frontend.make_output_session(frontend.prepare_tokens({0}), {});
     (void)raw.preview(std::array<sinfer::TokenId, 3>{0, close, close}, 3, sinfer::FinishReason::OutputLimit);
@@ -1774,7 +1781,8 @@ int test_thinking_guard(const Frontend& frontend) {
             feed_thought(session, [&](std::size_t i) { return plain[i % 5]; }, 20000);
         failures += check(reason == sinfer::FinishReason::ThinkingGuard && accepted == 3 && fed == 2049,
                           "the loop guard did not end a cycling thought at the first round past 2,048 tokens");
-        failures += check(session.reasoning_tokens() == fed, "a guarded thought miscounted its tokens");
+        failures += check(session.reasoning_tokens() == fed && session.thought_tokens() == fed,
+                          "a guarded thought miscounted its tokens");
     }
     {
         // A thought that does not repeat itself is never ended.
@@ -1838,6 +1846,52 @@ int test_thinking_guard(const Frontend& frontend) {
         failures += check(channel_text(output, sinfer::OutputChannel::Content) == "OPtail" &&
                               channel_text(output, sinfer::OutputChannel::Reasoning).empty(),
                           "an answer continuation's output was read as a thought");
+    }
+    return failures;
+}
+
+// The thought's token count (OutputSession::thought_tokens, what a Qwen4 reply's usage reports) on a Qwen4-like stream:
+// the prompt opens the thought and the model closes it with a special `</think>`. The count is the thought's own tokens
+// whatever the round widths (speculative rounds accept several at once); the close and a stop token are not in it.
+// reasoning_tokens() keeps its count (closing marker included) on both vocabularies.
+int test_thought_tokens_special_closer() {
+    int failures = 0;
+    constexpr sinfer::TokenId close = 248069, eos = 6;
+    sinfer::StopPolicy stop;
+    stop.token_ids = {eos};
+    // x helloST \n </think> \n \n OPtail <eos>: a three-token thought, then the answer.
+    const std::array<sinfer::TokenId, 8> reply{0, 1, 32, close, 32, 32, 2, eos};
+    for (const bool special : {true, false}) {
+        const FrontendResources owned = resources(thinking_toggle_template_source(), special);
+        const Frontend frontend       = FrontendFactory::create_component(owned);
+        for (std::size_t width : {1U, 2U, 3U, 8U}) {
+            auto session = frontend.make_output_session(thinking_prompt(frontend), stop);
+            std::string thought, answer;
+            sinfer::FinishReason reason = sinfer::FinishReason::None;
+            for (std::size_t pos = 0; pos < reply.size() && reason == sinfer::FinishReason::None;) {
+                const auto count    = std::min(width, reply.size() - pos);
+                const auto decision = session.preview(std::span(reply).subspan(pos, count),
+                                                      static_cast<std::uint32_t>(reply.size() - pos),
+                                                      sinfer::FinishReason::OutputLimit);
+                const auto out = session.commit_preview();
+                thought += channel_text(out, sinfer::OutputChannel::Reasoning);
+                answer += channel_text(out, sinfer::OutputChannel::Content);
+                reason = decision.finish_reason;
+                pos += count;
+            }
+            failures += check(reason == sinfer::FinishReason::StopToken && thought == "xhelloST\n" &&
+                                  answer == "OPtail",
+                              "a thought closed by </think> was not split into reasoning and answer");
+            failures += check(session.thought_tokens() == 3, "the thought count was not the thought's own tokens");
+            failures += check(session.reasoning_tokens() == 4, "the reasoning count (close included) changed");
+        }
+        // A thought the stop token ends: the stop token is not part of it.
+        auto session = frontend.make_output_session(thinking_prompt(frontend), stop);
+        const auto decision =
+            session.preview(std::array<sinfer::TokenId, 3>{0, 0, eos}, 3, sinfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        failures += check(decision.finish_reason == sinfer::FinishReason::StopToken && session.thought_tokens() == 2,
+                          "a stop token inside a thought was counted as thought");
     }
     return failures;
 }
@@ -2474,6 +2528,7 @@ int main(int argc, char** argv) {
     failures += test_reasoning_split(frontend);
     failures += test_budgeted_stream(frontend);
     failures += test_thinking_guard(frontend);
+    failures += test_thought_tokens_special_closer();
     failures += test_interleaved_reasoning_round();
     failures += test_muse_output_headers();
     failures += test_terminal_reasoning_preserves_content_stop_prefix();

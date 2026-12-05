@@ -807,6 +807,10 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
     // the model's own stops and the request's are both in reach.
     request_options.execution.thinking_token_budget = request.thinking_token_budget;
     prepared.has_reasoning_budget = request.thinking_token_budget.has_value();
+    // vLLM reports a Qwen4 reply's reasoning tokens whenever its reasoning parser reads the reply: a chat, not a raw
+    // completion, on a server with one.
+    prepared.report_thought_tokens = prompt_capabilities_.qwen4_native_chat && !request.raw_prompt.has_value() &&
+                                     options_.reasoning_format != ReasoningFormat::None;
     if (prepared.has_reasoning_budget && (request.parallel_decoding || !request.prompt_token_ids.empty())) {
         throw ApiException(ApiError{.status = 400, .message = "thinking_token_budget requires a rendered chat prompt",
                                     .param = "thinking_token_budget"});
@@ -1300,8 +1304,10 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.reasoning         = std::move(result.reasoning);
     outcome.prompt_tokens     = static_cast<int>(result.prompt.prompt_tokens);
     outcome.completion_tokens = static_cast<int>(result.generated_token_ids.size());
-    outcome.reasoning_tokens  = static_cast<int>(result.reasoning_tokens);
-    outcome.report_reasoning_tokens = prepared.has_reasoning_budget;
+    const ReasoningUsage reasoning_count =
+        reasoning_usage(result, prepared.has_reasoning_budget, prepared.report_thought_tokens);
+    outcome.reasoning_tokens        = reasoning_count.tokens;
+    outcome.report_reasoning_tokens = reasoning_count.report;
     outcome.finish_reason     = result.finish_reason;
     outcome.stop_sequence     = std::move(result.stop_sequence);
     if (prepared.return_token_ids) {
@@ -1544,6 +1550,8 @@ void GenerationService::answer_after_thinking_guard(PreparedRequest& prepared, s
     result.content += answered.content;
     result.tool_content += answered.tool_content;
     result.reasoning_tokens += static_cast<std::uint32_t>(thinking_guard_close_thought_) + answered.reasoning_tokens;
+    // The note is part of the thought; the close token after it is not.
+    result.thought_tokens += static_cast<std::uint32_t>(thinking_guard_close_thought_ - 1) + answered.thought_tokens;
     result.finish_reason = answered.finish_reason;
     result.stop_sequence = std::move(answered.stop_sequence);
     result.timings.queue_seconds += answered.timings.queue_seconds;

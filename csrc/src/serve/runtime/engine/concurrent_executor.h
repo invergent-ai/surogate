@@ -918,6 +918,7 @@ private:
         result.reasoning               = std::move(request->reasoning);
         result.tool_content            = std::move(request->tool_content);
         result.reasoning_tokens        = request->output.reasoning_tokens();
+        result.thought_tokens          = request->output.thought_tokens();
         result.finish_reason           = reason;
         if (reason == FinishReason::StopString) {
             result.stop_sequence = request->output.matched_stop_string();
