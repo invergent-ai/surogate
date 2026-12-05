@@ -14,7 +14,9 @@
 //      effect (adapted - base), both routes.
 //   3. Mixed rounds (some tokens with the adapter, some without) give each token the bits it has
 //      in a uniform round of its kind; a captured graph replays an adapter round bit for bit.
-//   4. The binder refuses shared-expert and router modules for such a mixture.
+//   4. The binder refuses router modules for such a mixture; its BF16 shared expert takes adapters
+//      (gate_proj / up_proj / down_proj, applied where the native route computes it), which every
+//      check above carries too: the adapter adapts the routed experts AND the shared expert.
 // With --artifact PATH --layer N the mixture is that layer of a converted artifact (real weights,
 // scales and activation calibration); otherwise synthetic weights at the same dimensions.
 
@@ -362,8 +364,12 @@ void load_layer(Mixture& m, const std::string& path, int layer) {
 struct Adapter {
     std::array<std::vector<float>, 3> a, b;          // [experts][rank][k], [experts][n][rank]
     std::array<std::vector<std::uint16_t>, 3> a_bits, b_bits;
+    std::array<std::vector<float>, 3> sa, sb;        // the shared expert's: [rank][k], [n][rank]
+    std::array<std::vector<std::uint16_t>, 3> sa_bits, sb_bits;
     static int in_of(int part) { return part == 2 ? kInter : kHidden; }
     static int out_of(int part) { return part == 2 ? kHidden : kInter; }
+    static int shared_in_of(int part) { return part == 2 ? kShared : kHidden; }
+    static int shared_out_of(int part) { return part == 2 ? kHidden : kShared; }
 };
 
 Adapter make_adapter(std::uint32_t seed, float b_sigma) {
@@ -379,6 +385,17 @@ Adapter make_adapter(std::uint32_t seed, float b_sigma) {
         } else {
             out.b_bits[part].assign(static_cast<std::size_t>(kExperts) * n * kRank, 0);
             out.b[part].assign(out.b_bits[part].size(), 0.0F);
+        }
+        const int sin = Adapter::shared_in_of(part), sn = Adapter::shared_out_of(part);
+        bf16_pair(normal(static_cast<std::size_t>(kRank) * sin, seed + 100 + 10 * part,
+                         1.0F / std::sqrt(static_cast<float>(sin))),
+                  out.sa_bits[part], out.sa[part]);
+        if (b_sigma > 0.0F) {
+            bf16_pair(normal(static_cast<std::size_t>(sn) * kRank, seed + 100 + 10 * part + 5, b_sigma),
+                      out.sb_bits[part], out.sb[part]);
+        } else {
+            out.sb_bits[part].assign(static_cast<std::size_t>(sn) * kRank, 0);
+            out.sb[part].assign(out.sb_bits[part].size(), 0.0F);
         }
     }
     return out;
@@ -396,6 +413,11 @@ void load_adapter(ops::LoraStore& store, const Adapter& adapter) {
                                   std::vector<std::uint16_t>(b0, b0 + static_cast<std::ptrdiff_t>(n) * kRank),
                                   kRank, in, n, kLoraScale);
         }
+    }
+    for (int part = 0; part < 3; ++part) {
+        store.set_module_slot(0, std::string("mlp.shared_expert.") + kNames[part], 0, adapter.sa_bits[part],
+                              adapter.sb_bits[part], kRank, Adapter::shared_in_of(part), Adapter::shared_out_of(part),
+                              kLoraScale);
     }
 }
 
@@ -481,15 +503,45 @@ std::vector<double> reference(const Mixture& m, const std::vector<float>& x, con
             out[h] += w * y;
         }
     }
+    // The shared expert (BF16, the native route) and its own adapter deltas: gate / up before the SwiGLU, down onto
+    // its output, all reading BF16 inputs (the act the down projection reads is BF16 in the engine).
+    std::array<std::vector<double>, 2> shared_low;
+    if (adapter != nullptr) {
+        for (int part = 0; part < 2; ++part) {
+            shared_low[part].resize(kRank);
+            for (int r = 0; r < kRank; ++r) {
+                shared_low[part][r] = kLoraScale * dot(&adapter->sa[part][static_cast<std::size_t>(r) * kHidden], xd.data(), kHidden);
+            }
+        }
+    }
     std::vector<double> shared_act(kShared);
     for (int j = 0; j < kShared; ++j) {
-        const double gate = dot(&m.shared_gate_up[static_cast<std::size_t>(j) * kHidden], xd.data(), kHidden);
-        const double up   = dot(&m.shared_gate_up[static_cast<std::size_t>(kShared + j) * kHidden], xd.data(), kHidden);
-        shared_act[j]     = silu(gate) * up;
+        double gate = dot(&m.shared_gate_up[static_cast<std::size_t>(j) * kHidden], xd.data(), kHidden);
+        double up   = dot(&m.shared_gate_up[static_cast<std::size_t>(kShared + j) * kHidden], xd.data(), kHidden);
+        if (adapter != nullptr) {
+            for (int r = 0; r < kRank; ++r) {
+                gate += adapter->sb[0][static_cast<std::size_t>(j) * kRank + r] * shared_low[0][r];
+                up += adapter->sb[1][static_cast<std::size_t>(j) * kRank + r] * shared_low[1][r];
+            }
+        }
+        shared_act[j] = silu(gate) * up;
+    }
+    std::vector<double> shared_low_down;
+    if (adapter != nullptr) {
+        std::vector<double> act_l = shared_act;
+        for (auto& v : act_l) { v = bf16_round(v); }
+        shared_low_down.resize(kRank);
+        for (int r = 0; r < kRank; ++r) {
+            shared_low_down[r] = kLoraScale * dot(&adapter->sa[2][static_cast<std::size_t>(r) * kShared], act_l.data(), kShared);
+        }
     }
     const double shared_gate = 1.0 / (1.0 + std::exp(-scores[kExperts]));
     for (int h = 0; h < kHidden; ++h) {
-        out[h] += shared_gate * dot(&m.shared_down[static_cast<std::size_t>(h) * kShared], shared_act.data(), kShared);
+        double y = dot(&m.shared_down[static_cast<std::size_t>(h) * kShared], shared_act.data(), kShared);
+        if (adapter != nullptr) {
+            for (int r = 0; r < kRank; ++r) { y += adapter->sb[2][static_cast<std::size_t>(h) * kRank + r] * shared_low_down[r]; }
+        }
+        out[h] += shared_gate * y;
     }
     return out;
 }
@@ -805,15 +857,21 @@ int main(int argc, char** argv) {
         ops::lora_set_active(true);
         check(store.moe_scratch() != nullptr, "binder: the W4A4 adapter scratch was allocated");
         {
-            bool refused = false;
+            bool accepted = true;
             try {
                 store.set_module_slot(0, "mlp.shared_expert.gate_proj", 0, std::vector<std::uint16_t>(kRank * kHidden),
                                       std::vector<std::uint16_t>(kShared * kRank), kRank, kHidden, kShared, 1.0F);
             } catch (const std::invalid_argument& error) {
-                refused = std::string(error.what()).find("native route") != std::string::npos;
+                accepted = false;
                 std::cout << "  (refusal: " << error.what() << ")\n";
             }
-            check(refused, "binder: a shared-expert module is refused for a native shared expert");
+            check(accepted, "binder: a BF16 shared expert's gate_proj takes an adapter");
+            bool refused = false;
+            try {
+                store.set_module_slot(0, "mlp.shared_expert.gate_up_proj", 0, std::vector<std::uint16_t>(kRank * kHidden),
+                                      std::vector<std::uint16_t>(2 * kShared * kRank), kRank, kHidden, 2 * kShared, 1.0F);
+            } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "binder: a fused shared gate_up_proj (no such checkpoint tensor) is refused");
             refused = false;
             try {
                 store.set_module_slot(0, "mlp.gate", 0, std::vector<std::uint16_t>(kRank * kHidden),

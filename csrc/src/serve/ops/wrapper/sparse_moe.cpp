@@ -825,8 +825,9 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         ? lora_store_for_current_device().bank_table(weights.router_shared_gate.qdata) : nullptr;
     const std::int32_t resolve_tokens = hook.max_resolve_tokens > 0
         ? hook.max_resolve_tokens : std::numeric_limits<std::int32_t>::max();
-    // A native shared expert (Qwen4's BF16 one) is computed below, outside the routing kernels,
-    // and takes no delta; its mixture binds routed-expert adapters only (family::bind_lora_moe).
+    // A native shared expert (Qwen4's BF16 one) is computed below, outside the routing kernels, and
+    // takes its own adapters there (keyed by its projection weights); the mixture's bank table binds
+    // routed-expert adapters only (family::bind_lora_moe).
     // Such a round runs the base round's kernels with the routed deltas added: the W4A4 runner's
     // hook at the widths the runner serves, the decode kernels' adapter path below them.
     if (detail::native_shared(weights) && adapters) {
@@ -945,7 +946,37 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         prepared.shared_output = workspace.alloc(DType::BF16, {geometry.hidden, tokens});
         auto shared_scope = workspace.scope();
         Tensor activation = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
-        if (routing == SparseMoeRouting::WidthInvariant) {
+        // A BF16 shared expert's own adapters (family::bind_lora_moe): gate / up deltas onto the two projections
+        // before the SwiGLU, the down delta onto the shared output. linear_swiglu runs a BF16 pair as these same two
+        // projections and silu_mul, so an adapter round keeps the base round's arithmetic around its deltas.
+        const LoraBank* shared_banks[3] = {nullptr, nullptr, nullptr};
+        if (lora_active() && adapter_round.valid() && weights.shared_gate_up.qtype == QType::BF16_CTRL) {
+            const LoraStore& store = lora_store_for_current_device();
+            shared_banks[0] = store.find(weights.shared_gate_up.qdata, kSharedExpertGatePort);
+            shared_banks[1] = store.find(weights.shared_gate_up.qdata, kSharedExpertUpPort);
+            shared_banks[2] = store.find(weights.shared_down.qdata, kSharedExpertDownPort);
+        }
+        const bool shared_adapted = shared_banks[0] != nullptr || shared_banks[1] != nullptr || shared_banks[2] != nullptr;
+        static const Tensor kNoIds{};
+        const Tensor& round_ids = adapter_round.slots != nullptr ? *adapter_round.slots : kNoIds;
+        const std::int32_t* round_uniform = adapter_round.uniform ? adapter_round.uniform_cell : nullptr;
+        if (shared_banks[0] != nullptr || shared_banks[1] != nullptr) {
+            auto gate_scope = workspace.scope();
+            Tensor gate = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
+            Tensor up = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
+            linear_projections(x, {
+                {weights.shared_gate_up, gate, LinearPolicy::A16Only, 0},
+                {weights.shared_gate_up, up, LinearPolicy::A16Only, geometry.shared_intermediate},
+            }, &workspace, stream);
+            const LoraBank* live[2] = {};
+            Tensor* outs[2] = {};
+            std::int32_t pairs = 0;
+            if (shared_banks[0] != nullptr) { live[pairs] = shared_banks[0]; outs[pairs++] = &gate; }
+            if (shared_banks[1] != nullptr) { live[pairs] = shared_banks[1]; outs[pairs++] = &up; }
+            lora_delta_fused(x, live, outs, pairs, round_ids, round_uniform, const_cast<Tensor&>(adapter_round.scratch),
+                             stream);
+            silu_mul(gate, up, activation, stream);
+        } else if (routing == SparseMoeRouting::WidthInvariant) {
             // Keep the shared path's rounding boundary fixed for packed prefill
             // rounds too, including a final round containing just one token.
             auto gate_scope = workspace.scope();
@@ -961,6 +992,13 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         }
         linear(activation, weights.shared_down, prepared.shared_output, LinearPolicy::A16Only,
                workspace, stream);
+        if (shared_banks[2] != nullptr) {
+            const LoraBank* live[1] = {shared_banks[2]};
+            Tensor* outs[1] = {&prepared.shared_output};
+            lora_delta_fused(activation, live, outs, 1, round_ids, round_uniform,
+                             const_cast<Tensor&>(adapter_round.scratch), stream);
+        }
+        (void)shared_adapted;
     }
     if (use_prefill) {
         if (trtllm_adapters) {
