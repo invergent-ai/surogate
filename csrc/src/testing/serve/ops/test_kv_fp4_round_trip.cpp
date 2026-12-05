@@ -43,7 +43,16 @@ std::vector<std::uint16_t> reference(const std::vector<std::uint16_t>& in) {
     for (std::size_t b = 0; b < in.size(); b += 16) {
         float v[16];
         float amax = 0.0F;
-        for (int i = 0; i < 16; ++i) { v[i] = bf16_to_f32(in[b + i]); amax = std::fmax(amax, std::fabs(v[i])); }
+        bool nan = false;
+        for (int i = 0; i < 16; ++i) {
+            v[i] = bf16_to_f32(in[b + i]);
+            amax = std::fmax(amax, std::fabs(v[i]));
+            nan = nan || std::isnan(v[i]);
+        }
+        if (nan) { // the reference's amax propagates a NaN to the whole block
+            for (int i = 0; i < 16; ++i) { out[b + i] = 0x7FC0; }
+            continue;
+        }
         volatile float product = amax * sixth;
         float scale = std::fmin(std::fmax(static_cast<float>(product), std::ldexp(1.0F, -9)), 448.0F);
         scale = e4m3_rne(scale);
@@ -72,7 +81,8 @@ int compare(const char* label, const std::vector<std::uint16_t>& got, const std:
             const std::vector<std::uint16_t>& in) {
     std::size_t bad = 0;
     for (std::size_t i = 0; i < got.size(); ++i) {
-        if (got[i] != want[i] && !(((got[i] | want[i]) & 0x7FFF) == 0)) { // +0 / -0 equal
+        const bool both_nan = (got[i] & 0x7FFF) > 0x7F80 && (want[i] & 0x7FFF) > 0x7F80;
+        if (got[i] != want[i] && !(((got[i] | want[i]) & 0x7FFF) == 0) && !both_nan) { // +0 / -0 equal
             if (bad < 8) {
                 std::printf("  %s[%zu]: in %g got %g want %g\n", label, i, bf16_to_f32(in[i]),
                             bf16_to_f32(got[i]), bf16_to_f32(want[i]));
@@ -100,6 +110,7 @@ int main() {
     block({4000.0F, -3000.0F, 2700.0F, 1.0F});               // scale capped at 448
     block({0.1F, 0.2F, 0.3F, 0.7F, -0.9F, 1.1F, 13.0F});
     block({-0.0F, 0.0F, -2.0F, 2.0F});
+    block({1.0F, std::nanf(""), 3.0F});                     // a NaN poisons its block
     while (edge.size() % 32) { edge.push_back(0.0F); }
     std::vector<std::uint16_t> edge_bits(edge.size());
     for (std::size_t i = 0; i < edge.size(); ++i) { edge_bits[i] = f32_to_bf16(edge[i]); }

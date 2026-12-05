@@ -22,10 +22,19 @@ __global__ void kv_fp4_round_trip_kernel(__nv_bfloat16* __restrict__ x, std::int
     __nv_bfloat16* p = x + b * kKvFp4Block;
     float v[kKvFp4Block];
     float amax = 0.0F;
+    bool nan   = false;
 #pragma unroll
     for (int i = 0; i < kKvFp4Block; ++i) {
         v[i] = __bfloat162float(p[i]);
         amax = fmaxf(amax, fabsf(v[i]));
+        nan  = nan || isnan(v[i]);
+    }
+    // A NaN poisons its block, as the reference's amax does (fmaxf would skip it and the clamp
+    // below would turn the NaN itself into -6 x scale: a fault made to look like a value).
+    if (nan) {
+#pragma unroll
+        for (int i = 0; i < kKvFp4Block; ++i) { p[i] = __float2bfloat16_rn(__int_as_float(0x7FC00000)); }
+        return;
     }
     // fp32(1/6) as the reference's Python constant becomes in fp32; the multiply rounds once.
     constexpr float kSixth = static_cast<float>(1.0 / 6.0);

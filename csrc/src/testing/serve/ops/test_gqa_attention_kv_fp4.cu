@@ -63,7 +63,7 @@ int codec_test(std::int64_t total_blocks) {
     std::uniform_real_distribution<double> log_amax(-5.0, std::log10(3000.0));
     std::uniform_real_distribution<float> unit(-1.0F, 1.0F);
     std::int64_t gpu_mismatch = 0, cpu_mismatch = 0, byte_mismatch = 0, done = 0;
-    std::int64_t zero_blocks = 0, subnormal_scales = 0, non_six = 0;
+    std::int64_t zero_blocks = 0, subnormal_scales = 0, non_six = 0, nan_values = 0;
     while (done < total_blocks) {
         const std::int64_t blocks = std::min(kBatchBlocks, total_blocks - done);
         const std::int64_t values = blocks * ops::kGqaKvFp4Block;
@@ -84,6 +84,8 @@ int codec_test(std::int64_t total_blocks) {
                     x[i] = f32_to_bf16(static_cast<float>(amax) * unit(rng) * shrink);
                 }
                 x[index % 16] = f32_to_bf16(static_cast<float>(index % 3 ? amax : -amax));
+                // A NaN poisons its block in the round trip; the cache must keep it NaN.
+                if (index % 101 == 0) { x[(index / 101) % 16] = 0x7FC0; }
             }
         }
         DeviceArena arena(static_cast<std::size_t>(values) * 6 + (8U << 20));
@@ -103,7 +105,13 @@ int codec_test(std::int64_t total_blocks) {
         const auto rt    = from_device<std::uint16_t>(x.data, static_cast<std::size_t>(values));
         const auto gpu   = from_device<std::uint16_t>(back.data, static_cast<std::size_t>(values));
         const auto bytes = from_device<std::uint8_t>(plane.data, plane.numel());
-        for (std::int64_t i = 0; i < values; ++i) { gpu_mismatch += gpu[i] != rt[i]; }
+        const auto is_nan = [](std::uint16_t h) { return (h & 0x7F80U) == 0x7F80U && (h & 0x7FU) != 0U; };
+        // NaN payloads are not values: a NaN decoded where the round trip wrote one counts as equal.
+        const auto same = [&](std::uint16_t a, std::uint16_t b) { return a == b || (is_nan(a) && is_nan(b)); };
+        for (std::int64_t i = 0; i < values; ++i) {
+            gpu_mismatch += !same(gpu[i], rt[i]);
+            nan_values += is_nan(rt[i]);
+        }
         for (std::int64_t b = 0; b < blocks; ++b) {
             float v[ops::kGqaKvFp4Block];
             float amax = 0.0F;
@@ -114,23 +122,24 @@ int codec_test(std::int64_t total_blocks) {
             std::uint8_t codes[8];
             std::uint8_t scale = 0;
             ops::gqa_kv_fp4_encode16(v, codes, scale);
-            zero_blocks += amax == 0.0F;
-            subnormal_scales += amax != 0.0F && (scale & 0x78) == 0;
-            non_six += amax != 0.0F && amax != 6.0F * ops::fp4kv::e4m3(scale);
+            const bool nan_block = v[0] != v[0];
+            zero_blocks += amax == 0.0F && !nan_block;
+            subnormal_scales += amax != 0.0F && !nan_block && (scale & 0x78) == 0;
+            non_six += amax != 0.0F && amax == amax && amax != 6.0F * ops::fp4kv::e4m3(scale);
             const std::int64_t row = b / (kDim / 16);
             const int d            = static_cast<int>(b % (kDim / 16)) * 16;
             const std::uint8_t* gpu_row = bytes.data() + row * kRow;
             for (int i = 0; i < 8; ++i) { byte_mismatch += gpu_row[d / 2 + i] != codes[i]; }
             byte_mismatch += gpu_row[kDim / 2 + d / 16] != scale;
             for (int i = 0; i < ops::kGqaKvFp4Block; ++i) {
-                cpu_mismatch += f32_to_bf16(ops::gqa_kv_fp4_value(codes, i, ops::fp4kv::e4m3(scale))) !=
-                                rt[b * ops::kGqaKvFp4Block + i];
+                cpu_mismatch += !same(f32_to_bf16(ops::gqa_kv_fp4_value(codes, i, ops::fp4kv::e4m3(scale))),
+                                      rt[b * ops::kGqaKvFp4Block + i]);
             }
         }
         done += blocks;
     }
     std::cout << "codec: " << done << " blocks (" << zero_blocks << " zero, " << subnormal_scales
-              << " with a subnormal scale, " << non_six << " whose maximum is not 6 x scale): GPU "
+              << " with a subnormal scale, " << nan_values << " NaN values, " << non_six << " whose maximum is not 6 x scale): GPU "
               << gpu_mismatch << " values differ, CPU " << cpu_mismatch << " values differ, bytes "
               << byte_mismatch << " differ\n";
     return gpu_mismatch + cpu_mismatch + byte_mismatch == 0 ? 0 : 1;

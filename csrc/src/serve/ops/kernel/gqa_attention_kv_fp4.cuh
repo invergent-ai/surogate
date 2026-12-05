@@ -191,8 +191,20 @@ __host__ __device__ __forceinline__ void gqa_kv_fp4_encode16(const float (&x)[kG
                                                              std::uint8_t (&codes)[kGqaKvFp4Block / 2],
                                                              std::uint8_t& scale_code) {
     float amax = 0.0F;
+    bool nan   = false;
 #pragma unroll
-    for (int i = 0; i < kGqaKvFp4Block; ++i) { amax = fmaxf(amax, fabsf(x[i])); }
+    for (int i = 0; i < kGqaKvFp4Block; ++i) {
+        amax = fmaxf(amax, fabsf(x[i]));
+        nan  = nan || x[i] != x[i];
+    }
+    if (nan) {
+        // The round trip makes a block with a NaN all NaN: the E4M3 NaN scale decodes every code
+        // of the block to NaN.
+#pragma unroll
+        for (int i = 0; i < kGqaKvFp4Block / 2; ++i) { codes[i] = 0; }
+        scale_code = 0x7F;
+        return;
+    }
     if (amax == 0.0F) {
 #pragma unroll
         for (int i = 0; i < kGqaKvFp4Block / 2; ++i) { codes[i] = 0; }
