@@ -25,7 +25,7 @@ struct SparseMoeRoutedAdapters {
     std::int32_t rank         = 0;
     void* scratch             = nullptr; ///< LoraStore::moe_scratch
     std::size_t scratch_bytes = 0;
-    /// A small-T adapter round (a W4A16 round of 2-46 columns below the runner's crossover): the
+    /// A small-T adapter round (a W4A16 round of two or more columns below the runner's crossover): the
     /// round's low-rank inputs, FP32 [2 * paths * kMoeLoraMaxRank, tokens] (SparseMoeSmallTWorkspace::
     /// lora_low). Set only by that path; the small-T kernels add the routed deltas when it is.
     float* small_t_low        = nullptr;

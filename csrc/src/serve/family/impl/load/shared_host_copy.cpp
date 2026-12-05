@@ -175,6 +175,17 @@ bool shared_copy_identity(int fd, std::uint64_t offset, std::uint64_t bytes, Sha
 }
 
 std::string shared_host_user_dir(const std::string& parent, std::string& why) {
+    // Every later step names files by path under the user directory. A parent that other users can write without
+    // the sticky bit would let them rename that directory away between the check below and those steps.
+    struct stat above {};
+    if (::stat(parent.c_str(), &above) != 0 || !S_ISDIR(above.st_mode)) {
+        why = parent + " is not a directory";
+        return {};
+    }
+    if ((above.st_mode & (S_IWGRP | S_IWOTH)) != 0 && (above.st_mode & S_ISVTX) == 0) {
+        why = parent + " is writable by other users without the sticky bit";
+        return {};
+    }
     const std::string dir = parent + "/surogate-host-" + std::to_string(::geteuid());
     if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
         why = "cannot make " + dir + ": " + error_text(errno);
@@ -297,7 +308,8 @@ void release_shared_host_copy(SharedHostCopy& copy) {
     if (copy.mem != nullptr) { (void)::munmap(copy.mem, copy.bytes); }
     if (copy.fd >= 0) {
         const int lock = lock_exclusive(copy.lock_path);
-        if (::flock(copy.fd, LOCK_EX | LOCK_NB) == 0) {
+        // Without the creation lock an engine may be attaching this copy right now: leave it in place.
+        if (lock >= 0 && ::flock(copy.fd, LOCK_EX | LOCK_NB) == 0) {
             struct stat held {};
             struct stat named {};
             if (::fstat(copy.fd, &held) == 0 && ::stat(copy.path.c_str(), &named) == 0 &&

@@ -1544,8 +1544,11 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
                 "--kv-cache-dtype fp4 stores the model's own FP4 K/V; this checkpoint does not read "
                 "its K/V through the FP4 round trip (geometry.kv_fp4_round_trip)");
         }
-        if (geometry.head_dim % 16 != 0) {
-            throw std::invalid_argument("--kv-cache-dtype fp4 needs a head dim that is a multiple of 16");
+        // The kernels over packed rows are built for one attention geometry only (kGqaKvFp4Served in
+        // ops/kernel/gqa_attention_kv_fp4.cuh); refuse others here, before any cache fill runs.
+        if (geometry.head_dim != 256 || geometry.query_heads != 16 || geometry.kv_heads != 2) {
+            throw std::invalid_argument(
+                "--kv-cache-dtype fp4 is served for 16 query heads over 2 KV heads of 256 only");
         }
         // Hopper prefills through FA3, which reads no packed rows.
         if (device.sm() == 90) {

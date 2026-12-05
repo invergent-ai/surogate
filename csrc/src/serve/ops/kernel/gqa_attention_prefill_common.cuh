@@ -70,7 +70,7 @@ static_assert(!kGqaPrefillFp8Raw<512>);
 // two slots each for K and V behind the tiles, a block ahead, and are widened in shared memory
 // between the MMAs. Widening them from global memory as each tile was staged left every load's
 // latency in front of the tensor cores: at 100k+ cached keys the prompt took 2.7-3.6x the BF16
-// cache's time (12-05, Qwen4-35B-A3B).
+// cache's time (measured on Qwen4-35B-A3B).
 template <int HeadDim>
 inline constexpr int kGqaPrefillFp4RowBytes = HeadDim / 2 + HeadDim / 16;
 template <int HeadDim>

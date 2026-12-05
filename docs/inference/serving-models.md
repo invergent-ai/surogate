@@ -351,11 +351,13 @@ the same outputs), which leaves room for MTP at a 262,144-token context on one 3
 for prefill and runs decode rounds on BF16 activations (see [NVFP4 expert route](cli.md#nvfp4-expert-route)).
 
 Chat prompts are rendered by a port of the release's own encoder (`encoding_qwen4.py`), token for
-token, not by the compatibility template. Reasoning effort (`xhigh`, `high`, `low`, `off`) goes in
-the request's `reasoning_effort` field or in `chat_template_kwargs.reasoning_effort`;
-`preserve_thinking` defaults to true, as in the encoder. For images, convert with `--vision` (the
+token, not by the compatibility template. Reasoning effort goes in the request's `reasoning_effort`
+field (`xhigh`, `high`, `low`, or `none` for no thinking) or in `chat_template_kwargs.reasoning_effort`
+(`xhigh`, `high`, `low`, `off`), which wins over the top-level field; `preserve_thinking` defaults to
+true, as in the encoder, and a request's `preserve_thinking: false` turns it off. For images, convert with `--vision` (the
 release's vision tower and processor configs are added; text weights are unchanged) and serve
-with `--vision`. LoRA adapters on the routed and shared experts and on the attention and
+with `--vision`; images and video reach the model through `/v1/chat/completions` (the Anthropic and
+Responses endpoints refuse media for it). LoRA adapters on the routed and shared experts and on the attention and
 linear-attention projections are supported (see [LoRA adapters](cli.md#lora-adapters)).
 
 ## A model larger than the card

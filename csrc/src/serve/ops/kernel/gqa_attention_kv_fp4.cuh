@@ -183,7 +183,8 @@ __host__ __device__ __forceinline__ bool try_scale(const float (&x)[kGqaKvFp4Blo
  * 0.5 (6 except where the scale was clamped or subnormal). The scale taken is amax / q for the
  * first q of those that gives an E4M3 value under which every value of the block is an E2M1 value
  * exactly; the round trip's own scale is among the candidates, so such a scale always exists and
- * decoding gives back every value bit for bit, -0 included. A block of zeros is scale 0 and zero codes
+ * decoding gives back every value bit for bit, -0 included (a block holding a NaN decodes to
+ * the canonical NaN, not its payload). A block of zeros is scale 0 and zero codes
  * (with the sign bit of a -0).
  *
  * Anything else (the round trip switched off) falls back to the round trip's own quantizer, which

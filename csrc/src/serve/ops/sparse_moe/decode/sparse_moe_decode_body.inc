@@ -2371,8 +2371,11 @@ void decode_launch_d4_small_t(const PreparedSparseMoeWeights& weights, Tensor& d
                               const float* shared_scale, const float* token_activations,
                               std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                               cudaStream_t stream, const int* adaptive_route_jobs) {
-    if (const SparseMoeRoutedAdapters* adapters = small_t_adapters(weights);
-        adapters != nullptr && adaptive_route_jobs == nullptr) {
+    if (const SparseMoeRoutedAdapters* adapters = small_t_adapters(weights)) {
+        // As D3: an adaptive round would drop the down deltas, so it never carries an adapter.
+        if (adaptive_route_jobs != nullptr) {
+            throw std::logic_error("sparse_moe: an adaptive small-T round carries no adapter");
+        }
         // The down projection's low-rank inputs from the round's activations (decode_launch's).
         moe_lora_low_kernel<<<dim3(small_t_lora_rank_rows(*adapters), kPaths, tokens), 32, 0, stream>>>(
             nullptr, token_activations, token_ids, adapters->banks, adapters->slots, adapters->small_t_low,

@@ -190,7 +190,7 @@ bool Program<Variant>::mixed_round_supported(std::uint32_t prefill_lane, std::ui
 
 template <>
 bool Program<Variant>::mtp_packs_prefill() const noexcept {
-    return family::mtp_packed_prefill<Variant>();
+    return family::mtp_packed_prefill<Variant>(impl_->cfg);
 }
 
 template <>

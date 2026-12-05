@@ -5692,7 +5692,8 @@ graphs (2026-12-05).** Follow-ups of #158 for the `qwen4exp` target; other targe
   two planes a layer as BF16 / FP8. The encoder recovers each block's (codes, scale) exactly, so decoding gives back
   the appended BF16 bits; every attention route (decode, verify, prompt tiles, dense and QSA-sparse prompt kernel,
   packed prompts, draft head) is bit-identical to BF16 storage of the same values. Refused without the round trip,
-  with FA3, the generic kernel and DFlash caches, and on Hopper. The prompt kernel stages the packed rows by cp.async a
+  with FA3, the generic kernel and DFlash caches, on Hopper, and (at planning) for any attention geometry other
+  than 16 query heads over 2 KV heads of 256. The prompt kernel stages the packed rows by cp.async a
   block ahead and widens them in shared memory with the hardware E2M1 conversion (`cvt.rn.f16x2.e2m1x2`), so prompt
   attention over FP4 costs 1.05-1.23x BF16 storage at 8k-252k tokens (`SUROGATE_SERVE_PROMPT_ATTENTION_FP4_STAGED=0`
   keeps the earlier global widening). A block holding a NaN round-trips to an all-NaN block, as the reference's amax
@@ -5707,21 +5708,27 @@ graphs (2026-12-05).** Follow-ups of #158 for the `qwen4exp` target; other targe
   refused). Attention and GDN projections were already bound; a new op test checks them against an FP64 reference
   of the PEFT modules. Automatic KV sizing with MTP counts the adapter banks beyond the plan's graph allowance
   (an armed MTP engine with 8 lanes refused to start at 131,072 / 262,144 tokens); plans whose banks fit the
-  allowance, and engines without adapters, size as before.
+  allowance, and engines without adapters, size as before. This applies to every MTP engine: an armed 35B-A3B
+  engine at 32 lanes (2.7 GiB of rank-16 banks against a 2.56 GiB allowance) now plans about 140 MiB less KV.
+  The graphs' own use of the allowance is still not counted. Shared-expert adapters are accepted wherever a
+  mixture's BF16 shared expert runs on the native route (checked on Qwen4-35B-A3B).
 - **Prompt encoder.** A Qwen4 artifact renders chat prompts with a port of the release's `encoding_qwen4.py`
   (`family/impl/frontend/qwen4_render.{h,cpp}`): segments tokenized one by one, special tokens recognised only in
   protocol scaffolding, so an empty tool result is two `\n` tokens and control-token spellings in data stay text.
   The body is read with `json.loads` semantics; what the strict OpenAI checks refuse but the encoder renders is not
-  refused for these artifacts; `chat_template_kwargs.reasoning_effort` (`xhigh`, `high`, `low`, `off`) is accepted
-  and wins over the top-level field; `preserve_thinking` defaults to true, the encoder's default.
+  refused for these artifacts, except a body with media parts, which must pass them;
+  `chat_template_kwargs.reasoning_effort` (`xhigh`, `high`, `low`, `off`) is accepted and wins over the top-level
+  field; `preserve_thinking` defaults to true, the encoder's default (a request can turn it off; `--preserve-thinking`
+  cannot). The Anthropic and Responses endpoints render text for these artifacts and refuse media parts.
   `SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0` or `--chat-template` keeps the template path. Reply parsing is unchanged.
 - **Images.** The converter's `--vision` writes the release's Qwen3-VL tower and processor configs (text objects
   byte-identical to the text-only artifact); the renderer expands each image pad as the release's processor does,
   with mRoPE positions. Audio parts are refused; video is wired but not checked against a reference. The vision
-  workspace of a `qwen4exp` tower is planned for the largest image its processor makes (16,384 merged tokens for the
+  workspace of a Qwen4 tower (`qwen4exp` with the K/V FP4 round trip) is planned for the largest image its processor makes (16,384 merged tokens for the
   release) instead of the request's 32,768, so a vision engine starts at 262,144 tokens with MTP and 8 sequences;
   a larger video item is refused at request time. Other towers keep the 32,768 plan.
-- **MTP prefill graphs and packing** (targets that declare `mtp_prompt_graphs`: `qwen4exp`). MTP engines replay the
+- **MTP prefill graphs and packing** (where a target declares `mtp_prompt_graphs` for the checkpoint: `qwen4exp`
+  artifacts with the K/V FP4 round trip, i.e. Qwen4-35B-A3B; Qwen3.8-Flash-Next and other targets unchanged). MTP engines replay the
   trunk's prefill graphs (the draft head's prompt pass runs eagerly after each chunk) and pack staged prompts into
   the zero-verify-row mixed round; MTP prefill speed is then 0.95-0.99x the same engine without MTP (it was 0.58-0.81x
   on short prompts). `SUROGATE_SERVE_MTP_PREFILL_GRAPH` and `SUROGATE_SERVE_MTP_PACKED_PREFILL` = `0` / `1`
@@ -5731,6 +5738,9 @@ graphs (2026-12-05).** Follow-ups of #158 for the `qwen4exp` target; other targe
   refused unless the user's own real directory nobody else can enter or write); a copy's identity is `fstat` of the
   descriptor the artifact reader maps; a published copy carries a trailer (magic, version, identity, completion word)
   written before the rename, and an attacher checks size, owner, mode and trailer, else it takes a private copy.
+  The directory above must not be writable by other users unless it has the sticky bit (as `/dev/shm`), and an
+  engine that cannot take the creation lock at exit leaves the copy in place rather than unlink it under an
+  engine that may be attaching it.
   A copy a killed engine left is removed by hand with no engine running: `rm -r /dev/shm/surogate-host-$(id -u)`.
 - **NextN fold test.** `sinfer_qwen4exp_mtp_fold_test` checks the joint norm over the four residual streams against
   an FP64 reference.

@@ -121,6 +121,12 @@ int main() {
         failures += verdict == "token-exact" || verdict == "both refuse" ? 0 : 1;
     }
     for (const auto& [k, v] : tally) { std::printf("%-40s %d\n", k.c_str(), v); }
-    std::cout << (failures == 0 ? "ALL PASS" : "FAILURES: " + std::to_string(failures)) << "\n";
+    int checked = 0;
+    for (const auto& [k, v] : tally) { checked += v; }
+    if (checked == 0 || reference.empty()) {
+        std::cout << "FAILURES: no cases read from " << vectors << " (s1b_cases.jsonl / s1b_ref.jsonl)\n";
+        return 1;
+    }
+    std::cout << (failures == 0 ? "ALL PASS" : "FAILURES: " + std::to_string(failures)) << " (" << checked << " cases)\n";
     return failures == 0 ? 0 : 1;
 }

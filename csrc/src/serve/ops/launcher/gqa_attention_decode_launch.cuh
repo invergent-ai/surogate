@@ -400,9 +400,9 @@ void gqa_attention_small_t_launch_for(const Tensor& q, CacheInput input, const T
         (cache.dtype == DType::I8 || invocation.batch_size < 2 || CacheInput::writes_cache ||
          invocation.selection.words != nullptr || invocation.column_begin != 0 ||
          invocation.valid_columns == nullptr)) {
-        // Only the BF16/FP8 kernels read lane columns, only batched, and only over a cache the
-        // queries' keys are already in.
-        throw std::invalid_argument("gqa_attention: lane columns need a batched BF16/FP8 cached launch");
+        // Only the BF16/FP8 kernels (and FP4, widened into them) read lane columns, only batched, and
+        // only over a cache the queries' keys are already in.
+        throw std::invalid_argument("gqa_attention: lane columns need a batched BF16/FP8/FP4 cached launch");
     }
     // Batch-aware clamp: the grid is (KVHeads, splits, batch), so the batch
     // dimension already supplies parallelism at multi-user widths. Splitting KV

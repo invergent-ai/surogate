@@ -1253,9 +1253,9 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         // mixed continuation reading the lane slot instead) the invalid-UTF-8 crashes.
         // Under the draft head the graph replays the trunk and the head's prompt pass runs eagerly after each
         // chunk (TextContext::prefill_impl), so a prompt that prepares the head takes the graphs too: its trunk
-        // arithmetic is then the one an engine without the head computes. On for targets that declare
-        // mtp_prompt_graphs; SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides (family::mtp_prefill_graphs).
-        const bool head_graph = speculative_backend == SpeculativeBackend::Mtp && family::mtp_prefill_graphs<Variant>();
+        // arithmetic is then the one an engine without the head computes. On where the target declares
+        // mtp_prompt_graphs for the checkpoint; SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides (family::mtp_prefill_graphs).
+        const bool head_graph = speculative_backend == SpeculativeBackend::Mtp && family::mtp_prefill_graphs<Variant>(cfg);
         const bool prefill_uses_graph = prefill_graphs.has_value() &&
                                         (speculative_backend == SpeculativeBackend::None || request_plan.target_only ||
                                          head_graph) &&
@@ -3022,9 +3022,10 @@ void ProgramImplCore::prepare_graphs() {
     // DFlash engines also serve target-only decision readouts. Capture the ordinary
     // target prefill body for those requests; reasoning prefills keep their feature sink.
     // A visit-schedule target's prefill / mixed graph bodies are not wired yet.
-    // MTP engines of a target that declares mtp_prompt_graphs replay the same trunk graphs (the head's prompt pass
-    // runs eagerly after each chunk); SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides (family::mtp_prefill_graphs).
-    const bool mtp_prefill_graphs = family::mtp_prefill_graphs<Variant>();
+    // MTP engines whose target declares mtp_prompt_graphs for the checkpoint replay the same trunk graphs (the head's
+    // prompt pass runs eagerly after each chunk); SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides
+    // (family::mtp_prefill_graphs).
+    const bool mtp_prefill_graphs = family::mtp_prefill_graphs<Variant>(cfg);
     if (!prefill_graph_vetoed && !family::visit_schedule<Variant>() &&
         (speculative_backend == SpeculativeBackend::None ||
          speculative_backend == SpeculativeBackend::DFlash ||

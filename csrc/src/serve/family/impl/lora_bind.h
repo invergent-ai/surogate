@@ -115,10 +115,11 @@ inline void bind_lora_moe(ops::LoraStore& store, int layer, const ops::SparseMoe
     using Binding = ops::LoraStore::ModuleBinding;
     std::vector<Binding> table;
     // A shared expert on the native route (a release's BF16 one, Qwen4's; or GGML blocks) is
-    // computed outside the routing kernels and takes no delta, and the W4A4 expert route that
-    // serves an NVFP4 mixture's adapter rounds applies no router delta. Such a mixture binds its
-    // routed experts only: the router, the shared gate and the shared expert are refused by name
-    // and their table entries stay empty, so every route reads "no bank" for them.
+    // computed outside the routing kernels, and the W4A4 expert route that serves an NVFP4 mixture's
+    // adapter rounds applies no router delta. Such a mixture binds its routed experts in the table:
+    // the router and the shared gate are refused by name and their table entries stay empty, so
+    // every route reads "no bank" for them. A BF16 shared expert takes its own adapters where the
+    // native route computes it (below); a GGML one is refused by name.
     if (ops::detail::native_shared(weights)) {
         const std::string reason =
             "this mixture's shared expert runs on the native route and its adapter rounds apply "

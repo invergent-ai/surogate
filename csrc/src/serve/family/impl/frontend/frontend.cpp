@@ -1619,11 +1619,13 @@ public:
             return {*messages, std::move(tools)};
         }
         const std::vector<fi::ChatMessage> messages = convert_messages(input.messages);
-        if (!vision_enabled &&
-            std::any_of(messages.begin(), messages.end(), [](const fi::ChatMessage& m) { return m.has_media(); })) {
-            throw std::invalid_argument("Vision is disabled for this Engine");
+        if (std::any_of(messages.begin(), messages.end(), [](const fi::ChatMessage& m) { return m.has_media(); })) {
+            // The parsed messages carry media only as marker text inside one content string, which the encoder
+            // reads as data: images and video reach this model's encoder from a chat-completions body only.
+            if (!vision_enabled) { throw std::invalid_argument("Vision is disabled for this Engine"); }
+            throw std::invalid_argument("images and video for this model are served on /v1/chat/completions only");
         }
-        PyValue structured =fi::inkling::py_json_loads(structured_chat_messages(messages, /*developer_as_sent=*/true).dump());
+        PyValue structured = fi::inkling::py_json_loads(structured_chat_messages(messages, /*developer_as_sent=*/true).dump());
         std::optional<PyValue> tools;
         if (!options.tool_jsons.empty()) {
             PyValue list = PyValue::array();

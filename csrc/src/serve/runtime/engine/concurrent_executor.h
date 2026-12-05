@@ -2892,7 +2892,7 @@ private:
                         const char* value = std::getenv("SUROGATE_SERVE_DFLASH_PACKED_PREFILL");
                         return value != nullptr && std::string(value) == "1";
                     }();
-                    // An MTP engine packs staged prompts where its target declares mtp_prompt_graphs;
+                    // An MTP engine packs staged prompts where its target declares mtp_prompt_graphs for the checkpoint;
                     // SUROGATE_SERVE_MTP_PACKED_PREFILL=0 / 1 overrides (family::mtp_packed_prefill).
                     const bool kPackMtp = instance_.program->mtp_packs_prefill();
                     const bool candidate_readout = dflash_candidate_readout(

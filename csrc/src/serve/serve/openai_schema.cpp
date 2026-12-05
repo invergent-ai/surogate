@@ -883,6 +883,23 @@ void parse_native_tools(const OJson& body, GenerationRequest& out) {
     }
 }
 
+/// Whether a natively rendered body carries a media part (image_url, video_url, input_audio): media is prepared
+/// from the parsed messages, so the strict message checks must pass for it.
+bool native_body_has_media(const OJson& body) {
+    if (!body.contains("messages") || !body.at("messages").is_array()) { return false; }
+    for (const OJson& message : body.at("messages")) {
+        if (!message.is_object() || !message.contains("content") || !message.at("content").is_array()) { continue; }
+        for (const OJson& part : message.at("content")) {
+            if (!part.is_object()) { continue; }
+            const auto type = part.find("type");
+            if (type == part.end() || !type->is_string()) { continue; }
+            const std::string& name = type->get_ref<const std::string&>();
+            if (name == "image_url" || name == "video_url" || name == "input_audio") { return true; }
+        }
+    }
+    return false;
+}
+
 /// chat_template_kwargs.reasoning_effort of a natively rendered request: the encoder's own keyword, which wins over
 /// the top-level field (SGLang pops it into request.reasoning_effort). "off" is Qwen4's spelling of no thinking.
 void parse_native_effort_kwarg(const OJson& body, GenerationRequest& out) {
@@ -937,6 +954,9 @@ GenerationRequest parse_chat_completion_request(const OJson& body, const Request
         try {
             parse_messages(body, out);
         } catch (const ApiException&) {
+            // Media parts are prepared from the parsed messages, so a body with media must parse; for text the
+            // encoder reads the body itself.
+            if (native_body_has_media(body)) { throw; }
             out.messages.clear();
         }
     } else if (!limits.raw_chat) {

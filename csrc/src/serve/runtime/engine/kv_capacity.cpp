@@ -160,7 +160,7 @@ std::size_t kv_sizing_free_bytes(const KvCapacityPolicy& policy, SpeculativeBack
     // headroom and more, and an armed engine refused to start at 131,072 / 262,144 tokens with FP4 K/V ("elastic kv
     // region: a cap of 4800 MiB does not fit ... with 4196 MiB free"). So the banks beyond the allowance count.
     // DFlash's allowance does not hold them at all: on Inkling-2-Mini it is 320 MiB at 8 lanes against about
-    // 1.1 GiB of rank-16 banks, which then took the whole 1 GiB of headroom (out-of-memory diagnosis, F4).
+    // 1.1 GiB of rank-16 banks, which then took the whole 1 GiB of headroom (an out-of-memory diagnosis).
     if (policy.mode != KvCapacityMode::Automatic) { return free_before_adapter_banks; }
     if (speculative != SpeculativeBackend::Mtp) { return free_after_adapter_banks; }
     const std::size_t banks =

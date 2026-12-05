@@ -11,6 +11,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include <api/family/runtime.h>
+#include <api/family/text_geometry.h>
 
 #include <cuda_runtime.h>
 
@@ -52,39 +53,38 @@ template <class Variant>
     }
 }
 
-/// Whether an MTP engine of the target replays the prefill graphs for prompts that prepare the draft head (the head's
-/// prompt pass then runs eagerly after each replayed chunk) and packs staged prompts into one round. On by default for
-/// a target that declares `mtp_prompt_graphs` (validated there); other targets keep MTP prefill eager and single-lane.
+/// Whether an MTP engine replays the prefill graphs for prompts that prepare the draft head (the head's prompt pass
+/// then runs eagerly after each replayed chunk) and packs staged prompts into one round. On by default only where a
+/// target says so for the loaded checkpoint (`Variant::mtp_prompt_graphs(geometry)`), i.e. where it was validated;
+/// every other MTP engine keeps eager, single-lane prefill.
 template <class Variant>
-[[nodiscard]] constexpr bool mtp_prompt_graphs_default() {
-    if constexpr (requires { Variant::mtp_prompt_graphs; }) {
-        return Variant::mtp_prompt_graphs;
+[[nodiscard]] constexpr bool mtp_prompt_graphs_default(const TextGeometry& geometry) {
+    if constexpr (requires { Variant::mtp_prompt_graphs(geometry); }) {
+        return Variant::mtp_prompt_graphs(geometry);
     } else {
         return false;
     }
 }
 
-/// An environment switch over a target default: unset or empty keeps `fallback`, `0` turns it off, any other value on.
-[[nodiscard]] inline bool environment_switch(const char* name, bool fallback) noexcept {
+/// An environment override: -1 when unset (or set to anything but `0` / `1`), else 0 or 1.
+[[nodiscard]] inline int environment_override(const char* name) noexcept {
     const char* value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0') { return fallback; }
-    return value[0] != '0';
+    if (value == nullptr || value[0] == '\0' || value[1] != '\0') { return -1; }
+    return value[0] == '0' ? 0 : value[0] == '1' ? 1 : -1;
 }
 
-/// MTP prefill graphs (SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides the target default).
+/// MTP prefill graphs (SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides the default).
 template <class Variant>
-[[nodiscard]] bool mtp_prefill_graphs() noexcept {
-    static const bool enabled =
-        environment_switch("SUROGATE_SERVE_MTP_PREFILL_GRAPH", mtp_prompt_graphs_default<Variant>());
-    return enabled;
+[[nodiscard]] bool mtp_prefill_graphs(const TextGeometry& geometry) noexcept {
+    static const int forced = environment_override("SUROGATE_SERVE_MTP_PREFILL_GRAPH");
+    return forced < 0 ? mtp_prompt_graphs_default<Variant>(geometry) : forced == 1;
 }
 
-/// MTP packing of staged prompts (SUROGATE_SERVE_MTP_PACKED_PREFILL=0 / 1 overrides the target default).
+/// MTP packing of staged prompts (SUROGATE_SERVE_MTP_PACKED_PREFILL=0 / 1 overrides the default).
 template <class Variant>
-[[nodiscard]] bool mtp_packed_prefill() noexcept {
-    static const bool enabled =
-        environment_switch("SUROGATE_SERVE_MTP_PACKED_PREFILL", mtp_prompt_graphs_default<Variant>());
-    return enabled;
+[[nodiscard]] bool mtp_packed_prefill(const TextGeometry& geometry) noexcept {
+    static const int forced = environment_override("SUROGATE_SERVE_MTP_PACKED_PREFILL");
+    return forced < 0 ? mtp_prompt_graphs_default<Variant>(geometry) : forced == 1;
 }
 
 /// The dtype of every target-logits plane the runtime allocates and the sampler reads.

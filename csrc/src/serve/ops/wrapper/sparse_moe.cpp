@@ -851,7 +851,7 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         // against block-FP8 experts, whose wide rounds would leave the grouped GEMM.
         throw std::invalid_argument("sparse_moe: adapters on block-FP8 routed experts are not supported");
     }
-    // Below the runner's crossover (--moe-route w4a16, or SUROGATE_SERVE_MOE_TRTLLM_MIN above 2) a
+    // Below the runner's crossover (--moe-route w4a16 or hybrid, or SUROGATE_SERVE_MOE_TRTLLM_MIN above 2) a
     // base round of two or more tokens runs the small-T kernels. An adapter round of such a mixture
     // runs them too, with the routed deltas added inside D3 / D4 in the decode kernels' exact form,
     // so a zero adapter keeps the base round's bits at every width. A router or shared-expert bank
@@ -956,7 +956,6 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
             shared_banks[1] = store.find(weights.shared_gate_up.qdata, kSharedExpertUpPort);
             shared_banks[2] = store.find(weights.shared_down.qdata, kSharedExpertDownPort);
         }
-        const bool shared_adapted = shared_banks[0] != nullptr || shared_banks[1] != nullptr || shared_banks[2] != nullptr;
         static const Tensor kNoIds{};
         const Tensor& round_ids = adapter_round.slots != nullptr ? *adapter_round.slots : kNoIds;
         const std::int32_t* round_uniform = adapter_round.uniform ? adapter_round.uniform_cell : nullptr;
@@ -998,7 +997,6 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
             lora_delta_fused(activation, live, outs, 1, round_ids, round_uniform,
                              const_cast<Tensor&>(adapter_round.scratch), stream);
         }
-        (void)shared_adapted;
     }
     if (use_prefill) {
         if (trtllm_adapters) {

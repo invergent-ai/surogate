@@ -912,6 +912,8 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t head_dim, std::i
     if (!supported_attention_shape(head_dim, q_heads, kv_heads)) {
         throw std::invalid_argument("gqa_attention workspace: unsupported head geometry");
     }
+    // A packed FP4 cache is sized and routed as BF16 from here on. That includes the FA3 checks below,
+    // which stays consistent only because the planner refuses FP4 on sm_90 (layouts_impl.h).
     cache_dtype = route_dtype(cache_dtype);
     if ((cache_dtype != DType::BF16 && cache_dtype != DType::I8 &&
          cache_dtype != DType::FP8_E4M3FN) ||
