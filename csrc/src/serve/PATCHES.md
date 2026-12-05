@@ -5779,7 +5779,7 @@ report it on every reply, so a client that reads its thinking-token count from t
 - **Reported** (`reports_thought_tokens`) for a Qwen4 chat whose prompt the server renders natively, under a reasoning
   parser; not for `/v1/completions`, a token-id prompt (`/v1/chat/completions/tokens`: its output session does not
   know the prompt opened a thought), parallel field decoding, `--reasoning-parser none` or the
-  `SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0` template path. Chat completions, streamed or not, report the thought count,
+  template path (a `--chat-template` override or `SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0`). Chat completions, streamed or not, report the thought count,
   with or without a `thinking_token_budget`; the Responses API's `output_tokens_details.reasoning_tokens` is the same
   number (it was the thought plus its close). Every other model's usage is unchanged.
 - **Tests.** `sinfer_family_frontend_test`: a stream whose prompt opens the thought and whose special `</think>` closes
