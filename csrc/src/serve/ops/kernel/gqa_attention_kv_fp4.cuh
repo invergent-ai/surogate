@@ -157,15 +157,30 @@ __host__ __device__ __forceinline__ float largest_candidate(int c) {
     }
 }
 
+/// The magnitude code of the E2M1 value nearest `q` (q >= 0; past 6 it is 6).
+__host__ __device__ __forceinline__ int e2m1_nearest_code(float q) {
+    // Midpoints 0.25 0.75 1.25 1.75 2.5 3.5 5 between 0 0.5 1 1.5 2 3 4 6.
+    return (q > 0.25F) + (q > 0.75F) + (q > 1.25F) + (q > 1.75F) + (q > 2.5F) + (q > 3.5F) + (q > 5.0F);
+}
+
 /// Codes of `x` under scale `s`, if every value is an E2M1 value times `s` exactly.
+///
+/// `s` is always an E4M3 value here (the caller keeps only candidates that are), so for an E2M1
+/// value v the product v * s is exact in FP32 (2 + 4 significant bits): a magnitude m is v * s
+/// exactly iff mul_rn(v, s) == m, and then div_rn(m, s) == v. Each value's candidate v is
+/// therefore taken as the E2M1 value nearest m * (1 / s) -- within a few ulps of m / s, far from
+/// any midpoint when m / s is an E2M1 value -- and kept only if mul_rn(v, s) == m: the codes and
+/// the verdict the exact quotient gave, without sixteen IEEE divisions (inside the decode
+/// attention kernel, at its register budget, those cost ~60 us a call on a GB10).
 __host__ __device__ __forceinline__ bool try_scale(const float (&x)[kGqaKvFp4Block], float s,
                                                    std::uint8_t (&codes)[kGqaKvFp4Block / 2]) {
 #pragma unroll
     for (int i = 0; i < kGqaKvFp4Block / 2; ++i) { codes[i] = 0; }
+    const float inverse = 1.0F / s;
 #pragma unroll
     for (int i = 0; i < kGqaKvFp4Block; ++i) {
         const float magnitude = fabsf(x[i]);
-        const int code        = e2m1_magnitude_code(div_rn(magnitude, s));
+        const int code        = e2m1_nearest_code(magnitude * inverse);
         if (code < 0 || mul_rn(e2m1(static_cast<unsigned>(code)), s) != magnitude) { return false; }
         const unsigned signed_code = static_cast<unsigned>(code) | (fp4kv::negative(x[i]) ? 8U : 0U);
         codes[i / 2] |= static_cast<std::uint8_t>(signed_code << (4 * (i & 1)));

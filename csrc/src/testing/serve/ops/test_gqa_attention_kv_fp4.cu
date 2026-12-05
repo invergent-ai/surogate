@@ -683,10 +683,113 @@ int bench_test(const std::vector<int>& depths) {
     return h.failures == 0 ? 0 : 1;
 }
 
+// A decode round: `width` new columns (the verify of MTP 2 is three) appended at `depth` over a
+// history, through the same entry the engine's decode takes, BF16 / e4m3 / packed FP4 caches.
+int decode_bench(int width, const std::vector<int>& depths) {
+    constexpr float kScale = 0.0625F;
+    constexpr int kFill = 512;
+    const int max_depth = *std::max_element(depths.begin(), depths.end());
+    const int capacity  = ((max_depth + width + kPagedKVPageSize - 1) / kPagedKVPageSize) * kPagedKVPageSize;
+    const int pages     = capacity / kPagedKVPageSize;
+    Harness h;
+    DeviceArena arena(std::size_t{1536} << 20);
+    Tensor tables = arena.alloc(DType::I32, {pages, 1});
+    std::vector<int> table(pages);
+    std::iota(table.begin(), table.end(), 0);
+    std::shuffle(table.begin(), table.end(), h.rng);
+    CUDA_CHECK(cudaMemcpy(tables.data, table.data(), tables.bytes(), cudaMemcpyHostToDevice));
+    Cache caches[3] = {make_cache(arena, DType::BF16, pages, 1, pages, tables),
+                       make_cache(arena, DType::FP8_E4M3FN, pages, 1, pages, tables),
+                       make_cache(arena, kPagedKVFp4Dtype, pages, 1, pages, tables)};
+    const ops::GqaExecutionEnvelope envelope{1, static_cast<std::uint32_t>(capacity)};
+    const std::size_t workspace = ops::gqa_attention_workspace_capacity_bytes(
+        kDim, kHeads, kKvHeads, DType::BF16, envelope, 1, 1, kFill);
+    WorkspaceArena scratch(std::max<std::size_t>(workspace, std::size_t{64} << 20));
+    Tensor row0 = arena.alloc(DType::I32, {1});
+    CUDA_CHECK(cudaMemset(row0.data, 0, sizeof(int)));
+    const auto columns = [&](int w, int first, Tensor& q, Tensor& k, Tensor& v, Tensor& pos) {
+        q   = arena.alloc(DType::BF16, {kDim, kHeads, w, 1});
+        k   = arena.alloc(DType::BF16, {kDim, kKvHeads, w, 1});
+        v   = arena.alloc(DType::BF16, {kDim, kKvHeads, w, 1});
+        pos = arena.alloc(DType::I32, {w, 1});
+        h.fill_bf16(q, -2.0F, 2.0F);
+        h.fill_bf16(k, -3.0F, 3.0F);
+        h.fill_bf16(v, -1.5F, 1.5F);
+        Tensor k_flat = k.view({kDim, kKvHeads * w});
+        Tensor v_flat = v.view({kDim, kKvHeads * w});
+        ops::kv_fp4_round_trip(k_flat, nullptr);
+        ops::kv_fp4_round_trip(v_flat, nullptr);
+        std::vector<int> positions(w);
+        std::iota(positions.begin(), positions.end(), first);
+        CUDA_CHECK(cudaMemcpy(pos.data, positions.data(), pos.bytes(), cudaMemcpyHostToDevice));
+    };
+    for (int first = 0; first < capacity; first += kFill) {
+        auto scope = scratch.scope();
+        auto arena_scope = arena.scope();
+        const int w = std::min(kFill, capacity - first);
+        Tensor q, k, v, pos;
+        columns(w, first, q, k, v, pos);
+        Tensor k3 = k.view({kDim, kKvHeads, w});
+        Tensor v3 = v.view({kDim, kKvHeads, w});
+        Tensor p1 = pos.view({w});
+        for (Cache& c : caches) {
+            PagedKVLayerView layer{};
+            layer.k_pages      = c.view.k_pages;
+            layer.v_pages      = c.view.v_pages;
+            layer.block_table  = tables.view({pages});
+            layer.head_dim     = kDim;
+            layer.num_kv_heads = kKvHeads;
+            layer.dtype        = c.view.dtype;
+            ops::gqa_kv_append(k3, v3, p1, layer, nullptr);
+        }
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    std::cout << "decode bench: " << width << " columns, us per call (median of 50)\ndepth\tBF16\tFP8\tFP4\n";
+    for (const int depth : depths) {
+        auto scope = scratch.scope();
+        auto arena_scope = arena.scope();
+        Tensor q, k, v, pos;
+        columns(width, depth, q, k, v, pos);
+        Tensor outs[3];
+        double us[3];
+        for (int arm = 0; arm < 3; ++arm) {
+            outs[arm] = arena.alloc(DType::BF16, {kDim, kHeads, width, 1});
+            std::vector<float> times;
+            for (int rep = 0; rep < 51; ++rep) {
+                CUDA_CHECK(cudaEventRecord(start));
+                ops::gqa_attention(q, k, v, pos, Tensor{}, row0, kScale, caches[arm].view, envelope, scratch,
+                                   outs[arm], nullptr, ops::GqaBlockMask{});
+                CUDA_CHECK(cudaEventRecord(stop));
+                CUDA_CHECK(cudaEventSynchronize(stop));
+                float t = 0.0F;
+                CUDA_CHECK(cudaEventElapsedTime(&t, start, stop));
+                if (rep > 0) { times.push_back(t * 1000.0F); }
+            }
+            std::sort(times.begin(), times.end());
+            us[arm] = times[times.size() / 2];
+        }
+        std::cout << depth << "\t" << us[0] << "\t" << us[1] << "\t" << us[2] << "\n";
+        h.compare("decode depth " + std::to_string(depth) + " FP4 vs BF16", outs[0], outs[2]);
+    }
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
+    std::cout << "decode bench: " << h.compared << " comparisons, " << h.failures << " failed\n";
+    return h.failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (cuda_unavailable()) { return 77; }
+    if (argc > 2 && std::string(argv[1]) == "--decode-bench") {
+        std::vector<int> depths;
+        for (int i = 3; i < argc; ++i) { depths.push_back(std::atoi(argv[i])); }
+        if (depths.empty()) { depths = {300, 2048, 16384, 65536}; }
+        return decode_bench(std::atoi(argv[2]), depths) == 0 ? 0 : 1;
+    }
     if (argc > 1 && std::string(argv[1]) == "--bench") {
         std::vector<int> depths;
         for (int i = 2; i < argc; ++i) { depths.push_back(std::atoi(argv[i])); }
