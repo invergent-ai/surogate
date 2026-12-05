@@ -2783,6 +2783,16 @@ private:
                                            [&] { return stopping_; });
                     }
                 }
+                if (const std::size_t gate = debug_admit_gate(); gate != 0 && !stopping_ && !pending_.empty()) {
+                    bool active = false;
+                    for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                        active = active || slots_[lane] != nullptr;
+                    }
+                    if (!active && pending_.size() < gate) {
+                        queue_cv_.wait_for(lock, std::chrono::seconds(20),
+                                           [&] { return stopping_ || pending_.size() >= gate; });
+                    }
+                }
                 if (stopping_) {
                     lock.unlock();
                     fail_all(std::make_exception_ptr(RequestError(
@@ -3141,6 +3151,20 @@ private:
             return std::clamp(std::strtod(raw, nullptr), 0.0, 0.9);
         }();
         return share;
+    }
+
+    /// Debug, for tests of batch composition (SUROGATE_SERVE_DEBUG_ADMIT_GATE=N, N >= 2; unset or < 2: off, no
+    /// effect): while no lane holds a request, admission waits until N requests are pending (each wait at most
+    /// 20 s), so a test's N requests are admitted in one pass and staged in arrival order -- the rounds they then
+    /// share are fixed by their lengths, order and options, not by when their HTTP requests landed.
+    static std::size_t debug_admit_gate() {
+        static const std::size_t gate = [] {
+            const char* raw = std::getenv("SUROGATE_SERVE_DEBUG_ADMIT_GATE");
+            if (raw == nullptr || *raw == '\0') { return std::size_t{0}; }
+            const long parsed = std::strtol(raw, nullptr, 10);
+            return parsed > 1 ? static_cast<std::size_t>(parsed) : std::size_t{0};
+        }();
+        return gate;
     }
 
     static std::uint32_t mixed_prefill_batch_wait_rounds() {
