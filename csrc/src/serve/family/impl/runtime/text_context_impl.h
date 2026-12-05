@@ -3982,6 +3982,91 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         mtp_proposal_extent_ > static_cast<std::uint32_t>(io_.mtp->draft_tokens.ne[0])) {
         throw std::logic_error("MTP proposal extent exceeds the configured draft window");
     }
+    // The draft head's prompt pass over one chunk: its keys over the chunk's columns and, at the prompt's end, the
+    // first proposal. `xf` is the trunk's final hidden of the chunk (the eager body's, or the one a replayed prefill
+    // graph left in prefill_hidden_), `positions` / `rope_positions` / `chunk_envelope` the chunk's own.
+    const auto mtp_prompt_pass = [&](const Tensor& xf, const Tensor& positions, const Tensor& rope_positions,
+                                     ops::GqaExecutionEnvelope chunk_envelope, const VisionChunk& vision_chunk,
+                                     std::uint32_t prompt_t0, int t0, int len, bool is_last) {
+        const std::uint32_t alignment_tokens =
+            multimodal != nullptr ? static_cast<std::uint32_t>(multimodal->token_ids.size())
+            : text_prefill != nullptr
+                ? static_cast<std::uint32_t>(text_prefill->token_ids.size())
+                : static_cast<std::uint32_t>(T);
+        const std::uint32_t alignment_begin =
+            multimodal != nullptr || text_prefill != nullptr
+                ? prompt_t0
+                : static_cast<std::uint32_t>(t0);
+        const family::MtpAlignmentWindow mtp_window = family::plan_mtp_alignment_window(
+            alignment_tokens, alignment_begin, static_cast<std::uint32_t>(len));
+        const std::span<const int> alignment_ids =
+            multimodal != nullptr     ? multimodal->token_ids
+            : text_prefill != nullptr ? text_prefill->token_ids
+                                      : ids;
+        std::vector<int> mtp_ids_host(static_cast<std::size_t>(len));
+        const int prompt_columns =
+            len - static_cast<int>(mtp_window.final_column_uses_generated_token);
+        for (int j = 0; j < prompt_columns; ++j) {
+            mtp_ids_host[static_cast<std::size_t>(j)] =
+                alignment_ids[static_cast<std::size_t>(mtp_window.shifted_embedding_begin) +
+                              static_cast<std::size_t>(j)];
+        }
+        if (mtp_window.final_column_uses_generated_token) {
+            int next_token = 0;
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            CUDA_CHECK(cudaMemcpy(&next_token, io_.token.data, sizeof(next_token),
+                                  cudaMemcpyDeviceToHost));
+            mtp_ids_host[static_cast<std::size_t>(len - 1)] = next_token;
+        }
+
+        Tensor mtp_ids = work_.alloc(DType::I32, {len});
+        copy_i32(mtp_ids_host.data(), mtp_ids, s);
+        Tensor mtp_input_embeddings;
+        const Tensor* mtp_input_embeddings_ptr = nullptr;
+        if (multimodal != nullptr) {
+            mtp_input_embeddings = work_.alloc(DType::BF16, {cfg_.hidden, len});
+            ops::embedding(mtp_ids, *embed_, mtp_input_embeddings, s);
+            if (vision_chunk.control != nullptr) {
+                const family::MtpVisualOverlap overlap = family::shifted_visual_overlap(
+                    vision_chunk.control->scatter_indices, alignment_tokens, mtp_window);
+                if (!overlap.empty()) {
+                    Tensor shifted_indices = workspace_recipe::visual_scatter_indices(
+                        work_, static_cast<std::int32_t>(overlap.size()));
+                    family::detail::scatter_shifted_visual_embeddings(
+                        mtp_input_embeddings, vision_chunk.embeddings, overlap,
+                        shifted_indices, s);
+                }
+            }
+            mtp_input_embeddings_ptr = &mtp_input_embeddings;
+        }
+        if (is_last && mtp_proposal_extent_ != 0) {
+            Tensor logits = matrix_window(io_.logits, 1);
+            Tensor draft0 = io_.mtp->draft_tokens.slice(0, 0, 1);
+            mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, positions,
+                              rope_positions, chunk_envelope, true, &io_.mtp->ar_hidden,
+                              &logits, &draft0);
+
+            Tensor ar_position = io_.mtp->position.slice(0, 0, 1);
+            ops::set_i32_scalar(ar_position, base_i + T, s);
+            for (int i = 1; i < static_cast<int>(mtp_proposal_extent_); ++i) {
+                Tensor prev_token     = io_.mtp->draft_tokens.slice(0, i - 1, 1);
+                Tensor next_token     = io_.mtp->draft_tokens.slice(0, i, 1);
+                Tensor next_hidden    = work_.alloc(DType::BF16, {round_hidden_width(), 1});
+                const auto ar_visible = static_cast<std::uint32_t>(base_i + T + i);
+                const ops::GqaExecutionEnvelope ar_envelope{ar_visible, ar_visible};
+                mtp_forward_ar_step(prev_token, io_.mtp->ar_hidden, ar_position,
+                                    ar_envelope, next_hidden, logits, next_token);
+                CUDA_CHECK(cudaMemcpyAsync(io_.mtp->ar_hidden.data, next_hidden.data,
+                                           io_.mtp->ar_hidden.bytes(),
+                                           cudaMemcpyDeviceToDevice, s));
+                ops::increment_i32_scalar(ar_position, s);
+            }
+        } else {
+            mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, positions,
+                              rope_positions, chunk_envelope, false, nullptr, nullptr,
+                              nullptr);
+        }
+    };
     int t0 = 0;
     for (; t0 < T;) {
         int len = std::min(chunk, T - t0);
@@ -4007,12 +4092,31 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         bool graph_chunk_ran = false;
         PrefillWindowLaps window_laps(s, len);
         if constexpr (!Tap::enabled) {
-            if (prefill_graph_family_ != nullptr && multimodal == nullptr &&
-                !prepare_mtp_prompt) {
+            // Under the draft head the replayed body is the trunk alone, the same body an engine without the head
+            // replays; the head's pass over the chunk follows eagerly (below), as it follows the eager trunk.
+            if (prefill_graph_family_ != nullptr && multimodal == nullptr) {
                 graph_chunk_ran =
                     try_prefill_graph_chunk(ids, t0, len, base_i, is_last, checkpoint_rel);
                 window_laps.mark_graph();
             }
+        }
+        if (graph_chunk_ran && prepare_mtp_prompt && stage_finishes()) {
+            // The chunk's positions as the eager body builds them; the trunk's final hidden is the graph's output in
+            // prefill_hidden_ (its first `len` columns; the rest are the bucket's padding).
+            Tensor positions = work_.alloc(DType::I32, {len});
+            ops::fill_i32_positions(positions, base_i + t0, s);
+            Tensor rope_positions = positions;
+            if (rope_delta_ != 0) {
+                rope_positions = work_.alloc(DType::I32, {len});
+                ops::offset_i32_positions(positions, io_.rope_delta, rope_positions, s);
+            }
+            ScopedPositions scoped_cache(active_cache_positions_, positions);
+            ScopedPositions scoped_rope(active_rope_positions_, rope_positions);
+            const auto visible = static_cast<std::uint32_t>(base_i + t0 + len);
+            const ops::GqaExecutionEnvelope chunk_envelope{visible, visible};
+            ScopedEnvelope scoped_envelope(active_gqa_envelope_, chunk_envelope);
+            mtp_prompt_pass(matrix_window(prefill_hidden_, len), positions, rope_positions, chunk_envelope,
+                            vision_chunk, prompt_t0, t0, len, is_last);
         }
         if (!graph_chunk_ran) {
             std::vector<std::int32_t> local_scatter_indices;
@@ -4190,84 +4294,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             // where the head is; a stage before the last exported its residual above and has
             // nothing to feed it.
             if (prepare_mtp_prompt && stage_finishes()) {
-                const std::uint32_t alignment_tokens =
-                    multimodal != nullptr ? static_cast<std::uint32_t>(multimodal->token_ids.size())
-                    : text_prefill != nullptr
-                        ? static_cast<std::uint32_t>(text_prefill->token_ids.size())
-                        : static_cast<std::uint32_t>(T);
-                const std::uint32_t alignment_begin =
-                    multimodal != nullptr || text_prefill != nullptr
-                        ? prompt_t0
-                        : static_cast<std::uint32_t>(t0);
-                const family::MtpAlignmentWindow mtp_window = family::plan_mtp_alignment_window(
-                    alignment_tokens, alignment_begin, static_cast<std::uint32_t>(len));
-                const std::span<const int> alignment_ids =
-                    multimodal != nullptr     ? multimodal->token_ids
-                    : text_prefill != nullptr ? text_prefill->token_ids
-                                              : ids;
-                std::vector<int> mtp_ids_host(static_cast<std::size_t>(len));
-                const int prompt_columns =
-                    len - static_cast<int>(mtp_window.final_column_uses_generated_token);
-                for (int j = 0; j < prompt_columns; ++j) {
-                    mtp_ids_host[static_cast<std::size_t>(j)] =
-                        alignment_ids[static_cast<std::size_t>(mtp_window.shifted_embedding_begin) +
-                                      static_cast<std::size_t>(j)];
-                }
-                if (mtp_window.final_column_uses_generated_token) {
-                    int next_token = 0;
-                    CUDA_CHECK(cudaStreamSynchronize(s));
-                    CUDA_CHECK(cudaMemcpy(&next_token, io_.token.data, sizeof(next_token),
-                                          cudaMemcpyDeviceToHost));
-                    mtp_ids_host[static_cast<std::size_t>(len - 1)] = next_token;
-                }
-
-                Tensor mtp_ids = work_.alloc(DType::I32, {len});
-                copy_i32(mtp_ids_host.data(), mtp_ids, s);
-                Tensor mtp_input_embeddings;
-                const Tensor* mtp_input_embeddings_ptr = nullptr;
-                if (multimodal != nullptr) {
-                    mtp_input_embeddings = work_.alloc(DType::BF16, {cfg_.hidden, len});
-                    ops::embedding(mtp_ids, *embed_, mtp_input_embeddings, s);
-                    if (vision_chunk.control != nullptr) {
-                        const family::MtpVisualOverlap overlap = family::shifted_visual_overlap(
-                            vision_chunk.control->scatter_indices, alignment_tokens, mtp_window);
-                        if (!overlap.empty()) {
-                            Tensor shifted_indices = workspace_recipe::visual_scatter_indices(
-                                work_, static_cast<std::int32_t>(overlap.size()));
-                            family::detail::scatter_shifted_visual_embeddings(
-                                mtp_input_embeddings, vision_chunk.embeddings, overlap,
-                                shifted_indices, s);
-                        }
-                    }
-                    mtp_input_embeddings_ptr = &mtp_input_embeddings;
-                }
-                if (is_last && mtp_proposal_extent_ != 0) {
-                    Tensor logits = matrix_window(io_.logits, 1);
-                    Tensor draft0 = io_.mtp->draft_tokens.slice(0, 0, 1);
-                    mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, positions,
-                                      rope_positions, chunk_envelope, true, &io_.mtp->ar_hidden,
-                                      &logits, &draft0);
-
-                    Tensor ar_position = io_.mtp->position.slice(0, 0, 1);
-                    ops::set_i32_scalar(ar_position, base_i + T, s);
-                    for (int i = 1; i < static_cast<int>(mtp_proposal_extent_); ++i) {
-                        Tensor prev_token     = io_.mtp->draft_tokens.slice(0, i - 1, 1);
-                        Tensor next_token     = io_.mtp->draft_tokens.slice(0, i, 1);
-                        Tensor next_hidden    = work_.alloc(DType::BF16, {round_hidden_width(), 1});
-                        const auto ar_visible = static_cast<std::uint32_t>(base_i + T + i);
-                        const ops::GqaExecutionEnvelope ar_envelope{ar_visible, ar_visible};
-                        mtp_forward_ar_step(prev_token, io_.mtp->ar_hidden, ar_position,
-                                            ar_envelope, next_hidden, logits, next_token);
-                        CUDA_CHECK(cudaMemcpyAsync(io_.mtp->ar_hidden.data, next_hidden.data,
-                                                   io_.mtp->ar_hidden.bytes(),
-                                                   cudaMemcpyDeviceToDevice, s));
-                        ops::increment_i32_scalar(ar_position, s);
-                    }
-                } else {
-                    mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, positions,
-                                      rope_positions, chunk_envelope, false, nullptr, nullptr,
-                                      nullptr);
-                }
+                mtp_prompt_pass(xf, positions, rope_positions, chunk_envelope, vision_chunk, prompt_t0, t0, len,
+                                is_last);
             }
 
             if (checkpoint_rel > 0 && t0 + len == checkpoint_rel &&

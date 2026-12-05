@@ -2892,10 +2892,15 @@ private:
                         const char* value = std::getenv("SUROGATE_SERVE_DFLASH_PACKED_PREFILL");
                         return value != nullptr && std::string(value) == "1";
                     }();
+                    // SUROGATE_SERVE_MTP_PACKED_PREFILL=0 keeps an MTP engine's prompts on the single-lane path.
+                    static const bool kPackMtp = [] {
+                        const char* value = std::getenv("SUROGATE_SERVE_MTP_PACKED_PREFILL");
+                        return value == nullptr || std::string(value) != "0";
+                    }();
                     const bool candidate_readout = dflash_candidate_readout(
                         speculative_backend_, slots_[prefill_lanes_.front()]->options.execution);
                     if (can_pack_prefill_only(speculative_backend_, candidate_readout, kPackDFlash,
-                                             !membership.empty(), previous_unit_was_decode)) {
+                                             !membership.empty(), previous_unit_was_decode, kPackMtp)) {
                         // Prefill the staged prompts without a decode row. A DFlash readout
                         // pack alternates with active reasoning instead of entering its verify
                         // round. Prefill the staged prompts together (#14), in
@@ -2904,8 +2909,10 @@ private:
                         // token, or a shape mixed rounds do not support -- takes a step of its
                         // own; otherwise it and the staged prompts of its kind (generating,
                         // or target-only readouts) share a round. A prompt with no company keeps the
-                        // single-lane path and its prefill graphs. Other speculative engines keep
-                        // the single-lane path: their packed shapes are not validated.
+                        // single-lane path and its prefill graphs. An MTP engine packs as well (the
+                        // head aligned per segment; each prompt then finishes with its zero-suffix step);
+                        // DFlash keeps the single-lane path unless opted in: its packed shapes are not
+                        // validated.
                         const std::uint32_t front = prefill_lanes_.front();
                         std::size_t packable = 0;
                         if (instance_.program->mixed_round_supported(front, 0)) {
