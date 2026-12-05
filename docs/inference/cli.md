@@ -334,6 +334,7 @@ precisions. Force `q4` only when you want the RAM saving from reducing wider wei
 | Route | What runs the routed experts |
 |---|---|
 | `auto` (default) | Rounds of two or more tokens: the FP4-activation (W4A4) runner, fastest in prefill. One-token rounds and adapter rounds: BF16-activation (W4A16) kernels |
+| `hybrid` | Rounds of 47 or more tokens (prefill chunks): the W4A4 runner. Rounds of 1-46 tokens (decode, MTP verify, decode rounds of several requests): the W4A16 kernels, adapter rounds included |
 | `w4a16` | The BF16-activation kernels at every round width |
 | `marlin` | The experts are rewritten into Marlin tiles at load and every width runs on BF16 activations, with grouped tensor-core GEMMs; adapter deltas run on the same expert tiles |
 
@@ -347,6 +348,19 @@ gives it, with a fat tail. One RTX 5090 serving Surogate3.7-35B-A3B with MTP 2, 
 | `auto` | 2,238 / 26,498 | 714 / 4,742 | 0.0117 |
 | `w4a16` | 1,469 / 2,654 | — | 0.0054 |
 | `marlin` | 2,224 / 19,218 | 1,728 / 14,418 | 0.0053–0.0060 |
+
+`hybrid` keeps `auto`'s prefill speed and gives every narrow round W4A16 arithmetic. On one
+RTX 5090 serving Qwen4-35B-A3B (NVFP4, MTP 2, FP4 K/V cache, 262,144 context):
+
+| Route | Prefill tok/s, 8k / 64k prompts | Decode tok/s, 1 request | Aggregate, 4 / 8 requests |
+|---|---|---|---|
+| `auto` | 13,686 / 3,862 | 163.6 | 466 / 784 |
+| `hybrid` | 13,325 / 3,853 | 170.7 | 457 / 702 |
+| `w4a16` | 2,685 / 1,786 | 171.2 | 457 / 706 |
+
+Teacher-forced on an independent text, Qwen4-35B-A3B's rounds on W4A16 kernels scored about
+0.03 nat per token better than its W4A4 rounds. An explicit `--moe-route hybrid` takes precedence
+over `SUROGATE_SERVE_MOE_TRTLLM_MIN`.
 
 Use `marlin` when the server serves adapters, and wherever decode and prefill log-probabilities
 are compared (RL rollouts, KL panels). A trainer re-scoring the server's rollouts under an

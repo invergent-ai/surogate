@@ -560,11 +560,16 @@ std::int32_t small_t_widest_slice(std::int32_t min_tokens, std::int32_t max_toke
 /// and at a handful of rows that scaffolding costs more than the GEMMs it enables. Measured, and
 /// overridable so the crossover can be re-measured rather than assumed.
 std::atomic<SparseMoeRoute> g_sparse_moe_route{SparseMoeRoute::Auto};
+// --moe-route hybrid (set_sparse_moe_runner_min_tokens); 0 = the default crossover.
+std::atomic<std::int32_t> g_sparse_moe_runner_min{0};
 
 std::int32_t trtllm_min_tokens() {
     // --moe-route w4a16: never the runner, at any width.
     if (g_sparse_moe_route.load(std::memory_order_relaxed) == SparseMoeRoute::W4A16) {
         return std::numeric_limits<std::int32_t>::max();
+    }
+    if (const std::int32_t set = g_sparse_moe_runner_min.load(std::memory_order_relaxed); set > 0) {
+        return set;
     }
     static const std::int32_t value = [] {
         const char* raw = std::getenv("SUROGATE_SERVE_MOE_TRTLLM_MIN");
@@ -577,6 +582,9 @@ std::int32_t trtllm_min_tokens() {
 
 void set_sparse_moe_route(SparseMoeRoute route) noexcept {
     g_sparse_moe_route.store(route, std::memory_order_relaxed);
+}
+void set_sparse_moe_runner_min_tokens(std::int32_t tokens) noexcept {
+    g_sparse_moe_runner_min.store(tokens > 0 ? tokens : 0, std::memory_order_relaxed);
 }
 SparseMoeRoute sparse_moe_route() noexcept { return g_sparse_moe_route.load(std::memory_order_relaxed); }
 
