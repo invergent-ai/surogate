@@ -807,10 +807,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
     // the model's own stops and the request's are both in reach.
     request_options.execution.thinking_token_budget = request.thinking_token_budget;
     prepared.has_reasoning_budget = request.thinking_token_budget.has_value();
-    // vLLM reports a Qwen4 reply's reasoning tokens whenever its reasoning parser reads the reply: a chat, not a raw
-    // completion, on a server with one.
-    prepared.report_thought_tokens = prompt_capabilities_.qwen4_native_chat && !request.raw_prompt.has_value() &&
-                                     options_.reasoning_format != ReasoningFormat::None;
+    prepared.report_thought_tokens = reports_thought_tokens(prompt_capabilities_, request, options_.reasoning_format);
     if (prepared.has_reasoning_budget && (request.parallel_decoding || !request.prompt_token_ids.empty())) {
         throw ApiException(ApiError{.status = 400, .message = "thinking_token_budget requires a rendered chat prompt",
                                     .param = "thinking_token_budget"});
@@ -1550,7 +1547,8 @@ void GenerationService::answer_after_thinking_guard(PreparedRequest& prepared, s
     result.content += answered.content;
     result.tool_content += answered.tool_content;
     result.reasoning_tokens += static_cast<std::uint32_t>(thinking_guard_close_thought_) + answered.reasoning_tokens;
-    // The note is part of the thought; the close token after it is not.
+    // The note is part of the thought; the close token after it is not. thinking_guard_close_thought_ is at least 1
+    // here: the guard is armed only when the constructor found a close token and pushed it after the note.
     result.thought_tokens += static_cast<std::uint32_t>(thinking_guard_close_thought_ - 1) + answered.thought_tokens;
     result.finish_reason = answered.finish_reason;
     result.stop_sequence = std::move(answered.stop_sequence);

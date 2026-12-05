@@ -213,10 +213,11 @@ The number equals `prefix_cache_hit_tokens` in the request's `request_done` log 
 `usage.cache_read_input_tokens`.
 
 Chat replies from Inkling-2 and Qwen4-35B-A3B also report `completion_tokens_details.reasoning_tokens`, in
-the response and in the streamed usage chunk, as vLLM does for these models: the thought's own tokens, without
-the markers that open or close it. Other models report it only for a request with a `thinking_token_budget`
-(see below). For Qwen4-35B-A3B the Responses API's `usage.output_tokens_details.reasoning_tokens` is the
-same count.
+the response and in the streamed usage chunk, as vLLM does: the thought's own tokens, without the markers
+that open or close it. For Qwen4-35B-A3B this needs a reasoning parser (the default) and a prompt the server
+renders; token-id prompts (`/v1/chat/completions/tokens`) and the `SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0`
+template path do not report it, and its Responses API `usage.output_tokens_details.reasoning_tokens` is the
+same count. Other models report it only for a request with a `thinking_token_budget` (see below).
 
 ### Reasoning models
 

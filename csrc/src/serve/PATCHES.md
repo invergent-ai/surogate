@@ -5771,16 +5771,21 @@ report it on every reply, so a client that reads its thinking-token count from t
 0 for every Qwen4 call.
 
 - **Count.** `OutputSession::thought_tokens()` (and `GenerationResult::thought_tokens`) counts the tokens read inside a
-  thought that did not close it and were not a stop token: the thought's own tokens, without the `</think>` that ends
-  it, as vLLM's parsers count them. `reasoning_tokens()` keeps its count (every token read while a thought was open,
-  its closing marker included), which the thinking budget and the thinking guard use. After a thinking-guard close,
-  the inserted note counts as thought and its close token does not.
-- **Reported** for a Qwen4 chat rendered by the native encoder under a reasoning parser (not `/v1/completions`, not
-  `--reasoning-parser none`, not the `SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0` template path): chat completions, streamed
-  or not, report the thought count, with or without a `thinking_token_budget`; the Responses API's
-  `output_tokens_details.reasoning_tokens` is the same number. Every other model's usage is unchanged.
+  thought, except the token that completes its close marker and a stop token: for Qwen4, whose `</think>` is one
+  special token, the thought's own tokens (vLLM's reasoning parsers also leave the markers out of their count).
+  `reasoning_tokens()` keeps its count (every token read while a thought was open, the closing one included), which
+  the thinking budget and the thinking guard use. After a thinking-guard close, the inserted note counts as thought
+  and its close token does not.
+- **Reported** (`reports_thought_tokens`) for a Qwen4 chat whose prompt the server renders natively, under a reasoning
+  parser; not for `/v1/completions`, a token-id prompt (`/v1/chat/completions/tokens`: its output session does not
+  know the prompt opened a thought), parallel field decoding, `--reasoning-parser none` or the
+  `SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0` template path. Chat completions, streamed or not, report the thought count,
+  with or without a `thinking_token_budget`; the Responses API's `output_tokens_details.reasoning_tokens` is the same
+  number (it was the thought plus its close). Every other model's usage is unchanged.
 - **Tests.** `sinfer_family_frontend_test`: a stream whose prompt opens the thought and whose special `</think>` closes
   it, in rounds of 1, 2, 3 and 8 tokens, counts the thought's own tokens; a stop token inside a thought is not
-  counted; the existing reasoning counts are unchanged. `sinfer_openai_schema_test`: the response and the streamed
-  usage chunk carry the thought count for Qwen4, nothing for another model without a budget, the budget's count
-  with one.
+  counted; the existing reasoning counts are unchanged. `sinfer_openai_schema_test`: `reasoning_usage` puts the
+  thought count in the response and the streamed usage chunk when the request reports it, nothing for another model
+  without a budget and the budget's count with one; `reports_thought_tokens` is true for a Qwen4 chat only (not
+  another model, no parser, raw prompt, token-id prompt, parallel decoding). The thinking-guard continuation's
+  count has no unit test (it needs an engine).

@@ -978,6 +978,26 @@ int test_reasoning_usage() {
     failures += check(reported(usage_of(true, true)) == 6, "Qwen4 under a budget: not the thought's tokens");
     failures += check(reported(usage_of(false, false)) == -1, "another model reports reasoning tokens unasked");
     failures += check(reported(usage_of(true, false)) == 7, "another model's budget count changed");
+
+    // Which requests report it: a Qwen4 chat the server renders, under a reasoning parser.
+    sinfer::PromptCapabilities qwen4;
+    qwen4.qwen4_native_chat = true;
+    const sinfer::PromptCapabilities other; // any other model, or Qwen4 on its template path
+    GenerationRequest chat;
+    chat.messages.push_back(ChatTurn{});
+    failures += check(reports_thought_tokens(qwen4, chat, ReasoningFormat::ThinkTags), "a Qwen4 chat does not report");
+    failures += check(!reports_thought_tokens(other, chat, ReasoningFormat::ThinkTags), "another model reports");
+    failures += check(!reports_thought_tokens(qwen4, chat, ReasoningFormat::None), "reported without a parser");
+    GenerationRequest raw;
+    raw.raw_prompt = "x";
+    failures += check(!reports_thought_tokens(qwen4, raw, ReasoningFormat::ThinkTags), "a raw completion reports");
+    GenerationRequest tokens = chat;
+    tokens.prompt_token_ids  = {1, 2, 3};
+    failures += check(!reports_thought_tokens(qwen4, tokens, ReasoningFormat::ThinkTags), "a token-id prompt reports");
+    GenerationRequest parallel = chat;
+    parallel.parallel_decoding = true;
+    failures += check(!reports_thought_tokens(qwen4, parallel, ReasoningFormat::ThinkTags),
+                      "parallel field decoding reports");
     return failures;
 }
 

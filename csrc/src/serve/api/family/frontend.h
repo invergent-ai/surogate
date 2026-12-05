@@ -140,9 +140,9 @@ public:
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
     [[nodiscard]] PublishedOutput commit_preview() noexcept;
     [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept;
-    /// The tokens read inside a thought, without the marker that closed it and without a stop token: the count vLLM's
-    /// reasoning parsers report as reasoning_tokens. reasoning_tokens() counts every token read while a thought was
-    /// open, its closing marker included (the unit a thinking budget and the thinking guard measure).
+    /// The tokens read inside a thought, without the token that completes its close marker and without a stop token (a
+    /// thought's own tokens where the marker is one token, as Qwen4's `</think>`). reasoning_tokens() counts each token
+    /// read while a thought was open, the closing one included (what a thinking budget and the thinking guard use).
     [[nodiscard]] std::uint32_t thought_tokens() const noexcept;
     [[nodiscard]] std::string_view matched_stop_string() const noexcept;
 
