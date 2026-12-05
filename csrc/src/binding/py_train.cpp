@@ -3183,6 +3183,9 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                         // stage), so the GPU's next stage reuses them instead of adding its own.
                         ge->retire_saved_layers(lo, hi, "logprob_fwd", s);
                         readyp[s * units + u].store(1, std::memory_order_release);
+                        // One stage-unit done: progress for the lost-wakeup watchdog (a whole pass is one work item per GPU and
+                        // can run far longer than its 45 s window; without this tick it pokes busy workers on every long pass).
+                        ::surogate::tick_watchdog_heartbeat();
                     }
                     const int chunks = (*occ)[static_cast<std::size_t>(m)];
                     if (keep_chunk_state && chunks > 1 && c == chunks - 1)
@@ -3404,6 +3407,9 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                             ge->retire_saved_layers(lo, hi, "fwd", s);
                             (*my_out)[static_cast<std::size_t>(u)] = std::move(o);
                             readyp[s * units + u].store(1, std::memory_order_release);
+                            // One stage-unit done: progress for the lost-wakeup watchdog (a whole pass is one work item per GPU and
+                            // can run far longer than its 45 s window; without this tick it pokes busy workers on every long pass).
+                            ::surogate::tick_watchdog_heartbeat();
                         }
                     }
                     if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);
@@ -3568,6 +3574,9 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                         // The stage's backward consumed its saves; the GPU's next unit reuses the buffers.
                         ge->retire_saved_layers(lo, hi, "bwd", s);
                         readyp[s * units + u].store(1, std::memory_order_release);
+                        // One stage-unit done: progress for the lost-wakeup watchdog (a whole pass is one work item per GPU and
+                        // can run far longer than its 45 s window; without this tick it pokes busy workers on every long pass).
+                        ::surogate::tick_watchdog_heartbeat();
                     };
                     dpp_run_stages_interleaved(mine, *orderp, /*forward=*/false, ready, run);
                     if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);
