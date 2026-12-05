@@ -344,9 +344,19 @@ surogate serve ~/models/qwen4-35b-a3b.sinfer --port 8080 --max-model-len 262144 
 `--dense bf16` and `--ple-table fp8` keep the release's own numbers (the defaults, W8 dense
 layers and an IQ4_NL table, save memory at a small accuracy cost). The model reads its
 full-attention K and V after an FP4 round trip (one E4M3 scale per 16 values), as it was
-trained; the converter records this in the artifact and the engine applies it. Reasoning effort
-(`xhigh`, `high`, `low`, `off`) goes in the request's `reasoning_effort` field. Routed-expert
-LoRA adapters are supported (see [LoRA adapters](cli.md#lora-adapters)).
+trained; the converter records this in the artifact and the engine applies it. With
+`--kv-cache-dtype fp4` the cache stores those values packed (0.28x the bytes of BF16 storage,
+the same outputs), which leaves room for MTP at a 262,144-token context on one 32 GB card: add
+`--kv-cache-dtype fp4 --spec mtp --draft-tokens 2`. `--moe-route hybrid` keeps the W4A4 experts
+for prefill and runs decode rounds on BF16 activations (see [NVFP4 expert route](cli.md#nvfp4-expert-route)).
+
+Chat prompts are rendered by a port of the release's own encoder (`encoding_qwen4.py`), token for
+token, not by the compatibility template. Reasoning effort (`xhigh`, `high`, `low`, `off`) goes in
+the request's `reasoning_effort` field or in `chat_template_kwargs.reasoning_effort`;
+`preserve_thinking` defaults to true, as in the encoder. For images, convert with `--vision` (the
+release's vision tower and processor configs are added; text weights are unchanged) and serve
+with `--vision`. LoRA adapters on the routed and shared experts and on the attention and
+linear-attention projections are supported (see [LoRA adapters](cli.md#lora-adapters)).
 
 ## A model larger than the card
 
