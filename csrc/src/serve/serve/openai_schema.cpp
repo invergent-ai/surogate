@@ -883,7 +883,8 @@ void parse_native_tools(const OJson& body, GenerationRequest& out) {
     }
 }
 
-/// Whether a natively rendered body carries a media part (image_url, video_url, input_audio): media is prepared
+/// Whether a natively rendered body carries a media part (image_url, video_url, input_audio, or the encoder's
+/// image / video / audio / audio_url spellings): media is prepared
 /// from the parsed messages, so the strict message checks must pass for it.
 bool native_body_has_media(const OJson& body) {
     if (!body.contains("messages") || !body.at("messages").is_array()) { return false; }
@@ -894,7 +895,10 @@ bool native_body_has_media(const OJson& body) {
             const auto type = part.find("type");
             if (type == part.end() || !type->is_string()) { continue; }
             const std::string& name = type->get_ref<const std::string&>();
-            if (name == "image_url" || name == "video_url" || name == "input_audio") { return true; }
+            if (name == "image_url" || name == "video_url" || name == "input_audio" || name == "image" ||
+                name == "video" || name == "audio" || name == "audio_url") {
+                return true;
+            }
         }
     }
     return false;

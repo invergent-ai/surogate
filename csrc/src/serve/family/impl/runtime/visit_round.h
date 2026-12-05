@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <span>
 
@@ -66,11 +67,13 @@ template <class Variant>
     }
 }
 
-/// An environment override: -1 when unset (or set to anything but `0` / `1`), else 0 or 1.
+/// An environment override: -1 when unset, else 0 or 1. Any other value is ignored with a warning.
 [[nodiscard]] inline int environment_override(const char* name) noexcept {
     const char* value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0' || value[1] != '\0') { return -1; }
-    return value[0] == '0' ? 0 : value[0] == '1' ? 1 : -1;
+    if (value == nullptr || value[0] == '\0') { return -1; }
+    if ((value[0] == '0' || value[0] == '1') && value[1] == '\0') { return value[0] == '1' ? 1 : 0; }
+    std::fprintf(stderr, "engine: WARNING %s=%s ignored (expected 0 or 1); the default applies\n", name, value);
+    return -1;
 }
 
 /// MTP prefill graphs (SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides the default).
