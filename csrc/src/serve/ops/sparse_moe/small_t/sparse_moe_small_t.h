@@ -4,6 +4,7 @@
 #include "core/tensor.h"
 #include "api/ops/sparse_moe.h"
 #include "ops/sparse_moe/shared.h"
+#include "ops/sparse_moe/decode/sparse_moe_decode.h"
 
 #include <cuda_runtime.h>
 
@@ -45,6 +46,8 @@ struct SparseMoeSmallTWorkspace {
     Tensor scratch;
     /// The expert-major round: the paths grouped by expert.
     Tensor groups;
+    /// An adapter round's low-rank inputs (SparseMoeRoutedAdapters::small_t_low); empty otherwise.
+    Tensor lora_low;
 };
 
 /// Whether small-T rounds take the expert-major gate/up where they qualify (the default;
@@ -81,7 +84,8 @@ void sparse_moe_count_expert_major_round() noexcept;
 template <class Arena>
 SparseMoeSmallTWorkspace allocate_sparse_moe_small_t_workspace(Arena& arena,
                                                                const SparseMoeGeometry& geometry,
-                                                               std::int32_t tokens) {
+                                                               std::int32_t tokens,
+                                                               bool adapters = false) {
     SparseMoeSmallTWorkspace out;
     const std::int32_t assignments = geometry.experts_per_token * tokens;
     out.token_ids                  = arena.alloc(DType::I32, {assignments}, 16);
@@ -96,12 +100,16 @@ SparseMoeSmallTWorkspace allocate_sparse_moe_small_t_workspace(Arena& arena,
     const std::int32_t per_token = static_cast<std::int32_t>(std::max(partials, activations));
     out.scratch                  = arena.alloc(DType::FP32, {per_token, tokens}, 256);
     out.groups                   = arena.alloc(DType::I32, {2 + 3 * assignments}, 16);
+    if (adapters) {
+        out.lora_low = arena.alloc(DType::FP32, {2 * geometry.paths() * kMoeLoraMaxRank, tokens}, 256);
+    }
     return out;
 }
 
 [[nodiscard]] bool sparse_moe_uses_small_t(std::int32_t tokens) noexcept;
+/// `adapters`: the round also holds its routed adapter's low-rank inputs.
 [[nodiscard]] std::size_t sparse_moe_small_t_workspace_bytes(const SparseMoeGeometry& geometry,
-                                                             std::int32_t tokens);
+                                                             std::int32_t tokens, bool adapters = false);
 [[nodiscard]] SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(const SparseMoeGeometry& geometry,
                                                                   std::int32_t tokens,
                                                                   QType routed_gate_up,

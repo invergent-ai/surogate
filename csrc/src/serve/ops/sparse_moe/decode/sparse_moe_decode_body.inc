@@ -48,11 +48,14 @@ __device__ __forceinline__ float router_row_dot(const __nv_bfloat16* x, const __
 
 // Expert indices are selected on the device. Low-rank intermediates therefore
 // follow routed paths, while each bank remains indexed by its checkpoint expert.
+// `act_stride`: floats between two tokens' activations (kDecodeScratch in a decode round's scratch,
+// kPaths * kIntermediate in a small-T round's).
 __global__ void moe_lora_low_kernel(const __nv_bfloat16* x, const float* act, const int* ids,
-                                     const LoraBank* banks, const int* slot, float* low, bool down, int slot_stride) {
+                                     const LoraBank* banks, const int* slot, float* low, bool down, int slot_stride,
+                                     int act_stride) {
     const int token = blockIdx.z;
     if (x) { x += token * kHidden; }
-    if (act) { act += token * kDecodeScratch; }
+    if (act) { act += static_cast<std::int64_t>(token) * act_stride; }
     ids += token * kTopK;
     slot += token * slot_stride;
     low += token * 2 * kPaths * kMoeLoraMaxRank;
@@ -924,9 +927,14 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
     const int* __restrict__ slot_of_expert, const float* __restrict__ routed_gate_up_scale,
     const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales, float* __restrict__ token_activations,
-    int tokens, const int* __restrict__ adaptive_route_jobs) {
+    int tokens, const int* __restrict__ adaptive_route_jobs,
+    const LoraBank* adapters, const int* adapter_slot, const float* lora_low, int slot_stride) {
     // Three path CTAs per token/output row expose enough blocks for the 170-SM target and keep the
     // heavier shared W8 path from holding eight completed routed warps resident.
+    // `adapters`: a small-T adapter round of a mixture whose shared expert runs on the native route
+    // (routed-expert adapters only): the routed paths take sparse_moe_d3_nine_warp_kernel's exact
+    // adapter arithmetic on top of this kernel's own base values, so a zero delta keeps the base
+    // round's bits.
     static_assert(PathsPerBlock > 0 && kPaths % PathsPerBlock == 0);
     constexpr int kPathBlocks = kPaths / PathsPerBlock;
     __shared__ __align__(16) __nv_bfloat16 x_shared[kHidden];
@@ -978,6 +986,18 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
             }
         }
         if (lane == 0) {
+            if (adapters != nullptr && path < kTopK) {
+                const int expert = token_ids[token * kTopK + path];
+                if (slot_of_expert == nullptr || slot_of_expert[expert] >= 0) {
+                    const int* slot = adapter_slot + token * slot_stride;
+                    const float* low = lora_low + static_cast<std::int64_t>(token) * 2 * kPaths * kMoeLoraMaxRank +
+                                       (path * 2) * kMoeLoraMaxRank;
+                    const float gate_delta = moe_lora_expand(adapters, 2 + 3 * expert, slot, j, low);
+                    const float up_delta   = moe_lora_expand(adapters, 3 + 3 * expert, slot, j, low + kMoeLoraMaxRank);
+                    gate = moe_lora_adjust_exact(adapters, 2 + 3 * expert, slot, j, moe_lora_add(gate, gate_delta));
+                    up   = moe_lora_adjust_exact(adapters, 3 + 3 * expert, slot, j, moe_lora_add(up, up_delta));
+                }
+            }
             token_activations[(static_cast<std::int64_t>(token) * kPaths + path) *
                                   kIntermediate +
                               j] = gated_clamped(gate, up, kSwigluLimit, kActivation);
@@ -1174,9 +1194,12 @@ __global__ void sparse_moe_d4_token_kernel(
     const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales,
     const __nv_bfloat16* __restrict__ shared_output, __nv_bfloat16* __restrict__ destination,
-    int tokens, const int* __restrict__ adaptive_route_jobs) {
+    int tokens, const int* __restrict__ adaptive_route_jobs,
+    const LoraBank* adapters, const int* adapter_slot, const float* lora_low, int slot_stride) {
     // Token is a grid dimension rather than an in-CTA serial loop. Rows lets one routed-weight
     // stream serve adjacent outputs while retaining the deterministic rank-order FP32 epilogue.
+    // `adapters`: as in sparse_moe_d3_path_tiled_kernel; the routed paths take
+    // sparse_moe_d4_nine_warp_kernel's exact adapter arithmetic on this kernel's base path.
     __shared__ float paths[kPaths][Rows];
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1199,7 +1222,8 @@ __global__ void sparse_moe_d4_token_kernel(
             const int expert = token_ids[token * kTopK + warp];
             const int block  = slot_of_expert != nullptr ? slot_of_expert[expert] : expert;
             float dot[Rows];
-            float weight = token_alpha[token * kTopK + warp];
+            const float route_weight = token_alpha[token * kTopK + warp];
+            float weight             = route_weight;
             if (block >= 0) {
                 dot_fp32_rows<RoutedCodec, Rows>(routed_codes, routed_high, routed_scales,
                                                  block * kHidden + row_base,
@@ -1211,7 +1235,26 @@ __global__ void sparse_moe_d4_token_kernel(
             }
             if (lane == 0) {
 #pragma unroll
-                for (int row = 0; row < Rows; ++row) { paths[warp][row] = weight * dot[row]; }
+                for (int row = 0; row < Rows; ++row) {
+                    float path = weight * dot[row];
+                    if (adapters != nullptr && block >= 0) {
+                        // The base path as a base round has it; the down delta on top, weighted by the
+                        // routing weight alone (sparse_moe_d4_nine_warp_kernel, exact form).
+                        const int bank   = 4 + 3 * expert;
+                        const int* slot  = adapter_slot + token * slot_stride;
+                        const float delta = moe_lora_expand(
+                            adapters, bank, slot, row_base + row,
+                            lora_low + static_cast<std::int64_t>(token) * 2 * kPaths * kMoeLoraMaxRank +
+                                warp * kMoeLoraMaxRank);
+                        if (moe_lora_affine(adapters, bank, slot, row_base + row)) {
+                            const float base = routed_down_scale != nullptr ? dot[row] * routed_down_scale[block] : dot[row];
+                            path = route_weight * moe_lora_adjust_exact(adapters, bank, slot, row_base + row, base + delta);
+                        } else if (delta != 0.0F) {
+                            path += route_weight * delta;
+                        }
+                    }
+                    paths[warp][row] = path;
+                }
             }
         } else if constexpr (kHasShared) {
             float dot[Rows];
@@ -1911,7 +1954,7 @@ void launch_d2_d3(const Tensor& x, const PreparedSparseMoeWeights& weights, Tens
     if (adapters) {
         moe_lora_low_kernel<<<dim3(moe_lora_rank_rows(workspace), 2 * kPaths, x.ne[1]), 32, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), nullptr, ids, adapters, adapter_slot,
-            static_cast<float*>(workspace.lora_low.data), false, workspace.slot_stride);
+            static_cast<float*>(workspace.lora_low.data), false, workspace.slot_stride, kDecodeScratch);
         CUDA_CHECK(cudaGetLastError());
     }
     if (grouped) {
@@ -2018,11 +2061,22 @@ void launch_d4_dependent(const PreparedSparseMoeWeights& weights, Tensor& destin
     }
 }
 
+// A small-T adapter round (SparseMoeRoutedAdapters::small_t_low set), else nullptr.
+inline const SparseMoeRoutedAdapters* small_t_adapters(const PreparedSparseMoeWeights& weights) {
+    const SparseMoeRoutedAdapters& adapters = weights.routed_adapters;
+    return adapters.banks != nullptr && adapters.small_t_low != nullptr ? &adapters : nullptr;
+}
+
+inline unsigned small_t_lora_rank_rows(const SparseMoeRoutedAdapters& adapters) {
+    return static_cast<unsigned>(std::clamp(adapters.rank, 1, kMoeLoraMaxRank));
+}
+
 template <class Codec, int PathsPerBlock, bool Adaptive>
 void launch_d3_small_t_paths(const Tensor& x, const PreparedSparseMoeWeights& weights, const int* token_ids,
                              float* token_activations, std::int32_t tokens, cudaStream_t stream,
                              const int* adaptive_route_jobs) {
     constexpr int kPathBlocks = kPaths / PathsPerBlock;
+    const SparseMoeRoutedAdapters* adapters = small_t_adapters(weights);
     const auto* input         = static_cast<const __nv_bfloat16*>(x.data);
     const auto* routed_codes  = static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata);
     const auto* routed_high   = static_cast<const std::uint8_t*>(weights.routed_gate_up.qhigh);
@@ -2030,11 +2084,12 @@ void launch_d3_small_t_paths(const Tensor& x, const PreparedSparseMoeWeights& we
     const auto* shared_codes  = weights.shared_output.data ? nullptr : static_cast<const std::uint8_t*>(weights.shared_gate_up.qdata);
     const auto* shared_scales = static_cast<const std::uint8_t*>(weights.shared_gate_up.scales);
     if constexpr (Adaptive) {
+        if (adapters != nullptr) { throw std::logic_error("sparse_moe: an adaptive small-T round carries no adapter"); }
         sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, true>
             <<<kAdaptiveD3Blocks, PathsPerBlock * 32, 0, stream>>>(
                 input, token_ids, routed_codes, routed_high, routed_scales,
                 weights.slot_of_expert, weights.routed_gate_up_scale, shared_codes, shared_scales,
-                token_activations, tokens, adaptive_route_jobs);
+                token_activations, tokens, adaptive_route_jobs, nullptr, nullptr, nullptr, 0);
         CUDA_CHECK(cudaGetLastError());
     } else {
         CUDA_CHECK(pdl::launch_dependent(
@@ -2042,7 +2097,9 @@ void launch_d3_small_t_paths(const Tensor& x, const PreparedSparseMoeWeights& we
             sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, false>, input, token_ids,
             routed_codes, routed_high, routed_scales, weights.slot_of_expert,
             weights.routed_gate_up_scale, shared_codes, shared_scales, token_activations, tokens,
-            nullptr));
+            static_cast<const int*>(nullptr), adapters ? adapters->banks : nullptr,
+            adapters ? adapters->slots : nullptr, static_cast<const float*>(adapters ? adapters->small_t_low : nullptr),
+            adapters ? adapters->slot_stride : 0));
     }
 }
 
@@ -2085,6 +2142,7 @@ void launch_d4_small_t_rows(const PreparedSparseMoeWeights& weights, Tensor& des
                             std::int32_t tokens, cudaStream_t stream,
                             const int* adaptive_route_jobs) {
     require_d4_codec_geometry<Codec>();
+    const SparseMoeRoutedAdapters* adapters = Adaptive ? nullptr : small_t_adapters(weights);
     const dim3 grid = Adaptive ? dim3(kAdaptiveD4Blocks) : dim3(kHidden / Rows, tokens);
     sparse_moe_d4_token_kernel<Codec, Rows, Adaptive><<<grid, kPaths * 32, 0, stream>>>(
         token_ids, token_alpha, shared_scale, token_activations,
@@ -2094,7 +2152,9 @@ void launch_d4_small_t_rows(const PreparedSparseMoeWeights& weights, Tensor& des
         weights.routed_down_scale, static_cast<const std::uint8_t*>(weights.shared_down.qdata),
         static_cast<const std::uint8_t*>(weights.shared_down.scales),
         static_cast<const __nv_bfloat16*>(weights.shared_output.data),
-        static_cast<__nv_bfloat16*>(destination.data), tokens, adaptive_route_jobs);
+        static_cast<__nv_bfloat16*>(destination.data), tokens, adaptive_route_jobs,
+        adapters ? adapters->banks : nullptr, adapters ? adapters->slots : nullptr,
+        adapters ? adapters->small_t_low : nullptr, adapters ? adapters->slot_stride : 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2253,6 +2313,16 @@ void decode_launch_d3_small_t(const Tensor& x, const PreparedSparseMoeWeights& w
                               SparseMoeSmallTD3Schedule schedule, cudaStream_t stream,
                               const int* adaptive_route_jobs) {
     if (adaptive_route_jobs == nullptr) { sparse_moe_route_stats(token_ids, tokens, stream); }
+    if (const SparseMoeRoutedAdapters* adapters = small_t_adapters(weights)) {
+        // A small-T adapter round: the gate/up low-rank inputs, as launch_d2_d3 takes them.
+        if (adaptive_route_jobs != nullptr) {
+            throw std::logic_error("sparse_moe: an adaptive small-T round carries no adapter");
+        }
+        moe_lora_low_kernel<<<dim3(small_t_lora_rank_rows(*adapters), 2 * kPaths, tokens), 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), nullptr, token_ids, adapters->banks, adapters->slots,
+            adapters->small_t_low, false, adapters->slot_stride, 0);
+        CUDA_CHECK(cudaGetLastError());
+    }
     switch (weights.routed_gate_up.qtype) {
     case QType::Q4G64_F16S:
         if (adaptive_route_jobs == nullptr) {
@@ -2301,6 +2371,14 @@ void decode_launch_d4_small_t(const PreparedSparseMoeWeights& weights, Tensor& d
                               const float* shared_scale, const float* token_activations,
                               std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                               cudaStream_t stream, const int* adaptive_route_jobs) {
+    if (const SparseMoeRoutedAdapters* adapters = small_t_adapters(weights);
+        adapters != nullptr && adaptive_route_jobs == nullptr) {
+        // The down projection's low-rank inputs from the round's activations (decode_launch's).
+        moe_lora_low_kernel<<<dim3(small_t_lora_rank_rows(*adapters), kPaths, tokens), 32, 0, stream>>>(
+            nullptr, token_activations, token_ids, adapters->banks, adapters->slots, adapters->small_t_low,
+            true, adapters->slot_stride, kPaths * kIntermediate);
+        CUDA_CHECK(cudaGetLastError());
+    }
     switch (weights.routed_down.qtype) {
     case QType::Q5G64_F16S:
         if (adaptive_route_jobs == nullptr) {
@@ -2391,7 +2469,7 @@ void decode_launch(const Tensor& x, const Tensor& router_x, const PreparedSparse
         moe_lora_low_kernel<<<dim3(moe_lora_rank_rows(workspace), kPaths, x.ne[1]), 32, 0, stream>>>(
             nullptr, static_cast<const float*>(workspace.scratch.data),
             static_cast<const int*>(workspace.ids.data), adapters, adapter_slot,
-            static_cast<float*>(workspace.lora_low.data), true, workspace.slot_stride);
+            static_cast<float*>(workspace.lora_low.data), true, workspace.slot_stride, kDecodeScratch);
         CUDA_CHECK(cudaGetLastError());
     }
     if (grouped) {

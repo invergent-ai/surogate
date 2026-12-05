@@ -5,7 +5,9 @@
 // What it checks, through the public sparse_moe op, on the routes the engine serves:
 //   1. An all-zero adapter (B = 0, the trainer's initial state) gives a round BIT-IDENTICAL to a
 //      base round, on the default route (W4A4 runner for rounds of two or more tokens, the decode
-//      kernels for one) and on --moe-route w4a16, at every width.
+//      kernels for one) and on --moe-route w4a16, at every width. Below the runner's crossover
+//      (w4a16, or SUROGATE_SERVE_MOE_TRTLLM_MIN set in the environment: the hybrid route) rounds of
+//      two or more tokens run the small-T kernels, adapter rounds included.
 //   2. A random adapter matches an FP64 CPU reference of W + scale * B A on the routed experts:
 //      the base GEMMs read the route's inputs (FP4-rounded on the W4A4 route), the adapter's deltas
 //      the BF16 ones. Whole-output error against the reference and the error of the adapter's own
@@ -34,6 +36,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <numeric>
@@ -685,6 +688,20 @@ const char* route_name(ops::SparseMoeRoute route) {
     return route == ops::SparseMoeRoute::W4A16 ? "w4a16" : "auto";
 }
 
+/// The auto route's first runner width: the engine's crossover, SUROGATE_SERVE_MOE_TRTLLM_MIN when
+/// set (read the way the op reads it).
+int auto_runner_min() {
+    const char* raw = std::getenv("SUROGATE_SERVE_MOE_TRTLLM_MIN");
+    if (raw == nullptr || *raw == '\0') { return ops::kSparseMoeTrtllmMinTokens; }
+    const long parsed = std::strtol(raw, nullptr, 10);
+    return parsed > 0 ? static_cast<int>(parsed) : ops::kSparseMoeTrtllmMinTokens;
+}
+
+/// Whether a round of `tokens` runs the W4A4 runner on `route`.
+bool runs_w4a4(ops::SparseMoeRoute route, int tokens) {
+    return route == ops::SparseMoeRoute::Auto && tokens >= auto_runner_min();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -812,7 +829,8 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&engine.stream, cudaStreamNonBlocking));
         ops::sparse_moe_prepare(m.weights, kPool, engine.stream);
 
-        const std::vector<int> widths = quick ? std::vector<int>{1, 2, 17, 64} : std::vector<int>{1, 2, 3, 8, 17, 46, 64, 257, 1024};
+        const std::vector<int> widths = quick ? std::vector<int>{1, 2, 17, 64} : std::vector<int>{1, 2, 3, 8, 17, 46, 47, 64, 257, 1024};
+        std::cout << "auto route: W4A4 runner from " << auto_runner_min() << " tokens\n";
         const std::vector<ops::SparseMoeRoute> routes{ops::SparseMoeRoute::Auto, ops::SparseMoeRoute::W4A16};
 
         // 1. Zero adapter == base, bit for bit.
@@ -826,14 +844,7 @@ int main(int argc, char** argv) {
                 const std::string what = std::string("zero adapter == base bit for bit, route ") + route_name(routes[r]) +
                                          ", T=" + std::to_string(tokens) + " (" +
                                          std::to_string(differing_tokens(b, z, tokens)) + " tokens differ)";
-                if (routes[r] == ops::SparseMoeRoute::W4A16 && tokens >= 2) {
-                    // Known: on --moe-route w4a16 an adapter round of two or more tokens runs the
-                    // per-token decode kernels, a base round the small-T kernels (same arithmetic,
-                    // another reduction order). Reported, not gated.
-                    std::cout << (same_bits(b, z) ? "INFO (equal) " : "INFO (known gap) ") << what << "\n";
-                } else {
-                    check(same_bits(b, z) && b.ids == z.ids, what);
-                }
+                check(same_bits(b, z) && b.ids == z.ids, what);
                 base[r].push_back(b);
             }
         }
@@ -844,8 +855,8 @@ int main(int argc, char** argv) {
             for (std::size_t w = 0; w < widths.size(); ++w) {
                 const int tokens = widths[w];
                 if (base[r][w].bits.empty()) { continue; }
-                if (tokens != 1 && tokens != 17 && tokens != 64 && tokens != 1024) { continue; }
-                const bool a4 = routes[r] == ops::SparseMoeRoute::Auto && tokens >= ops::kSparseMoeTrtllmMinTokens;
+                if (tokens != 1 && tokens != 2 && tokens != 17 && tokens != 46 && tokens != 64 && tokens != 1024) { continue; }
+                const bool a4 = runs_w4a4(routes[r], tokens);
                 const Round lora = engine.run(routes[r], tokens, Mode::Uniform);
                 const Errors eb = versus_reference(m, pool, base[r][w], tokens, a4, nullptr);
                 const Errors el = versus_reference(m, pool, lora, tokens, a4, &adapter);
@@ -870,26 +881,30 @@ int main(int argc, char** argv) {
         }
 
         // 3. Mixed rounds: each token carries the bits of a uniform round of its own kind.
-        for (int tokens : quick ? std::vector<int>{2, 64} : std::vector<int>{2, 17, 64, 1024}) {
-            std::vector<std::int32_t> slots(tokens);
-            for (int t = 0; t < tokens; ++t) { slots[t] = (t % 3 == 1) ? -1 : 0; }
-            const Round base_round = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::Base);
-            const Round lora_round = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::Uniform);
-            const Round mixed      = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::PerToken, slots);
-            int wrong = 0;
-            for (int t = 0; t < tokens; ++t) {
-                const Round& expected = slots[t] < 0 ? base_round : lora_round;
-                wrong += std::equal(mixed.bits.begin() + static_cast<std::ptrdiff_t>(t) * kHidden,
-                                    mixed.bits.begin() + static_cast<std::ptrdiff_t>(t + 1) * kHidden,
-                                    expected.bits.begin() + static_cast<std::ptrdiff_t>(t) * kHidden) ? 0 : 1;
+        for (const ops::SparseMoeRoute route : routes) {
+            for (int tokens : quick ? std::vector<int>{2, 64} : std::vector<int>{2, 17, 46, 64, 1024}) {
+                if (route == ops::SparseMoeRoute::W4A16 && tokens > 257) { continue; }
+                std::vector<std::int32_t> slots(tokens);
+                for (int t = 0; t < tokens; ++t) { slots[t] = (t % 3 == 1) ? -1 : 0; }
+                const Round base_round = engine.run(route, tokens, Mode::Base);
+                const Round lora_round = engine.run(route, tokens, Mode::Uniform);
+                const Round mixed      = engine.run(route, tokens, Mode::PerToken, slots);
+                int wrong = 0;
+                for (int t = 0; t < tokens; ++t) {
+                    const Round& expected = slots[t] < 0 ? base_round : lora_round;
+                    wrong += std::equal(mixed.bits.begin() + static_cast<std::ptrdiff_t>(t) * kHidden,
+                                        mixed.bits.begin() + static_cast<std::ptrdiff_t>(t + 1) * kHidden,
+                                        expected.bits.begin() + static_cast<std::ptrdiff_t>(t) * kHidden) ? 0 : 1;
+                }
+                check(wrong == 0, std::string("mixed round, route ") + route_name(route) + ", T=" + std::to_string(tokens) +
+                                  ": every token has its uniform round's bits (" + std::to_string(wrong) + " differ)");
             }
-            check(wrong == 0, "mixed round, route auto, T=" + std::to_string(tokens) + ": every token has its uniform "
-                              "round's bits (" + std::to_string(wrong) + " differ)");
-        }
-        for (int tokens : {2, 64}) {
-            const Round eager = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::Uniform);
-            const Round replay = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::Uniform, {}, /*graph=*/true);
-            check(same_bits(eager, replay), "captured adapter round replays bit for bit, route auto, T=" + std::to_string(tokens));
+            for (int tokens : {2, 17, 64}) {
+                const Round eager = engine.run(route, tokens, Mode::Uniform);
+                const Round replay = engine.run(route, tokens, Mode::Uniform, {}, /*graph=*/true);
+                check(same_bits(eager, replay), std::string("captured adapter round replays bit for bit, route ") +
+                                                route_name(route) + ", T=" + std::to_string(tokens));
+            }
         }
         CUDA_CHECK(cudaStreamDestroy(engine.stream));
         ops::bind_ops_context(nullptr);
