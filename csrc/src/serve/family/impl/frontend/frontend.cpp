@@ -13,6 +13,7 @@
 #include "family/impl/frontend/test_access.h"
 #include "family/impl/frontend/thinking_loop.h"
 #include "family/impl/frontend/tokenizer.h"
+#include "family/impl/frontend/vision_item_bound.h"
 #include "text/unicode.h"
 #include "runtime/contract/constraint.h"
 #include <mutex>
@@ -1142,6 +1143,18 @@ DecoderState terminal_state(DecoderState state) {
 }
 
 } // namespace
+
+std::uint64_t qwen_vl_largest_image_tokens(const std::string& preprocessor_config_json,
+                                           const std::string& video_preprocessor_config_json) {
+    if (preprocessor_config_json.empty() || video_preprocessor_config_json.empty()) { return 0; }
+    FrontendResources resources;
+    resources.preprocessor_config_json       = preprocessor_config_json;
+    resources.video_preprocessor_config_json = video_preprocessor_config_json;
+    // The frontend's own reading of the configs, so the bound follows the limits it will apply.
+    const fi::ProcessorOptions options = processor_options(resources);
+    if (options.gemma.version || options.gemma.muse_glimmer || options.lfm2_vl) { return 0; }
+    return fi::max_image_merged_tokens(options.image_min_pixels, options.image_max_pixels);
+}
 
 class Frontend::Impl {
 public:

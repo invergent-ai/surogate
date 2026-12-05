@@ -678,6 +678,21 @@ std::size_t post_mixer_workspace_capacity(const SequencePlanImpl& plan, family::
     }
 }
 
+/// The most merged tokens ONE vision item is planned for. The frontend admits at most 32,768 for all
+/// the images of a request together, but the tower encodes one item at a time
+/// (request_plan_impl.h checks each against the workspace), and the registry gives a Qwen-VL tower
+/// the largest image its artifact's pixel processor makes as max_image_tokens
+/// (declared_vision_geometry). Sizing for 32,768 there reserved 1.24 GiB more than any image can
+/// use: Qwen4 (16,384 at most) did not start at 262,144 with MTP and the tower on the card.
+/// Gemma, Inkling and Muse towers bound their own items (vision_tower.cpp) and keep 32,768 here.
+[[nodiscard]] inline std::uint32_t planned_vision_item_tokens(const family::VisionGeometry& g) noexcept {
+    constexpr std::uint32_t kFrontendMergedLimit = 32768;
+    const bool own_bound = g.muse_glimmer || g.inkling || g.gemma_version;
+    return !own_bound && g.max_image_tokens > 0
+               ? std::min(kFrontendMergedLimit, static_cast<std::uint32_t>(g.max_image_tokens))
+               : kFrontendMergedLimit;
+}
+
 WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const std::uint32_t chunk_u32 = std::min(plan.prefill_chunk, plan.capacity);
     if (chunk_u32 == 0 ||
@@ -1191,9 +1206,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     if (plan.features.vision) {
-        constexpr std::uint32_t kFrontendMergedLimit  = 32768;
         constexpr std::uint32_t kFrontendSegmentLimit = 768 / 2;
-        const std::uint32_t merged = std::min(plan.capacity, kFrontendMergedLimit);
+        const std::uint32_t merged = std::min(plan.capacity, planned_vision_item_tokens(plan.vision_geometry));
         // Reserve the workspace of the tower declared by this checkpoint.
         out.vision_encode          = schedule::VisionContext::workspace_capacity_bytes(
             plan.vision_geometry, merged,
@@ -1377,7 +1391,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->workspace           = build_workspace_plan(*impl);
     if (impl->features.vision) {
         constexpr std::uint32_t kFrontendMergedLimit = 32768;
-        const std::uint32_t merged = std::min({impl->capacity, kFrontendMergedLimit, impl->vision_geometry.gemma_version ? static_cast<std::uint32_t>(impl->vision_geometry.max_image_tokens) : kFrontendMergedLimit});
+        const std::uint32_t merged = std::min({impl->capacity, planned_vision_item_tokens(impl->vision_geometry), impl->vision_geometry.gemma_version ? static_cast<std::uint32_t>(impl->vision_geometry.max_image_tokens) : kFrontendMergedLimit});
         const family::VisionGeometry& vision = impl->vision_geometry;
         impl->request_transient_capacity_bytes =
             schedule::VisionContext::encoding_transient_bytes(vision, merged,

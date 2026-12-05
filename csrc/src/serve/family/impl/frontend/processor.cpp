@@ -581,6 +581,28 @@ void validate_special_token(const Tokenizer& tokenizer, std::string_view text, i
 
 } // namespace
 
+std::uint64_t max_image_merged_tokens(std::uint64_t min_pixels, std::uint64_t max_pixels) {
+    if (min_pixels == 0 || max_pixels < min_pixels) {
+        throw std::invalid_argument("invalid image resize configuration");
+    }
+    // smart_resize_image's three branches, each bounded from above for any aspect ratio up to its
+    // 200 (one merged token = kFactor x kFactor pixels):
+    constexpr double f      = kFactor;
+    constexpr double aspect = 200.0;
+    // Kept as rounded, or shrunk with both sides floor(side / beta) >= kFactor: area <= max_pixels.
+    std::uint64_t bound = max_pixels / (static_cast<std::uint64_t>(kFactor) * kFactor);
+    // Shrunk with one side clamped up to kFactor: the other is <= sqrt(aspect * max_pixels).
+    bound = std::max(bound, static_cast<std::uint64_t>(
+                                std::ceil(std::sqrt(aspect * static_cast<double>(max_pixels)) / f)));
+    // Grown to min_pixels: each side < its exact scaled length + kFactor, and the two scaled
+    // lengths (product min_pixels) sum to at most sqrt(min_pixels) (sqrt(aspect) + 1 / sqrt(aspect)).
+    const double grown_side_sum = std::sqrt(static_cast<double>(min_pixels)) *
+                                  (std::sqrt(aspect) + 1.0 / std::sqrt(aspect));
+    bound = std::max(bound, static_cast<std::uint64_t>(std::ceil(
+                                (static_cast<double>(min_pixels) + f * grown_side_sum + f * f) / (f * f))));
+    return bound;
+}
+
 std::string PreprocessStats::summary() const {
     std::ostringstream out;
     out << "media=" << media_items << " media_bytes=" << media_bytes << " patches=" << raw_patches

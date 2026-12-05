@@ -154,6 +154,11 @@ ProcessedInput process_lfm2_vl(const Tokenizer& tokenizer, const ProcessorOption
 EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
                                  std::string_view scope = {});
 
+/// An upper bound on the merged visual tokens of ONE image the Qwen-VL processor prepares with
+/// these pixel limits (smart_resize_image, every aspect ratio it admits). Exact when longest_edge
+/// dominates: Qwen4's 16,777,216 px give 16,384 (a 4,096 x 4,096 image reaches it).
+[[nodiscard]] std::uint64_t max_image_merged_tokens(std::uint64_t min_pixels, std::uint64_t max_pixels);
+
 class Processor {
 public:
     Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& chat_template,
