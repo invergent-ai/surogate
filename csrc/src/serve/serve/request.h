@@ -64,6 +64,13 @@ struct RequestLimits {
     /// reasoning_effort -- are vLLM's renderer's to read and validate (family/impl/frontend/inkling_render.h), so this
     /// parser leaves them alone instead of refusing what vLLM accepts.
     bool raw_chat = false;
+    /// The routed model renders its prompt natively from the body (PromptCapabilities::qwen4_native_chat, Qwen4): the
+    /// body travels with the request and the renderer -- a port of the checkpoint's encoder -- decides what renders.
+    /// The conversation fields are still parsed for the reply side (tools for the call parser and constraints,
+    /// tool_choice), but a message or tool the strict OpenAI checks refuse and the encoder accepts is not refused here:
+    /// messages are then left empty and tools are read leniently (parse_native_tools). chat_template_kwargs may carry
+    /// reasoning_effort (the encoder's keyword; it wins over the top-level field, as SGLang reads it).
+    bool native_chat = false;
 };
 
 struct CompletionUsage {

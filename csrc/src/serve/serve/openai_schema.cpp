@@ -717,7 +717,7 @@ void parse_openai_enable_thinking(const OJson& body, GenerationRequest& out) {
     }
 }
 
-std::optional<bool> parse_openai_preserve_thinking(const OJson& body) {
+std::optional<bool> parse_openai_preserve_thinking(const OJson& body, bool allow_effort_kwarg) {
     std::optional<bool> top_level;
     if (body.contains("preserve_thinking") && !body.at("preserve_thinking").is_null()) {
         if (!body.at("preserve_thinking").is_boolean()) {
@@ -738,7 +738,7 @@ std::optional<bool> parse_openai_preserve_thinking(const OJson& body) {
             // only from the top level, so a client that put it where the model card
             // says to got its whole request refused.
             if (it.key() != "preserve_thinking" && it.key() != "enable_thinking" &&
-                !it.value().is_null()) {
+                !(allow_effort_kwarg && it.key() == "reasoning_effort") && !it.value().is_null()) {
                 bad_request("chat_template_kwargs." + it.key() + " is not supported",
                             "chat_template_kwargs", "chat_template_option_not_supported");
             }
@@ -844,6 +844,67 @@ std::string parse_json_response_format(const OJson& format, const std::string& p
     return spec["schema"].dump();
 }
 
+namespace {
+
+/// The tools of a natively rendered request whose list the strict checks refuse (RequestLimits::native_chat), for the
+/// reply side only (the call parser's parameter types, tool constraints): read as Qwen4's encoder reads a tools list
+/// (_normalize_tools) -- an entry's `function` object is the function whatever its `type`, an object without one is
+/// the function itself -- and any non-empty string is a name. Entries this cannot name are left out here; the encoder
+/// renders or refuses them itself.
+void parse_native_tools(const OJson& body, GenerationRequest& out) {
+    out.tools.clear();
+    if (!body.contains("tools") || !body.at("tools").is_array()) { return; }
+    for (const OJson& item : body.at("tools")) {
+        if (!item.is_object()) { continue; }
+        const OJson& fn = item.contains("function") && item.at("function").is_object() ? item.at("function") : item;
+        if (!fn.contains("name") || !fn.at("name").is_string() || fn.at("name").get_ref<const std::string&>().empty()) {
+            continue;
+        }
+        ToolDefinition tool;
+        tool.name = fn.at("name").get<std::string>();
+        TemplateToolFields rendered{.name = tool.name};
+        if (fn.contains("description") && fn.at("description").is_string()) {
+            tool.description     = fn.at("description").get<std::string>();
+            rendered.description = tool.description;
+        }
+        if (fn.contains("parameters") && fn.at("parameters").is_object()) {
+            rendered.parameters  = fn.at("parameters");
+            tool.parameters_json = rendered.parameters.dump();
+        } else {
+            tool.parameters_json = R"({"type":"object","properties":{}})";
+        }
+        if (fn.contains("strict") && fn.at("strict").is_boolean()) {
+            tool.strict     = fn.at("strict").get<bool>();
+            tool.strict_set = true;
+            rendered.strict = tool.strict;
+        }
+        tool.definition_json = template_tool_json(rendered);
+        out.tools.push_back(std::move(tool));
+    }
+}
+
+/// chat_template_kwargs.reasoning_effort of a natively rendered request: the encoder's own keyword, which wins over
+/// the top-level field (SGLang pops it into request.reasoning_effort). "off" is Qwen4's spelling of no thinking.
+void parse_native_effort_kwarg(const OJson& body, GenerationRequest& out) {
+    if (!body.contains("chat_template_kwargs") || !body.at("chat_template_kwargs").is_object()) { return; }
+    const OJson& kwargs = body.at("chat_template_kwargs");
+    if (!kwargs.contains("reasoning_effort") || kwargs.at("reasoning_effort").is_null()) { return; }
+    if (!kwargs.at("reasoning_effort").is_string()) {
+        bad_request("chat_template_kwargs.reasoning_effort must be a string or null", "chat_template_kwargs");
+    }
+    const std::string value = kwargs.at("reasoning_effort").get<std::string>();
+    const std::optional<RequestedReasoningEffort> effort =
+        value == "off" ? std::optional(RequestedReasoningEffort::None) : parse_requested_reasoning_effort(value);
+    if (!effort) {
+        bad_request("chat_template_kwargs.reasoning_effort must be one of xhigh, high, low or off",
+                    "chat_template_kwargs");
+    }
+    out.reasoning_effort       = *effort;
+    out.reasoning_effort_param = "chat_template_kwargs.reasoning_effort";
+}
+
+} // namespace
+
 GenerationRequest parse_chat_completion_request(const OJson& body, const RequestLimits& limits) {
     require_object(body);
     GenerationRequest out;
@@ -863,7 +924,22 @@ GenerationRequest parse_chat_completion_request(const OJson& body, const Request
     }
     out.model = body.at("model").get<std::string>();
 
-    if (!limits.raw_chat) {
+    if (limits.native_chat && !limits.raw_chat) {
+        // The renderer reads messages and tools from the body itself; what the strict checks refuse and the
+        // checkpoint's encoder renders is not refused here (RequestLimits::native_chat).
+        try {
+            parse_tools(body, out);
+        } catch (const ApiException&) {
+            parse_native_tools(body, out);
+        }
+        parse_tool_choice(body, out);
+        out.parallel_tool_calls = get_bool(body, "parallel_tool_calls", true);
+        try {
+            parse_messages(body, out);
+        } catch (const ApiException&) {
+            out.messages.clear();
+        }
+    } else if (!limits.raw_chat) {
         parse_tools(body, out);
         parse_tool_choice(body, out);
         out.parallel_tool_calls = get_bool(body, "parallel_tool_calls", true);
@@ -888,7 +964,8 @@ GenerationRequest parse_chat_completion_request(const OJson& body, const Request
             out.enable_thinking_param = "enable_thinking";
         }
         parse_openai_reasoning_effort(body, out);
-        out.preserve_thinking = parse_openai_preserve_thinking(body);
+        if (limits.native_chat) { parse_native_effort_kwarg(body, out); }
+        out.preserve_thinking = parse_openai_preserve_thinking(body, limits.native_chat);
     }
 
     parse_max_tokens(body, "max_completion_tokens", limits, out);

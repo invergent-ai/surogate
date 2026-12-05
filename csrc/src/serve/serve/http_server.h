@@ -164,6 +164,11 @@ private:
     /// Whether the model a chat body names renders its prompt from the body itself (Inkling-2): its conversation
     /// fields are then left to that renderer (RequestLimits::raw_chat) and the body travels with the request.
     [[nodiscard]] bool renders_raw_chat(const nlohmann::ordered_json& body) const;
+    /// Whether the model a chat body names renders natively from the body (Qwen4, RequestLimits::native_chat): the
+    /// body travels with the request and --thinking-retention does not apply (the renderer reads the body as sent).
+    [[nodiscard]] bool renders_native_chat(const nlohmann::ordered_json& body) const;
+    /// The service a body's `model` routes to (the primary, an extra model, or an adapter of either); null if none.
+    [[nodiscard]] const GenerationService* service_for_body(const nlohmann::ordered_json& body) const;
     /// File the reasoning of a finished answer for the conversation's next request; nothing for a cancelled one.
     void retain_answer_thinking(const ThinkingRetentionState& retention, const GenerationOutcome& outcome);
 

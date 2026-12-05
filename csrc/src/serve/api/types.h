@@ -747,6 +747,17 @@ struct PromptCapabilities {
     /// Inkling parser (inkling_parse.h), both token-exact to vLLM. Set when the vocabulary spells Inkling's framing
     /// tokens and the artifact carries no chat template.
     bool inkling2_chat = false;
+    /// Qwen4 (Qwen4-35B-A3B): the prompt is rendered by a port of the checkpoint's own chat encoder
+    /// (encoding_qwen4.py; family/impl/frontend/qwen4_render.h), segment by segment and token-exact to it -- from the
+    /// chat-completions body as sent (PromptOptions::raw_chat_request) or, for the other APIs, from the parsed
+    /// messages. The release's Jinja template is "for compatibility only": its flat string does not re-tokenize to the
+    /// encoder's ids (an empty tool result, control-token spellings inside message text). The reply is read as for
+    /// any `<think>` / qwen3_coder checkpoint. Set when the artifact's template is that compatibility template and the
+    /// vocabulary spells the protocol tokens; SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0 keeps the template path.
+    bool qwen4_native_chat = false;
+    /// preserve_thinking when neither the request nor --preserve-thinking sets it: Qwen4's encoder keeps every
+    /// completed turn's reasoning unless told not to (its preserve_thinking defaults to True).
+    bool preserve_thinking_by_default = false;
     /// The template is handed a message's text parts as a list and writes them one after the other,
     /// as Qwen's `render_content` does -- so "a" and "b" render as "ab", which is what vLLM and
     /// transformers produce. Without it the parts are joined with a newline first, as vLLM does for
@@ -762,8 +773,9 @@ struct PromptOptions {
     bool add_vision_id     = false;
     std::vector<std::string> tool_jsons;
     /// The chat-completions request body exactly as the client sent it, for a checkpoint that renders its prompt from
-    /// the request itself rather than through a chat template (PromptCapabilities::inkling2_chat). Filled by the
-    /// serving layer only for such a checkpoint; null for every other one, whose prompt is the messages above.
+    /// the request itself rather than through a chat template (PromptCapabilities::inkling2_chat, qwen4_native_chat).
+    /// Filled by the serving layer only for such a checkpoint; null for every other one, whose prompt is the messages
+    /// above (a Qwen4 request without it -- Anthropic / Responses APIs -- is rendered natively from those messages).
     std::shared_ptr<const std::string> raw_chat_request;
 };
 

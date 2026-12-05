@@ -394,18 +394,28 @@ void HttpServer::restore_retained_thinking(const httplib::Request& http, Generat
     restore_thinking(request, *thinking_retention_, options_.thinking_retention, thinking_scope(tenant, request.model));
 }
 
-bool HttpServer::renders_raw_chat(const nlohmann::ordered_json& body) const {
+const GenerationService* HttpServer::service_for_body(const nlohmann::ordered_json& body) const {
     if (service_ == nullptr || !body.is_object() || !body.contains("model") || !body.at("model").is_string()) {
-        return false;
+        return nullptr;
     }
     const std::string model = body.at("model").get<std::string>();
-    if (model == public_model_id_ || service_->lora_slot(model) >= 0) { return service_->renders_raw_chat(); }
+    if (model == public_model_id_ || service_->lora_slot(model) >= 0) { return service_; }
     const auto extra = extra_services_.find(model);
-    if (extra != extra_services_.end()) { return extra->second->renders_raw_chat(); }
+    if (extra != extra_services_.end()) { return extra->second; }
     for (const auto& [name, service] : extra_services_) {
-        if (service->lora_slot(model) >= 0) { return service->renders_raw_chat(); }
+        if (service->lora_slot(model) >= 0) { return service; }
     }
-    return false;
+    return nullptr;
+}
+
+bool HttpServer::renders_raw_chat(const nlohmann::ordered_json& body) const {
+    const GenerationService* service = service_for_body(body);
+    return service != nullptr && service->renders_raw_chat();
+}
+
+bool HttpServer::renders_native_chat(const nlohmann::ordered_json& body) const {
+    const GenerationService* service = service_for_body(body);
+    return service != nullptr && service->renders_native_chat();
 }
 
 void HttpServer::retain_answer_thinking(const ThinkingRetentionState& retention, const GenerationOutcome& outcome) {
@@ -1355,12 +1365,13 @@ void HttpServer::handle_tokenize(const httplib::Request& req, httplib::Response&
             return;
         }
         limits.raw_chat = completed.contains("messages") && renders_raw_chat(completed);
+        limits.native_chat = completed.contains("messages") && renders_native_chat(completed);
         GenerationRequest request =
             completed.contains("messages")
                 ? parse_chat_completion_request(completed, limits)
                 : parse_completion_request(completed, limits);
         request.prefix_cache_scope = prefix_cache_scope(req);
-        if (limits.raw_chat) { request.raw_chat_body = std::make_shared<const std::string>(req.body); }
+        if (limits.raw_chat || limits.native_chat) { request.raw_chat_body = std::make_shared<const std::string>(req.body); }
         t_routed_service = &route_model(request.model, &request.lora_adapter, &req,
                                         conversation_routing_key(request));
         const std::vector<sinfer::TokenId> ids =
@@ -1402,10 +1413,11 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         limits.default_max_tokens = options_.default_max_tokens;
         limits.vllm_max_tokens    = options_.overlong_max_tokens == OverlongMaxTokens::Reject;
         limits.raw_chat           = renders_raw_chat(body);
+        limits.native_chat        = renders_native_chat(body);
         request                   = parse_chat_completion_request(body, limits);
         request.prefix_cache_scope = prefix_cache_scope(req);
         request.client_request_id = request_id_of(req);
-        if (limits.raw_chat) {
+        if (limits.raw_chat || limits.native_chat) {
             // The renderer reads the body as sent (vLLM's request model, kwargs and all); --thinking-retention does
             // not apply: what the client sent back is what vLLM would have rendered.
             request.raw_chat_body = std::make_shared<const std::string>(req.body);

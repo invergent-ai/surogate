@@ -9,6 +9,7 @@
 #include "family/impl/frontend/inkling_vision.h"
 #include "family/impl/frontend/media_cache.h"
 #include "family/impl/frontend/processor.h"
+#include "family/impl/frontend/qwen4_render.h"
 #include "family/impl/frontend/test_access.h"
 #include "family/impl/frontend/thinking_loop.h"
 #include "family/impl/frontend/tokenizer.h"
@@ -423,6 +424,25 @@ std::optional<fi::inkling::SpecialTokens> inkling_tokens(const fi::Tokenizer& to
         return fi::inkling::SpecialTokens::resolve(
             [&](std::string_view spelling) { return tokenizer.token_id(spelling); });
     } catch (const std::invalid_argument&) { return std::nullopt; }
+}
+
+/// Qwen4's chat protocol: the release ships its encoder in Python (encoding_qwen4.py) and a Jinja template "for
+/// compatibility only", whose first line says so; the protocol tokens are single special tokens. Such an artifact is
+/// rendered natively (PromptCapabilities::qwen4_native_chat) unless SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0.
+bool qwen4_native_protocol(std::string_view chat_template_jinja, const fi::Tokenizer& tokenizer) {
+    if (const char* env = std::getenv("SUROGATE_SERVE_QWEN4_NATIVE_CHAT"); env != nullptr && std::string_view(env) == "0") {
+        return false;
+    }
+    if (chat_template_jinja.substr(0, 512).find("Qwen4 Jinja chat template for compatibility only") ==
+        std::string_view::npos) {
+        return false;
+    }
+    for (const std::string_view marker : {"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>",
+                                          "</tool_call>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"}) {
+        const std::optional<int> id = tokenizer.token_id(marker);
+        if (!id || !tokenizer.is_special_token(*id)) { return false; }
+    }
+    return true;
 }
 
 /// The reasoning markers a checkpoint states, or the `<think>` pair when it states none.
@@ -1224,6 +1244,20 @@ public:
             chat_template.rendered_by_tokenizer() && spells_qwen3_coder_tool_calls(*tokenizer) &&
             chat_template.jinja_source().find("<function=") != std::string_view::npos &&
             chat_template.jinja_source().find("<parameter=") != std::string_view::npos;
+        // Qwen4: the checkpoint's encoder, not its compatibility template, renders the prompt (qwen4_render.h). What
+        // a request may ask is what the encoder takes: efforts xhigh / high / low (and "off" = thinking disabled),
+        // default high; preserve_thinking defaults to True there.
+        if (options.chat_template_override.empty() && chat_template.rendered_by_tokenizer() &&
+            qwen4_native_protocol(resources.chat_template_jinja, *tokenizer)) {
+            qwen4_native                              = true;
+            capabilities.qwen4_native_chat            = true;
+            capabilities.preserve_thinking_by_default = true;
+            capabilities.enable_thinking              = true;
+            capabilities.reasoning_turn               = true;
+            capabilities.thinking_by_default          = true;
+            capabilities.reasoning_effort = ReasoningEffortCapabilities{
+                .low = true, .high = true, .xhigh = true, .default_effort = ReasoningEffort::High};
+        }
         // How a message's text parts reach the template. Qwen's templates -- and the hand-written
         // reproductions of them -- iterate the parts and write them back to back, which is what
         // vLLM (content format "openai") and transformers render; an artifact's own template is
@@ -1494,6 +1528,156 @@ public:
         return out;
     }
 
+    /// The messages as a chat template is handed them (vLLM's message dicts). `developer_as_sent` keeps a developer
+    /// turn's own role for a renderer that maps it itself (Qwen4's encoder); otherwise a template without the role
+    /// gets it folded into the system turn (consolidate_system_messages).
+    [[nodiscard]] nlohmann::ordered_json structured_chat_messages(const std::vector<fi::ChatMessage>& values,
+                                                                  bool developer_as_sent) const {
+        auto structured = nlohmann::ordered_json::array();
+        for (const fi::ChatMessage& message : values) {
+            nlohmann::ordered_json item{
+                {"role", message.role == ChatRole::Developer && (supports_developer_role || developer_as_sent)
+                             ? std::string("developer")
+                             : jinja_role_name(message.role)},
+                {"content", message.rendered_content()}};
+            if (message.has_reasoning_content || !message.reasoning_content.empty()) {
+                item["reasoning_content"] = message.reasoning_content;
+            }
+            if (!message.tool_call_id.empty()) { item["tool_call_id"] = message.tool_call_id; }
+            if (!message.tool_calls.empty()) {
+                item["tool_calls"] = nlohmann::ordered_json::array();
+                for (const auto& call : message.tool_calls) {
+                    auto arguments = nlohmann::ordered_json::parse(call.arguments_json);
+                    item["tool_calls"].push_back({{"id", call.id}, {"type", "function"},
+                        {"function", {{"name", call.name}, {"arguments", std::move(arguments)}}}});
+                }
+            }
+            structured.push_back(std::move(item));
+        }
+        const bool has_developer = std::any_of(values.begin(), values.end(), [](const fi::ChatMessage& m) {
+            return m.role == ChatRole::Developer;
+        });
+        if (has_developer && !supports_developer_role && !developer_as_sent) { consolidate_system_messages(structured); }
+        return structured;
+    }
+
+    /// A Qwen4 prompt (PromptCapabilities::qwen4_native_chat): the checkpoint encoder's ids.
+    struct Qwen4Prompt {
+        std::vector<int> ids;
+        /// Unicode code points of the segments' text (PromptSummary::prompt_characters).
+        std::uint64_t characters = 0;
+        /// The prompt ends inside an open `<think>` (a generation prompt at any effort but "off").
+        bool opens_reasoning = false;
+        std::optional<RewriteCheckpointSpec> rewrite_checkpoint;
+    };
+
+    /// Qwen4ChatEncoder.encode's keyword arguments for a request: what the serving layer resolved (top-level fields
+    /// and chat_template_kwargs), passed explicitly. enable_thinking true with no effort is the encoder's default
+    /// ("high"); false with none is "off"; a conflict was refused before (resolve_prompt_semantics).
+    [[nodiscard]] static fi::qwen4::EncodeOptions qwen4_encode_options(const PromptOptions& options,
+                                                                      bool add_generation_prompt) {
+        fi::qwen4::EncodeOptions out;
+        out.add_generation_prompt = add_generation_prompt;
+        out.enable_thinking       = options.enable_thinking;
+        if (options.reasoning_effort) {
+            out.reasoning_effort = std::string(reasoning_effort_name(*options.reasoning_effort));
+        }
+        out.preserve_thinking = options.preserve_thinking;
+        return out;
+    }
+
+    /// The conversation the encoder reads: the chat-completions body as sent (messages, tools; json.loads
+    /// semantics, so numbers and key order are the client's) or, without one, the parsed messages and tools as a
+    /// template is handed them.
+    [[nodiscard]] std::pair<fi::inkling::PyValue, std::optional<fi::inkling::PyValue>>
+    qwen4_conversation(const PromptInput& input) const {
+        using fi::inkling::PyValue;
+        const PromptOptions& options = input.options;
+        if (options.raw_chat_request) {
+            PyValue body = fi::inkling::py_json_loads(*options.raw_chat_request);
+            if (!body.is_object()) { throw fi::inkling::RequestError("request body must be a JSON object"); }
+            const PyValue* messages = body.find("messages");
+            if (messages == nullptr) { throw fi::inkling::RequestError("missing required field: messages"); }
+            std::optional<PyValue> tools;
+            if (const PyValue* sent = body.find("tools"); sent != nullptr && !sent->is_null()) { tools = *sent; }
+            return {*messages, std::move(tools)};
+        }
+        const std::vector<fi::ChatMessage> messages = convert_messages(input.messages);
+        if (std::any_of(messages.begin(), messages.end(), [](const fi::ChatMessage& m) { return m.has_media(); })) {
+            throw std::invalid_argument("Vision is disabled for this Engine");
+        }
+        PyValue structured =fi::inkling::py_json_loads(structured_chat_messages(messages, /*developer_as_sent=*/true).dump());
+        std::optional<PyValue> tools;
+        if (!options.tool_jsons.empty()) {
+            PyValue list = PyValue::array();
+            for (const std::string& tool : options.tool_jsons) { list.items.push_back(fi::inkling::py_json_loads(tool)); }
+            tools = std::move(list);
+        }
+        return {std::move(structured), std::move(tools)};
+    }
+
+    [[nodiscard]] std::vector<int> qwen4_ids(const std::vector<fi::qwen4::Segment>& segments) const {
+        return fi::qwen4::segment_ids(segments, [this](std::string_view text, bool special) {
+            return tokenizer->encode(text, {.parse_added_tokens = special, .add_bos = false});
+        });
+    }
+
+    /// Qwen4's prompt, token-exact to the checkpoint's encoder (qwen4_render.h). Throws std::invalid_argument
+    /// (qwen4::RequestError) where the encoder raises, and for media while this engine serves no vision.
+    [[nodiscard]] Qwen4Prompt prepare_qwen4(const PromptInput& input) const {
+        const PromptOptions& options = input.options;
+        const auto [messages, tools] = qwen4_conversation(input);
+        const fi::qwen4::EncodeOptions encode_options = qwen4_encode_options(options, options.add_generation_prompt);
+        const std::vector<fi::qwen4::Segment> segments =
+            fi::qwen4::encode(messages, tools ? &*tools : nullptr, encode_options);
+        for (const fi::qwen4::Segment& segment : segments) {
+            if (segment.special && (segment.text.find("<|image_pad|>") != std::string::npos ||
+                                    segment.text.find("<|video_pad|>") != std::string::npos ||
+                                    segment.text.find("<|audio_pad|>") != std::string::npos)) {
+                // The encoder writes one placeholder per part; the model's processor expands it to the media's
+                // patches, which this engine does not compute for Qwen4 (its artifact carries no vision tower).
+                throw std::invalid_argument("Vision is disabled for this Engine");
+            }
+        }
+        Qwen4Prompt out;
+        out.ids = qwen4_ids(segments);
+        for (const fi::qwen4::Segment& segment : segments) { out.characters += utf8_code_points(segment.text); }
+        out.opens_reasoning = options.add_generation_prompt &&
+                              fi::qwen4::effective_reasoning_effort(encode_options) != "off";
+        if (options.add_generation_prompt && !out.ids.empty()) {
+            // As the template path: the prompt's end is where the reply is replayed from, and without preserved
+            // reasoning the next turn shares the prompt only up to where it re-renders this turn.
+            std::uint32_t frontier = static_cast<std::uint32_t>(out.ids.size());
+            RewriteCheckpointKind kind = RewriteCheckpointKind::ResponseReplay;
+            if (!options.preserve_thinking) {
+                frontier = 0;
+                kind     = RewriteCheckpointKind::TurnClosure;
+                try {
+                    fi::inkling::PyValue next = messages;
+                    const auto message = [](const char* role, const char* content) {
+                        fi::inkling::PyValue m = fi::inkling::PyValue::object();
+                        m.set("role", fi::inkling::PyValue::from_string(role));
+                        m.set("content", fi::inkling::PyValue::from_string(content));
+                        return m;
+                    };
+                    fi::inkling::PyValue reply = message("assistant", "cache boundary answer");
+                    reply.set("reasoning_content", fi::inkling::PyValue::from_string("cache boundary reasoning"));
+                    next.items.push_back(std::move(reply));
+                    next.items.push_back(message("user", "cache boundary next question"));
+                    const std::vector<int> future =
+                        qwen4_ids(fi::qwen4::encode(next, tools ? &*tools : nullptr, encode_options));
+                    frontier = static_cast<std::uint32_t>(
+                        std::mismatch(out.ids.begin(), out.ids.end(), future.begin(), future.end()).first -
+                        out.ids.begin());
+                } catch (const std::exception&) {
+                    // A conversation the hypothetical turn cannot extend still renders; it just leaves no boundary.
+                }
+            }
+            if (frontier > 0) { out.rewrite_checkpoint = RewriteCheckpointSpec{.kind = kind, .frontier = frontier}; }
+        }
+        return out;
+    }
+
     /// Renders the conversation with whichever renderer this checkpoint's template
     /// belongs to. Both prepare() and count_tokens() come through here: rendering in
     /// two places is how counting a prompt came to throw for every artifact whose
@@ -1506,32 +1690,7 @@ public:
         // A checkpoint whose template this family does not reproduce by hand is
         // rendered by the tokenizer, from the artifact's own Jinja.
         const auto structured_messages = [this](const std::vector<fi::ChatMessage>& values) {
-            auto structured = nlohmann::ordered_json::array();
-            for (const fi::ChatMessage& message : values) {
-                nlohmann::ordered_json item{
-                    {"role", message.role == ChatRole::Developer && supports_developer_role
-                                 ? std::string("developer")
-                                 : jinja_role_name(message.role)},
-                    {"content", message.rendered_content()}};
-                if (message.has_reasoning_content || !message.reasoning_content.empty()) {
-                    item["reasoning_content"] = message.reasoning_content;
-                }
-                if (!message.tool_call_id.empty()) { item["tool_call_id"] = message.tool_call_id; }
-                if (!message.tool_calls.empty()) {
-                    item["tool_calls"] = nlohmann::ordered_json::array();
-                    for (const auto& call : message.tool_calls) {
-                        auto arguments = nlohmann::ordered_json::parse(call.arguments_json);
-                        item["tool_calls"].push_back({{"id", call.id}, {"type", "function"},
-                            {"function", {{"name", call.name}, {"arguments", std::move(arguments)}}}});
-                    }
-                }
-                structured.push_back(std::move(item));
-            }
-            const bool has_developer = std::any_of(values.begin(), values.end(), [](const fi::ChatMessage& m) {
-                return m.role == ChatRole::Developer;
-            });
-            if (has_developer && !supports_developer_role) { consolidate_system_messages(structured); }
-            return structured;
+            return structured_chat_messages(values, /*developer_as_sent=*/false);
         };
         const auto variables = template_variables(options);
         fi::RenderedChat rendered;
@@ -1599,6 +1758,8 @@ public:
     bool supports_developer_role = false;
     /// Inkling-2's framing tokens when this checkpoint renders natively (PromptCapabilities::inkling2_chat).
     std::optional<fi::inkling::SpecialTokens> inkling;
+    /// Qwen4: prompts come from the checkpoint encoder's port (PromptCapabilities::qwen4_native_chat).
+    bool qwen4_native = false;
     bool vision_enabled = true;
     /// Inkling-2 (vision): vLLM's per-prompt image count, 0 when vision is off (vLLM at image limit 0), and the
     /// per-image token cap.
@@ -2052,6 +2213,24 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.prepare.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
         return PreparedPrompt(std::move(prepared));
     }
+    if (impl_->qwen4_native) {
+        auto prepared              = std::make_unique<PreparedPromptData>();
+        PreparedPromptData& result = *prepared;
+        result.uses_chat_template  = true;
+        Impl::Qwen4Prompt qwen4    = impl_->prepare_qwen4(input);
+        result.prepare.tokenize_seconds = std::chrono::duration<double>(Clock::now() - start).count();
+        fi::check_preparation_control(control, "tokenization");
+        result.token_ids.assign(qwen4.ids.begin(), qwen4.ids.end());
+        result.prompt_characters           = qwen4.characters;
+        result.identity.rewrite_checkpoint = qwen4.rewrite_checkpoint;
+        assign_text_positions(result);
+        (void)checked_token_count(result.token_ids.size());
+        result.identity.prefix_cache_scope = control.prefix_cache_scope;
+        result.identity.reusable           = true;
+        result.starts_in_reasoning         = qwen4.opens_reasoning;
+        result.prepare.seconds             = std::chrono::duration<double>(Clock::now() - start).count();
+        return PreparedPrompt(std::move(prepared));
+    }
     const PromptOptions options           = input.options;
     std::vector<fi::ChatMessage> messages = convert_messages(std::move(input.messages));
     if (impl_->tokenizer->renders_chat_template()) {
@@ -2274,6 +2453,11 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
             ids = impl_->prepare_inkling(input, control).ids.size();
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         const std::uint32_t count = checked_token_count(ids);
+        fi::check_preparation_control(control, "tokenization");
+        return count;
+    }
+    if (impl_->qwen4_native) {
+        const std::uint32_t count = checked_token_count(impl_->prepare_qwen4(input).ids.size());
         fi::check_preparation_control(control, "tokenization");
         return count;
     }

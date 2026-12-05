@@ -31,7 +31,9 @@ std::string parse_json_response_format(const nlohmann::ordered_json& format, con
 GenerationRequest parse_chat_completion_request(const nlohmann::ordered_json& body,
                                                 const RequestLimits& limits);
 
-std::optional<bool> parse_openai_preserve_thinking(const nlohmann::ordered_json& body);
+/// `allow_effort_kwarg`: chat_template_kwargs.reasoning_effort is not refused (a natively rendered request reads it,
+/// RequestLimits::native_chat).
+std::optional<bool> parse_openai_preserve_thinking(const nlohmann::ordered_json& body, bool allow_effort_kwarg = false);
 void parse_openai_enable_thinking(const nlohmann::ordered_json& body, GenerationRequest& out);
 
 // Parse a /v1/completions body. The prompt is carried verbatim in

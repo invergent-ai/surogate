@@ -183,7 +183,8 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         .enable_thinking   = request.enable_thinking.value_or(
             server.enable_thinking.value_or(capabilities.thinking_by_default)),
         .reasoning_effort  = std::nullopt,
-        .preserve_thinking = request.preserve_thinking.value_or(server.preserve_thinking),
+        .preserve_thinking = request.preserve_thinking.value_or(server.preserve_thinking ||
+                                                                capabilities.preserve_thinking_by_default),
         .concatenate_text_parts = capabilities.concatenates_text_parts,
     };
     // Asking a template that always thinks, and carries no switch, to stop thinking.
