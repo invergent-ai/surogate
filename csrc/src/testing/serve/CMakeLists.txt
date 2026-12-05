@@ -834,6 +834,12 @@ sinfer_add_op_test(sinfer_sparse_moe_test
 sinfer_add_op_test(sinfer_sparse_moe_routed_lora_test
     SOURCES ops/test_sparse_moe_routed_lora.cpp
     LIBRARIES sinfer_ops sinfer_artifact)
+# Random adapters on qwen4exp's attention (q / k / v / gate / o) and gated-delta-net (in_proj_qkv /
+# z / a / b, out_proj) projections at Qwen4-35B-A3B's shapes, bound by the serving binders, against
+# an FP64 reference of the PEFT modules. `--artifact PATH` runs it on a converted artifact's layers.
+sinfer_add_op_test(sinfer_qwen4exp_lora_projection_test
+    SOURCES ops/test_qwen4exp_lora_projections.cpp
+    LIBRARIES sinfer_ops sinfer_artifact)
 # The router's top-k on NaN logits, which once selected expert id 0x7fffffff (an illegal address
 # in every consumer), and on finite ones, which must select the reference top-k exactly.
 sinfer_add_op_test(sinfer_sparse_moe_route_test
