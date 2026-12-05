@@ -65,6 +65,25 @@ inline constexpr int kGqaPrefillFp8SmemBytes =
 static_assert(kGqaPrefillFp8SmemBytes<256> == 98304);
 static_assert(!kGqaPrefillFp8Raw<512>);
 
+// A packed FP4 cache (ops/kernel/gqa_attention_kv_fp4.cuh: a row is D/2 code bytes then D/16
+// E4M3 scale bytes) takes the same pipeline: each key block's packed rows land with cp.async in
+// two slots each for K and V behind the tiles, a block ahead, and are widened in shared memory
+// between the MMAs. Widening them from global memory as each tile was staged left every load's
+// latency in front of the tensor cores: at 100k+ cached keys the prompt took 2.7-3.6x the BF16
+// cache's time (12-05, Qwen4-35B-A3B).
+template <int HeadDim>
+inline constexpr int kGqaPrefillFp4RowBytes = HeadDim / 2 + HeadDim / 16;
+template <int HeadDim>
+inline constexpr int kGqaPrefillFp4RawBytes = 4 * kGqaPrefillBcFor<HeadDim> * kGqaPrefillFp4RowBytes<HeadDim>;
+template <int HeadDim>
+inline constexpr bool kGqaPrefillFp4Raw =
+    kGqaPrefillOutSplit<HeadDim> == 1 && kGqaPrefillFp4RowBytes<HeadDim> % 16 == 0 &&
+    kGqaPrefillSmemBytes<HeadDim> + kGqaPrefillFp4RawBytes<HeadDim> <= 101376;
+template <int HeadDim>
+inline constexpr int kGqaPrefillFp4SmemBytes =
+    kGqaPrefillSmemBytes<HeadDim> + (kGqaPrefillFp4Raw<HeadDim> ? kGqaPrefillFp4RawBytes<HeadDim> : 0);
+static_assert(kGqaPrefillFp4SmemBytes<256> == 65536 + 18432);
+
 // FP8 query-key product (ops::prompt_attention_fp8_query, on by default): Q is quantized to
 // e4m3 against each row's absolute maximum and multiplies the cache's K codes as they land, on
 // the e4m3 tensor cores at twice the bf16 rate; only V is widened. The arena holds the e4m3 Q

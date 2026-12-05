@@ -317,6 +317,57 @@ __device__ __forceinline__ void gqa_prefill_widen_fp8_slice(__nv_bfloat16* dst,
     }
 }
 
+// Land one [Bc] block of packed FP4 rows (kGqaPrefillFp4RowBytes each: codes, then block scales)
+// in a raw slot with cp.async, rows back to back as the cache holds them: a 32-key block never
+// crosses a 64-key page, so the block is one contiguous run of the page, and a row is a whole
+// number of 16-byte chunks. Rows past max_query_abs land as zeros (codes 0 under scale 0 widen to
+// +0), as gqa_prefill_stage_kv zeroes them.
+template <typename Geometry>
+__device__ __forceinline__ void gqa_prefill_stage_raw_fp4(std::uint8_t* dst, const std::uint8_t* cache,
+                                                          int kv_head, int k0, int max_query_abs,
+                                                          int physical_page, int tid) {
+    constexpr int D         = Geometry::HeadDim;
+    constexpr int Bc        = kGqaPrefillBcFor<D>;
+    constexpr int RowBytes  = kGqaPrefillFp4RowBytes<D>;
+    constexpr int VecPerRow = RowBytes / 16;
+    static_assert(RowBytes % 16 == 0 && kPagedKVPageSize % Bc == 0);
+    const bool full_tile = (k0 + Bc - 1) <= max_query_abs;
+    const std::uint8_t* block =
+        cache + paged_kv_element_offset<RowBytes, Geometry::KVHeads>(physical_page, kv_head,
+                                                                     k0 & kPagedKVPageMask, 0);
+#pragma unroll
+    for (int chunk = tid; chunk < Bc * VecPerRow; chunk += kGqaPrefillThreads) {
+        const int key_l = chunk / VecPerRow;
+        if (full_tile || (k0 + key_l) <= max_query_abs) {
+            cp_async<16, Cache::cg>(&dst[chunk * 16], &block[chunk * 16]);
+        } else {
+            store_vec(&dst[chunk * 16], make_int4(0, 0, 0, 0));
+        }
+    }
+}
+
+// Widen a slot's packed FP4 rows into the swizzled bf16 tile through gqa_kv_fp4_widen8, the codec
+// every FP4 reader uses, so the tile holds the bits gqa_prefill_stage_kv's global widening gives.
+// Chunks are handed out as gqa_prefill_widen_fp8_slice hands them out.
+template <int D>
+__device__ __forceinline__ void gqa_prefill_widen_fp4_slice(__nv_bfloat16* dst,
+                                                            const std::uint8_t* raw, int tid,
+                                                            int begin, int end) {
+    constexpr int VecPerRow = D / 8;
+    constexpr int RowBytes  = kGqaPrefillFp4RowBytes<D>;
+#pragma unroll
+    for (int i = begin; i < end; ++i) {
+        const int chunk         = tid + i * kGqaPrefillThreads;
+        const int key_l         = chunk / VecPerRow;
+        const int d             = (chunk % VecPerRow) * 8;
+        const std::uint8_t* row = raw + key_l * RowBytes;
+        store_vec(&dst[key_l * D + gqa_prefill_swz(key_l, d)],
+                  gqa_kv_fp4_widen8(*reinterpret_cast<const std::uint32_t*>(row + d / 2),
+                                    row[D / 2 + d / 16]));
+    }
+}
+static_assert(kGqaPrefillFp4RowBytes<256> == kGqaKvFp4RowBytes<256>);
+
 // FlashAttention-2 forward, one CTA per (query 64-row block, query head, output slice). Grid is
 // (ceil(tokens/64), q_heads, kGqaPrefillOutSplit). seqlen_q = tokens, seqlen_k = base_pos + tokens, with
 // bottom-right causal alignment (query row i sees keys [0, base_pos + i]). The grid's q_heads
@@ -342,7 +393,7 @@ __device__ __forceinline__ void gqa_prefill_widen_fp8_slice(__nv_bfloat16* dst,
 // long as the whole kernel.
 template <typename Geometry, typename Metadata, typename CacheT = __nv_bfloat16,
           bool Sparse = false, int SparseBlock = 4, bool QkFp8 = false, bool Gather = false,
-          bool PvFp8 = false>
+          bool PvFp8 = false, bool Fp4Direct = false>
 __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     void gqa_attention_prefill_bf16_kernel(const __nv_bfloat16* __restrict__ q,
                                            const CacheT* __restrict__ cache_k,
@@ -389,13 +440,18 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     // (kGqaPrefillFp8Raw), one each for the e4m3 one. Block j's codes live in slot
     // (j - n_block_min) % Slots.
     constexpr bool kRawFp8 = GqaKvIsFp8<CacheT>::value && kGqaPrefillFp8Raw<D> && !kQk8;
+    // Packed FP4 rows take the same raw pipeline, a slot row being the packed row
+    // (kGqaPrefillFp4Raw); `Fp4Direct` keeps the earlier widening from global memory (A/B only).
+    constexpr bool kRawFp4 = GqaKvIsFp4<CacheT>::value && kGqaPrefillFp4Raw<D> && !Fp4Direct;
+    constexpr bool kRaw    = kRawFp8 || kRawFp4;
+    constexpr int RawRow   = kRawFp4 ? kGqaPrefillFp4RowBytes<D> : D;
     // e4m3 P V: two slots each, K in gqa_prefill_pv8_row order, V in key order, both swizzled.
     constexpr bool kPv8 = PvFp8;
     static_assert(!kPv8 || (kQk8 && Bc == 32 && OutSplit == 1),
                   "e4m3 P V rides on the e4m3 Q K^T path's 32-key blocks and whole rows");
     constexpr int Slots    = kQk8 && !kPv8 ? 1 : 2;
     // The widening path stages whole V rows; the e4m3 one lands and widens the CTA's V columns.
-    static_assert(OutSplit == 1 || !kRawFp8, "an output split stages its V columns");
+    static_assert(OutSplit == 1 || !kRaw, "an output split stages its V columns");
     // V codes widened per thread per key block: the CTA's columns only.
     constexpr int VWidenChunks = Bc * DOut / 8 / Threads;
     static_assert(VWidenChunks * 8 * Threads == Bc * DOut);
@@ -425,7 +481,7 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
         k_s   = q_s + Br * D;
         v_s   = k_s + Bc * D;
         k_raw = reinterpret_cast<std::uint8_t*>(v_s + Bc * DOut);
-        v_raw = k_raw + 2 * Bc * D;
+        v_raw = k_raw + 2 * Bc * RawRow;
     }
 
     const int q_block = static_cast<int>(blockIdx.x);
@@ -634,7 +690,23 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     const auto* codes_k = reinterpret_cast<const std::uint8_t*>(cache_k);
     const auto* codes_v = reinterpret_cast<const std::uint8_t*>(cache_v);
     const auto raw_slot = [&](std::uint8_t* base, int kb) {
-        return base + ((kb - n_block_min) & (Slots - 1)) * (Bc * D);
+        return base + ((kb - n_block_min) & (Slots - 1)) * (Bc * RawRow);
+    };
+    // The raw pipeline's landing and widening: e4m3 codes, or packed FP4 rows.
+    const auto land_raw = [&](std::uint8_t* dst, const std::uint8_t* codes, int kb, int page) {
+        if constexpr (kRawFp4) {
+            gqa_prefill_stage_raw_fp4<Geometry>(dst, codes, kv_head, kb * Bc, max_query_abs, page,
+                                                tid);
+        } else {
+            stage_raw.template operator()<false>(dst, codes, kb, page);
+        }
+    };
+    const auto widen_raw = [&](__nv_bfloat16* dst, const std::uint8_t* raw, int begin, int end) {
+        if constexpr (kRawFp4) {
+            gqa_prefill_widen_fp4_slice<D>(dst, raw, tid, begin, end);
+        } else {
+            gqa_prefill_widen_fp8_slice<D>(dst, raw, tid, begin, end);
+        }
     };
     // The e4m3 path lands K swizzled, for its ldmatrix, and V plain, for the widening: only the
     // CTA's columns of it under an output split. One slot each.
@@ -978,21 +1050,18 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
             __syncwarp();
             qk_scale0 = q_scale_s[warp_row0 + gid] * scale;
             qk_scale1 = q_scale_s[warp_row0 + gid + 8] * scale;
-        } else if constexpr (kRawFp8) {
-            stage_raw.template operator()<false>(raw_slot(k_raw, n_block_min), codes_k, n_block_min,
-                                                 physical_page);
-            stage_raw.template operator()<false>(raw_slot(v_raw, n_block_min), codes_v, n_block_min,
-                                                 physical_page);
+        } else if constexpr (kRaw) {
+            land_raw(raw_slot(k_raw, n_block_min), codes_k, n_block_min, physical_page);
+            land_raw(raw_slot(v_raw, n_block_min), codes_v, n_block_min, physical_page);
             sinfer::ops::cp_commit();
             if (n_block_min + 1 < n_block_max) {
-                stage_raw.template operator()<false>(raw_slot(k_raw, n_block_min + 1), codes_k,
-                                                     n_block_min + 1, page_of(n_block_min + 1));
+                land_raw(raw_slot(k_raw, n_block_min + 1), codes_k, n_block_min + 1,
+                         page_of(n_block_min + 1));
             }
             sinfer::ops::cp_commit();
             sinfer::ops::cp_wait<1>(); // Q and the first block's codes
             __syncthreads();
-            gqa_prefill_widen_fp8_slice<D>(k_s, raw_slot(k_raw, n_block_min), tid, 0,
-                                           kGqaPrefillWidenChunks<D>);
+            widen_raw(k_s, raw_slot(k_raw, n_block_min), 0, kGqaPrefillWidenChunks<D>);
         } else {
             stage_k(n_block_min, physical_page);
             sinfer::ops::cp_commit();
@@ -1002,21 +1071,15 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
             const int k0 = kb * Bc;
             // Read ahead of the wait, so the table load hides behind it.
             const int page1 = (kb + 1 < n_block_max) ? page_of(kb + 1) : physical_page;
-            const int page2 = (kRawFp8 && kb + 2 < n_block_max) ? page_of(kb + 2) : physical_page;
+            const int page2 = (kRaw && kb + 2 < n_block_max) ? page_of(kb + 2) : physical_page;
 
             sinfer::ops::cp_wait<0>();
             __syncthreads();
 
             // The e4m3 Q Kᵀ path's next block waits for the barrier after QK, which frees its slot.
-            if constexpr (kRawFp8) {
-                if (kb + 1 < n_block_max) {
-                    stage_raw.template operator()<false>(raw_slot(v_raw, kb + 1), codes_v, kb + 1,
-                                                         page1);
-                }
-                if (kb + 2 < n_block_max) {
-                    stage_raw.template operator()<false>(raw_slot(k_raw, kb + 2), codes_k, kb + 2,
-                                                         page2);
-                }
+            if constexpr (kRaw) {
+                if (kb + 1 < n_block_max) { land_raw(raw_slot(v_raw, kb + 1), codes_v, kb + 1, page1); }
+                if (kb + 2 < n_block_max) { land_raw(raw_slot(k_raw, kb + 2), codes_k, kb + 2, page2); }
                 sinfer::ops::cp_commit();
             } else if constexpr (!kQk8) {
                 // Overlap V(kb) load against the QK MMA below.
@@ -1109,10 +1172,9 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
                         mma_bf16(score[nt][0], score[nt][1], score[nt][2], score[nt][3], af[cur][0],
                                  af[cur][1], af[cur][2], af[cur][3], bf[cur][nt][0], bf[cur][nt][1]);
                     }
-                    if constexpr (kRawFp8) {
+                    if constexpr (kRaw) {
                         constexpr int Chunks = kGqaPrefillWidenChunks<D>;
-                        gqa_prefill_widen_fp8_slice<D>(v_s, raw_slot(v_raw, kb), tid, k * Chunks / QKKs,
-                                                       (k + 1) * Chunks / QKKs);
+                        widen_raw(v_s, raw_slot(v_raw, kb), k * Chunks / QKKs, (k + 1) * Chunks / QKKs);
                     }
                 }
             }
@@ -1235,7 +1297,7 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
                 __syncthreads(); // v_s holds V(kb); every warp is done with this block's codes
                 if (kb + 1 < n_block_max) { stage_qk8(kb + 1, page1); }
                 sinfer::ops::cp_commit();
-            } else if constexpr (kRawFp8) {
+            } else if constexpr (kRaw) {
                 __syncthreads(); // v_s holds V(kb); every warp is done reading k_s
             } else {
                 sinfer::ops::cp_wait<0>(); // V(kb) landed; QK done reading k_s
@@ -1276,13 +1338,13 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
                     mma_bf16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3],
                              p_frag[k][0], p_frag[k][1], p_frag[k][2], p_frag[k][3], vf[2], vf[3]);
                 }
-                if constexpr (kRawFp8) {
+                if constexpr (kRaw) {
                     constexpr int Groups = PVNt / 2;
                     constexpr int Chunks = kGqaPrefillWidenChunks<D>;
                     const int g          = n2 >> 1;
                     if (kb + 1 < n_block_max) {
-                        gqa_prefill_widen_fp8_slice<D>(k_s, raw_slot(k_raw, kb + 1), tid,
-                                                       g * Chunks / Groups, (g + 1) * Chunks / Groups);
+                        widen_raw(k_s, raw_slot(k_raw, kb + 1), g * Chunks / Groups,
+                                  (g + 1) * Chunks / Groups);
                     }
                 }
             }

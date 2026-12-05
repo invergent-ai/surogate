@@ -307,22 +307,35 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
             const dim3 attention_grid(static_cast<unsigned>(div_up(tokens, kGqaPrefillBr)),
                                       static_cast<unsigned>(q.ne[1]),
                                       static_cast<unsigned>(kGqaPrefillOutSplit<Geometry::HeadDim>));
-            const auto launch = [&]<bool Sparse>() {
+            // Rows land in shared memory a block ahead and are widened there (kGqaPrefillFp4Raw);
+            // `Direct` widens them from global memory as each tile is staged (the earlier path,
+            // kept for A/B: prompt_attention_fp4_staged). Both give the BF16 cache's bits.
+            const auto launch = [&]<bool Sparse, bool Direct>() {
+                constexpr int bytes =
+                    Direct ? kSmemBytes : kGqaPrefillFp4SmemBytes<Geometry::HeadDim>;
                 const auto kernel =
-                    gqa_attention_prefill_bf16_kernel<Geometry, Metadata, GqaKvFp4, Sparse, 4>;
+                    gqa_attention_prefill_bf16_kernel<Geometry, Metadata, GqaKvFp4, Sparse, 4, false,
+                                                      false, false, Direct>;
                 CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
-                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-                kernel<<<attention_grid, kGqaPrefillThreads, kSmemBytes, stream>>>(
+                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+                kernel<<<attention_grid, kGqaPrefillThreads, bytes, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
                     static_cast<const GqaKvFp4*>(cache_k.data),
                     static_cast<const GqaKvFp4*>(cache_v.data), metadata,
                     static_cast<const std::int32_t*>(positions.data), scale,
                     static_cast<__nv_bfloat16*>(out.data), tokens, selection);
             };
+            const bool staged = ::sinfer::ops::prompt_attention_fp4_staged();
             if (selection.words != nullptr) {
-                launch.template operator()<true>();
+                if (staged) {
+                    launch.template operator()<true, false>();
+                } else {
+                    launch.template operator()<true, true>();
+                }
+            } else if (staged) {
+                launch.template operator()<false, false>();
             } else {
-                launch.template operator()<false>();
+                launch.template operator()<false, true>();
             }
         }
     } else {
@@ -639,6 +652,26 @@ bool prompt_attention_fp8_query_wide() noexcept {
         return text == nullptr || std::string_view(text) != "0";
     }();
     return enabled;
+}
+
+namespace {
+
+std::atomic<bool>& prompt_attention_fp4_staged_switch() {
+    static std::atomic<bool> value{[] {
+        const char* text = std::getenv("SUROGATE_SERVE_PROMPT_ATTENTION_FP4_STAGED");
+        return text == nullptr || std::string_view(text) != "0";
+    }()};
+    return value;
+}
+
+} // namespace
+
+void set_prompt_attention_fp4_staged(bool enabled) noexcept {
+    prompt_attention_fp4_staged_switch().store(enabled, std::memory_order_relaxed);
+}
+
+bool prompt_attention_fp4_staged() noexcept {
+    return prompt_attention_fp4_staged_switch().load(std::memory_order_relaxed);
 }
 
 bool prompt_attention_fp8_pv() noexcept {

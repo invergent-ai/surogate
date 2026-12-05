@@ -19,6 +19,8 @@
 #include "ops/common/memory.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
 #include <cmath>
@@ -259,15 +261,33 @@ __host__ __device__ __forceinline__ std::int64_t gqa_kv_fp4_row_offset(std::int6
     return (element / D) * kGqaKvFp4RowBytes<D>;
 }
 
-/// Eight values from column `element % D` (a multiple of 8) of a packed plane, widened to BF16
-/// exactly as the round trip rounds them: int4 of eight bf16.
-template <int D>
-__device__ __forceinline__ int4 gqa_kv_fp4_dequant8(const GqaKvFp4* plane, std::int64_t element) {
-    static_assert(D % kGqaKvFp4Block == 0);
-    const auto* row = reinterpret_cast<const std::uint8_t*>(plane) + gqa_kv_fp4_row_offset<D>(element);
-    const int d     = static_cast<int>(element % D);
-    const std::uint32_t codes = *reinterpret_cast<const std::uint32_t*>(row + d / 2);
-    const float scale         = fp4kv::e4m3(row[D / 2 + d / kGqaKvFp4Block]);
+/// Eight codes (four bytes of a row, value 2j in the low nibble of byte j) under their block's
+/// E4M3 scale byte, widened to BF16 exactly as the round trip rounds them: int4 of eight bf16.
+/// Every reader of packed rows widens through this, from global or from shared memory.
+/// Each byte's two codes become their E2M1 values by the hardware conversion (cvt.rn.f16x2.e2m1x2,
+/// low nibble first; every E2M1 value, -0 included, is an f16 value), then the product with the
+/// scale and the BF16 packing are the reference's (gqa_kv_fp4_widen8_reference, which decodes the
+/// codes with integer arithmetic): the same bits for every (byte, scale) pair -- the widening was
+/// most of the prompt kernel's time over a packed cache.
+__device__ __forceinline__ int4 gqa_kv_fp4_widen8(std::uint32_t codes, std::uint8_t scale_byte) {
+    const float scale = fp4kv::e4m3(scale_byte);
+    unsigned packed[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half2 pair = __nv_cvt_fp4x2_to_halfraw2(
+            static_cast<__nv_fp4x2_storage_t>((codes >> (8 * i)) & 0xFFU), __NV_E2M1);
+        const float2 values = __half22float2(pair);
+        packed[i] = pack_bf16x2(__fmul_rn(values.x, scale), __fmul_rn(values.y, scale));
+    }
+    return make_int4(static_cast<int>(packed[0]), static_cast<int>(packed[1]),
+                     static_cast<int>(packed[2]), static_cast<int>(packed[3]));
+}
+
+/// gqa_kv_fp4_widen8 with the codes decoded by integer arithmetic (fp4kv::e2m1): the reference the
+/// test holds the hardware conversion to, for every (byte, scale) pair.
+__device__ __forceinline__ int4 gqa_kv_fp4_widen8_reference(std::uint32_t codes,
+                                                            std::uint8_t scale_byte) {
+    const float scale = fp4kv::e4m3(scale_byte);
     unsigned packed[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -277,6 +297,17 @@ __device__ __forceinline__ int4 gqa_kv_fp4_dequant8(const GqaKvFp4* plane, std::
     }
     return make_int4(static_cast<int>(packed[0]), static_cast<int>(packed[1]),
                      static_cast<int>(packed[2]), static_cast<int>(packed[3]));
+}
+
+/// Eight values from column `element % D` (a multiple of 8) of a packed plane, widened to BF16
+/// exactly as the round trip rounds them: int4 of eight bf16.
+template <int D>
+__device__ __forceinline__ int4 gqa_kv_fp4_dequant8(const GqaKvFp4* plane, std::int64_t element) {
+    static_assert(D % kGqaKvFp4Block == 0);
+    const auto* row = reinterpret_cast<const std::uint8_t*>(plane) + gqa_kv_fp4_row_offset<D>(element);
+    const int d     = static_cast<int>(element % D);
+    return gqa_kv_fp4_widen8(*reinterpret_cast<const std::uint32_t*>(row + d / 2),
+                             row[D / 2 + d / kGqaKvFp4Block]);
 }
 
 /// Encode 16 BF16 values (`src16`, 16-byte aligned) into the block at column `element % D` (a

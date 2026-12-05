@@ -9,7 +9,15 @@
 //      cached forms, the single-sequence append + cached read the draft head uses, and packed
 //      prompts -- run over a BF16 cache and over an FP4 cache, every output compared bit for bit,
 //      then every cache row of the FP4 planes decoded against the BF16 planes.
+//  (0) the widening (hardware E2M1 conversion) gives its integer-decode reference's bits for every
+//      (code byte, scale byte) pair;
+//  (3) the prompt kernel's two FP4 paths (rows landed in shared memory and widened there, the
+//      default; rows widened from global memory as each tile is staged, the earlier path) give the
+//      BF16 cache's bits on every prompt call of (2) and at long depth.
 // Usage: sinfer_gqa_attention_kv_fp4_test [codec blocks, default 10485760]
+//        sinfer_gqa_attention_kv_fp4_test --bench [depth ...]   (default 8192 65536 131072 252498)
+//   times one 2,048-column prompt chunk over a history of each depth, dense and QSA-sparse, on a
+//   BF16 cache and on an FP4 cache by both paths, and compares the three outputs bit for bit.
 #include "api/ops/gqa_attention.h"
 #include "api/ops/kv_fp4_round_trip.h"
 #include "core/arena.h"
@@ -48,6 +56,39 @@ __global__ void decode_kernel(const ops::GqaKvFp4* plane, std::int64_t chunks, _
     const std::int64_t c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= chunks) { return; }
     *reinterpret_cast<int4*>(out + c * 8) = ops::gqa_kv_fp4_dequant8<kDim>(plane, c * 8);
+}
+
+// Every (code byte, scale byte) pair through the widening and its integer-decode reference: word w
+// of scale s holds bytes 4w .. 4w + 3 (mod 256), so each byte is seen at every position of a word.
+__global__ void widen_pairs_kernel(int4* fast, int4* reference) {
+    const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x; // 256 scales x 256 words
+    if (index >= 256 * 256) { return; }
+    const auto scale = static_cast<std::uint8_t>(index / 256);
+    const int w      = index % 256;
+    std::uint32_t codes = 0;
+    for (int j = 0; j < 4; ++j) { codes |= static_cast<std::uint32_t>((4 * w + j) & 255) << (8 * j); }
+    fast[index]      = ops::gqa_kv_fp4_widen8(codes, scale);
+    reference[index] = ops::gqa_kv_fp4_widen8_reference(codes, scale);
+}
+
+// Part 0: the widening is its reference bit for bit, NaN scales included.
+int widen_test() {
+    constexpr int kPairs = 256 * 256;
+    DeviceBuffer fast(kPairs * sizeof(int4)), reference(kPairs * sizeof(int4));
+    widen_pairs_kernel<<<kPairs / 256, 256>>>(static_cast<int4*>(fast.p), static_cast<int4*>(reference.p));
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto a = from_device<std::uint16_t>(fast.p, kPairs * 8);
+    const auto b = from_device<std::uint16_t>(reference.p, kPairs * 8);
+    std::int64_t differ = 0, nan = 0, negative_zero = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        differ += a[i] != b[i];
+        nan += (b[i] & 0x7F80U) == 0x7F80U && (b[i] & 0x7FU) != 0U;
+        negative_zero += b[i] == 0x8000U;
+    }
+    std::cout << "widen: " << a.size() << " values (every code byte at every position under every scale byte; "
+              << nan << " NaN, " << negative_zero << " -0): " << differ << " differ from the integer decode\n";
+    return differ == 0 ? 0 : 1;
 }
 
 std::uint16_t host_decode(const std::uint8_t* row, int d) {
@@ -268,6 +309,7 @@ int attention_test() {
         Tensor rows   = arena.alloc(DType::I32, {1});
         Tensor out_a  = arena.alloc(DType::BF16, {kDim, kHeads, width, 1});
         Tensor out_b  = arena.alloc(DType::BF16, {kDim, kHeads, width, 1});
+        Tensor out_c  = arena.alloc(DType::BF16, {kDim, kHeads, width, 1});
         h.fill_bf16(q, -2.0F, 2.0F);
         h.fill_bf16(k, -3.0F, 3.0F);
         h.fill_bf16(v, -1.5F, 1.5F);
@@ -291,9 +333,17 @@ int attention_test() {
                            nullptr, selection);
         ops::gqa_attention(q, k, v, pos, Tensor{}, rows, kScale, fp4.view, envelope, scratch, out_b,
                            nullptr, selection);
-        h.compare("prompt seq " + std::to_string(sequence) + " at " + std::to_string(length[sequence]) +
-                      " width " + std::to_string(width) + (sparse ? " sparse" : " dense"),
-                  out_a, out_b);
+        // The earlier FP4 prompt path (widening from global memory); appending the same columns
+        // again rewrites the same rows.
+        ops::set_prompt_attention_fp4_staged(false);
+        ops::gqa_attention(q, k, v, pos, Tensor{}, rows, kScale, fp4.view, envelope, scratch, out_c,
+                           nullptr, selection);
+        ops::set_prompt_attention_fp4_staged(true);
+        const std::string label = "prompt seq " + std::to_string(sequence) + " at " +
+                                  std::to_string(length[sequence]) + " width " + std::to_string(width) +
+                                  (sparse ? " sparse" : " dense");
+        h.compare(label, out_a, out_b);
+        h.compare(label + " (FP4 widened from global)", out_a, out_c);
         length[sequence] += width;
     };
 
@@ -501,13 +551,160 @@ int attention_test() {
     return h.failures == 0 ? 0 : 1;
 }
 
+// Part 3: one sequence's prompt chunk at long depth, timed, on a BF16 cache and on an FP4 cache by
+// both prompt paths. The history is random round-tripped K/V appended in 8,192-column calls.
+int bench_test(const std::vector<int>& depths) {
+    constexpr int kChunk  = 2048;
+    constexpr int kFill   = 8192;
+    constexpr float kScale = 0.0625F;
+    const int max_depth   = *std::max_element(depths.begin(), depths.end());
+    const int capacity    = ((max_depth + kChunk + kPagedKVPageSize - 1) / kPagedKVPageSize) * kPagedKVPageSize;
+    const int pages       = capacity / kPagedKVPageSize;
+    const int stride      = (capacity / 4 + 31) / 32;
+    Harness h;
+    DeviceArena arena(std::size_t{1536} << 20);
+    Tensor tables = arena.alloc(DType::I32, {pages, 1});
+    std::vector<int> table(pages);
+    std::iota(table.begin(), table.end(), 0);
+    std::shuffle(table.begin(), table.end(), h.rng); // pages scattered over the pool
+    CUDA_CHECK(cudaMemcpy(tables.data, table.data(), tables.bytes(), cudaMemcpyHostToDevice));
+    Cache bf16 = make_cache(arena, DType::BF16, pages, 1, pages, tables);
+    Cache fp4  = make_cache(arena, kPagedKVFp4Dtype, pages, 1, pages, tables);
+    const ops::GqaExecutionEnvelope envelope{1, static_cast<std::uint32_t>(capacity)};
+    const std::size_t workspace = ops::gqa_attention_workspace_capacity_bytes(
+        kDim, kHeads, kKvHeads, DType::BF16, envelope, 1, 1, kFill);
+    WorkspaceArena scratch(std::max<std::size_t>(workspace, std::size_t{64} << 20));
+    DeviceBuffer mask(static_cast<std::size_t>(kChunk) * stride * sizeof(std::uint32_t));
+    Tensor row0 = arena.alloc(DType::I32, {1});
+    CUDA_CHECK(cudaMemset(row0.data, 0, sizeof(int)));
+
+    const auto columns = [&](int width, int first, Tensor& q, Tensor& k, Tensor& v, Tensor& pos) {
+        q   = arena.alloc(DType::BF16, {kDim, kHeads, width, 1});
+        k   = arena.alloc(DType::BF16, {kDim, kKvHeads, width, 1});
+        v   = arena.alloc(DType::BF16, {kDim, kKvHeads, width, 1});
+        pos = arena.alloc(DType::I32, {width, 1});
+        h.fill_bf16(q, -2.0F, 2.0F);
+        h.fill_bf16(k, -3.0F, 3.0F);
+        h.fill_bf16(v, -1.5F, 1.5F);
+        Tensor k_flat = k.view({kDim, kKvHeads * width});
+        Tensor v_flat = v.view({kDim, kKvHeads * width});
+        ops::kv_fp4_round_trip(k_flat, nullptr);
+        ops::kv_fp4_round_trip(v_flat, nullptr);
+        std::vector<int> positions(width);
+        std::iota(positions.begin(), positions.end(), first);
+        CUDA_CHECK(cudaMemcpy(pos.data, positions.data(), pos.bytes(), cudaMemcpyHostToDevice));
+    };
+    // The history: the same columns into both caches.
+    for (int first = 0; first < capacity; first += kFill) {
+        auto scope = scratch.scope();
+        auto arena_scope = arena.scope();
+        const int width = std::min(kFill, capacity - first);
+        Tensor q, k, v, pos;
+        columns(width, first, q, k, v, pos);
+        Tensor k3 = k.view({kDim, kKvHeads, width});
+        Tensor v3 = v.view({kDim, kKvHeads, width});
+        Tensor p1 = pos.view({width});
+        for (Cache* c : {&bf16, &fp4}) {
+            PagedKVLayerView layer{};
+            layer.k_pages      = c->view.k_pages;
+            layer.v_pages      = c->view.v_pages;
+            layer.block_table  = tables.view({pages});
+            layer.head_dim     = kDim;
+            layer.num_kv_heads = kKvHeads;
+            layer.dtype        = c->view.dtype;
+            ops::gqa_kv_append(k3, v3, p1, layer, nullptr);
+        }
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    cudaEvent_t start, stop;
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    std::cout << "bench: one " << kChunk << "-column prompt chunk (16 query heads over 2 KV heads of 256), "
+              << "ms per call (median of 5 after a warm-up)\n"
+              << "depth\tmode\tBF16\tFP4 staged\tFP4 from global\tstaged/BF16\tglobal/BF16\n";
+    for (const int depth : depths) {
+        for (const bool sparse : {false, true}) {
+            auto scope = scratch.scope();
+            auto arena_scope = arena.scope();
+            Tensor q, k, v, pos;
+            columns(kChunk, depth, q, k, v, pos);
+            ops::GqaBlockMask selection{};
+            if (sparse) {
+                // About a quarter of the history's 4-cell blocks, the query's own and the eight before it.
+                std::vector<std::uint32_t> words(static_cast<std::size_t>(kChunk) * stride, 0U);
+                std::mt19937 bits(static_cast<unsigned>(depth));
+                for (int r = 0; r < kChunk; ++r) {
+                    const int own = (depth + r) / 4;
+                    for (int w = 0; w <= own / 32; ++w) {
+                        std::uint32_t word = bits() & bits();
+                        for (int b = w * 32; b < w * 32 + 32; ++b) {
+                            if (b > own) { word &= ~(1U << (b % 32)); }
+                            else if (b >= own - 8) { word |= 1U << (b % 32); }
+                        }
+                        words[static_cast<std::size_t>(r) * stride + w] = word;
+                    }
+                }
+                CUDA_CHECK(cudaMemcpy(mask.p, words.data(), words.size() * sizeof(std::uint32_t),
+                                      cudaMemcpyHostToDevice));
+                selection = ops::GqaBlockMask{static_cast<const std::uint32_t*>(mask.p), stride, 4};
+            }
+            Tensor outs[3];
+            double ms[3];
+            for (int arm = 0; arm < 3; ++arm) {
+                outs[arm] = arena.alloc(DType::BF16, {kDim, kHeads, kChunk, 1});
+                const PagedKVBatchLayerView& view = arm == 0 ? bf16.view : fp4.view;
+                ops::set_prompt_attention_fp4_staged(arm != 2);
+                std::vector<float> times;
+                for (int rep = 0; rep < 6; ++rep) {
+                    CUDA_CHECK(cudaEventRecord(start));
+                    ops::gqa_attention(q, k, v, pos, Tensor{}, row0, kScale, view, envelope, scratch,
+                                       outs[arm], nullptr, selection);
+                    CUDA_CHECK(cudaEventRecord(stop));
+                    CUDA_CHECK(cudaEventSynchronize(stop));
+                    float t = 0.0F;
+                    CUDA_CHECK(cudaEventElapsedTime(&t, start, stop));
+                    if (rep > 0) { times.push_back(t); }
+                }
+                std::sort(times.begin(), times.end());
+                ms[arm] = times[times.size() / 2];
+            }
+            ops::set_prompt_attention_fp4_staged(true);
+            std::cout << depth << "\t" << (sparse ? "sparse" : "dense") << "\t" << ms[0] << "\t" << ms[1]
+                      << "\t" << ms[2] << "\t" << ms[1] / ms[0] << "\t" << ms[2] / ms[0] << "\n";
+            const std::string label = "depth " + std::to_string(depth) + (sparse ? " sparse" : " dense");
+            h.compare(label + " FP4 staged", outs[0], outs[1]);
+            h.compare(label + " FP4 widened from global", outs[0], outs[2]);
+            }
+    }
+    CUDA_CHECK(cudaEventDestroy(start));
+    CUDA_CHECK(cudaEventDestroy(stop));
+    std::cout << "bench: " << h.compared << " comparisons, " << h.failures << " failed\n";
+    return h.failures == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (cuda_unavailable()) { return 77; }
+    if (argc > 1 && std::string(argv[1]) == "--bench") {
+        std::vector<int> depths;
+        for (int i = 2; i < argc; ++i) { depths.push_back(std::atoi(argv[i])); }
+        if (depths.empty()) { depths = {8192, 65536, 131072, 252498}; }
+        int failures = 0;
+        try {
+            failures = bench_test(depths);
+        } catch (const std::exception& e) {
+            std::cerr << "FAIL exception: " << e.what() << "\n";
+            return 1;
+        }
+        std::cout << (failures == 0 ? "PASS" : "FAIL") << "\n";
+        return failures == 0 ? 0 : 1;
+    }
     const std::int64_t blocks = argc > 1 ? std::atoll(argv[1]) : std::int64_t{10485760};
     int failures = 0;
     try {
+        failures += widen_test();
         failures += codec_test(blocks);
         failures += attention_test();
     } catch (const std::exception& e) {
