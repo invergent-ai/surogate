@@ -2,6 +2,7 @@
 #include "ops/sparse_moe/prefill/sparse_moe_prefill.h"
 #include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
 
+#include "core/device.h"
 #include "core/layout.h"
 
 #include <stdexcept>
@@ -81,9 +82,15 @@ SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(const SparseMoeGeometry& geo
     if (nvfp4_profile) {
         // NVFP4 has no three-path split kernel (that schedule is Q4/Q5-specific), so it takes
         // the same generic schedules W8 uses: one CTA per path when the round is narrow, all
-        // paths in one CTA once there are enough tokens to fill it.
-        plan.d3_schedule = tokens <= 5 ? SparseMoeSmallTD3Schedule::Paths1
-                                       : SparseMoeSmallTD3Schedule::PathsAll;
+        // paths in one CTA once there are enough tokens to fill it. A device with few SMs fills
+        // with all-path CTAs from two tokens: on a GB10 (48 SMs, Qwen4-35B-A3B's experts, cold
+        // L2) a three-token gate/up took 106 us as one CTA per path and 89 us as one CTA per
+        // token (T=2: 82 / 73, T=5: 157 / 120), the same bits -- each path's dot is computed
+        // alike either way.
+        static const int sm_count = current_device_sm_count(0);
+        const bool few_sms        = sm_count > 0 && sm_count < 96;
+        plan.d3_schedule = tokens <= 5 && !few_sms ? SparseMoeSmallTD3Schedule::Paths1
+                                                   : SparseMoeSmallTD3Schedule::PathsAll;
         plan.d4_schedule =
             tokens <= 2 ? SparseMoeSmallTD4Schedule::Rows1 : SparseMoeSmallTD4Schedule::Rows4;
         return plan;

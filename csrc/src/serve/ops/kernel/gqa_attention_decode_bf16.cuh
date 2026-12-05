@@ -71,6 +71,50 @@ __device__ __forceinline__ void gqa_small_t_widen_fp8_tile(__nv_bfloat16* k_s, _
     }
 }
 
+// The packed-FP4 counterpart of the two above: a chunk's four code bytes (x) and its block's E4M3
+// scale byte (y) held in registers, widened later by gqa_kv_fp4_widen8 -- the function every
+// reader of packed rows widens through, so the staged values are gqa_kv_fp4_dequant8's bits.
+template <typename Geometry, int Bc, int Threads, int N>
+__device__ __forceinline__ void gqa_small_t_load_fp4_tile(int2 (&k_raw)[N], int2 (&v_raw)[N],
+                                                          const GqaKvFp4* cache_k,
+                                                          const GqaKvFp4* cache_v, int physical_page,
+                                                          int kv_head, int k0, int tid) {
+    constexpr int D       = Geometry::HeadDim;
+    constexpr int kChunks = Bc * (D / 8);
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const int chunk = tid + i * Threads;
+        if (kChunks % Threads != 0 && chunk >= kChunks) { continue; }
+        const int key_l = chunk / (D / 8);
+        const int d     = (chunk - key_l * (D / 8)) * 8;
+        const std::int64_t off = gqa_cache_index<Geometry>(physical_page, kv_head, d,
+                                                           (k0 + key_l) & kPagedKVPageMask);
+        const std::int64_t row = gqa_kv_fp4_row_offset<D>(off);
+        const auto* k_row = reinterpret_cast<const std::uint8_t*>(cache_k) + row;
+        const auto* v_row = reinterpret_cast<const std::uint8_t*>(cache_v) + row;
+        k_raw[i] = make_int2(*reinterpret_cast<const int*>(k_row + d / 2), k_row[D / 2 + d / kGqaKvFp4Block]);
+        v_raw[i] = make_int2(*reinterpret_cast<const int*>(v_row + d / 2), v_row[D / 2 + d / kGqaKvFp4Block]);
+    }
+}
+
+template <int D, int Bc, int Threads, int N>
+__device__ __forceinline__ void gqa_small_t_widen_fp4_tile(__nv_bfloat16* k_s, __nv_bfloat16* v_s,
+                                                           const int2 (&k_raw)[N],
+                                                           const int2 (&v_raw)[N], int tid) {
+    constexpr int kChunks = Bc * (D / 8);
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const int chunk = tid + i * Threads;
+        if (kChunks % Threads != 0 && chunk >= kChunks) { continue; }
+        const int key_l = chunk / (D / 8);
+        const int d     = (chunk - key_l * (D / 8)) * 8;
+        store_vec(&k_s[key_l * D + gqa_small_t_tc_swz(key_l, d)],
+                  gqa_kv_fp4_widen8(static_cast<std::uint32_t>(k_raw[i].x), static_cast<std::uint8_t>(k_raw[i].y)));
+        store_vec(&v_s[key_l * D + gqa_small_t_tc_swz(key_l, d)],
+                  gqa_kv_fp4_widen8(static_cast<std::uint32_t>(v_raw[i].x), static_cast<std::uint8_t>(v_raw[i].y)));
+    }
+}
+
 template <bool Sparse, int SparseBlock>
 __device__ __forceinline__ bool gqa_block_visible(const std::uint32_t* row_words, int key) {
     if constexpr (!Sparse) {
@@ -504,7 +548,9 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     // memory idle through every tile's arithmetic: a lone CTA streamed a few GB/s, and a long
     // context's last wave (2048-key partitions, 1 MB of e4m3 K/V a CTA) added ~220 us to each
     // decode call on a GB10. The widened values and every operation on them are unchanged.
-    constexpr bool kPrefetch  = QResident && kFp8Cache;
+    // Packed FP4 rows take the same stage (gqa_small_t_load_fp4_tile): a three-token verify over
+    // 65,536 keys went from 436 to 262 us a call (16,384: 80 to 63), the same bits.
+    constexpr bool kPrefetch  = QResident && (kFp8Cache || kFp4Cache);
     constexpr int kPerThread  = (Bc * (D / 8) + Threads - 1) / Threads;
     static_assert(kPagedKVPageSize % Bc == 0, "a key tile must lie inside one cache page");
     int2 next_k[kPrefetch ? kPerThread : 1];
@@ -517,8 +563,13 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
     bool next_loaded = false;
     if constexpr (kPrefetch) {
         if (key_blocks > 0 && cached_tile(first_tile)) {
-            gqa_small_t_load_fp8_tile<Geometry, Bc, Threads>(next_k, next_v, cache_k, cache_v,
-                                                             physical_page, kv_head, first_tile, tid);
+            if constexpr (kFp4Cache) {
+                gqa_small_t_load_fp4_tile<Geometry, Bc, Threads>(next_k, next_v, cache_k, cache_v,
+                                                                 physical_page, kv_head, first_tile, tid);
+            } else {
+                gqa_small_t_load_fp8_tile<Geometry, Bc, Threads>(next_k, next_v, cache_k, cache_v,
+                                                                 physical_page, kv_head, first_tile, tid);
+            }
             next_loaded = true;
         }
     }
@@ -531,7 +582,11 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
         bool staged = false;
         if constexpr (kPrefetch) {
             if (next_loaded) {
-                gqa_small_t_widen_fp8_tile<D, Bc, Threads>(k_s, v_s, next_k, next_v, tid);
+                if constexpr (kFp4Cache) {
+                    gqa_small_t_widen_fp4_tile<D, Bc, Threads>(k_s, v_s, next_k, next_v, tid);
+                } else {
+                    gqa_small_t_widen_fp8_tile<D, Bc, Threads>(k_s, v_s, next_k, next_v, tid);
+                }
                 staged = true;
             }
             // A tile lies inside one page (Bc divides the page), so the next one opens a new
@@ -543,8 +598,13 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                     (next_k0 & kPagedKVPageMask) == 0
                         ? physical_pages_s[(next_k0 >> kPagedKVPageShift) - first_page]
                         : physical_page;
-                gqa_small_t_load_fp8_tile<Geometry, Bc, Threads>(next_k, next_v, cache_k, cache_v,
-                                                                 next_page, kv_head, next_k0, tid);
+                if constexpr (kFp4Cache) {
+                    gqa_small_t_load_fp4_tile<Geometry, Bc, Threads>(next_k, next_v, cache_k, cache_v,
+                                                                     next_page, kv_head, next_k0, tid);
+                } else {
+                    gqa_small_t_load_fp8_tile<Geometry, Bc, Threads>(next_k, next_v, cache_k, cache_v,
+                                                                     next_page, kv_head, next_k0, tid);
+                }
             }
         }
         // Stage the bf16 K/V key tile with one cp.async wave (16B/thread, high MLP).
