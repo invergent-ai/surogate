@@ -189,6 +189,9 @@ class GRPOInferenceConfig:
     max_lora_rank: int | None = None
     seed: int | None = None
     capture_routing: bool = False
+    # `--vision`: the engine accepts image parts in chat prompts. Needed for image prompts, which GRPO trains on in
+    # single-turn rollouts only (the token endpoint that stitches turns refuses images).
+    vision: bool = False
 
     def __init__(self, cfg: DictDefault):
         self.host = cfg.get("host", self.host)
@@ -265,3 +268,4 @@ class GRPOInferenceConfig:
         self.max_lora_rank = cfg.get("max_lora_rank", self.max_lora_rank)
         self.seed = cfg.get("seed", self.seed)
         self.capture_routing = bool(cfg.get("capture_routing", self.capture_routing))
+        self.vision = bool(cfg.get("vision", self.vision))

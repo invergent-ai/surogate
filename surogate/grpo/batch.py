@@ -113,6 +113,7 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
         trial_idx=trial_idx,
         policy_version=policy_version,
         group_idx=group_idx,
+        images=training_example.images or None,
     )
 
 
@@ -163,8 +164,12 @@ def packed_samples_into_micro_bs(
     micro_batches: list[MicroBatch] = []
 
     for idx, sample in samples:
-        bins = [] if single_sample_bins else micro_batches
+        # A sample with images is a bin of its own: its image positions are laid out over its own sequence,
+        # and the trainer reads one image list per micro-batch.
+        bins = [] if single_sample_bins or sample.images else micro_batches
         for bin_content in bins:
+            if bin_content.images:
+                continue
             if len(bin_content.input_ids) + len(sample.input_ids) <= max_seq_len:
                 bin_len_before = len(bin_content.input_ids)
                 bin_content.input_ids.extend(sample.input_ids)

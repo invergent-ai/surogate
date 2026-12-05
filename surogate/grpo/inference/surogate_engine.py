@@ -95,6 +95,8 @@ def build_argv(config: GRPOInferenceConfig) -> list[str]:
         argv += ["--tool-call-parser", config.tool_call_parser]
     if config.enable_auto_tool_choice:
         argv += ["--enable-auto-tool-choice"]
+    if config.vision:
+        argv += ["--vision"]
     if config.seed is not None:
         argv += ["--seed", str(config.seed)]
     # Rollout Routing Replay. The engine refuses capture with speculative decoding (no --spec is passed

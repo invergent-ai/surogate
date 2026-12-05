@@ -48,6 +48,35 @@ using TokenArray = nb::ndarray<std::int32_t, nb::shape<-1, -1>, nb::c_contig, nb
 using TokenArray3 = nb::ndarray<std::int32_t, nb::shape<-1, -1, -1>, nb::c_contig, nb::device::cpu>;
 using FloatArray = nb::ndarray<float, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>;
 
+/// GRPO position ids as the trainer reads them. Text callers pass [rows, T], one plane the
+/// trainer repeats into every plane the model has; MRoPE callers pass [planes, rows, T], one per
+/// rotary axis, which an image needs (its tokens differ in height and width, not in time).
+struct GrpoPositions {
+    const std::int32_t* data = nullptr;
+    int planes = 1;
+    std::size_t plane_stride = 0;
+};
+
+static GrpoPositions grpo_positions(const nb::object& obj, std::size_t rows, std::size_t seq) {
+    GrpoPositions out;
+    if (obj.is_none()) {
+        return out;
+    }
+    if (nb::cast<int>(obj.attr("ndim")) == 3) {
+        auto positions = nb::cast<nb::ndarray<int32_t, nb::ndim<3>, nb::c_contig>>(obj);
+        if (positions.shape(0) < 1 || positions.shape(1) != rows || positions.shape(2) != seq) {
+            throw std::invalid_argument("3D position_ids must be [planes, rows, T] with rows and T of input_ids");
+        }
+        out.data = positions.data();
+        out.planes = static_cast<int>(positions.shape(0));
+        out.plane_stride = rows * seq;
+        return out;
+    }
+    auto positions = nb::cast<nb::ndarray<int32_t, nb::ndim<2>, nb::c_contig>>(obj);
+    out.data = positions.data();
+    return out;
+}
+
 static std::vector<DecodeSamplingRequest> decode_sampling_requests(const nb::list& items) {
     std::vector<DecodeSamplingRequest> result;
     for (auto item : items) {
@@ -2345,18 +2374,14 @@ NB_MODULE(_surogate, m) {
                nb::ndarray<int32_t, nb::ndim<2>, nb::c_contig> targets,
                nb::object position_ids_obj,
                nb::object temperatures_obj) {
-                const std::int32_t* position_ids_ptr = nullptr;
-                if (!position_ids_obj.is_none()) {
-                    auto position_ids = nb::cast<nb::ndarray<int32_t, nb::ndim<2>, nb::c_contig>>(position_ids_obj);
-                    position_ids_ptr = position_ids.data();
-                }
+                const auto positions = grpo_positions(position_ids_obj, input_ids.shape(0), input_ids.shape(1));
                 const float* temperatures_ptr = nullptr;
                 if (!temperatures_obj.is_none()) {
                     auto temperatures = nb::cast<nb::ndarray<float, nb::ndim<2>, nb::c_contig>>(temperatures_obj);
                     temperatures_ptr = temperatures.data();
                 }
-                auto logprobs =
-                    trainer->forward_for_grpo(input_ids.data(), targets.data(), position_ids_ptr, temperatures_ptr);
+                auto logprobs = trainer->forward_for_grpo(input_ids.data(), targets.data(), positions.data,
+                                                          temperatures_ptr, positions.planes, positions.plane_stride);
                 const std::size_t n = logprobs.size();
                 float* data = new float[n];
                 std::copy(logprobs.begin(), logprobs.end(), data);
@@ -2369,6 +2394,7 @@ NB_MODULE(_surogate, m) {
             nb::arg("position_ids") = nb::none(),
             nb::arg("temperatures") = nb::none(),
             "GRPO single-pass forward: saves activations AND returns per-token logprobs.\n\n"
+            "position_ids: int32 [B, T], or [planes, B, T] with one plane per MRoPE axis.\n"
             "Call backward_grpo() after computing per-token gradient multipliers.\n"
             "Returns: float32 logprobs shaped [B, T].")
         .def(
@@ -2394,11 +2420,7 @@ NB_MODULE(_surogate, m) {
                 if (sample_starts.shape(0) != sample_ends.shape(0)) {
                     throw std::invalid_argument("sample_starts and sample_ends must have the same length");
                 }
-                const std::int32_t* position_ids_ptr = nullptr;
-                if (!position_ids_obj.is_none()) {
-                    auto position_ids = nb::cast<nb::ndarray<int32_t, nb::ndim<2>, nb::c_contig>>(position_ids_obj);
-                    position_ids_ptr = position_ids.data();
-                }
+                const auto positions = grpo_positions(position_ids_obj, input_ids.shape(0), input_ids.shape(1));
                 const float* temperatures_ptr = nullptr;
                 if (!temperatures_obj.is_none()) {
                     auto temperatures = nb::cast<nb::ndarray<float, nb::ndim<2>, nb::c_contig>>(temperatures_obj);
@@ -2418,7 +2440,7 @@ NB_MODULE(_surogate, m) {
                                           sample_starts.data(),
                                           sample_ends.data(),
                                           static_cast<int>(sample_starts.shape(0)),
-                                          position_ids_ptr,
+                                          positions.data,
                                           temperatures_ptr,
                                           teacher_logprobs_ptr,
                                           loss_scale,
@@ -2427,7 +2449,9 @@ NB_MODULE(_surogate, m) {
                                           adv_tau,
                                           teacher_tau,
                                           kl_tau,
-                                          ratio_clip);
+                                          ratio_clip,
+                                          positions.planes,
+                                          positions.plane_stride);
             },
             nb::arg("input_ids"),
             nb::arg("targets"),
@@ -2446,7 +2470,8 @@ NB_MODULE(_surogate, m) {
             nb::arg("teacher_tau") = 0.0f,
             nb::arg("kl_tau") = 1.0e-3f,
             nb::arg("ratio_clip") = 7.389056f,
-            "Run one GRPO training micro-step with native CUDA per-token gradient generation.")
+            "Run one GRPO training micro-step with native CUDA per-token gradient generation.\n\n"
+            "position_ids: int32 [B, T], or [planes, B, T] with one plane per MRoPE axis (image prompts).")
         .def(
             "backward_grpo",
             [](MultiGPUPyTrainer* trainer,

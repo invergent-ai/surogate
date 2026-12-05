@@ -36,6 +36,9 @@ class TrainingSample(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
     # The GRPO group (one prompt's attempts) of this sample's trial, unique per group within the step's batch. With
     # minibatches > 1 the trainer keeps a group's samples in one mini-batch. None = no group (its trial alone).
     group_idx: int | None = None
+    # The prompt's images as the encoded files the server read (PNG, JPEG, ...), in prompt order. prompt_ids already
+    # hold their expanded placeholder tokens; the trainer encodes the images again to fill them. None = text only.
+    images: list[bytes] | None = None
 
 
 class TrainingBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
@@ -72,3 +75,6 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     policy_version: list[int] | None = None
     # Per-token TrainingSample.group_idx; -1 for padding and samples without one. None when no sample has one.
     group_idx: list[int] | None = None
+    # TrainingSample.images of the one sample in this micro-batch: a sample with images is never packed with
+    # another, so its images, positions and placeholder tokens stay one sequence. None = text only.
+    images: list[bytes] | None = None

@@ -271,23 +271,17 @@ class MultimodalEncoder:
         return [self.encode(row, return_length=return_length) for row in rows]
 
 
-def init_mm_helpers(config):
-    """Multimodal helpers: the processor, the label encoder, the vision tower, and MRoPE.
+def load_vision_tower(model_dir, *, gpus: int = 1):
+    """The processor, the engine's vision tower, its device, and the MRoPE function for `model_dir`.
 
-    No checkpoint weights are read. The tower is the serving engine's, bound from the
-    artifact `surogate serve` builds and caches -- which now stores the tower as the
-    checkpoint ships it, so the features match what the source model produces.
-
-    The position indices are ours too, computed from the config by `surogate.train.mrope`:
-    they were never a model, and building a transformers architecture to reach a function
-    that reads no weights was the last thing on this path that did.
+    Shared by SFT (`init_mm_helpers`) and GRPO, which encode images with the same tower and lay
+    out their positions with the same function.
     """
     import torch as _torch
     from transformers import AutoConfig, AutoProcessor, AutoTokenizer
 
     from surogate.core.model.registry import check_no_remote_code
 
-    model_dir = config.model_dir
     check_no_remote_code(model_dir)
     hf_config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
 
@@ -296,12 +290,7 @@ def init_mm_helpers(config):
     else:
         processor = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
 
-    if not config.is_multimodal:
-        raise ValueError(
-            "train_vision=True on a text-only model. Use train_vision=False, or a VL variant."
-        )
-
-    use_cuda = _torch.cuda.is_available() and config.gpus > 0
+    use_cuda = _torch.cuda.is_available() and gpus > 0
     if not use_cuda:
         raise ValueError(
             "train_vision=True needs a CUDA device: the vision tower runs on the serving "
@@ -320,7 +309,25 @@ def init_mm_helpers(config):
 
     from surogate.train.mrope import rope_index_fn
 
-    rope_fn = rope_index_fn(hf_config)
+    return vision, processor, vision_device, rope_index_fn(hf_config)
+
+
+def init_mm_helpers(config):
+    """Multimodal helpers: the processor, the label encoder, the vision tower, and MRoPE.
+
+    No checkpoint weights are read. The tower is the serving engine's, bound from the
+    artifact `surogate serve` builds and caches -- which now stores the tower as the
+    checkpoint ships it, so the features match what the source model produces.
+
+    The position indices are ours too, computed from the config by `surogate.train.mrope`:
+    they were never a model, and building a transformers architecture to reach a function
+    that reads no weights was the last thing on this path that did.
+    """
+    if not config.is_multimodal:
+        raise ValueError(
+            "train_vision=True on a text-only model. Use train_vision=False, or a VL variant."
+        )
+    vision, processor, vision_device, rope_fn = load_vision_tower(config.model_dir, gpus=config.gpus)
 
     loss_scale = getattr(config, "loss_scale", "default")
     encoder = MultimodalEncoder(processor, loss_scale=loss_scale)
