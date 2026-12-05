@@ -197,6 +197,8 @@ public:
     advance_prefill_mixed(std::span<const std::uint32_t> prefill_lanes, std::span<const std::uint32_t> lanes,
                           std::span<const runtime::RoundBudget> budgets);
     [[nodiscard]] bool mixed_round_supported(std::uint32_t prefill_lane, std::uint32_t decode_rows) const noexcept;
+    // Whether an MTP engine of this target packs staged prompts into one round (family::mtp_packed_prefill).
+    [[nodiscard]] bool mtp_packs_prefill() const noexcept;
     // One line describing the most recent mixed round for a given decode row:
     // the band its graph was keyed on, the batch maximum frontier, and the
     // row's own frontier. Used by the executor's corruption attribution.

@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 
 namespace sinfer::family {
@@ -49,6 +50,41 @@ template <class Variant>
     } else {
         return false;
     }
+}
+
+/// Whether an MTP engine of the target replays the prefill graphs for prompts that prepare the draft head (the head's
+/// prompt pass then runs eagerly after each replayed chunk) and packs staged prompts into one round. On by default for
+/// a target that declares `mtp_prompt_graphs` (validated there); other targets keep MTP prefill eager and single-lane.
+template <class Variant>
+[[nodiscard]] constexpr bool mtp_prompt_graphs_default() {
+    if constexpr (requires { Variant::mtp_prompt_graphs; }) {
+        return Variant::mtp_prompt_graphs;
+    } else {
+        return false;
+    }
+}
+
+/// An environment switch over a target default: unset or empty keeps `fallback`, `0` turns it off, any other value on.
+[[nodiscard]] inline bool environment_switch(const char* name, bool fallback) noexcept {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') { return fallback; }
+    return value[0] != '0';
+}
+
+/// MTP prefill graphs (SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides the target default).
+template <class Variant>
+[[nodiscard]] bool mtp_prefill_graphs() noexcept {
+    static const bool enabled =
+        environment_switch("SUROGATE_SERVE_MTP_PREFILL_GRAPH", mtp_prompt_graphs_default<Variant>());
+    return enabled;
+}
+
+/// MTP packing of staged prompts (SUROGATE_SERVE_MTP_PACKED_PREFILL=0 / 1 overrides the target default).
+template <class Variant>
+[[nodiscard]] bool mtp_packed_prefill() noexcept {
+    static const bool enabled =
+        environment_switch("SUROGATE_SERVE_MTP_PACKED_PREFILL", mtp_prompt_graphs_default<Variant>());
+    return enabled;
 }
 
 /// The dtype of every target-logits plane the runtime allocates and the sampler reads.

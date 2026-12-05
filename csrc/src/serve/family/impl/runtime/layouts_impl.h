@@ -684,11 +684,12 @@ std::size_t post_mixer_workspace_capacity(const SequencePlanImpl& plan, family::
 /// the largest image its artifact's pixel processor makes as max_image_tokens
 /// (declared_vision_geometry). Sizing for 32,768 there reserved 1.24 GiB more than any image can
 /// use: Qwen4 (16,384 at most) did not start at 262,144 with MTP and the tower on the card.
-/// Gemma, Inkling and Muse towers bound their own items (vision_tower.cpp) and keep 32,768 here.
+/// Gemma, Inkling and Muse towers bound their own items (vision_tower.cpp) and, with SigLIP2 and
+/// encoder-free towers, keep 32,768 here.
 [[nodiscard]] inline std::uint32_t planned_vision_item_tokens(const family::VisionGeometry& g) noexcept {
     constexpr std::uint32_t kFrontendMergedLimit = 32768;
-    const bool own_bound = g.muse_glimmer || g.inkling || g.gemma_version;
-    return !own_bound && g.max_image_tokens > 0
+    const bool qwen_vl = !g.muse_glimmer && !g.inkling && !g.gemma_version && !g.siglip2 && !g.encoder_free;
+    return qwen_vl && g.max_image_tokens > 0
                ? std::min(kFrontendMergedLimit, static_cast<std::uint32_t>(g.max_image_tokens))
                : kFrontendMergedLimit;
 }

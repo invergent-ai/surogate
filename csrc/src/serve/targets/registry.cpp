@@ -307,10 +307,12 @@ family::VisionGeometry declared_vision_geometry(const artifact::Reader& reader) 
     // A Qwen-VL tower declares no image limit: the planner sizes its encode for the largest image
     // this artifact's pixel processor makes (layouts_impl.h planned_vision_item_tokens), not for the
     // request's 32,768 merged tokens. Planning only: the loaded model's tower keeps the declared
-    // geometry, and a larger video item is refused by the request plan's workspace check.
+    // geometry, and a larger video item is refused by the request plan's workspace check. Only the
+    // qwen4exp target's towers so far (checked there); other Qwen-VL towers keep the 32,768 plan.
     constexpr std::string_view kImageConfig = "frontend/preprocessor_config.json";
     constexpr std::string_view kVideoConfig = "frontend/video_preprocessor_config.json";
-    if (!g.muse_glimmer && !g.inkling && !g.gemma_version && !g.siglip2 && !g.encoder_free &&
+    if (reader.identity().model_id == "qwen4exp" &&
+        !g.muse_glimmer && !g.inkling && !g.gemma_version && !g.siglip2 && !g.encoder_free &&
         g.max_image_tokens == 0 && reader.find(kImageConfig) != nullptr &&
         reader.find(kVideoConfig) != nullptr) {
         const auto text = [&](std::string_view name) {

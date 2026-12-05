@@ -22,7 +22,8 @@ bool target_only_readout(SpeculativeBackend backend, const Options& options) noe
 // Target-only prompts cannot share a speculative verification round. When both kinds
 // of work are active, give their prefill-only pack a turn after a decode round, then
 // return to decoding. The existing opt-in still controls packing drafter prefills.
-// An MTP engine packs too (`pack_mtp`, on unless SUROGATE_SERVE_MTP_PACKED_PREFILL=0): its prefill-only pack is
+// An MTP engine packs too when `pack_mtp` (family::mtp_packed_prefill: targets that declare mtp_prompt_graphs, or
+// SUROGATE_SERVE_MTP_PACKED_PREFILL=1): its prefill-only pack is
 // the zero-verify-row mixed round MTP engines already run beside decoding, with the head aligned over every segment
 // and each prompt finishing with its own zero-suffix step (the head's bridge and first proposal); the trunk's
 // arithmetic is the pack an engine without the head computes.

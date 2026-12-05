@@ -2892,11 +2892,9 @@ private:
                         const char* value = std::getenv("SUROGATE_SERVE_DFLASH_PACKED_PREFILL");
                         return value != nullptr && std::string(value) == "1";
                     }();
-                    // SUROGATE_SERVE_MTP_PACKED_PREFILL=0 keeps an MTP engine's prompts on the single-lane path.
-                    static const bool kPackMtp = [] {
-                        const char* value = std::getenv("SUROGATE_SERVE_MTP_PACKED_PREFILL");
-                        return value == nullptr || std::string(value) != "0";
-                    }();
+                    // An MTP engine packs staged prompts where its target declares mtp_prompt_graphs;
+                    // SUROGATE_SERVE_MTP_PACKED_PREFILL=0 / 1 overrides (family::mtp_packed_prefill).
+                    const bool kPackMtp = instance_.program->mtp_packs_prefill();
                     const bool candidate_readout = dflash_candidate_readout(
                         speculative_backend_, slots_[prefill_lanes_.front()]->options.execution);
                     if (can_pack_prefill_only(speculative_backend_, candidate_readout, kPackDFlash,
@@ -2909,8 +2907,9 @@ private:
                         // token, or a shape mixed rounds do not support -- takes a step of its
                         // own; otherwise it and the staged prompts of its kind (generating,
                         // or target-only readouts) share a round. A prompt with no company keeps the
-                        // single-lane path and its prefill graphs. An MTP engine packs as well (the
-                        // head aligned per segment; each prompt then finishes with its zero-suffix step);
+                        // single-lane path and its prefill graphs. An MTP engine of a target that declares
+                        // mtp_prompt_graphs packs as well (the head aligned per segment; each prompt then
+                        // finishes with its zero-suffix step); other MTP engines keep the single-lane path;
                         // DFlash keeps the single-lane path unless opted in: its packed shapes are not
                         // validated.
                         const std::uint32_t front = prefill_lanes_.front();

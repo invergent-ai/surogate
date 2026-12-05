@@ -302,6 +302,12 @@ public:
         }
         return true;
     }
+    [[nodiscard]] bool mtp_packs_prefill() const noexcept {
+        for (Stage* stage : stages_) {
+            if (!stage->program->mtp_packs_prefill()) { return false; }
+        }
+        return true;
+    }
     [[nodiscard]] std::string last_mixed_round_description(std::size_t row) const {
         return stages_.back()->program->last_mixed_round_description(row);
     }

@@ -4,6 +4,7 @@
 
 #include "family/impl/runtime/layouts.h"
 #include "family/impl/runtime/program.h"
+#include "family/impl/runtime/visit_round.h"
 
 #include <stdexcept>
 #include <utility>
@@ -185,6 +186,11 @@ Program<Variant>::advance_prefill_mixed(std::span<const std::uint32_t> prefill_l
 template <>
 bool Program<Variant>::mixed_round_supported(std::uint32_t prefill_lane, std::uint32_t decode_rows) const noexcept {
     return impl_->mixed_round_supported(prefill_lane, decode_rows);
+}
+
+template <>
+bool Program<Variant>::mtp_packs_prefill() const noexcept {
+    return family::mtp_packed_prefill<Variant>();
 }
 
 template <>
