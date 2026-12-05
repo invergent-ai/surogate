@@ -1569,6 +1569,9 @@ public:
         /// The prompt ends inside an open `<think>` (a generation prompt at any effort but "off").
         bool opens_reasoning = false;
         std::optional<RewriteCheckpointSpec> rewrite_checkpoint;
+        /// With media: the prompt with every pad expanded, its positions and the prepared media (`ids` and
+        /// `rewrite_checkpoint` above are the unexpanded encoder output).
+        std::optional<fi::ProcessedInput> media;
     };
 
     /// Qwen4ChatEncoder.encode's keyword arguments for a request: what the serving layer resolved (top-level fields
@@ -1603,7 +1606,8 @@ public:
             return {*messages, std::move(tools)};
         }
         const std::vector<fi::ChatMessage> messages = convert_messages(input.messages);
-        if (std::any_of(messages.begin(), messages.end(), [](const fi::ChatMessage& m) { return m.has_media(); })) {
+        if (!vision_enabled &&
+            std::any_of(messages.begin(), messages.end(), [](const fi::ChatMessage& m) { return m.has_media(); })) {
             throw std::invalid_argument("Vision is disabled for this Engine");
         }
         PyValue structured =fi::inkling::py_json_loads(structured_chat_messages(messages, /*developer_as_sent=*/true).dump());
@@ -1623,20 +1627,26 @@ public:
     }
 
     /// Qwen4's prompt, token-exact to the checkpoint's encoder (qwen4_render.h). Throws std::invalid_argument
-    /// (qwen4::RequestError) where the encoder raises, and for media while this engine serves no vision.
-    [[nodiscard]] Qwen4Prompt prepare_qwen4(const PromptInput& input) const {
+    /// (qwen4::RequestError) where the encoder raises, and for media while this engine serves no vision. Images and
+    /// videos: the encoder writes one pad per part; the Qwen-VL processor prepares the parts of the parsed messages
+    /// (reading order) and expands each pad as the checkpoint's processor does (Processor::process_encoded).
+    [[nodiscard]] Qwen4Prompt prepare_qwen4(const PromptInput& input, const PreparationControl& control) const {
         const PromptOptions& options = input.options;
         const auto [messages, tools] = qwen4_conversation(input);
         const fi::qwen4::EncodeOptions encode_options = qwen4_encode_options(options, options.add_generation_prompt);
         const std::vector<fi::qwen4::Segment> segments =
             fi::qwen4::encode(messages, tools ? &*tools : nullptr, encode_options);
+        bool has_media = false;
         for (const fi::qwen4::Segment& segment : segments) {
-            if (segment.special && (segment.text.find("<|image_pad|>") != std::string::npos ||
-                                    segment.text.find("<|video_pad|>") != std::string::npos ||
-                                    segment.text.find("<|audio_pad|>") != std::string::npos)) {
-                // The encoder writes one placeholder per part; the model's processor expands it to the media's
-                // patches, which this engine does not compute for Qwen4 (its artifact carries no vision tower).
-                throw std::invalid_argument("Vision is disabled for this Engine");
+            if (!segment.special) { continue; }
+            if (segment.text.find("<|audio_pad|>") != std::string::npos) {
+                throw std::invalid_argument("audio input is not served for this model");
+            }
+            if (segment.text.find("<|image_pad|>") != std::string::npos ||
+                segment.text.find("<|video_pad|>") != std::string::npos) {
+                // The encoder writes one placeholder per part; the processor expands it to the media's patches.
+                if (!vision_enabled || !media_cache) { throw std::invalid_argument("Vision is disabled for this Engine"); }
+                has_media = true;
             }
         }
         Qwen4Prompt out;
@@ -1674,6 +1684,13 @@ public:
                 }
             }
             if (frontier > 0) { out.rewrite_checkpoint = RewriteCheckpointSpec{.kind = kind, .frontier = frontier}; }
+        }
+        if (has_media) {
+            fi::Processor media_processor(*tokenizer, chat_template, processor, media_cache);
+            try {
+                out.media = media_processor.process_encoded(convert_messages(input.messages), out.ids,
+                                                            out.rewrite_checkpoint, control);
+            } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         }
         return out;
     }
@@ -2217,13 +2234,42 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         auto prepared              = std::make_unique<PreparedPromptData>();
         PreparedPromptData& result = *prepared;
         result.uses_chat_template  = true;
-        Impl::Qwen4Prompt qwen4    = impl_->prepare_qwen4(input);
+        Impl::Qwen4Prompt qwen4    = impl_->prepare_qwen4(input, control);
         result.prepare.tokenize_seconds = std::chrono::duration<double>(Clock::now() - start).count();
         fi::check_preparation_control(control, "tokenization");
-        result.token_ids.assign(qwen4.ids.begin(), qwen4.ids.end());
         result.prompt_characters           = qwen4.characters;
-        result.identity.rewrite_checkpoint = qwen4.rewrite_checkpoint;
-        assign_text_positions(result);
+        if (qwen4.media) {
+            // As the template path's media prompt: the expanded ids, their (temporal, height, width) positions,
+            // the prepared patches and items.
+            fi::ProcessedInput& processed = *qwen4.media;
+            result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
+            result.token_types    = std::move(processed.token_types);
+            result.positions      = std::move(processed.positions);
+            result.rope_delta     = processed.rope_delta;
+            result.media_payloads = std::move(processed.media_payloads);
+            result.vision_items.reserve(processed.vision_items.size());
+            for (fi::VisionItem& item : processed.vision_items) {
+                result.vision_items.push_back(convert_vision_item(std::move(item)));
+            }
+            result.prepare.media_items              = processed.stats.media_items;
+            result.prepare.media_bytes              = processed.stats.media_bytes;
+            result.prepare.raw_patches              = processed.stats.raw_patches;
+            result.prepare.vision_tokens            = processed.stats.vision_tokens;
+            result.prepare.attention_pairs          = processed.stats.attention_pairs;
+            result.prepare.patch_bytes              = processed.stats.patch_bytes;
+            result.prepare.media_cache_hits         = processed.stats.media_cache_hits;
+            result.prepare.media_cache_misses       = processed.stats.media_cache_misses;
+            result.prepare.media_singleflight_waits = processed.stats.media_singleflight_waits;
+            result.prepare.built_patch_bytes        = processed.stats.built_patch_bytes;
+            result.prepare.reused_patch_bytes       = processed.stats.reused_patch_bytes;
+            result.prepare.media_preprocess_seconds = processed.stats.media_preprocess_seconds;
+            result.prepare.media_preprocess_work_seconds = processed.stats.media_preprocess_work_seconds;
+            result.identity.rewrite_checkpoint = processed.rewrite_checkpoint;
+        } else {
+            result.token_ids.assign(qwen4.ids.begin(), qwen4.ids.end());
+            result.identity.rewrite_checkpoint = qwen4.rewrite_checkpoint;
+            assign_text_positions(result);
+        }
         (void)checked_token_count(result.token_ids.size());
         result.identity.prefix_cache_scope = control.prefix_cache_scope;
         result.identity.reusable           = true;
@@ -2457,7 +2503,9 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
         return count;
     }
     if (impl_->qwen4_native) {
-        const std::uint32_t count = checked_token_count(impl_->prepare_qwen4(input).ids.size());
+        const Impl::Qwen4Prompt prompt = impl_->prepare_qwen4(input, control);
+        const std::uint32_t count =
+            checked_token_count(prompt.media ? prompt.media->input_ids.size() : prompt.ids.size());
         fi::check_preparation_control(control, "tokenization");
         return count;
     }

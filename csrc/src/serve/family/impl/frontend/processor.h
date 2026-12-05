@@ -163,7 +163,24 @@ public:
                            const PreparationControl& control = {},
                            std::optional<RenderedChat> prepared_chat = std::nullopt) const;
 
+    /// A prompt a checkpoint's own encoder produced as ids (Qwen4), with ONE `<|image_pad|>` or
+    /// `<|video_pad|>` id per media part of `messages`, in reading order: the media are prepared as
+    /// process() prepares them, and each pad id is replaced by its item's run -- the placeholder
+    /// text process() would splice in, tokenized with special tokens parsed (the reference
+    /// processor's `_expand_pad_ids`, which tokenizes each replacement with allow_special). A
+    /// rewrite checkpoint given in the unexpanded ids comes back in the expanded ones.
+    ProcessedInput process_encoded(std::vector<ChatMessage> messages, std::vector<int> ids,
+                                   std::optional<RewriteCheckpointSpec> checkpoint,
+                                   const PreparationControl& control = {}) const;
+
 private:
+    ProcessedInput process_media(std::vector<ChatMessage> messages,
+                                 std::optional<RenderedChat> rendered_or_none,
+                                 const ChatRenderOptions* render_options,
+                                 const std::vector<int>* encoded,
+                                 std::optional<RewriteCheckpointSpec> checkpoint,
+                                 const PreparationControl& control) const;
+
     int image_token_id_ = -1, video_token_id_ = -1;
     const Tokenizer& tokenizer_;
     const CompiledChatTemplate& chat_template_;

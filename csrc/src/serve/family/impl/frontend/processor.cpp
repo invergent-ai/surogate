@@ -675,6 +675,26 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         return process_lfm2_vl(tokenizer_, options_, *media_cache_, std::move(messages),
                               std::move(render_options), control);
     }
+    return process_media(std::move(messages), std::move(prepared_chat), &render_options, nullptr,
+                         std::nullopt, control);
+}
+
+ProcessedInput Processor::process_encoded(std::vector<ChatMessage> messages, std::vector<int> ids,
+                                          std::optional<RewriteCheckpointSpec> checkpoint,
+                                          const PreparationControl& control) const {
+    check_preparation_control(control);
+    if (options_.gemma.version || options_.gemma.muse_glimmer || options_.lfm2_vl) {
+        throw std::logic_error("encoded prompts are expanded for Qwen-VL processors only");
+    }
+    return process_media(std::move(messages), std::nullopt, nullptr, &ids, checkpoint, control);
+}
+
+ProcessedInput Processor::process_media(std::vector<ChatMessage> messages,
+                                        std::optional<RenderedChat> prepared_chat,
+                                        const ChatRenderOptions* render_options,
+                                        const std::vector<int>* encoded,
+                                        std::optional<RewriteCheckpointSpec> checkpoint,
+                                        const PreparationControl& control) const {
     const std::vector<ChatPart*> parts = media_parts(messages);
     const std::uint64_t maximum_items_from_extents =
         std::min(options_.max_raw_patches / kMinimumRawPatchesPerItem, options_.max_vision_tokens);
@@ -691,8 +711,9 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         remaining_media_bytes -= part->media.bytes.size();
     }
     MediaPreparationPermit request_permit = media_cache_->acquire_request(control);
-    RenderedChat rendered = prepared_chat ? std::move(*prepared_chat)
-        : chat_template_.render(messages, std::move(render_options));
+    RenderedChat rendered = encoded != nullptr ? RenderedChat{}
+        : prepared_chat ? std::move(*prepared_chat)
+        : chat_template_.render(messages, *render_options);
     std::atomic<bool> stop_preparation{false};
     const PreparationControl worker_control{
         .deadline     = control.deadline,
@@ -809,13 +830,46 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     request_permit.reset();
 
     check_preparation_control(control);
-    rendered                    = expand_placeholders(std::move(rendered), items);
     const auto tokenize_started = Clock::now();
-    EncodedChat encoded         = encode_rendered_chat(tokenizer_, rendered, control.prefix_cache_scope);
-    stats.tokenize_seconds = std::chrono::duration<double>(Clock::now() - tokenize_started).count();
+    if (encoded != nullptr) {
+        // Each pad id, in order, becomes its item's placeholder run (the reference's _expand_pad_ids).
+        std::size_t next = 0;
+        std::vector<int> expanded;
+        expanded.reserve(encoded->size());
+        std::optional<std::uint32_t> frontier;
+        for (std::size_t i = 0; i < encoded->size(); ++i) {
+            if (checkpoint && i == checkpoint->frontier) { frontier = static_cast<std::uint32_t>(expanded.size()); }
+            const int id = (*encoded)[i];
+            if (id != image_token_id_ && id != video_token_id_) {
+                expanded.push_back(id);
+                continue;
+            }
+            const Modality modality = id == image_token_id_ ? Modality::Image : Modality::Video;
+            if (next >= items.size() || items[next].modality != modality) {
+                throw std::invalid_argument("chat media order does not match the encoded placeholders");
+            }
+            const std::vector<int> run =
+                tokenizer_.encode(placeholder(items[next]), {.parse_added_tokens = true, .add_bos = false});
+            expanded.insert(expanded.end(), run.begin(), run.end());
+            ++next;
+        }
+        if (next != items.size()) {
+            throw std::invalid_argument("chat has media parts the encoded prompt has no placeholder for");
+        }
+        if (checkpoint && checkpoint->frontier >= encoded->size()) {
+            frontier = static_cast<std::uint32_t>(expanded.size());
+        }
+        output.input_ids = std::move(expanded);
+        if (frontier) { output.rewrite_checkpoint = RewriteCheckpointSpec{.kind = checkpoint->kind, .frontier = *frontier}; }
+        stats.tokenize_seconds = std::chrono::duration<double>(Clock::now() - tokenize_started).count();
+    } else {
+        rendered            = expand_placeholders(std::move(rendered), items);
+        EncodedChat encoded_chat = encode_rendered_chat(tokenizer_, rendered, control.prefix_cache_scope);
+        stats.tokenize_seconds = std::chrono::duration<double>(Clock::now() - tokenize_started).count();
+        output.input_ids          = std::move(encoded_chat.input_ids);
+        output.rewrite_checkpoint = encoded_chat.rewrite_checkpoint;
+    }
     check_preparation_control(control, "tokenization");
-    output.input_ids          = std::move(encoded.input_ids);
-    output.rewrite_checkpoint = encoded.rewrite_checkpoint;
     output.token_types.resize(output.input_ids.size(), 0);
     for (std::size_t i = 0; i < output.input_ids.size(); ++i) {
         if (output.input_ids[i] == image_token_id_) {
