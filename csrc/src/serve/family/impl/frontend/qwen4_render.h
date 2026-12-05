@@ -9,7 +9,7 @@
 // tool result renders "\n" + "\n" as two tokens, not one "\n\n"), and control-token spellings inside data stay text.
 // This file ports Qwen4ChatEncoder.encode and its normalisations (thinking controls, roles, reasoning, tool-result
 // order, tools, tool-call arguments) over Python-semantics JSON values (inkling_json.h: json.loads / json.dumps
-// spellings byte for byte). Test: sinfer_qwen4_frontend_test over the S1b vectors (ids from the reference encoder).
+// spellings byte for byte). Test: sinfer_qwen4_frontend_test over recorded vectors (ids from the reference encoder).
 
 #include "family/impl/frontend/inkling_json.h"
 

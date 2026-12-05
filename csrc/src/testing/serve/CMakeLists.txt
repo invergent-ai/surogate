@@ -53,8 +53,8 @@ target_include_directories(sinfer_jinja_compat_test PRIVATE
 add_test(NAME sinfer_jinja_compat_test COMMAND sinfer_jinja_compat_test)
 set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS sinfer_jinja_compat_test)
 
-# The native Qwen4 renderer against the checkpoint's own encoder (encoding_qwen4.py; S1b vectors, not in this
-# repository): CPU only, not linked to libsinfer.so. Skips (77) without QWEN4_MODEL_DIR / QWEN4_VECTORS.
+# The native Qwen4 renderer against the checkpoint's own encoder (encoding_qwen4.py; recorded vectors, not in
+# this repository): CPU only, not linked to libsinfer.so. Skips (77) without QWEN4_MODEL_DIR / QWEN4_VECTORS.
 add_executable(sinfer_qwen4_frontend_test
   qwen4/test_qwen4_frontend.cpp
   ${SERVE_ROOT}/family/impl/frontend/inkling_json.cpp

@@ -8,7 +8,7 @@
 // (wide kernel and split route), top-p-only and top-k 50 rows (sorted wide route); drafts at p's top, at a
 // near-one-hot column's top, far from p (rank 3) and outside the support; the reply-phase cut (close drafted at index
 // 1: the round stops at column 1, whose token still follows p_1).
-// Line (ENGINE-FINISH E.2): per (case, column) Pearson chi-square p >= 1e-4 (cells with expected < 5 pooled), the
+// Pass line: per (case, column) Pearson chi-square p >= 1e-4 (cells with expected < 5 pooled), the
 // top token's |z| < 3.89, no emitted token outside the support.
 
 #include "api/ops/sampling.h"
