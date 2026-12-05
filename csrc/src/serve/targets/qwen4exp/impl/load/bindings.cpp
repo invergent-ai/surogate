@@ -58,6 +58,10 @@ family::HostObjectPlan shared_table_plan(artifact::Binder& binder, artifact::Obj
     family::HostObjectPlan table{handle, span.data, name};
     table.shared_file        = binder.reader().source_path(span.source).string();
     table.shared_file_offset = span.absolute_offset;
+    if (!family::detail::shared_copy_identity(binder.reader().source_descriptor(span.source), span.absolute_offset,
+                                              span.data.size(), table.shared_identity)) {
+        table.shared_identity = {}; // no identity: the private copy
+    }
     return table;
 }
 

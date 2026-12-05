@@ -287,6 +287,10 @@ public:
     /// one and up the external files (a relative declared path resolved against the artifact's
     /// directory).
     [[nodiscard]] const std::filesystem::path& source_path(std::uint32_t source) const;
+    /// The open descriptor this reader maps a payload source through (as `source_path` numbers
+    /// them), owned by the reader: what identifies the file the mapping reads (fstat), where its
+    /// path may since name another file.
+    [[nodiscard]] int source_descriptor(std::uint32_t source) const;
     /// The artifact's declared dimensions, keyed as `family::TextGeometry` names them; empty
     /// for an artifact written without a `geometry` member.
     const std::map<std::string, double>& geometry() const noexcept;

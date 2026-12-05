@@ -77,89 +77,13 @@ bool shared_host_files_enabled() {
     return enabled;
 }
 
-// One shared copy per host of a plain object read as it lies in a file (HostObjectPlan::shared_file:
-// the artifact itself or an external file it serves from). The copy is a tmpfs file named after the source file's identity
-// (device, inode, size, mtime) and the stretch; a creation lock serialises making it, so two
-// processes starting together make one copy, and a copy appears under its name only once it is
-// complete. Every process mapping it holds a shared flock on it for as long as it does, which is
-// what tells the last one out that it may remove it.
+// One shared copy per host and user of a plain object read as it lies in a file
+// (HostObjectPlan::shared_file: the artifact itself or an external file it serves from): the file
+// protocol is shared_host_copy.h's; here the copy is registered with CUDA and checked against the
+// bytes this process maps.
 std::string shared_host_dir() {
     const char* raw = std::getenv("SUROGATE_SERVE_SHARED_HOST_DIR");
     return raw != nullptr && *raw != '\0' ? std::string(raw) : std::string("/dev/shm");
-}
-
-// The creation lock: this user's own lock file only (another user's file could be held forever), waited for at most
-// ten minutes (the first engine's copy of a 20 GB table takes about a minute); -1 means fall back to a private copy.
-int lock_exclusive(const std::string& path) {
-    const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) { return -1; }
-    struct stat held {};
-    if (::fstat(fd, &held) != 0 || !S_ISREG(held.st_mode) || held.st_uid != ::geteuid() ||
-        (held.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-        ::close(fd);
-        errno = EPERM;
-        return -1;
-    }
-    for (int waited_ms = 0; ::flock(fd, LOCK_EX | LOCK_NB) != 0; waited_ms += 100) {
-        if (errno != EWOULDBLOCK || waited_ms >= 600000) {
-            ::close(fd);
-            return -1;
-        }
-        ::usleep(100000);
-    }
-    return fd;
-}
-
-void unlock(int fd) {
-    if (fd < 0) { return; }
-    (void)::flock(fd, LOCK_UN);
-    ::close(fd);
-}
-
-// Under the creation lock: drop this process's hold on the copy, and remove the copy when no
-// other process holds it (the name may since name a newer copy, which is left alone).
-void release_shared_copy(int fd, const std::string& path, const std::string& lock_path) {
-    if (fd < 0) { return; }
-    const int lock = lock_exclusive(lock_path);
-    if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
-        struct stat held {};
-        struct stat named {};
-        if (::fstat(fd, &held) == 0 && ::stat(path.c_str(), &named) == 0 &&
-            held.st_dev == named.st_dev && held.st_ino == named.st_ino) {
-            (void)::unlink(path.c_str());
-        }
-    }
-    ::close(fd);
-    unlock(lock);
-}
-
-// Copies of crashed creators (`<base>.<pid>.tmp` whose pid is gone), under the creation lock.
-void remove_stale_partials(const std::string& dir, const std::string& stem) {
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        const std::string name = entry.path().filename().string();
-        if (!name.starts_with(stem + ".") || !name.ends_with(".tmp")) { continue; }
-        const std::string middle = name.substr(stem.size() + 1, name.size() - stem.size() - 5);
-        char* end = nullptr;
-        const long pid = std::strtol(middle.c_str(), &end, 10);
-        if (end == middle.c_str() || *end != '\0' || pid <= 0) { continue; }
-        if (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH) {
-            (void)::unlink(entry.path().c_str());
-        }
-    }
-}
-
-void copy_threaded(std::byte* destination, const std::byte* source, std::size_t bytes) {
-    const std::size_t workers = 16;
-    const std::size_t chunk   = (bytes + workers - 1) / workers;
-    std::vector<std::jthread> threads;
-    threads.reserve(workers);
-    for (std::size_t w = 0; w < workers; ++w) {
-        const std::size_t begin = w * chunk;
-        if (begin >= bytes) { break; }
-        const std::size_t count = std::min(chunk, bytes - begin);
-        threads.emplace_back([=] { std::memcpy(destination + begin, source + begin, count); });
-    }
 }
 
 bool map_shared_file(const HostObjectPlan& source, HostObject& object) {
@@ -173,140 +97,55 @@ bool map_shared_file(const HostObjectPlan& source, HostObject& object) {
         return false;
     };
     if (source.payload.size() != object.bytes) { return refuse("its mapping is not one run"); }
-    struct stat file {};
-    if (::stat(source.shared_file.c_str(), &file) != 0) {
-        return refuse("cannot stat " + source.shared_file + ": " + std::strerror(errno));
+    if (source.shared_identity.bytes != object.bytes) {
+        return refuse("no identity of " + source.shared_file + " from the descriptor its mapping reads");
     }
-    // FNV-1a over what identifies these bytes on this host.
-    std::uint64_t key = 1469598103934665603ULL;
-    for (const std::uint64_t part :
-         {static_cast<std::uint64_t>(file.st_dev), static_cast<std::uint64_t>(file.st_ino),
-          static_cast<std::uint64_t>(file.st_size), static_cast<std::uint64_t>(file.st_mtim.tv_sec),
-          static_cast<std::uint64_t>(file.st_mtim.tv_nsec), source.shared_file_offset,
-          static_cast<std::uint64_t>(object.bytes)}) {
-        for (int byte = 0; byte < 8; ++byte) {
-            key ^= (part >> (8 * byte)) & 0xFFU;
-            key *= 1099511628211ULL;
-        }
-    }
-    char hex[17];
-    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
-    const std::string dir       = shared_host_dir();
-    const std::string stem      = "surogate-host-" + std::string(hex);
-    const std::string path      = dir + "/" + stem + ".bin";
-    const std::string lock_path = dir + "/" + stem + ".lock";
-
-    const int lock = lock_exclusive(lock_path);
-    if (lock < 0) { return refuse("cannot lock " + lock_path + ": " + std::strerror(errno)); }
-    remove_stale_partials(dir, stem);
-    bool created = false;
-    int fd       = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-    if (fd >= 0) {
-        // Only a copy this user made is trusted (the directory is usually shared by every user of
-        // the host): a regular file of ours that nobody else can write, of the object's size.
-        struct stat existing {};
-        if (::fstat(fd, &existing) != 0 || !S_ISREG(existing.st_mode) || existing.st_uid != ::geteuid() ||
-            (existing.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
-            static_cast<std::size_t>(existing.st_size) != object.bytes) {
-            ::close(fd);
-            unlock(lock);
-            return refuse(path + " exists but is not this user's copy of the object");
-        }
-    }
-    void* mem = MAP_FAILED;
-    if (fd < 0) {
-        struct statvfs space {};
-        if (::statvfs(dir.c_str(), &space) != 0 ||
-            static_cast<std::uint64_t>(space.f_bavail) * space.f_frsize < object.bytes + (1ULL << 30)) {
-            unlock(lock);
-            return refuse(dir + " has no room for a " + std::to_string(object.bytes >> 30) + " GiB copy");
-        }
-        const std::string partial = dir + "/" + stem + "." + std::to_string(::getpid()) + ".tmp";
-        fd = ::open(partial.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-        // Allocated up front: a tmpfs that fills up during the copy would otherwise raise SIGBUS in the copy.
-        int allocated = fd < 0 ? errno : ::posix_fallocate(fd, 0, static_cast<off_t>(object.bytes));
-        if (allocated != 0) {
-            const std::string why = std::strerror(allocated);
-            if (fd >= 0) { ::close(fd); }
-            (void)::unlink(partial.c_str());
-            unlock(lock);
-            return refuse("cannot create " + partial + ": " + why);
-        }
-        mem = ::mmap(nullptr, object.bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (mem == MAP_FAILED) {
-            ::close(fd);
-            (void)::unlink(partial.c_str());
-            unlock(lock);
-            return refuse(std::string("mmap of the new copy: ") + std::strerror(errno));
-        }
-        copy_threaded(static_cast<std::byte*>(mem), source.payload.data(), object.bytes);
-        if (::rename(partial.c_str(), path.c_str()) != 0) {
-            const std::string why = std::strerror(errno);
-            (void)::munmap(mem, object.bytes);
-            ::close(fd);
-            (void)::unlink(partial.c_str());
-            unlock(lock);
-            return refuse("cannot publish " + path + ": " + why);
-        }
-        created = true;
-        // The file's own pages served the copy; the cache may give them back.
-        const int source_fd = ::open(source.shared_file.c_str(), O_RDONLY | O_CLOEXEC);
-        if (source_fd >= 0) {
-            (void)::posix_fadvise(source_fd, static_cast<off_t>(source.shared_file_offset),
-                                  static_cast<off_t>(object.bytes), POSIX_FADV_DONTNEED);
-            ::close(source_fd);
-        }
-    }
-    // Held before the creation lock is let go, so a process on its way out cannot remove the
-    // copy between this open and this hold.
-    (void)::flock(fd, LOCK_SH);
-    unlock(lock);
-    if (mem == MAP_FAILED) {
-        mem = ::mmap(nullptr, object.bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (mem == MAP_FAILED) {
-            const std::string why = std::strerror(errno);
-            release_shared_copy(fd, path, lock_path);
-            return refuse("mmap of " + path + ": " + why);
-        }
+    detail::SharedHostCopy copy;
+    std::string why;
+    if (!detail::acquire_shared_host_copy(shared_host_dir(), source.shared_identity, source.payload.data(), copy,
+                                          why)) {
+        return refuse(why);
     }
     const auto give_back = [&](bool registered) {
-        if (registered) { (void)cudaHostUnregister(mem); }
-        (void)::munmap(mem, object.bytes);
-        release_shared_copy(fd, path, lock_path);
+        if (registered) { (void)cudaHostUnregister(copy.mem); }
+        detail::release_shared_host_copy(copy);
         return false;
     };
-    if (cudaHostRegister(mem, object.bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) !=
+    if (cudaHostRegister(copy.mem, object.bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) !=
         cudaSuccess) {
         const cudaError_t error = cudaGetLastError();
+        const std::string path  = copy.path;
         give_back(false);
         return refuse(std::string("cudaHostRegister of ") + path + ": " + cudaGetErrorString(error));
     }
-    // A copy made by another process from another file under the same identity would serve
-    // every lookup wrongly; its ends must be the bytes this artifact maps.
+    // The copy's ends must be the bytes this process maps (its trailer already named this file's
+    // identity and this stretch).
     const std::size_t probe = std::min<std::size_t>(object.bytes, 1U << 20);
-    const auto* bytes       = static_cast<const std::byte*>(mem);
+    const auto* bytes       = static_cast<const std::byte*>(copy.mem);
     if (std::memcmp(bytes, source.payload.data(), probe) != 0 ||
         std::memcmp(bytes + object.bytes - probe, source.payload.data() + object.bytes - probe,
                     probe) != 0) {
+        const std::string path = copy.path;
         give_back(true);
         return refuse(path + " does not hold the bytes the artifact maps");
     }
     void* mapped = nullptr;
-    if (cudaHostGetDevicePointer(&mapped, mem, 0) != cudaSuccess) {
+    if (cudaHostGetDevicePointer(&mapped, copy.mem, 0) != cudaSuccess) {
         (void)cudaGetLastError();
+        const std::string path = copy.path;
         give_back(true);
         return refuse("no device pointer for " + path);
     }
-    object.host        = mem;
+    object.host        = copy.mem;
     object.device      = mapped;
     object.registered  = true;
     object.file_mapped = true;
-    object.shared_fd   = fd;
-    object.shared_path = path;
-    object.shared_lock = lock_path;
+    object.shared_fd   = copy.fd;
+    object.shared_path = copy.path;
+    object.shared_lock = copy.lock_path;
     std::fprintf(stderr, "host bank: %s shared through %s (%.2f GiB, %s)\n", source.name.c_str(),
-                 path.c_str(), static_cast<double>(object.bytes) / static_cast<double>(1ULL << 30),
-                 created ? "made the copy" : "attached to the host's copy");
+                 copy.path.c_str(), static_cast<double>(object.bytes) / static_cast<double>(1ULL << 30),
+                 copy.created ? "made the copy" : "attached to the host's copy");
     return true;
 }
 
@@ -671,9 +510,12 @@ HostBank::~HostBank() {
         if (object.host == nullptr) { continue; }
         if (object.registered) {
             (void)cudaHostUnregister(object.host);
-            (void)::munmap(object.host, object.bytes);
             if (object.file_mapped) {
-                release_shared_copy(object.shared_fd, object.shared_path, object.shared_lock);
+                detail::SharedHostCopy copy{object.host, object.bytes, object.shared_fd, object.shared_path,
+                                            object.shared_lock, false};
+                detail::release_shared_host_copy(copy);
+            } else {
+                (void)::munmap(object.host, object.bytes);
             }
         } else {
             (void)cudaFreeHost(object.host);

@@ -278,6 +278,10 @@ sinfer_add_test(sinfer_checkpoint_workspace_test SOURCES test_checkpoint_workspa
 target_compile_options(sinfer_checkpoint_workspace_test PRIVATE -UNDEBUG)
 sinfer_add_test(sinfer_qwen4exp_mtp_workspace_test SOURCES test_qwen4exp_mtp_workspace.cpp)
 target_compile_options(sinfer_qwen4exp_mtp_workspace_test PRIVATE -UNDEBUG)
+# The host-copy file protocol behind one shared n-gram table per host (no GPU): per-user directory,
+# completion trailer, identity from the open descriptor, last holder removes, refusals.
+sinfer_add_test(sinfer_shared_host_copy_test SOURCES test_shared_host_copy.cpp)
+target_compile_options(sinfer_shared_host_copy_test PRIVATE -UNDEBUG)
 # The NextN head's fold normalises the 4-stream residual with one mean square over all of it
 # (the references' flattened pre_fc_norm_hidden), against FP64 joint and per-stream references.
 sinfer_add_op_test(sinfer_qwen4exp_mtp_fold_test SOURCES test_qwen4exp_mtp_fold.cpp LIBRARIES sinfer_ops)

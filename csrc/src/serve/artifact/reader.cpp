@@ -363,6 +363,8 @@ public:
 
     std::size_t size() const noexcept { return size_; }
 
+    int descriptor() const noexcept { return fd_; }
+
     std::size_t read_direct(std::uint64_t absolute_offset, std::span<std::byte> destination) const {
         constexpr std::size_t alignment = Reader::direct_io_alignment;
         if (absolute_offset % alignment != 0 || destination.size() % alignment != 0 ||
@@ -732,6 +734,8 @@ std::span<const PayloadRun> Reader::runs(const ObjectDescriptor& object) const {
 }
 
 const std::vector<ExternalFile>& Reader::external_files() const noexcept { return impl_->external; }
+
+int Reader::source_descriptor(std::uint32_t source) const { return impl_->file_for(source).descriptor(); }
 
 const std::filesystem::path& Reader::source_path(std::uint32_t source) const {
     if (source == 0) { return impl_->own_path; }
