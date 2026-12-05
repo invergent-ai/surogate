@@ -6,6 +6,7 @@
 #include "artifact/linear_storage.h"
 #include "artifact/typed_binding.h"
 #include "family/impl/load/routed_nvfp4.h"
+#include "api/ops/sparse_moe.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -165,6 +166,13 @@ MoePlan bind_moe(const family::TextGeometry& g, artifact::Binder& binder, HostBa
                 throw artifact::ArtifactError(
                     name + ": NVFP4 routed experts stay on the device; serve this artifact without "
                            "--host-moe-layers or --gpu-layers");
+            }
+            // The load-time Marlin rewrite exists for the qwen3_5_moe binder only; here the flag would
+            // leave the experts on the auto route while saying otherwise.
+            if (ops::sparse_moe_route() == ops::SparseMoeRoute::Marlin) {
+                throw artifact::ArtifactError(
+                    name + ": --moe-route marlin is not served for this target; --moe-route w4a16 runs the "
+                           "NVFP4 experts weight-only at every width");
             }
             format = NumericFormat::NVFP4;
             const artifact::ObjectHandle handle =
