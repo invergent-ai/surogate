@@ -19,7 +19,10 @@ scale per 128 x 128 block in the release; they are dequantised and stored W8, as
 stores them, so `--spec mtp` runs them through the same device MoE as any W8 layer. Beside it goes
 a shortlist head for `--lm-head-draft`, unless `--no-draft-head`: the output head's rows for the
 131,072 tokens the bundled frequency ranking counts most, at Q4, so a draft step reads about a
-quarter of the full head's 675 MB. The vision tower stays in the checkpoint.
+quarter of the full head's 675 MB. The vision tower stays in the checkpoint unless `--vision` asks
+for it: then its tensors go in as BF16 bit copies under the engine's `vision/` names (the
+Qwen3-VL tower layout the Flash-Next GGUF path writes), with the vision geometry and the
+release's image / video processor configs; every text object is the text-only artifact's.
 
 Two storage choices keep the release's own numbers instead (`--dense bf16`, `--ple-table fp8`):
 the dense projections and mixers stay BF16 byte for byte, and the n-gram table keeps its FP8
@@ -46,11 +49,13 @@ from surogate.serve.artifact.layouts import encode_direct, encode_nvfp4, row_sca
 from surogate.serve.convert.common import conversion as family_conversion
 from surogate.serve.convert.common import iq4nl
 from surogate.serve.convert.common.checkpoint import tokenizer_domain
-from surogate.serve.convert.common.inventory import BF16, Q4, ROW_SCALE_LAYOUT, TensorSpec
+from surogate.serve.convert.common.inventory import BF16, Q4, ROW_SCALE_LAYOUT, VISION_BF16, TensorSpec
+from surogate.serve.convert.common.inventory import build_vision_specs as tower_specs
 from surogate.serve.convert.common.qwen4exp import geometry_block
+from surogate.serve.convert.common.qwen3_5 import vision_geometry_block
 from surogate.serve.convert.common.recipe import (
-    Concat, Reshape, Slice, TensorRecipe, Transpose, attention_qproj_part, materialize_recipe,
-    preflight_source_reader, source,
+    Concat, Reshape, Slice, TensorRecipe, Transpose, attention_qproj_part, build_vision_recipes,
+    materialize_recipe, preflight_source_reader, source,
 )
 from surogate.serve.convert.common.safetensors import ShardReader
 
@@ -717,9 +722,28 @@ def encode(tensor: torch.Tensor, spec, device: torch.device) -> bytes:
     raise ValueError(f"{spec.name}: nothing here encodes {spec.format}")
 
 
+def vision_parts(config: Mapping, g) -> tuple[dict, tuple, tuple]:
+    """The release's vision tower: its geometry block, BF16 specs and recipes (`model.visual.*`)."""
+    vg = vision_geometry_block(config, text_hidden=g.hidden)
+    if vg is None:
+        raise ValueError("--vision: config.json declares no vision_config")
+    vision = config["vision_config"]
+    if vision.get("deepstack_visual_indexes"):
+        raise ValueError("--vision: a tower with deepstack mergers is not served for qwen4exp")
+    tower = dict(layers=vg["layers"], hidden=vg["hidden"], intermediate=vg["intermediate"],
+                 qkv_rows=3 * vg["hidden"], position_embeddings=vg["position_embeddings"],
+                 merger_hidden=vg["hidden"] * vg["merge"] ** 2)
+    specs = tower_specs(g.hidden, storage=VISION_BF16, patch_rows=vg["patch_dim"], **tower)
+    recipes = build_vision_recipes(g.hidden, patch_channels=vision["in_channels"],
+                                   patch_temporal=vision["temporal_patch_size"],
+                                   patch_size=vision["patch_size"], **tower)
+    return vg, specs, recipes
+
+
 def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None = None,
             mtp: bool = True, draft_head: bool = True, dense: str = "w8",
-            ple_table: str = "iq4nl", kv_fp4_round_trip: str = "auto") -> Path:
+            ple_table: str = "iq4nl", kv_fp4_round_trip: str = "auto",
+            vision: bool = False) -> Path:
     if dense not in ("w8", "bf16") or ple_table not in ("iq4nl", "fp8"):
         raise ValueError(f"unknown storage choice dense={dense!r} ple_table={ple_table!r}")
     started = time.perf_counter()
@@ -762,6 +786,9 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
             tensor_specs, object_specs = w8_mixer_specs(tensor_specs), w8_mixer_specs(object_specs)
         if ple_table == "fp8":
             object_specs = fp8_table_specs(object_specs)
+        vision_geometry, vision_specs, vision_recipes = vision_parts(config, g) if vision else (None, (), ())
+        tensor_specs = tuple(tensor_specs) + tuple(vision_specs)
+        object_specs = tuple(object_specs) + tuple(vision_specs)
         # The shortlist only serves speculation, so it rides with the NextN head.
         draft = shortlist.compute_shortlist(shortlist.DEFAULT_RANKING, model_dir, geometry=g) \
             if mtp and draft_head else None
@@ -771,7 +798,7 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
         draft_vocab = g.draft_vocab if draft is not None else 0
 
         recipes = {item.object_name: item
-                   for item in build_recipes(g) + (build_mtp_recipes(g) if mtp else ())}
+                   for item in build_recipes(g) + (build_mtp_recipes(g) if mtp else ()) + tuple(vision_recipes)}
         unit_offset = unit_offset_objects(g)
         hashes = table.hash_words(g.ple_ngram, g.ple_heads) if table else {}
         draft_experts = MtpExperts(reader, g, mtp_expert_quantization(config)) if mtp else None
@@ -797,7 +824,7 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
         # stay out, and the engine then refuses `--vision` against it.
         frontend = family_conversion.load_resources(model_dir, inv.RESOURCE_SPECS)
         resources = {item.name: item.data for item in frontend
-                     if not item.name.endswith("preprocessor_config.json")}
+                     if vision or not item.name.endswith("preprocessor_config.json")}
         plan = family_conversion.build_object_plan(object_specs, resources)
         routed = RoutedLayers(reader, g)
         specs = list(plan.specs)
@@ -807,6 +834,7 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
             ArtifactIdentity(inv.MODEL_ID, WEIGHTS_ID, architecture="qwen4exp"),
             plan.specs,
             geometry={**geometry_block(g, draft_vocab=draft_vocab), **({"kv_fp4_round_trip": 1} if round_trip else {})},
+            vision_geometry=vision_geometry,
             layer_types=g.layer_types,
         ) as writer:
             for index, spec in enumerate(specs, start=1):
@@ -851,6 +879,7 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
         "weights_id": WEIGHTS_ID,
         "geometry": {**geometry_block(g, draft_vocab=draft_vocab), **({"kv_fp4_round_trip": 1} if round_trip else {})},
         "layer_types": list(g.layer_types),
+        "vision_geometry": vision_geometry,
         "draft_head": None if draft is None else {
             "rows": g.draft_vocab,
             "ranking": str(draft.ranking) if draft.ranking is not None else None,
@@ -872,8 +901,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--model", required=True, help="the release's directory (config.json, shards)")
     parser.add_argument("--out", required=True)
     parser.add_argument("--device", default=None, help="where the dense and table quantisers run")
-    # The ingest path asks every converter the same way; this one never converts either.
-    parser.add_argument("--no-vision", action="store_true", help="accepted; the tower is never converted")
+    # The ingest path asks every converter the same way; the tower is converted only on request.
+    parser.add_argument("--no-vision", action="store_true", help="accepted; the default leaves the tower out")
+    parser.add_argument("--vision", action="store_true",
+                        help="convert the vision tower (BF16) and the image / video processor configs")
     parser.add_argument("--no-mtp", action="store_true", help="leave the NextN draft head out")
     parser.add_argument("--no-draft-head", action="store_true",
                         help="leave the shortlist head for --lm-head-draft out")
@@ -886,7 +917,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     convert(args.model, args.out, device=args.device, mtp=not args.no_mtp,
             draft_head=not args.no_draft_head, dense=args.dense, ple_table=args.ple_table,
-            kv_fp4_round_trip=args.kv_fp4_round_trip)
+            kv_fp4_round_trip=args.kv_fp4_round_trip, vision=args.vision and not args.no_vision)
     return 0
 
 

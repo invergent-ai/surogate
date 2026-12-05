@@ -45,12 +45,12 @@ void sparse_moe_count_expert_major_round() noexcept {
 }
 
 std::size_t sparse_moe_small_t_workspace_bytes(const SparseMoeGeometry& geometry,
-                                               std::int32_t tokens) {
+                                               std::int32_t tokens, bool adapters) {
     if (!sparse_moe_uses_small_t(tokens)) {
         throw std::invalid_argument("sparse_moe small-T: tokens must be in [2,46]");
     }
     WorkspaceLayoutBuilder layout;
-    (void)allocate_sparse_moe_small_t_workspace(layout, geometry, tokens);
+    (void)allocate_sparse_moe_small_t_workspace(layout, geometry, tokens, adapters);
     return layout.peak_bytes(1);
 }
 

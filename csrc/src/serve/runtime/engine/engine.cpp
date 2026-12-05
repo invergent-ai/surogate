@@ -5,6 +5,7 @@
 #include "core/device_footprint.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/thought_budget.h"
+#include "runtime/contract/forced_tokens.h"
 #include "runtime/contract/reply_phase.h"
 #include "core/limits.h"
 #include "runtime/contract/types.h"
@@ -532,6 +533,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     const bool json_after_reasoning = options.execution.json_after_reasoning &&
         family::PreparedPromptAccess::view(prompt.impl_->value).starts_in_reasoning;
     const std::string tool_tag = options.execution.structural_tag;
+    const std::vector<TokenId> forced_ids = options.execution.forced_token_ids;
     if (!json_schema.empty() && !tool_tag.empty()) { throw std::invalid_argument("conflicting output constraints"); }
     if ((!json_schema.empty() || !tool_tag.empty()) && (!options.stop.include_model_defaults || options.execution.min_tokens != 0 ||
         !options.stop.strings.empty() || !options.stop.token_ids.empty())) {
@@ -559,6 +561,17 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         resolved_options.execution.constraint = std::visit([&](const auto& target) {
             return target->loaded->frontend.compile_tool_constraint(tool_tag);
         }, impl_->active);
+    }
+    if (!forced_ids.empty()) {
+        // A measurement hook (runtime/contract/forced_tokens.h), off unless the server opted in.
+        const char* enabled = std::getenv("SUROGATE_SERVE_DEBUG_FORCED_TOKENS");
+        if (enabled == nullptr || std::string_view(enabled) != "1") {
+            throw std::invalid_argument("debug_forced_token_ids needs SUROGATE_SERVE_DEBUG_FORCED_TOKENS=1");
+        }
+        if (resolved_options.execution.constraint || thinking_budget) {
+            throw std::invalid_argument("debug_forced_token_ids cannot be combined with another output constraint");
+        }
+        resolved_options.execution.constraint = std::make_shared<ForcedTokens>(forced_ids);
     }
     if (thinking_budget) {
         const auto vocabulary = std::visit([](const auto& target) {

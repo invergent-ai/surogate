@@ -140,6 +140,8 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "int8") { return KvCacheStorage::Int8Group64; }
     // vLLM spells the e4m3 cache both ways and treats them as one setting.
     if (value == "fp8" || value == "fp8_e4m3") { return KvCacheStorage::Fp8E4M3; }
+    // The model's own FP4 K/V packed; only for a checkpoint trained with the K/V FP4 round trip.
+    if (value == "fp4") { return KvCacheStorage::Fp4E2M1; }
     // e5m2 trades mantissa for range that KV tensors do not use; the engine
     // stores e4m3 only, so name the difference rather than parse-failing.
     if (value == "fp8_e5m2") {
@@ -147,7 +149,7 @@ KvCacheStorage parse_kv_dtype(const char* text) {
                                     "e4m3 (use fp8 or fp8_e4m3)");
     }
     throw std::invalid_argument("invalid kv-cache-dtype: " + value +
-                                " (expected auto|bf16|fp8|fp8_e4m3|int8)");
+                                " (expected auto|bf16|fp8|fp8_e4m3|fp4|int8)");
 }
 
 std::vector<std::uint32_t> parse_kv_skip_layers(const char* text) {
@@ -215,7 +217,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--max-pending-requests N] [--pending-timeout-ms N] "
            "[--kv-admission reserve|ondemand] [--kv-admission-headroom N] "
            "[--kv-admission-watermark F] "
-           "[--adapter-update-timeout-ms N] [--lora-swap in-place|drain] [--moe-route auto|w4a16|marlin] "
+           "[--adapter-update-timeout-ms N] [--lora-swap in-place|drain] [--moe-route auto|hybrid|w4a16|marlin] "
            "[--max-num-batched-tokens N] [--log-stats-interval-ms N] [--device N] [--devices "
            "A,B,...] [--data-parallel] "
            "[--reasoning-parser NAME] [--tool-call-parser NAME] [--enable-auto-tool-choice] "
@@ -225,7 +227,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--request-log-jsonl FILE] "
            "[--rate-limit-rps R --rate-limit-burst N] [--max-inflight-requests N] "
            "[--max-thinking-requests N] [--max-image-requests N] "
-           "[--kv-cache-dtype auto|bf16|fp8|fp8_e4m3|int8] [--kv-cache-dtype-skip-layers L,...] "
+           "[--kv-cache-dtype auto|bf16|fp8|fp8_e4m3|fp4|int8] [--kv-cache-dtype-skip-layers L,...] "
            "[--spec mtp|dflash --draft-tokens N] [--spec-max-lanes N|all] [--spec-adaptive] "
            "[--default-max-tokens N] [--overlong-max-tokens reject|cap] "
            "[--vision] [--vision-fp8] [--gemma-image-tokens 280|560|1120] [--offload-vision] [--offload-embeddings] [--offload-output-head] "
@@ -359,6 +361,8 @@ std::string serve_usage_text(const char* argv0) {
            "       --moe-route w4a16 runs routed NVFP4 experts on BF16-activation kernels at every\n"
            "         round width, so decode, verify and prefill log-probs agree (RL rollouts); auto\n"
            "         (default) takes the faster FP4-activation runner for rounds of 2+ columns;\n"
+           "         hybrid takes it only for rounds of 47+ columns (prefill chunks) and runs\n"
+           "         decode, verify and multi-request rounds of 1-46 columns on BF16 activations;\n"
            "         marlin rewrites the experts into Marlin tiles at load and serves every width\n"
            "         with BF16 activations on grouped tensor-core GEMMs.\n"
            "       --greedy forces temperature 0 (exact argmax).\n"
@@ -666,8 +670,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.allow_prefix_reuse = false;
         } else if (arg == "--moe-route") {
             const std::string route = require_value("--moe-route");
-            if (route != "auto" && route != "w4a16" && route != "marlin") {
-                throw std::invalid_argument("--moe-route must be auto, w4a16 or marlin");
+            if (route != "auto" && route != "hybrid" && route != "w4a16" && route != "marlin") {
+                throw std::invalid_argument("--moe-route must be auto, hybrid, w4a16 or marlin");
             }
             options.moe_route = route;
         } else if (arg == "--batch-invariant") {

@@ -155,7 +155,8 @@ struct ServeOptions {
     /// --moe-route auto|w4a16|marlin (api/ops/sparse_moe.h SparseMoeRoute): w4a16 keeps the routed
     /// NVFP4 experts on our W4A16 kernels at every width, so a token's log-prob does not depend on
     /// its round's width -- the RL engines' setting (rollouts, KL-anchor prefill); marlin rewrites
-    /// them into Marlin tiles at load and serves every width weight-only. auto is the default.
+    /// them into Marlin tiles at load and serves every width weight-only; hybrid is auto with the
+    /// W4A4 runner only from 47 columns (kSparseMoeHybridRunnerMinTokens). auto is the default.
     std::string moe_route = "auto";
     // Default thinking mode for the generation prompt: --thinking or --no-thinking, else what
     // the chat template does when nothing asks (PromptCapabilities::thinking_by_default).

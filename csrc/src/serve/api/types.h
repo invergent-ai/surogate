@@ -44,6 +44,12 @@ enum class KvCacheStorage : std::uint8_t {
     BFloat16,
     Int8Group64,
     Fp8E4M3,
+    /// The model's own FP4 K/V, packed: E2M1 codes and one E4M3 scale per 16 values in a row of
+    /// D/2 + D/16 bytes (ops/kernel/gqa_attention_kv_fp4.cuh). Only for a checkpoint that reads its
+    /// K/V after the FP4 round trip (geometry.kv_fp4_round_trip): its values are FP4 already, so
+    /// the packed rows hold them exactly and attention computes what it computes over BF16 storage
+    /// of them, at 0.28x the bytes. Never chosen by Auto.
+    Fp4E2M1,
     /// Resolved per target once its geometry is known: BFloat16 where every layer is
     /// attention, Fp8E4M3 where linear-attention layers carry the stack. Measured on the
     /// perplexity gate (2026-09-04): e4m3's three mantissa bits put ~2 % of noise on every
@@ -522,6 +528,9 @@ struct ExecutionOptions {
     /// One-step readout for 1..256 candidate tokens; requires requested_output_tokens=1.
     /// Values are raw logits in this order, independent of sampling filters and penalties.
     std::vector<TokenId> next_token_candidates;
+    /// Debug (SUROGATE_SERVE_DEBUG_FORCED_TOKENS=1 only): the output is exactly these tokens
+    /// (runtime/contract/forced_tokens.h); empty for every other request.
+    std::vector<TokenId> forced_token_ids;
     /// Publish the completed prefix for reuse by other lanes, subject to cache capacity.
     bool cache_prompt = false;
     std::shared_ptr<const GpuPrefixKey> gpu_prefix;
@@ -738,6 +747,17 @@ struct PromptCapabilities {
     /// Inkling parser (inkling_parse.h), both token-exact to vLLM. Set when the vocabulary spells Inkling's framing
     /// tokens and the artifact carries no chat template.
     bool inkling2_chat = false;
+    /// Qwen4 (Qwen4-35B-A3B): the prompt is rendered by a port of the checkpoint's own chat encoder
+    /// (encoding_qwen4.py; family/impl/frontend/qwen4_render.h), segment by segment and token-exact to it -- from the
+    /// chat-completions body as sent (PromptOptions::raw_chat_request) or, for the other APIs, from the parsed
+    /// messages. The release's Jinja template is "for compatibility only": its flat string does not re-tokenize to the
+    /// encoder's ids (an empty tool result, control-token spellings inside message text). The reply is read as for
+    /// any `<think>` / qwen3_coder checkpoint. Set when the artifact's template is that compatibility template and the
+    /// vocabulary spells the protocol tokens; SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0 keeps the template path.
+    bool qwen4_native_chat = false;
+    /// preserve_thinking when neither the request nor --preserve-thinking sets it: Qwen4's encoder keeps every
+    /// completed turn's reasoning unless told not to (its preserve_thinking defaults to True).
+    bool preserve_thinking_by_default = false;
     /// The template is handed a message's text parts as a list and writes them one after the other,
     /// as Qwen's `render_content` does -- so "a" and "b" render as "ab", which is what vLLM and
     /// transformers produce. Without it the parts are joined with a newline first, as vLLM does for
@@ -753,8 +773,9 @@ struct PromptOptions {
     bool add_vision_id     = false;
     std::vector<std::string> tool_jsons;
     /// The chat-completions request body exactly as the client sent it, for a checkpoint that renders its prompt from
-    /// the request itself rather than through a chat template (PromptCapabilities::inkling2_chat). Filled by the
-    /// serving layer only for such a checkpoint; null for every other one, whose prompt is the messages above.
+    /// the request itself rather than through a chat template (PromptCapabilities::inkling2_chat, qwen4_native_chat).
+    /// Filled by the serving layer only for such a checkpoint; null for every other one, whose prompt is the messages
+    /// above (a Qwen4 request without it -- Anthropic / Responses APIs -- is rendered natively from those messages).
     std::shared_ptr<const std::string> raw_chat_request;
 };
 

@@ -248,6 +248,18 @@ inline constexpr std::int32_t kSparseMoeTrtllmMinTokens = 2;
 ///            as stored.
 enum class SparseMoeRoute : std::uint8_t { Auto, W4A16, Marlin };
 void set_sparse_moe_route(SparseMoeRoute route) noexcept;
+
+/// `--moe-route hybrid`: the Auto route with the runner from this width. Rounds of 2-46 columns
+/// (decode, MTP verify and multi-request decode rounds of up to 46 columns) run our W4A16 small-T
+/// kernels, prefill chunks of 47+ the W4A4 runner: W4A16 arithmetic on every narrow round at the
+/// runner's prefill speed (Qwen4-35B-A3B, one RTX 5090, MTP 2: prefill 13,325 vs Auto's 13,686
+/// tok/s on 8k prompts; decode +4 % at one request, -10 % aggregate at eight; ~0.03 nat per token
+/// better on decode rounds than Auto's W4A4).
+inline constexpr std::int32_t kSparseMoeHybridRunnerMinTokens = 47;
+/// The Auto route's first runner width, process-wide, set once before the first model loads
+/// (0 restores the default: kSparseMoeTrtllmMinTokens or SUROGATE_SERVE_MOE_TRTLLM_MIN). A set
+/// value takes precedence over that variable.
+void set_sparse_moe_runner_min_tokens(std::int32_t tokens) noexcept;
 [[nodiscard]] SparseMoeRoute sparse_moe_route() noexcept;
 
 /// The widest round `sparse_moe` hands the routed-NVFP4 runner in one call, and therefore the

@@ -154,6 +154,11 @@ ProcessedInput process_lfm2_vl(const Tokenizer& tokenizer, const ProcessorOption
 EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
                                  std::string_view scope = {});
 
+/// An upper bound on the merged visual tokens of ONE image the Qwen-VL processor prepares with
+/// these pixel limits (smart_resize_image, every aspect ratio it admits). Exact when longest_edge
+/// dominates: Qwen4's 16,777,216 px give 16,384 (a 4,096 x 4,096 image reaches it).
+[[nodiscard]] std::uint64_t max_image_merged_tokens(std::uint64_t min_pixels, std::uint64_t max_pixels);
+
 class Processor {
 public:
     Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& chat_template,
@@ -163,7 +168,24 @@ public:
                            const PreparationControl& control = {},
                            std::optional<RenderedChat> prepared_chat = std::nullopt) const;
 
+    /// A prompt a checkpoint's own encoder produced as ids (Qwen4), with ONE `<|image_pad|>` or
+    /// `<|video_pad|>` id per media part of `messages`, in reading order: the media are prepared as
+    /// process() prepares them, and each pad id is replaced by its item's run -- the placeholder
+    /// text process() would splice in, tokenized with special tokens parsed (the reference
+    /// processor's `_expand_pad_ids`, which tokenizes each replacement with allow_special). A
+    /// rewrite checkpoint given in the unexpanded ids comes back in the expanded ones.
+    ProcessedInput process_encoded(std::vector<ChatMessage> messages, std::vector<int> ids,
+                                   std::optional<RewriteCheckpointSpec> checkpoint,
+                                   const PreparationControl& control = {}) const;
+
 private:
+    ProcessedInput process_media(std::vector<ChatMessage> messages,
+                                 std::optional<RenderedChat> rendered_or_none,
+                                 const ChatRenderOptions* render_options,
+                                 const std::vector<int>* encoded,
+                                 std::optional<RewriteCheckpointSpec> checkpoint,
+                                 const PreparationControl& control) const;
+
     int image_token_id_ = -1, video_token_id_ = -1;
     const Tokenizer& tokenizer_;
     const CompiledChatTemplate& chat_template_;

@@ -152,15 +152,21 @@ KvCapacityResolution resolve_kv_capacity(const KvCapacityPolicy& policy,
 }
 
 std::size_t kv_sizing_free_bytes(const KvCapacityPolicy& policy, SpeculativeBackend speculative,
-                                 std::size_t free_before_adapter_banks,
-                                 std::size_t free_after_adapter_banks) noexcept {
-    // MTP alone keeps the old sizing: its graph allowance (82 MiB a lane per topology class) was
-    // measured to hold the banks. DFlash's does not: on Inkling-2-Mini it is 320 MiB at 8 lanes against about
-    // 1.1 GiB of rank-16 banks, which then took the whole 1 GiB of headroom
-    // (out-of-memory diagnosis, F4).
-    return policy.mode == KvCapacityMode::Automatic && speculative != SpeculativeBackend::Mtp
-               ? free_after_adapter_banks
-               : free_before_adapter_banks;
+                                 std::size_t free_before_adapter_banks, std::size_t free_after_adapter_banks,
+                                 std::size_t mtp_graph_allowance_bytes) noexcept {
+    // MTP keeps the old sizing as far as its graph allowance (82 MiB a lane per topology class) holds the banks: at
+    // 32 lanes it did (the 35B-A3B: 2.56 GiB against 2.7 GiB of rank-16 banks, graphs using 0.3 GiB of it). At 8 lanes
+    // it does not (Qwen4-35B-A3B: 656 MiB against ~2.4 GiB of rank-16 expert banks): the uncounted rest took the
+    // headroom and more, and an armed engine refused to start at 131,072 / 262,144 tokens with FP4 K/V ("elastic kv
+    // region: a cap of 4800 MiB does not fit ... with 4196 MiB free"). So the banks beyond the allowance count.
+    // DFlash's allowance does not hold them at all: on Inkling-2-Mini it is 320 MiB at 8 lanes against about
+    // 1.1 GiB of rank-16 banks, which then took the whole 1 GiB of headroom (an out-of-memory diagnosis).
+    if (policy.mode != KvCapacityMode::Automatic) { return free_before_adapter_banks; }
+    if (speculative != SpeculativeBackend::Mtp) { return free_after_adapter_banks; }
+    const std::size_t banks =
+        free_before_adapter_banks > free_after_adapter_banks ? free_before_adapter_banks - free_after_adapter_banks : 0;
+    const std::size_t beyond_allowance = banks > mtp_graph_allowance_bytes ? banks - mtp_graph_allowance_bytes : 0;
+    return free_before_adapter_banks - beyond_allowance;
 }
 
 } // namespace sinfer::runtime

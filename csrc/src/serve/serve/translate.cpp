@@ -183,7 +183,8 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         .enable_thinking   = request.enable_thinking.value_or(
             server.enable_thinking.value_or(capabilities.thinking_by_default)),
         .reasoning_effort  = std::nullopt,
-        .preserve_thinking = request.preserve_thinking.value_or(server.preserve_thinking),
+        .preserve_thinking = request.preserve_thinking.value_or(server.preserve_thinking ||
+                                                                capabilities.preserve_thinking_by_default),
         .concatenate_text_parts = capabilities.concatenates_text_parts,
     };
     // Asking a template that always thinks, and carries no switch, to stop thinking.
@@ -309,6 +310,7 @@ sinfer::RequestOptions to_request_options(const GenerationRequest& request,
          std::any_of(request.tools.begin(), request.tools.end(), [](const ToolDefinition& tool) { return tool.strict; }));
     // Match vLLM: tool-derived constraints take precedence over response_format.
     options.execution.json_schema = constrained_tools ? std::string{} : request.json_schema;
+    options.execution.forced_token_ids = request.debug_forced_token_ids;
     // vLLM's structured outputs wait for the end of the reasoning its reasoning parser reads: a thinking model
     // reasons first and answers in the schema. Without a parser the output is one text, constrained throughout.
     options.execution.json_after_reasoning = server.reasoning_format != ReasoningFormat::None;

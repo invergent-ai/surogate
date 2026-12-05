@@ -20,7 +20,8 @@ inline constexpr int kKvFp4Block = 16;
  *
  * i.e. FP4 E2M1 values with one E4M3 scale per block, rounded half to even, as the reference
  * runtimes compute it (SGLang `fake_quant_compressed_kv` / `rope_tail_fake_quant_fp4` with
- * `compressed_kv`, vLLM's NVFP4 K/V store). Zero blocks stay zero.
+ * `compressed_kv`, vLLM's NVFP4 K/V store). Zero blocks stay zero; a block holding a NaN becomes
+ * all NaN (the reference's amax propagates it).
  *
  * `x` is BF16, contiguous, with `x.ne[0]` (the head width) a multiple of 16; blocks never cross
  * a row. Every value's result depends only on its own block: batch- and chunk-invariant.

@@ -39,6 +39,13 @@
 
 namespace sinfer::ops {
 
+/// Ports of a native BF16 shared expert's projections (Qwen4), keyed by the projection weights themselves:
+/// gate and up on the fused [gate; up] weight, down on its own (ops::sparse_moe applies them).
+inline constexpr std::int32_t kSharedExpertGatePort = 0;
+inline constexpr std::int32_t kSharedExpertUpPort   = 1;
+inline constexpr std::int32_t kSharedExpertDownPort = 0;
+
+
 class LoraStore {
 public:
     /// Reserves `slots` adapters of at most `max_rank` for every bank.

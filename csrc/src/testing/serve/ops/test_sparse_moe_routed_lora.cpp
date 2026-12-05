@@ -5,14 +5,18 @@
 // What it checks, through the public sparse_moe op, on the routes the engine serves:
 //   1. An all-zero adapter (B = 0, the trainer's initial state) gives a round BIT-IDENTICAL to a
 //      base round, on the default route (W4A4 runner for rounds of two or more tokens, the decode
-//      kernels for one) and on --moe-route w4a16, at every width.
+//      kernels for one) and on --moe-route w4a16, at every width. Below the runner's crossover
+//      (w4a16, or SUROGATE_SERVE_MOE_TRTLLM_MIN set in the environment: the hybrid route) rounds of
+//      two or more tokens run the small-T kernels, adapter rounds included.
 //   2. A random adapter matches an FP64 CPU reference of W + scale * B A on the routed experts:
 //      the base GEMMs read the route's inputs (FP4-rounded on the W4A4 route), the adapter's deltas
 //      the BF16 ones. Whole-output error against the reference and the error of the adapter's own
 //      effect (adapted - base), both routes.
 //   3. Mixed rounds (some tokens with the adapter, some without) give each token the bits it has
 //      in a uniform round of its kind; a captured graph replays an adapter round bit for bit.
-//   4. The binder refuses shared-expert and router modules for such a mixture.
+//   4. The binder refuses router modules for such a mixture; its BF16 shared expert takes adapters
+//      (gate_proj / up_proj / down_proj, applied where the native route computes it), which every
+//      check above carries too: the adapter adapts the routed experts AND the shared expert.
 // With --artifact PATH --layer N the mixture is that layer of a converted artifact (real weights,
 // scales and activation calibration); otherwise synthetic weights at the same dimensions.
 
@@ -34,6 +38,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <numeric>
@@ -359,8 +364,12 @@ void load_layer(Mixture& m, const std::string& path, int layer) {
 struct Adapter {
     std::array<std::vector<float>, 3> a, b;          // [experts][rank][k], [experts][n][rank]
     std::array<std::vector<std::uint16_t>, 3> a_bits, b_bits;
+    std::array<std::vector<float>, 3> sa, sb;        // the shared expert's: [rank][k], [n][rank]
+    std::array<std::vector<std::uint16_t>, 3> sa_bits, sb_bits;
     static int in_of(int part) { return part == 2 ? kInter : kHidden; }
     static int out_of(int part) { return part == 2 ? kHidden : kInter; }
+    static int shared_in_of(int part) { return part == 2 ? kShared : kHidden; }
+    static int shared_out_of(int part) { return part == 2 ? kHidden : kShared; }
 };
 
 Adapter make_adapter(std::uint32_t seed, float b_sigma) {
@@ -376,6 +385,17 @@ Adapter make_adapter(std::uint32_t seed, float b_sigma) {
         } else {
             out.b_bits[part].assign(static_cast<std::size_t>(kExperts) * n * kRank, 0);
             out.b[part].assign(out.b_bits[part].size(), 0.0F);
+        }
+        const int sin = Adapter::shared_in_of(part), sn = Adapter::shared_out_of(part);
+        bf16_pair(normal(static_cast<std::size_t>(kRank) * sin, seed + 100 + 10 * part,
+                         1.0F / std::sqrt(static_cast<float>(sin))),
+                  out.sa_bits[part], out.sa[part]);
+        if (b_sigma > 0.0F) {
+            bf16_pair(normal(static_cast<std::size_t>(sn) * kRank, seed + 100 + 10 * part + 5, b_sigma),
+                      out.sb_bits[part], out.sb[part]);
+        } else {
+            out.sb_bits[part].assign(static_cast<std::size_t>(sn) * kRank, 0);
+            out.sb[part].assign(out.sb_bits[part].size(), 0.0F);
         }
     }
     return out;
@@ -393,6 +413,11 @@ void load_adapter(ops::LoraStore& store, const Adapter& adapter) {
                                   std::vector<std::uint16_t>(b0, b0 + static_cast<std::ptrdiff_t>(n) * kRank),
                                   kRank, in, n, kLoraScale);
         }
+    }
+    for (int part = 0; part < 3; ++part) {
+        store.set_module_slot(0, std::string("mlp.shared_expert.") + kNames[part], 0, adapter.sa_bits[part],
+                              adapter.sb_bits[part], kRank, Adapter::shared_in_of(part), Adapter::shared_out_of(part),
+                              kLoraScale);
     }
 }
 
@@ -478,15 +503,45 @@ std::vector<double> reference(const Mixture& m, const std::vector<float>& x, con
             out[h] += w * y;
         }
     }
+    // The shared expert (BF16, the native route) and its own adapter deltas: gate / up before the SwiGLU, down onto
+    // its output, all reading BF16 inputs (the act the down projection reads is BF16 in the engine).
+    std::array<std::vector<double>, 2> shared_low;
+    if (adapter != nullptr) {
+        for (int part = 0; part < 2; ++part) {
+            shared_low[part].resize(kRank);
+            for (int r = 0; r < kRank; ++r) {
+                shared_low[part][r] = kLoraScale * dot(&adapter->sa[part][static_cast<std::size_t>(r) * kHidden], xd.data(), kHidden);
+            }
+        }
+    }
     std::vector<double> shared_act(kShared);
     for (int j = 0; j < kShared; ++j) {
-        const double gate = dot(&m.shared_gate_up[static_cast<std::size_t>(j) * kHidden], xd.data(), kHidden);
-        const double up   = dot(&m.shared_gate_up[static_cast<std::size_t>(kShared + j) * kHidden], xd.data(), kHidden);
-        shared_act[j]     = silu(gate) * up;
+        double gate = dot(&m.shared_gate_up[static_cast<std::size_t>(j) * kHidden], xd.data(), kHidden);
+        double up   = dot(&m.shared_gate_up[static_cast<std::size_t>(kShared + j) * kHidden], xd.data(), kHidden);
+        if (adapter != nullptr) {
+            for (int r = 0; r < kRank; ++r) {
+                gate += adapter->sb[0][static_cast<std::size_t>(j) * kRank + r] * shared_low[0][r];
+                up += adapter->sb[1][static_cast<std::size_t>(j) * kRank + r] * shared_low[1][r];
+            }
+        }
+        shared_act[j] = silu(gate) * up;
+    }
+    std::vector<double> shared_low_down;
+    if (adapter != nullptr) {
+        std::vector<double> act_l = shared_act;
+        for (auto& v : act_l) { v = bf16_round(v); }
+        shared_low_down.resize(kRank);
+        for (int r = 0; r < kRank; ++r) {
+            shared_low_down[r] = kLoraScale * dot(&adapter->sa[2][static_cast<std::size_t>(r) * kShared], act_l.data(), kShared);
+        }
     }
     const double shared_gate = 1.0 / (1.0 + std::exp(-scores[kExperts]));
     for (int h = 0; h < kHidden; ++h) {
-        out[h] += shared_gate * dot(&m.shared_down[static_cast<std::size_t>(h) * kShared], shared_act.data(), kShared);
+        double y = dot(&m.shared_down[static_cast<std::size_t>(h) * kShared], shared_act.data(), kShared);
+        if (adapter != nullptr) {
+            for (int r = 0; r < kRank; ++r) { y += adapter->sb[2][static_cast<std::size_t>(h) * kRank + r] * shared_low_down[r]; }
+        }
+        out[h] += shared_gate * y;
     }
     return out;
 }
@@ -685,6 +740,20 @@ const char* route_name(ops::SparseMoeRoute route) {
     return route == ops::SparseMoeRoute::W4A16 ? "w4a16" : "auto";
 }
 
+/// The auto route's first runner width: the engine's crossover, SUROGATE_SERVE_MOE_TRTLLM_MIN when
+/// set (read the way the op reads it).
+int auto_runner_min() {
+    const char* raw = std::getenv("SUROGATE_SERVE_MOE_TRTLLM_MIN");
+    if (raw == nullptr || *raw == '\0') { return ops::kSparseMoeTrtllmMinTokens; }
+    const long parsed = std::strtol(raw, nullptr, 10);
+    return parsed > 0 ? static_cast<int>(parsed) : ops::kSparseMoeTrtllmMinTokens;
+}
+
+/// Whether a round of `tokens` runs the W4A4 runner on `route`.
+bool runs_w4a4(ops::SparseMoeRoute route, int tokens) {
+    return route == ops::SparseMoeRoute::Auto && tokens >= auto_runner_min();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -788,15 +857,21 @@ int main(int argc, char** argv) {
         ops::lora_set_active(true);
         check(store.moe_scratch() != nullptr, "binder: the W4A4 adapter scratch was allocated");
         {
-            bool refused = false;
+            bool accepted = true;
             try {
                 store.set_module_slot(0, "mlp.shared_expert.gate_proj", 0, std::vector<std::uint16_t>(kRank * kHidden),
                                       std::vector<std::uint16_t>(kShared * kRank), kRank, kHidden, kShared, 1.0F);
             } catch (const std::invalid_argument& error) {
-                refused = std::string(error.what()).find("native route") != std::string::npos;
+                accepted = false;
                 std::cout << "  (refusal: " << error.what() << ")\n";
             }
-            check(refused, "binder: a shared-expert module is refused for a native shared expert");
+            check(accepted, "binder: a BF16 shared expert's gate_proj takes an adapter");
+            bool refused = false;
+            try {
+                store.set_module_slot(0, "mlp.shared_expert.gate_up_proj", 0, std::vector<std::uint16_t>(kRank * kHidden),
+                                      std::vector<std::uint16_t>(2 * kShared * kRank), kRank, kHidden, 2 * kShared, 1.0F);
+            } catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "binder: a fused shared gate_up_proj (no such checkpoint tensor) is refused");
             refused = false;
             try {
                 store.set_module_slot(0, "mlp.gate", 0, std::vector<std::uint16_t>(kRank * kHidden),
@@ -812,7 +887,8 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&engine.stream, cudaStreamNonBlocking));
         ops::sparse_moe_prepare(m.weights, kPool, engine.stream);
 
-        const std::vector<int> widths = quick ? std::vector<int>{1, 2, 17, 64} : std::vector<int>{1, 2, 3, 8, 17, 46, 64, 257, 1024};
+        const std::vector<int> widths = quick ? std::vector<int>{1, 2, 17, 64} : std::vector<int>{1, 2, 3, 8, 17, 46, 47, 64, 257, 1024};
+        std::cout << "auto route: W4A4 runner from " << auto_runner_min() << " tokens\n";
         const std::vector<ops::SparseMoeRoute> routes{ops::SparseMoeRoute::Auto, ops::SparseMoeRoute::W4A16};
 
         // 1. Zero adapter == base, bit for bit.
@@ -826,14 +902,7 @@ int main(int argc, char** argv) {
                 const std::string what = std::string("zero adapter == base bit for bit, route ") + route_name(routes[r]) +
                                          ", T=" + std::to_string(tokens) + " (" +
                                          std::to_string(differing_tokens(b, z, tokens)) + " tokens differ)";
-                if (routes[r] == ops::SparseMoeRoute::W4A16 && tokens >= 2) {
-                    // Known: on --moe-route w4a16 an adapter round of two or more tokens runs the
-                    // per-token decode kernels, a base round the small-T kernels (same arithmetic,
-                    // another reduction order). Reported, not gated.
-                    std::cout << (same_bits(b, z) ? "INFO (equal) " : "INFO (known gap) ") << what << "\n";
-                } else {
-                    check(same_bits(b, z) && b.ids == z.ids, what);
-                }
+                check(same_bits(b, z) && b.ids == z.ids, what);
                 base[r].push_back(b);
             }
         }
@@ -844,8 +913,8 @@ int main(int argc, char** argv) {
             for (std::size_t w = 0; w < widths.size(); ++w) {
                 const int tokens = widths[w];
                 if (base[r][w].bits.empty()) { continue; }
-                if (tokens != 1 && tokens != 17 && tokens != 64 && tokens != 1024) { continue; }
-                const bool a4 = routes[r] == ops::SparseMoeRoute::Auto && tokens >= ops::kSparseMoeTrtllmMinTokens;
+                if (tokens != 1 && tokens != 2 && tokens != 17 && tokens != 46 && tokens != 64 && tokens != 1024) { continue; }
+                const bool a4 = runs_w4a4(routes[r], tokens);
                 const Round lora = engine.run(routes[r], tokens, Mode::Uniform);
                 const Errors eb = versus_reference(m, pool, base[r][w], tokens, a4, nullptr);
                 const Errors el = versus_reference(m, pool, lora, tokens, a4, &adapter);
@@ -870,26 +939,30 @@ int main(int argc, char** argv) {
         }
 
         // 3. Mixed rounds: each token carries the bits of a uniform round of its own kind.
-        for (int tokens : quick ? std::vector<int>{2, 64} : std::vector<int>{2, 17, 64, 1024}) {
-            std::vector<std::int32_t> slots(tokens);
-            for (int t = 0; t < tokens; ++t) { slots[t] = (t % 3 == 1) ? -1 : 0; }
-            const Round base_round = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::Base);
-            const Round lora_round = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::Uniform);
-            const Round mixed      = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::PerToken, slots);
-            int wrong = 0;
-            for (int t = 0; t < tokens; ++t) {
-                const Round& expected = slots[t] < 0 ? base_round : lora_round;
-                wrong += std::equal(mixed.bits.begin() + static_cast<std::ptrdiff_t>(t) * kHidden,
-                                    mixed.bits.begin() + static_cast<std::ptrdiff_t>(t + 1) * kHidden,
-                                    expected.bits.begin() + static_cast<std::ptrdiff_t>(t) * kHidden) ? 0 : 1;
+        for (const ops::SparseMoeRoute route : routes) {
+            for (int tokens : quick ? std::vector<int>{2, 64} : std::vector<int>{2, 17, 46, 64, 1024}) {
+                if (route == ops::SparseMoeRoute::W4A16 && tokens > 257) { continue; }
+                std::vector<std::int32_t> slots(tokens);
+                for (int t = 0; t < tokens; ++t) { slots[t] = (t % 3 == 1) ? -1 : 0; }
+                const Round base_round = engine.run(route, tokens, Mode::Base);
+                const Round lora_round = engine.run(route, tokens, Mode::Uniform);
+                const Round mixed      = engine.run(route, tokens, Mode::PerToken, slots);
+                int wrong = 0;
+                for (int t = 0; t < tokens; ++t) {
+                    const Round& expected = slots[t] < 0 ? base_round : lora_round;
+                    wrong += std::equal(mixed.bits.begin() + static_cast<std::ptrdiff_t>(t) * kHidden,
+                                        mixed.bits.begin() + static_cast<std::ptrdiff_t>(t + 1) * kHidden,
+                                        expected.bits.begin() + static_cast<std::ptrdiff_t>(t) * kHidden) ? 0 : 1;
+                }
+                check(wrong == 0, std::string("mixed round, route ") + route_name(route) + ", T=" + std::to_string(tokens) +
+                                  ": every token has its uniform round's bits (" + std::to_string(wrong) + " differ)");
             }
-            check(wrong == 0, "mixed round, route auto, T=" + std::to_string(tokens) + ": every token has its uniform "
-                              "round's bits (" + std::to_string(wrong) + " differ)");
-        }
-        for (int tokens : {2, 64}) {
-            const Round eager = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::Uniform);
-            const Round replay = engine.run(ops::SparseMoeRoute::Auto, tokens, Mode::Uniform, {}, /*graph=*/true);
-            check(same_bits(eager, replay), "captured adapter round replays bit for bit, route auto, T=" + std::to_string(tokens));
+            for (int tokens : {2, 17, 64}) {
+                const Round eager = engine.run(route, tokens, Mode::Uniform);
+                const Round replay = engine.run(route, tokens, Mode::Uniform, {}, /*graph=*/true);
+                check(same_bits(eager, replay), std::string("captured adapter round replays bit for bit, route ") +
+                                                route_name(route) + ", T=" + std::to_string(tokens));
+            }
         }
         CUDA_CHECK(cudaStreamDestroy(engine.stream));
         ops::bind_ops_context(nullptr);

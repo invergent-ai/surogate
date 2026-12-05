@@ -116,6 +116,14 @@ int main(int argc, char** argv) {
             sinfer::ops::set_sparse_moe_route(sinfer::ops::SparseMoeRoute::W4A16);
             sinfer::serve::write_console_log(sinfer::serve::ConsoleLogLevel::Info,
                                              "moe-route: routed NVFP4 experts on W4A16 kernels at every width");
+        } else if (options.moe_route == "hybrid") {
+            sinfer::ops::set_sparse_moe_runner_min_tokens(sinfer::ops::kSparseMoeHybridRunnerMinTokens);
+            sinfer::serve::write_console_log(
+                sinfer::serve::ConsoleLogLevel::Info,
+                "moe-route: hybrid: routed NVFP4 experts on W4A16 kernels in rounds of 1-" +
+                    std::to_string(sinfer::ops::kSparseMoeHybridRunnerMinTokens - 1) +
+                    " columns, the W4A4 runner from " +
+                    std::to_string(sinfer::ops::kSparseMoeHybridRunnerMinTokens));
         } else if (options.moe_route == "marlin") {
             sinfer::ops::set_sparse_moe_route(sinfer::ops::SparseMoeRoute::Marlin);
             sinfer::serve::write_console_log(sinfer::serve::ConsoleLogLevel::Info,

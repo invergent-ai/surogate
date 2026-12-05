@@ -51,6 +51,12 @@ struct Variant {
     // QSA indexer (phase 4): the cache carries one BF16 plane of this width per full-attention
     // layer, and the selection engages only past TextConfig::dense_exact_context.
     static constexpr bool has_qsa_indexer = true;
+    // MTP engines replay the prefill graphs and pack staged prompts (family::mtp_prompt_graphs_default) for the
+    // checkpoint this was validated on: Qwen4-35B-A3B, whose K/V read through the FP4 round trip. Other checkpoints
+    // of this target (Qwen3.8-Flash-Next) keep eager, single-lane MTP prefill.
+    [[nodiscard]] static constexpr bool mtp_prompt_graphs(const family::TextGeometry& geometry) noexcept {
+        return geometry.kv_fp4_round_trip != 0;
+    }
     static constexpr bool supports_dflash                      = DFlashConfig::supported;
 
     [[nodiscard]] static std::vector<GraphExecutionProfile>

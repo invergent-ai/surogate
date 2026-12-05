@@ -224,6 +224,9 @@ public:
     /// The model renders its prompt from the chat-completions body itself (Inkling-2): the HTTP layer hands the body
     /// over whole and leaves its conversation fields unparsed (RequestLimits::raw_chat).
     [[nodiscard]] bool renders_raw_chat() const noexcept { return prompt_capabilities_.inkling2_chat; }
+    /// The model renders its prompt natively from the chat-completions body (Qwen4): the HTTP layer hands the body over
+    /// and parses the conversation fields leniently, for the reply side (RequestLimits::native_chat).
+    [[nodiscard]] bool renders_native_chat() const noexcept { return prompt_capabilities_.qwen4_native_chat; }
     /// The bank slot for an adapter name, or -1 for the base model.
     [[nodiscard]] std::int32_t lora_slot(const std::string& name) const {
         return lora_slots_.find(name);

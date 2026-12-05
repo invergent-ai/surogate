@@ -560,11 +560,16 @@ std::int32_t small_t_widest_slice(std::int32_t min_tokens, std::int32_t max_toke
 /// and at a handful of rows that scaffolding costs more than the GEMMs it enables. Measured, and
 /// overridable so the crossover can be re-measured rather than assumed.
 std::atomic<SparseMoeRoute> g_sparse_moe_route{SparseMoeRoute::Auto};
+// --moe-route hybrid (set_sparse_moe_runner_min_tokens); 0 = the default crossover.
+std::atomic<std::int32_t> g_sparse_moe_runner_min{0};
 
 std::int32_t trtllm_min_tokens() {
     // --moe-route w4a16: never the runner, at any width.
     if (g_sparse_moe_route.load(std::memory_order_relaxed) == SparseMoeRoute::W4A16) {
         return std::numeric_limits<std::int32_t>::max();
+    }
+    if (const std::int32_t set = g_sparse_moe_runner_min.load(std::memory_order_relaxed); set > 0) {
+        return set;
     }
     static const std::int32_t value = [] {
         const char* raw = std::getenv("SUROGATE_SERVE_MOE_TRTLLM_MIN");
@@ -577,6 +582,9 @@ std::int32_t trtllm_min_tokens() {
 
 void set_sparse_moe_route(SparseMoeRoute route) noexcept {
     g_sparse_moe_route.store(route, std::memory_order_relaxed);
+}
+void set_sparse_moe_runner_min_tokens(std::int32_t tokens) noexcept {
+    g_sparse_moe_runner_min.store(tokens > 0 ? tokens : 0, std::memory_order_relaxed);
 }
 SparseMoeRoute sparse_moe_route() noexcept { return g_sparse_moe_route.load(std::memory_order_relaxed); }
 
@@ -639,7 +647,9 @@ std::size_t sparse_moe_workspace_capacity_bytes(const SparseMoeGeometry& geometr
             const std::int32_t slice =
                 small_t_widest_slice(std::max(min_tokens, detail::kSparseMoeSmallTMin),
                                      std::min(max_tokens, prefill_first - 1));
-            required = std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, slice));
+            // A native shared expert's mixture may run adapter rounds there too (their low-rank
+            // inputs beside the round).
+            required = std::max(required, detail::sparse_moe_small_t_workspace_bytes(geometry, slice, native_shared));
         }
         const std::int32_t prefill_interval_first =
             width_invariant ? min_tokens : std::max(min_tokens, prefill_first);
@@ -815,8 +825,9 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         ? lora_store_for_current_device().bank_table(weights.router_shared_gate.qdata) : nullptr;
     const std::int32_t resolve_tokens = hook.max_resolve_tokens > 0
         ? hook.max_resolve_tokens : std::numeric_limits<std::int32_t>::max();
-    // A native shared expert (Qwen4's BF16 one) is computed below, outside the routing kernels,
-    // and takes no delta; its mixture binds routed-expert adapters only (family::bind_lora_moe).
+    // A native shared expert (Qwen4's BF16 one) is computed below, outside the routing kernels, and
+    // takes its own adapters there (keyed by its projection weights); the mixture's bank table binds
+    // routed-expert adapters only (family::bind_lora_moe).
     // Such a round runs the base round's kernels with the routed deltas added: the W4A4 runner's
     // hook at the widths the runner serves, the decode kernels' adapter path below them.
     if (detail::native_shared(weights) && adapters) {
@@ -840,10 +851,28 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         // against block-FP8 experts, whose wide rounds would leave the grouped GEMM.
         throw std::invalid_argument("sparse_moe: adapters on block-FP8 routed experts are not supported");
     }
+    // Below the runner's crossover (--moe-route w4a16 or hybrid, or SUROGATE_SERVE_MOE_TRTLLM_MIN above 2) a
+    // base round of two or more tokens runs the small-T kernels. An adapter round of such a mixture
+    // runs them too, with the routed deltas added inside D3 / D4 in the decode kernels' exact form,
+    // so a zero adapter keeps the base round's bits at every width. A router or shared-expert bank
+    // that carries a gain or bias (applied only by the decode kernels' adapter path) keeps that path.
+    const bool small_t_adapters = [&] {
+        if (adapters == nullptr || trtllm_adapters || !detail::native_shared(weights) || !nvfp4_routed ||
+            tokens < 2 || resolve_tokens < 3 || hook.resolve != nullptr || hook.resolve_experts != nullptr) {
+            return false;
+        }
+        const LoraBank* host = lora_store_for_current_device().host_bank_table(weights.router_shared_gate.qdata);
+        const auto adjusts = [&](int index) {
+            return host[index].a != nullptr || host[index].gain != nullptr || host[index].bias != nullptr;
+        };
+        if (host == nullptr || adjusts(0) || adjusts(1)) { return false; }
+        return !(geometry.has_shared() && (adjusts(2 + 3 * geometry.experts) || adjusts(3 + 3 * geometry.experts) ||
+                                           adjusts(4 + 3 * geometry.experts)));
+    }();
     const std::int32_t adapter_slice = std::min(resolve_tokens, detail::kSparseMoeAdapterSlice);
     // The W4A4 runner's result for a token depends on its round's width, so an adapter round on
     // that route keeps the base round's width (the prefill family slices it the same way).
-    if (adapters && !trtllm_adapters && tokens > adapter_slice) {
+    if (adapters && !trtllm_adapters && !small_t_adapters && tokens > adapter_slice) {
         // Adapter routing is batched too. Keep each hook invocation within the cache's
         // capacity, and each round within the expert-major kernels' slice, and preserve the
         // adapter column IDs when advancing through the request.
@@ -878,10 +907,10 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                                   : detail::sparse_moe_uses_prefill(tokens, gate_up, down)));
     // A wide adapter round allocates the expert-major kernels' tiles and partials; the decode
     // launch takes them where the routed codec has those kernels.
-    const bool adapter_grouped = adapters && tokens >= detail::kSparseMoeAdapterGroupedMin;
+    const bool adapter_grouped = adapters && !small_t_adapters && tokens >= detail::kSparseMoeAdapterGroupedMin;
     const bool use_small_t =
-        !adapters && !use_prefill && resolve_tokens >= 3 && (detail::sparse_moe_uses_small_t(tokens) ||
-                         ((nvfp4_routed || ggml_k_routed || fp8_routed) && tokens > 1));
+        (!adapters || small_t_adapters) && !use_prefill && resolve_tokens >= 3 &&
+        (detail::sparse_moe_uses_small_t(tokens) || ((nvfp4_routed || ggml_k_routed || fp8_routed) && tokens > 1));
     nvtx::ScopedRange moe_range(use_prefill   ? nvtx::Name::SparseMoePrefill
                                 : use_small_t ? nvtx::Name::SparseMoeSmallT
                                               : nvtx::Name::SparseMoeDecode,
@@ -893,10 +922,11 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
                        .workspace_bytes;
     } else if (use_small_t) {
         // Wide rounds run as slices, so the workspace only has to hold the widest one.
-        required =
-            detail::resolve_sparse_moe_small_t_plan(geometry, small_t_first_slice(tokens), gate_up,
-                                                    down)
-                .workspace_bytes;
+        required = small_t_adapters
+                       ? detail::sparse_moe_small_t_workspace_bytes(geometry, small_t_first_slice(tokens), true)
+                       : detail::resolve_sparse_moe_small_t_plan(geometry, small_t_first_slice(tokens), gate_up,
+                                                                 down)
+                             .workspace_bytes;
     } else {
         required = detail::sparse_moe_decode_workspace_bytes(geometry, adapters ? tokens : 1,
                                                              adapter_grouped);
@@ -916,7 +946,36 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         prepared.shared_output = workspace.alloc(DType::BF16, {geometry.hidden, tokens});
         auto shared_scope = workspace.scope();
         Tensor activation = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
-        if (routing == SparseMoeRouting::WidthInvariant) {
+        // A BF16 shared expert's own adapters (family::bind_lora_moe): gate / up deltas onto the two projections
+        // before the SwiGLU, the down delta onto the shared output. linear_swiglu runs a BF16 pair as these same two
+        // projections and silu_mul, so an adapter round keeps the base round's arithmetic around its deltas.
+        const LoraBank* shared_banks[3] = {nullptr, nullptr, nullptr};
+        if (lora_active() && adapter_round.valid() && weights.shared_gate_up.qtype == QType::BF16_CTRL) {
+            const LoraStore& store = lora_store_for_current_device();
+            shared_banks[0] = store.find(weights.shared_gate_up.qdata, kSharedExpertGatePort);
+            shared_banks[1] = store.find(weights.shared_gate_up.qdata, kSharedExpertUpPort);
+            shared_banks[2] = store.find(weights.shared_down.qdata, kSharedExpertDownPort);
+        }
+        static const Tensor kNoIds{};
+        const Tensor& round_ids = adapter_round.slots != nullptr ? *adapter_round.slots : kNoIds;
+        const std::int32_t* round_uniform = adapter_round.uniform ? adapter_round.uniform_cell : nullptr;
+        if (shared_banks[0] != nullptr || shared_banks[1] != nullptr) {
+            auto gate_scope = workspace.scope();
+            Tensor gate = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
+            Tensor up = workspace.alloc(DType::BF16, {geometry.shared_intermediate, tokens});
+            linear_projections(x, {
+                {weights.shared_gate_up, gate, LinearPolicy::A16Only, 0},
+                {weights.shared_gate_up, up, LinearPolicy::A16Only, geometry.shared_intermediate},
+            }, &workspace, stream);
+            const LoraBank* live[2] = {};
+            Tensor* outs[2] = {};
+            std::int32_t pairs = 0;
+            if (shared_banks[0] != nullptr) { live[pairs] = shared_banks[0]; outs[pairs++] = &gate; }
+            if (shared_banks[1] != nullptr) { live[pairs] = shared_banks[1]; outs[pairs++] = &up; }
+            lora_delta_fused(x, live, outs, pairs, round_ids, round_uniform, const_cast<Tensor&>(adapter_round.scratch),
+                             stream);
+            silu_mul(gate, up, activation, stream);
+        } else if (routing == SparseMoeRouting::WidthInvariant) {
             // Keep the shared path's rounding boundary fixed for packed prefill
             // rounds too, including a final round containing just one token.
             auto gate_scope = workspace.scope();
@@ -932,6 +991,12 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         }
         linear(activation, weights.shared_down, prepared.shared_output, LinearPolicy::A16Only,
                workspace, stream);
+        if (shared_banks[2] != nullptr) {
+            const LoraBank* live[1] = {shared_banks[2]};
+            Tensor* outs[1] = {&prepared.shared_output};
+            lora_delta_fused(activation, live, outs, 1, round_ids, round_uniform,
+                             const_cast<Tensor&>(adapter_round.scratch), stream);
+        }
     }
     if (use_prefill) {
         if (trtllm_adapters) {
@@ -961,6 +1026,19 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
         return;
     }
     if (use_small_t) {
+        if (small_t_adapters) {
+            const auto& store = lora_store_for_current_device();
+            detail::SparseMoeRoutedAdapters& routed = prepared.routed_adapters;
+            routed.banks       = adapters;
+            routed.slots       = adapter_round.slots ? static_cast<const std::int32_t*>(adapter_round.slots->data)
+                                                     : adapter_round.uniform_cell;
+            routed.slot_stride = adapter_round.slots ? 1 : 0;
+            routed.slot_count  = store.slots();
+            routed.rank        = store.max_rank();
+            if (routed.slots == nullptr) {
+                throw std::logic_error("sparse_moe: an adapter round without its slot selection");
+            }
+        }
         for (std::int32_t offset = 0; offset < tokens;) {
             std::int32_t slice = std::min(small_t_first_slice(tokens - offset), resolve_tokens);
             if (tokens - offset - slice == 1) { --slice; }
@@ -968,7 +1046,7 @@ void sparse_moe(const Tensor& x, const Tensor& router_x, const SparseMoeWeights&
             const detail::SparseMoeSmallTPlan plan =
                 detail::resolve_sparse_moe_small_t_plan(geometry, slice, gate_up, down);
             const detail::SparseMoeSmallTWorkspace views =
-                detail::allocate_sparse_moe_small_t_workspace(workspace, geometry, slice);
+                detail::allocate_sparse_moe_small_t_workspace(workspace, geometry, slice, small_t_adapters);
             const Tensor x_slice      = x.slice(1, offset, slice);
             const Tensor router_slice = router_x.slice(1, offset, slice);
             Tensor destination_slice  = destination.slice(1, offset, slice);

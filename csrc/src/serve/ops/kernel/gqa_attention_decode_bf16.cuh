@@ -12,6 +12,7 @@
 #include <math_constants.h>
 
 #include "ops/kernel/gqa_attention_decode.cuh"
+#include "ops/kernel/gqa_attention_kv_fp4.cuh"
 #include "ops/kernel/gqa_attention_kv_quant.cuh"
 
 #include <cstdint>
@@ -148,24 +149,30 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                   "lane columns are for batched launches over a populated cache");
 
     constexpr bool kFp8Cache = GqaKvIsFp8<CacheT>::value;
-    static_assert(kFp8Cache || sizeof(CacheT) == sizeof(__nv_bfloat16),
-                  "KV cache storage must be bf16 or e4m3 codes");
+    // Packed FP4 rows (gqa_attention_kv_fp4.cuh) widen to the BF16 values the round trip made, so
+    // everything past the stage below is the BF16 cache's arithmetic on the same operands.
+    constexpr bool kFp4Cache = GqaKvIsFp4<CacheT>::value;
+    static_assert(kFp8Cache || kFp4Cache || sizeof(CacheT) == sizeof(__nv_bfloat16),
+                  "KV cache storage must be bf16, e4m3 codes or packed FP4 rows");
 
-    // One 8-value K/V pair from the cache into the swizzled shared tile. The
-    // bf16 cache moves the bytes asynchronously and untouched; the e4m3 cache
-    // has to widen them, so it loads and converts inline. That costs the
+    // One 8-value K/V pair from the cache into the swizzled shared tile, `off` the element offset
+    // of the BF16 plane's layout. The bf16 cache moves the bytes asynchronously and untouched; the
+    // e4m3 and FP4 caches have to widen them, so they load and convert inline. That costs the
     // async stage, but the surrounding loop commits and waits on every tile
     // rather than pipelining across them, so nothing was being overlapped.
-    const auto stage_cache_pair = [](__nv_bfloat16* k_dst, __nv_bfloat16* v_dst,
-                                     const CacheT* k_src, const CacheT* v_src) {
+    const auto stage_cache_pair = [&](__nv_bfloat16* k_dst, __nv_bfloat16* v_dst,
+                                      std::int64_t off) {
         if constexpr (kFp8Cache) {
-            const int2 k_raw = load_vec<int2>(k_src);
-            const int2 v_raw = load_vec<int2>(v_src);
+            const int2 k_raw = load_vec<int2>(&cache_k[off]);
+            const int2 v_raw = load_vec<int2>(&cache_v[off]);
             store_vec(k_dst, gqa_kv_dequant_fp8x8_raw(k_raw));
             store_vec(v_dst, gqa_kv_dequant_fp8x8_raw(v_raw));
+        } else if constexpr (kFp4Cache) {
+            store_vec(k_dst, gqa_kv_fp4_dequant8<Geometry::HeadDim>(cache_k, off));
+            store_vec(v_dst, gqa_kv_fp4_dequant8<Geometry::HeadDim>(cache_v, off));
         } else {
-            sinfer::ops::cp_async<16>(k_dst, k_src);
-            sinfer::ops::cp_async<16>(v_dst, v_src);
+            sinfer::ops::cp_async<16>(k_dst, &cache_k[off]);
+            sinfer::ops::cp_async<16>(v_dst, &cache_v[off]);
         }
     };
 
@@ -382,7 +389,27 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                    : -1;
     };
 
-    if constexpr (CacheInput::writes_cache) {
+    if constexpr (CacheInput::writes_cache && kFp4Cache) {
+        // As below, a block of 16 values at a time: the block shares its scale. The round's own
+        // keys are then read from input below, whose values the packed row holds exactly.
+        constexpr int kBlock = kGqaKvFp4Block;
+        const int append_chunks = !QResident || row_base == 0 ? valid_tokens * (D / kBlock) : 0;
+        for (int chunk = tid; chunk < append_chunks; chunk += Threads) {
+            const int token = chunk / (D / kBlock);
+            const int d     = (chunk - token * (D / kBlock)) * kBlock;
+            const int p_tok = pos[token];
+            if (p_tok >= split_start && p_tok < split_end && p_tok >= 0 &&
+                p_tok < logical_capacity) {
+                const std::int64_t new_off = gqa_kv_new_index<Geometry>(kv_head, d, token);
+                const int physical_page    = paged_kv_physical_page(block_table, p_tok);
+                const std::int64_t cache_off =
+                    gqa_cache_index<Geometry>(physical_page, kv_head, d, p_tok & kPagedKVPageMask);
+                gqa_kv_fp4_store16<D>(cache_k, cache_off, &input.k[new_off]);
+                gqa_kv_fp4_store16<D>(cache_v, cache_off, &input.v[new_off]);
+            }
+        }
+        __syncthreads();
+    } else if constexpr (CacheInput::writes_cache) {
         // The owning split writes each new row. Current attention reads those rows directly from
         // input below, so no split depends on another split's cache write. Of a head's row parts
         // the first writes.
@@ -551,12 +578,12 @@ __global__ void gqa_attention_small_t_tc_partial_bf16_kernel(
                     } else {
                         const std::int64_t off = gqa_cache_index<Geometry>(
                             physical_page, kv_head, d, key & kPagedKVPageMask);
-                        stage_cache_pair(k_dst, v_dst, &cache_k[off], &cache_v[off]);
+                        stage_cache_pair(k_dst, v_dst, off);
                     }
                 } else {
                     const std::int64_t off = gqa_cache_index<Geometry>(physical_page, kv_head, d,
                                                                        key & kPagedKVPageMask);
-                    stage_cache_pair(k_dst, v_dst, &cache_k[off], &cache_v[off]);
+                    stage_cache_pair(k_dst, v_dst, off);
                 }
             } else {
                 store_vec(k_dst, make_int4(0, 0, 0, 0));

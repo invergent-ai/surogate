@@ -175,6 +175,9 @@ struct SequenceCapacityCurve {
     /// Window KV: main pages every allocation is charged for an elastic window class, per lane (0 without
     /// one). A pipeline shares real KV between stages whose charges differ (runtime/engine/pipeline_kv_share.h).
     std::uint32_t window_lane_charge_pages           = 0;
+    /// The CUDA-graph allowance inside every reservation of this curve (it does not depend on the page count): the
+    /// room an MTP plan's adapter banks may take before they count against the KV (kv_sizing_free_bytes).
+    std::size_t graph_allowance_bytes                = 0;
 
     [[nodiscard]] std::size_t reservation_bytes(std::uint32_t main_page_groups) const;
     [[nodiscard]] std::uint32_t resolved_tokens(std::uint32_t main_page_groups) const;

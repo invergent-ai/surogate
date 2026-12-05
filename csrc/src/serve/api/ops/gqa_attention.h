@@ -289,4 +289,15 @@ void set_prompt_attention_fp8_query(bool enabled) noexcept;
 /// bf16 over V widened to bf16.
 [[nodiscard]] bool prompt_attention_fp8_pv() noexcept;
 
+/**
+ * Prompt attention over a packed FP4 cache lands each key block's packed rows in shared memory a
+ * block ahead (cp.async) and widens them there between the MMAs, as the e4m3 cache's raw pipeline
+ * does; the bits are the BF16 cache's either way. On by default;
+ * SUROGATE_SERVE_PROMPT_ATTENTION_FP4_STAGED=0 starts the process with the earlier widening from
+ * global memory as each tile is staged (for A/B). Process-wide; a relaxed atomic, read at each
+ * launch.
+ */
+void set_prompt_attention_fp4_staged(bool enabled) noexcept;
+[[nodiscard]] bool prompt_attention_fp4_staged() noexcept;
+
 } // namespace sinfer::ops

@@ -115,10 +115,11 @@ inline void bind_lora_moe(ops::LoraStore& store, int layer, const ops::SparseMoe
     using Binding = ops::LoraStore::ModuleBinding;
     std::vector<Binding> table;
     // A shared expert on the native route (a release's BF16 one, Qwen4's; or GGML blocks) is
-    // computed outside the routing kernels and takes no delta, and the W4A4 expert route that
-    // serves an NVFP4 mixture's adapter rounds applies no router delta. Such a mixture binds its
-    // routed experts only: the router, the shared gate and the shared expert are refused by name
-    // and their table entries stay empty, so every route reads "no bank" for them.
+    // computed outside the routing kernels, and the W4A4 expert route that serves an NVFP4 mixture's
+    // adapter rounds applies no router delta. Such a mixture binds its routed experts in the table:
+    // the router and the shared gate are refused by name and their table entries stay empty, so
+    // every route reads "no bank" for them. A BF16 shared expert takes its own adapters where the
+    // native route computes it (below); a GGML one is refused by name.
     if (ops::detail::native_shared(weights)) {
         const std::string reason =
             "this mixture's shared expert runs on the native route and its adapter rounds apply "
@@ -127,9 +128,32 @@ inline void bind_lora_moe(ops::LoraStore& store, int layer, const ops::SparseMoe
                                        "feed_forward.gate", "shared_expert_gate", "mlp.shared_expert_gate"}) {
             store.register_layer_refusal(layer, name, reason);
         }
-        for (const std::string prefix : {"mlp.shared_expert.", "mlp.shared_experts."}) {
-            for (const std::string part : {"gate_proj", "up_proj", "down_proj", "gate_up_proj"}) {
-                store.register_layer_refusal(layer, prefix + part, reason);
+        const bool bf16_shared = g.has_shared() && weights.shared_gate_up.qtype == QType::BF16_CTRL &&
+                                 weights.shared_down.qtype == QType::BF16_CTRL;
+        if (bf16_shared) {
+            // A release's BF16 shared expert (Qwen4): its projections take their deltas where the native route
+            // computes them (ops::sparse_moe: gate / up before the SwiGLU, down onto the shared output), keyed by
+            // the projection weights themselves, outside the routing kernels' bank table.
+            const int width = g.shared_intermediate;
+            const Binding gate{weights.shared_gate_up.qdata, ops::kSharedExpertGatePort, g.hidden, width};
+            const Binding up{weights.shared_gate_up.qdata, ops::kSharedExpertUpPort, g.hidden, width};
+            const Binding down{weights.shared_down.qdata, ops::kSharedExpertDownPort, width, g.hidden};
+            for (const std::string prefix : {"mlp.shared_expert.", "mlp.shared_experts."}) {
+                // The checkpoint's own names; it has no fused gate_up projection to name a row order by.
+                store.register_module(layer, prefix + "gate_proj", gate);
+                store.register_module(layer, prefix + "up_proj", up);
+                store.register_module(layer, prefix + "down_proj", down);
+                store.register_layer_refusal(layer, prefix + "gate_up_proj",
+                                             "this checkpoint's shared expert has separate gate_proj / up_proj");
+            }
+            store.register_base(gate.key, gate.port, {{weights.shared_gate_up, 0, 0, width}});
+            store.register_base(up.key, up.port, {{weights.shared_gate_up, width, 0, width}});
+            store.register_base(down.key, down.port, {{weights.shared_down, 0, 0, g.hidden}});
+        } else {
+            for (const std::string prefix : {"mlp.shared_expert.", "mlp.shared_experts."}) {
+                for (const std::string part : {"gate_proj", "up_proj", "down_proj", "gate_up_proj"}) {
+                    store.register_layer_refusal(layer, prefix + part, reason);
+                }
             }
         }
         table.push_back({});

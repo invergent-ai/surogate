@@ -36,6 +36,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -235,6 +236,7 @@ DType kv_storage_dtype(KvCacheStorage storage) {
     case KvCacheStorage::BFloat16: return DType::BF16;
     case KvCacheStorage::Int8Group64: return DType::I8;
     case KvCacheStorage::Fp8E4M3: return DType::FP8_E4M3FN;
+    case KvCacheStorage::Fp4E2M1: return kPagedKVFp4Dtype;
     case KvCacheStorage::Auto: break; // resolved against the geometry before this
     }
     throw std::invalid_argument("KV cache storage must be resolved before it is a dtype");
@@ -674,6 +676,22 @@ std::size_t post_mixer_workspace_capacity(const SequencePlanImpl& plan, family::
         return Target::post_mixer_workspace_capacity_bytes(
             plan.geometry, plan.weights_profile, phase, first, last);
     }
+}
+
+/// The most merged tokens ONE vision item is planned for. The frontend admits at most 32,768 for all
+/// the images of a request together, but the tower encodes one item at a time
+/// (request_plan_impl.h checks each against the workspace), and the registry gives a Qwen-VL tower
+/// the largest image its artifact's pixel processor makes as max_image_tokens
+/// (declared_vision_geometry). Sizing for 32,768 there reserved 1.24 GiB more than any image can
+/// use: Qwen4 (16,384 at most) did not start at 262,144 with MTP and the tower on the card.
+/// Gemma, Inkling and Muse towers bound their own items (vision_tower.cpp) and, with SigLIP2 and
+/// encoder-free towers, keep 32,768 here.
+[[nodiscard]] inline std::uint32_t planned_vision_item_tokens(const family::VisionGeometry& g) noexcept {
+    constexpr std::uint32_t kFrontendMergedLimit = 32768;
+    const bool qwen_vl = !g.muse_glimmer && !g.inkling && !g.gemma_version && !g.siglip2 && !g.encoder_free;
+    return qwen_vl && g.max_image_tokens > 0
+               ? std::min(kFrontendMergedLimit, static_cast<std::uint32_t>(g.max_image_tokens))
+               : kFrontendMergedLimit;
 }
 
 WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
@@ -1189,9 +1207,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     if (plan.features.vision) {
-        constexpr std::uint32_t kFrontendMergedLimit  = 32768;
         constexpr std::uint32_t kFrontendSegmentLimit = 768 / 2;
-        const std::uint32_t merged = std::min(plan.capacity, kFrontendMergedLimit);
+        const std::uint32_t merged = std::min(plan.capacity, planned_vision_item_tokens(plan.vision_geometry));
         // Reserve the workspace of the tower declared by this checkpoint.
         out.vision_encode          = schedule::VisionContext::workspace_capacity_bytes(
             plan.vision_geometry, merged,
@@ -1375,7 +1392,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->workspace           = build_workspace_plan(*impl);
     if (impl->features.vision) {
         constexpr std::uint32_t kFrontendMergedLimit = 32768;
-        const std::uint32_t merged = std::min({impl->capacity, kFrontendMergedLimit, impl->vision_geometry.gemma_version ? static_cast<std::uint32_t>(impl->vision_geometry.max_image_tokens) : kFrontendMergedLimit});
+        const std::uint32_t merged = std::min({impl->capacity, planned_vision_item_tokens(impl->vision_geometry), impl->vision_geometry.gemma_version ? static_cast<std::uint32_t>(impl->vision_geometry.max_image_tokens) : kFrontendMergedLimit});
         const family::VisionGeometry& vision = impl->vision_geometry;
         impl->request_transient_capacity_bytes =
             schedule::VisionContext::encoding_transient_bytes(vision, merged,
@@ -1516,6 +1533,28 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
         throw std::invalid_argument("vision planning requires the checkpoint's vision geometry");
     }
     const KvCacheStorage kv_storage = resolve_kv_storage(options.kv_cache, geometry, device.sm());
+    if (kv_storage == KvCacheStorage::Fp4E2M1) {
+        // The packed rows hold FP4 values exactly; values that never went through the round trip
+        // would be rounded on the way in and read back different from the round's own keys.
+        const char* forced = std::getenv("SUROGATE_SERVE_KV_FP4_ROUND_TRIP");
+        const bool round_trip = forced != nullptr ? std::string_view(forced) == "1"
+                                                  : geometry.kv_fp4_round_trip != 0;
+        if (!round_trip) {
+            throw std::invalid_argument(
+                "--kv-cache-dtype fp4 stores the model's own FP4 K/V; this checkpoint does not read "
+                "its K/V through the FP4 round trip (geometry.kv_fp4_round_trip)");
+        }
+        // The kernels over packed rows are built for one attention geometry only (kGqaKvFp4Served in
+        // ops/kernel/gqa_attention_kv_fp4.cuh); refuse others here, before any cache fill runs.
+        if (geometry.head_dim != 256 || geometry.query_heads != 16 || geometry.kv_heads != 2) {
+            throw std::invalid_argument(
+                "--kv-cache-dtype fp4 is served for 16 query heads over 2 KV heads of 256 only");
+        }
+        // Hopper prefills through FA3, which reads no packed rows.
+        if (device.sm() == 90) {
+            throw std::invalid_argument("--kv-cache-dtype fp4 is not served on Hopper (sm_90)");
+        }
+    }
     SequencePlanningInputs inputs{
         .weights_profile = weights_profile,
         .geometry        = geometry,
@@ -1657,6 +1696,7 @@ make_sequence_planner_impl(DeviceContext& device, const EngineOptions& options,
           .minimum_device_reservation_bytes     = planner->minimum->device_reservation_bytes,
           .bytes_per_additional_main_page_group = 0,
           .window_lane_charge_pages             = planner->minimum->persistent.kv_window_lane_charge_pages,
+          .graph_allowance_bytes                = planner->minimum->graph_allowance_bytes,
     };
     if (minimum_pages < maximum_pages) {
         auto adjacent = build_sequence_candidate(inputs, minimum_pages + 1U);

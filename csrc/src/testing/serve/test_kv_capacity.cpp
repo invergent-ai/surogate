@@ -116,6 +116,23 @@ int main() {
         failures += check(sinfer::runtime::kv_sizing_free_bytes(automatic_policy, SpeculativeBackend::Mtp,
                                                                 1360, 1000) == 1360,
                           "an MTP automatic KV capacity must be sized as before the banks");
+        // MTP counts the banks beyond its graph allowance (2026-12-05: Qwen4-35B-A3B, 8 lanes, ~2.4 GiB of banks
+        // against a 656 MiB allowance, refused to start at 131,072 / 262,144 tokens).
+        failures += check(sinfer::runtime::kv_sizing_free_bytes(automatic_policy, SpeculativeBackend::Mtp,
+                                                                1360, 1000, 500) == 1360,
+                          "MTP banks inside the graph allowance must not count");
+        failures += check(sinfer::runtime::kv_sizing_free_bytes(automatic_policy, SpeculativeBackend::Mtp,
+                                                                1360, 1000, 360) == 1360,
+                          "MTP banks equal to the graph allowance must not count");
+        failures += check(sinfer::runtime::kv_sizing_free_bytes(automatic_policy, SpeculativeBackend::Mtp,
+                                                                1360, 1000, 100) == 1100,
+                          "MTP banks beyond the graph allowance must count");
+        failures += check(sinfer::runtime::kv_sizing_free_bytes(automatic_policy, SpeculativeBackend::Mtp,
+                                                                1360, 1360, 0) == 1360,
+                          "an MTP engine without adapters must size as it always did");
+        failures += check(sinfer::runtime::kv_sizing_free_bytes(explicit_policy, SpeculativeBackend::Mtp,
+                                                                1360, 1000, 0) == 1360,
+                          "an explicit MTP capacity must be checked as before the banks");
         failures += check(sinfer::runtime::kv_sizing_free_bytes(automatic_policy, SpeculativeBackend::DFlash,
                                                                 1360, 1000) == 1000,
                           "a DFlash automatic KV capacity must count the adapter banks");

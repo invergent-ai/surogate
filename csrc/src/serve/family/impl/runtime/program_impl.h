@@ -1251,11 +1251,17 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
         // begin and its first chunk, so the chunk started from the other prompt's recurrent
         // state — the "capital of France in a primes answer" blends, and (through an eager
         // mixed continuation reading the lane slot instead) the invalid-UTF-8 crashes.
+        // Under the draft head the graph replays the trunk and the head's prompt pass runs eagerly after each
+        // chunk (TextContext::prefill_impl), so a prompt that prepares the head takes the graphs too: its trunk
+        // arithmetic is then the one an engine without the head computes. On where the target declares
+        // mtp_prompt_graphs for the checkpoint; SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides (family::mtp_prefill_graphs).
+        const bool head_graph = speculative_backend == SpeculativeBackend::Mtp && family::mtp_prefill_graphs<Variant>(cfg);
         const bool prefill_uses_graph = prefill_graphs.has_value() &&
-                                        (speculative_backend == SpeculativeBackend::None || request_plan.target_only) &&
+                                        (speculative_backend == SpeculativeBackend::None || request_plan.target_only ||
+                                         head_graph) &&
                                         !request_plan.gpu_prefix && !request_plan.save_gpu_prefix &&
-                                        !request_plan.vision && !request_plan.prepare_mtp && !prompt.has_media() &&
-                                        base < prompt_tokens;
+                                        !request_plan.vision && (!request_plan.prepare_mtp || head_graph) &&
+                                        !prompt.has_media() && base < prompt_tokens;
 
         if (request_plan.rewrite_checkpoint_action == RewriteCheckpointAction::CaptureNew &&
             !acquire_rewrite_checkpoint(sequence)) {
@@ -3016,9 +3022,14 @@ void ProgramImplCore::prepare_graphs() {
     // DFlash engines also serve target-only decision readouts. Capture the ordinary
     // target prefill body for those requests; reasoning prefills keep their feature sink.
     // A visit-schedule target's prefill / mixed graph bodies are not wired yet.
+    // MTP engines whose target declares mtp_prompt_graphs for the checkpoint replay the same trunk graphs (the head's
+    // prompt pass runs eagerly after each chunk); SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides
+    // (family::mtp_prefill_graphs).
+    const bool mtp_prefill_graphs = family::mtp_prefill_graphs<Variant>(cfg);
     if (!prefill_graph_vetoed && !family::visit_schedule<Variant>() &&
         (speculative_backend == SpeculativeBackend::None ||
-                                 speculative_backend == SpeculativeBackend::DFlash)) {
+         speculative_backend == SpeculativeBackend::DFlash ||
+         (speculative_backend == SpeculativeBackend::Mtp && mtp_prefill_graphs))) {
         // The fp4 cutlass epilogue's device alpha scalar initializes lazily
         // with a synchronous copy; force it now so no captured body ever
         // triggers that init mid-capture (capture would be invalidated).
@@ -3044,10 +3055,13 @@ void ProgramImplCore::prepare_graphs() {
         // would bake the int8 fallback into the graph). Runs inside the
         // dummy-row window on the scratch state slot; the state/page zeroing
         // below cleans up after it.
+        // The captured bodies are the trunk's; an MTP engine's card carries no head (it would run the head's prompt
+        // pass in the warmup chunk), whose pass runs eagerly after every replay.
         schedule::TextContext capture_card(device, model, work, {},
                                            decoder->linear_attention, io, prefill_hidden,
                                            prefill_chunk, 0, {}, &decoder->text_kv,
-                                           decoder->mtp_cache());
+                                           speculative_backend == SpeculativeBackend::Mtp ? nullptr
+                                                                                          : decoder->mtp_cache());
         capture_card.set_ple_state(&decoder->ple);
         // A pipeline stage warms up and captures its own layer span only (the other
         // layers are not materialised on this device).
@@ -5969,6 +5983,7 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
     out.kv_capacity = kv_capacity;
     out.kv_cache = kv_dtype == DType::BF16        ? KvCacheStorage::BFloat16
                    : kv_dtype == DType::FP8_E4M3FN ? KvCacheStorage::Fp8E4M3
+                   : kv_dtype == kPagedKVFp4Dtype  ? KvCacheStorage::Fp4E2M1
                                                    : KvCacheStorage::Int8Group64;
     DeviceArena& weights = *model.weights_arena;
     out.weights = ArenaMemorySummary{weights.capacity(), weights.used(), weights.peak_used()};

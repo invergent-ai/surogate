@@ -2783,6 +2783,16 @@ private:
                                            [&] { return stopping_; });
                     }
                 }
+                if (const std::size_t gate = debug_admit_gate(); gate != 0 && !stopping_ && !pending_.empty()) {
+                    bool active = false;
+                    for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                        active = active || slots_[lane] != nullptr;
+                    }
+                    if (!active && pending_.size() < gate) {
+                        queue_cv_.wait_for(lock, std::chrono::seconds(20),
+                                           [&] { return stopping_ || pending_.size() >= gate; });
+                    }
+                }
                 if (stopping_) {
                     lock.unlock();
                     fail_all(std::make_exception_ptr(RequestError(
@@ -2882,10 +2892,13 @@ private:
                         const char* value = std::getenv("SUROGATE_SERVE_DFLASH_PACKED_PREFILL");
                         return value != nullptr && std::string(value) == "1";
                     }();
+                    // An MTP engine packs staged prompts where its target declares mtp_prompt_graphs for the checkpoint;
+                    // SUROGATE_SERVE_MTP_PACKED_PREFILL=0 / 1 overrides (family::mtp_packed_prefill).
+                    const bool kPackMtp = instance_.program->mtp_packs_prefill();
                     const bool candidate_readout = dflash_candidate_readout(
                         speculative_backend_, slots_[prefill_lanes_.front()]->options.execution);
                     if (can_pack_prefill_only(speculative_backend_, candidate_readout, kPackDFlash,
-                                             !membership.empty(), previous_unit_was_decode)) {
+                                             !membership.empty(), previous_unit_was_decode, kPackMtp)) {
                         // Prefill the staged prompts without a decode row. A DFlash readout
                         // pack alternates with active reasoning instead of entering its verify
                         // round. Prefill the staged prompts together (#14), in
@@ -2894,8 +2907,11 @@ private:
                         // token, or a shape mixed rounds do not support -- takes a step of its
                         // own; otherwise it and the staged prompts of its kind (generating,
                         // or target-only readouts) share a round. A prompt with no company keeps the
-                        // single-lane path and its prefill graphs. Other speculative engines keep
-                        // the single-lane path: their packed shapes are not validated.
+                        // single-lane path and its prefill graphs. An MTP engine of a target that declares
+                        // mtp_prompt_graphs packs as well (the head aligned per segment; each prompt then
+                        // finishes with its zero-suffix step); other MTP engines keep the single-lane path;
+                        // DFlash keeps the single-lane path unless opted in: its packed shapes are not
+                        // validated.
                         const std::uint32_t front = prefill_lanes_.front();
                         std::size_t packable = 0;
                         if (instance_.program->mixed_round_supported(front, 0)) {
@@ -3141,6 +3157,20 @@ private:
             return std::clamp(std::strtod(raw, nullptr), 0.0, 0.9);
         }();
         return share;
+    }
+
+    /// Debug, for tests of batch composition (SUROGATE_SERVE_DEBUG_ADMIT_GATE=N, N >= 2; unset or < 2: off, no
+    /// effect): while no lane holds a request, admission waits until N requests are pending (each wait at most
+    /// 20 s), so a test's N requests are admitted in one pass and staged in arrival order -- the rounds they then
+    /// share are fixed by their lengths, order and options, not by when their HTTP requests landed.
+    static std::size_t debug_admit_gate() {
+        static const std::size_t gate = [] {
+            const char* raw = std::getenv("SUROGATE_SERVE_DEBUG_ADMIT_GATE");
+            if (raw == nullptr || *raw == '\0') { return std::size_t{0}; }
+            const long parsed = std::strtol(raw, nullptr, 10);
+            return parsed > 1 ? static_cast<std::size_t>(parsed) : std::size_t{0};
+        }();
+        return gate;
     }
 
     static std::uint32_t mixed_prefill_batch_wait_rounds() {

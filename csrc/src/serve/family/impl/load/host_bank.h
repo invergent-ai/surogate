@@ -17,6 +17,7 @@
 #include "artifact/reader.h"
 #include "artifact/typed_binding.h"
 #include "core/tensor.h"
+#include "family/impl/load/shared_host_copy.h"
 
 #include <cstddef>
 #include <memory>
@@ -78,6 +79,10 @@ struct HostObjectPlan {
     /// neither a mapping of the file itself, which is file-backed, nor read-only memory here.)
     std::string shared_file;
     std::uint64_t shared_file_offset = 0;
+    /// The stretch's identity, from the descriptor the mapping reads (artifact::Reader::
+    /// source_descriptor): the name of the host's copy and what its trailer must say. Without it
+    /// (`shared_identity.bytes == 0`) the object keeps a private copy.
+    detail::SharedCopyIdentity shared_identity{};
     artifact::TensorDescriptor source_tensor{};
     bool generic_decode = false;
     std::int32_t swap_half_rows = 0;

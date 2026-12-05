@@ -57,7 +57,7 @@ can run together.
 | `--max-model-len N\|auto` | `auto` | Context limit per request; `auto` fits available GPU memory up to the model's maximum |
 | `--rope-scaling JSON` | off | Extend the context with YaRN (see [Context past the model's native length](#context-past-the-models-native-length)) |
 | `--kv-capacity N\|auto` | follows context | Total cache capacity in tokens; `auto` sizes from free GPU memory, leaving 1024 MiB |
-| `--kv-cache-dtype auto\|fp8\|bf16\|int8` | `auto` | Choose cache precision automatically for the model, or force a specific format |
+| `--kv-cache-dtype auto\|fp8\|bf16\|fp4\|int8` | `auto` | Choose cache precision automatically for the model, or force a specific format. `fp4` stores the model's own FP4 K/V packed (E2M1 codes + one E4M3 scale per 16 values, 0.28x BF16's bytes) and is only accepted for checkpoints that read their K/V through the FP4 round trip (Qwen4-35B-A3B); outputs are the same bits as BF16 storage |
 | `--kv-cache-dtype-skip-layers L,...` | none | Keep the listed attention layers' cache at BF16 |
 | `--elastic-kv` | on | Grow cache memory use with demand |
 | `--no-elastic-kv` | off | Reserve the full cache in GPU memory instead of growing memory use with demand |
@@ -334,6 +334,7 @@ precisions. Force `q4` only when you want the RAM saving from reducing wider wei
 | Route | What runs the routed experts |
 |---|---|
 | `auto` (default) | Rounds of two or more tokens: the FP4-activation (W4A4) runner, fastest in prefill. One-token rounds and adapter rounds: BF16-activation (W4A16) kernels |
+| `hybrid` | Rounds of 47 or more tokens (prefill chunks): the W4A4 runner. Rounds of 1-46 tokens (decode, MTP verify, decode rounds of several requests): the W4A16 kernels, adapter rounds included |
 | `w4a16` | The BF16-activation kernels at every round width |
 | `marlin` | The experts are rewritten into Marlin tiles at load and every width runs on BF16 activations, with grouped tensor-core GEMMs; adapter deltas run on the same expert tiles |
 
@@ -347,6 +348,19 @@ gives it, with a fat tail. One RTX 5090 serving Surogate3.7-35B-A3B with MTP 2, 
 | `auto` | 2,238 / 26,498 | 714 / 4,742 | 0.0117 |
 | `w4a16` | 1,469 / 2,654 | — | 0.0054 |
 | `marlin` | 2,224 / 19,218 | 1,728 / 14,418 | 0.0053–0.0060 |
+
+`hybrid` keeps `auto`'s prefill speed and gives every narrow round W4A16 arithmetic. On one
+RTX 5090 serving Qwen4-35B-A3B (NVFP4, MTP 2, FP4 K/V cache, 262,144 context):
+
+| Route | Prefill tok/s, 8k / 64k prompts | Decode tok/s, 1 request | Aggregate, 4 / 8 requests |
+|---|---|---|---|
+| `auto` | 13,686 / 3,862 | 163.6 | 466 / 784 |
+| `hybrid` | 13,325 / 3,853 | 170.7 | 457 / 702 |
+| `w4a16` | 2,685 / 1,786 | 171.2 | 457 / 706 |
+
+Teacher-forced on an independent text, Qwen4-35B-A3B's rounds on W4A16 kernels scored about
+0.03 nat per token better than its W4A4 rounds. An explicit `--moe-route hybrid` takes precedence
+over `SUROGATE_SERVE_MOE_TRTLLM_MIN`.
 
 Use `marlin` when the server serves adapters, and wherever decode and prefill log-probabilities
 are compared (RL rollouts, KL panels). A trainer re-scoring the server's rollouts under an
@@ -520,7 +534,7 @@ LoRA and DoRA adapters support the following modules, where they exist in the ch
 | Gemma 3/4 vision | Patch, attention and MLP projections; Gemma 4 output projection |
 | Routed experts on supported MoE models | Each expert's `gate_proj`, `up_proj`, `down_proj`; LFM2 expert names `w1`, `w3`, `w2` are also accepted |
 | MoE router and shared expert | `mlp.gate` (or the checkpoint's `router.proj` / `feed_forward.gate`), `mlp.shared_expert_gate`, and the shared expert's `gate_proj`, `up_proj`, `down_proj`, where present |
-| Qwen4-35B-A3B | Routed experts only (`mlp.experts.E.gate_proj`, `up_proj`, `down_proj`), ranks that are multiples of 8 up to 32 (`--max-lora-rank`); its BF16 shared expert runs on the native route, and adapters naming the router, the shared gate or the shared expert are refused |
+| Qwen4-35B-A3B | Routed experts (`mlp.experts.E.gate_proj`, `up_proj`, `down_proj`), the BF16 shared expert (`mlp.shared_expert.gate_proj`, `up_proj`, `down_proj`), attention `q_proj`, `k_proj`, `v_proj`, `o_proj` and the linear-attention projections (`in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`, `out_proj`); ranks that are multiples of 8 up to 32 (`--max-lora-rank`). Adapters naming the router or the shared-expert gate, and a fused shared `gate_up_proj`, are refused |
 
 Keep the checkpoint's module paths, including expert numbers. Surogate's fused
 `gate_up_proj` adapter exports are also accepted. Expert adapters use separate A/B matrices
@@ -832,8 +846,14 @@ See [CPU embedding examples](serving-models.md#on-cpu).
 | `SUROGATE_SERVE_DFLASH_PACKED_PREFILL` | `1` lets a DFlash server prefill several waiting prompts in one round, as a server without speculation does; off by default. See [Preparing a DFlash pair](serving-models.md#preparing-a-dflash-pair) |
 | `SUROGATE_SERVE_MOE_TRTLLM_FUSED_FINALIZE` | `1` lets NVFP4 mixture experts add their outputs in the GEMM epilogue: up to about 3% faster, but the same request can then get slightly different answers from run to run; off by default |
 | `SUROGATE_SERVE_KV_FP4_ROUND_TRIP` | `0` or `1` overrides the artifact's K/V FP4 round trip (Qwen4-35B-A3B's full-attention K and V rounded to FP4 with one E4M3 scale per 16 values, as the model was trained). For A/B reads only; the artifact's own setting is the model's arithmetic |
-| `SUROGATE_SERVE_SHARED_HOST_FILES` | `1`: the engines on a host share one copy of a host-resident n-gram table (Qwen4-35B-A3B, Qwen3.8-Flash-Next) through a tmpfs file instead of pinning one each. The last engine that stops cleanly removes it; after a crash remove `surogate-host-*` from the directory by hand while no engine runs |
-| `SUROGATE_SERVE_SHARED_HOST_DIR` | Directory of those shared copies; default `/dev/shm`. A copy is used only if it is the same user's file that no other user can write |
+| `SUROGATE_SERVE_SHARED_HOST_FILES` | `1`: the engines on a host share one copy of a host-resident n-gram table (Qwen4-35B-A3B, Qwen3.8-Flash-Next) through a tmpfs file instead of pinning one each. The last engine that stops cleanly removes it; after a crash remove the directory's `surogate-host-<uid>/` by hand while no engine runs |
+| `SUROGATE_SERVE_SHARED_HOST_DIR` | Directory of those shared copies; default `/dev/shm`. It must not be writable by other users unless it has the sticky bit, as `/dev/shm` has. Copies live in its `surogate-host-<uid>/` subdirectory, which must be the user's own directory that no other user can enter or write; a copy is used only if it is the same user's complete file that no other user can write |
+| `SUROGATE_SERVE_QWEN4_NATIVE_CHAT` | `0` renders Qwen4-35B-A3B chat prompts with the checkpoint's compatibility template instead of the port of its own encoder (the default; token-exact with the release's encoder) |
+| `SUROGATE_SERVE_MTP_PREFILL_GRAPH` | `0` / `1` overrides whether MTP engines replay prefill CUDA graphs; on by default for Qwen4-35B-A3B (the checkpoint it was validated on), off for other models, Qwen3.8-Flash-Next included |
+| `SUROGATE_SERVE_MTP_PACKED_PREFILL` | `0` / `1` overrides whether MTP engines prefill several waiting prompts in one round; same defaults as the prefill graphs |
+| `SUROGATE_SERVE_PROMPT_ATTENTION_FP4_STAGED` | `0` makes prompt attention over a packed FP4 K/V cache widen the codes from global memory instead of staging them in shared memory (same results, slower; for A/B) |
+| `SUROGATE_SERVE_DEBUG_FORCED_TOKENS` | `1` accepts a request's `debug_forced_token_ids` (a list of token IDs the output must follow) for measurements of decode against prefill arithmetic; refused otherwise. Not for public endpoints |
+| `SUROGATE_SERVE_DEBUG_ADMIT_GATE` | `N` (2 or more): while no request is running, admission waits until N requests are pending (at most 20 s a wait), so tests can fix batch composition. Not for production |
 | `SUROGATE_SERVE_LORA_MODULES` | Comma-separated fragments of adapter module names, such as `experts.,shared_expert`. Only layer modules whose name contains one get an adapter bank; embeddings, the output head and a mixture's router and expert tables keep theirs. Projections without a bank keep their fused base kernels in adapter rounds and run no delta. An adapter that covers another module then fails to load, naming it. Unset: every module. See [LoRA adapters](#lora-adapters) |
 | `SUROGATE_SERVE_MARLIN_LORA_FAST` | `0` runs `--moe-route marlin`'s wide adapter rounds (more than 1,024 routed rows) on the earlier grouped kernels: the same results, slower prefill (9,836 instead of 14,418 tokens/s in the table under [NVFP4 expert route](#nvfp4-expert-route)). A fallback |
 | `SUROGATE_SERVE_PREFILL_GRAPH_BUDGET_MIB` | GPU memory for prefill and mixed-round CUDA graphs captured while serving; new shapes run without a graph once it is spent; default 512 MiB, 0 captures none |

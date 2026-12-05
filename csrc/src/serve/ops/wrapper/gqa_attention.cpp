@@ -36,6 +36,11 @@ bool supported_attention_shape(std::int32_t dim, std::int32_t queries, std::int3
            gqa_kv_shape_is_registered(dim, kv);
 }
 
+// A packed FP4 cache takes the BF16 cache's routes and resources: its kernels widen the codes into
+// the BF16 tiles and run the BF16 arithmetic on them (ops/kernel/gqa_attention_kv_fp4.cuh). FA3,
+// the generic kernel and DFlash's caches read no FP4 rows, and refuse it by its own dtype.
+DType route_dtype(DType dtype) { return dtype == kPagedKVFp4Dtype ? DType::BF16 : dtype; }
+
 bool optimized_decode_shape(std::int32_t dim, std::int32_t queries, std::int32_t kv, DType dtype) {
     // Keep the new 8q4 shape's existing INT8 support through the prompt kernel:
     // the INT8 decode schedule cannot distribute a query group of two.
@@ -118,8 +123,9 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
 std::uint32_t validate_cache(const PagedKVLayerView& cache, std::int32_t kv_heads, const char* op) {
     const std::int32_t head_dim = cache.head_dim;
     if ((cache.dtype != DType::BF16 && cache.dtype != DType::I8 &&
-         cache.dtype != DType::FP8_E4M3FN) ||
-        cache.num_kv_heads != kv_heads || !gqa_kv_shape_is_registered(head_dim, kv_heads)) {
+         cache.dtype != DType::FP8_E4M3FN && cache.dtype != kPagedKVFp4Dtype) ||
+        cache.num_kv_heads != kv_heads || !gqa_kv_shape_is_registered(head_dim, kv_heads) ||
+        (cache.dtype == kPagedKVFp4Dtype && head_dim % 16 != 0)) {
         throw std::invalid_argument(std::string(op) +
                                     ": invalid KV cache geometry or dtype (head dim " +
                                     std::to_string(head_dim) + ", " +
@@ -147,9 +153,10 @@ std::uint32_t validate_cache(const PagedKVLayerView& cache, std::int32_t kv_head
     if (cache.k_pages.dtype != code_dtype || cache.v_pages.dtype != code_dtype) {
         throw std::invalid_argument(std::string(op) + ": invalid KV cache code dtype");
     }
-    require_shape(cache.k_pages, head_dim, kPagedKVPageSize, kv_heads, physical_pages, op,
+    const std::int32_t row_extent = paged_kv_row_extent(cache.dtype, head_dim);
+    require_shape(cache.k_pages, row_extent, kPagedKVPageSize, kv_heads, physical_pages, op,
                   "cache k pages");
-    require_shape(cache.v_pages, head_dim, kPagedKVPageSize, kv_heads, physical_pages, op,
+    require_shape(cache.v_pages, row_extent, kPagedKVPageSize, kv_heads, physical_pages, op,
                   "cache v pages");
     require_contiguous_nonnull(cache.k_pages, op, "cache k pages");
     require_contiguous_nonnull(cache.v_pages, op, "cache v pages");
@@ -187,8 +194,9 @@ std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int3
                                    const char* op) {
     const std::int32_t head_dim = cache.head_dim;
     if ((cache.dtype != DType::BF16 && cache.dtype != DType::I8 &&
-         cache.dtype != DType::FP8_E4M3FN) ||
-        cache.num_kv_heads != kv_heads || !gqa_kv_shape_is_registered(head_dim, kv_heads)) {
+         cache.dtype != DType::FP8_E4M3FN && cache.dtype != kPagedKVFp4Dtype) ||
+        cache.num_kv_heads != kv_heads || !gqa_kv_shape_is_registered(head_dim, kv_heads) ||
+        (cache.dtype == kPagedKVFp4Dtype && head_dim % 16 != 0)) {
         throw std::invalid_argument(std::string(op) +
                                     ": invalid KV cache geometry or dtype (head dim " +
                                     std::to_string(head_dim) + ", " +
@@ -217,9 +225,10 @@ std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int3
     if (cache.k_pages.dtype != code_dtype || cache.v_pages.dtype != code_dtype) {
         throw std::invalid_argument(std::string(op) + ": invalid KV cache code dtype");
     }
-    require_shape(cache.k_pages, head_dim, kPagedKVPageSize, kv_heads, physical_pages, op,
+    const std::int32_t row_extent = paged_kv_row_extent(cache.dtype, head_dim);
+    require_shape(cache.k_pages, row_extent, kPagedKVPageSize, kv_heads, physical_pages, op,
                   "cache k pages");
-    require_shape(cache.v_pages, head_dim, kPagedKVPageSize, kv_heads, physical_pages, op,
+    require_shape(cache.v_pages, row_extent, kPagedKVPageSize, kv_heads, physical_pages, op,
                   "cache v pages");
     require_contiguous_nonnull(cache.k_pages, op, "cache k pages");
     require_contiguous_nonnull(cache.v_pages, op, "cache v pages");
@@ -286,6 +295,12 @@ void validate_attention_tensors(const Tensor& q, const Tensor& positions, const 
     const std::int32_t kv_heads = kv_heads_for_pair(head_dim, q_heads, cache.num_kv_heads);
     require_registered_shape(head_dim, q_heads, kv_heads, op);
     require_scale(scale, head_dim, op);
+    // The packed FP4 rows are read by the registered geometries' decode and prompt kernels only.
+    if (cache.dtype == kPagedKVFp4Dtype &&
+        !optimized_decode_shape(head_dim, q_heads, kv_heads, DType::BF16)) {
+        throw std::invalid_argument(std::string(op) + ": a packed FP4 KV cache needs a registered "
+                                    "attention geometry");
+    }
     const std::int32_t tokens = q.ne[2];
     if (tokens <= 0) { throw std::invalid_argument(std::string(op) + ": T must be positive"); }
     require_shape(q, head_dim, q_heads, tokens, 1, op, "q");
@@ -318,6 +333,12 @@ void validate_batched_attention_tensors(const Tensor& q, const Tensor& positions
     const std::int32_t kv_heads = kv_heads_for_pair(head_dim, q_heads, cache.num_kv_heads);
     require_registered_shape(head_dim, q_heads, kv_heads, op);
     require_scale(scale, head_dim, op);
+    // The packed FP4 rows are read by the registered geometries' decode and prompt kernels only.
+    if (cache.dtype == kPagedKVFp4Dtype &&
+        !optimized_decode_shape(head_dim, q_heads, kv_heads, DType::BF16)) {
+        throw std::invalid_argument(std::string(op) + ": a packed FP4 KV cache needs a registered "
+                                    "attention geometry");
+    }
     const std::int32_t width = q.ne[2];
     const std::int32_t batch = q.ne[3];
     if (width <= 0 || batch <= 0 || batch > kMaximumBatchSize ||
@@ -719,6 +740,7 @@ bool prompt_kernel_wide_heads() {
 
 bool prompt_kernel_takes(std::int32_t head_dim, std::int32_t q_heads, std::int32_t kv_heads,
                          DType cache_dtype, std::int32_t width) {
+    cache_dtype = route_dtype(cache_dtype);
     const std::int32_t min_columns = prompt_kernel_min_columns();
     return min_columns > 0 && width >= min_columns &&
            (head_dim <= 256 || (head_dim <= 512 && prompt_kernel_wide_heads())) &&
@@ -890,6 +912,9 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t head_dim, std::i
     if (!supported_attention_shape(head_dim, q_heads, kv_heads)) {
         throw std::invalid_argument("gqa_attention workspace: unsupported head geometry");
     }
+    // A packed FP4 cache is sized and routed as BF16 from here on. That includes the FA3 checks below,
+    // which stays consistent only because the planner refuses FP4 on sm_90 (layouts_impl.h).
+    cache_dtype = route_dtype(cache_dtype);
     if ((cache_dtype != DType::BF16 && cache_dtype != DType::I8 &&
          cache_dtype != DType::FP8_E4M3FN) ||
         batch_size <= 0 ||
@@ -1014,6 +1039,7 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t head_dim, std::i
 std::size_t gqa_attention_history_workspace_capacity_bytes(std::int32_t head_dim, std::int32_t q_heads,
     std::int32_t kv_heads, DType cache_dtype, GqaExecutionEnvelope envelope,
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width) {
+    cache_dtype = route_dtype(cache_dtype);
     std::size_t maximum = gqa_attention_workspace_capacity_bytes(head_dim, q_heads, kv_heads,
         cache_dtype, envelope, batch_size, min_width, max_width);
     if (!optimized_decode_shape(head_dim, q_heads, kv_heads, cache_dtype)) { return maximum; }
@@ -1316,6 +1342,7 @@ bool gqa_attention_packs_prompt(std::int32_t head_dim, std::int32_t q_heads,
                                 std::int32_t kv_heads, DType cache_dtype, std::int32_t width,
                                 GqaExecutionEnvelope envelope) {
     // A width FA3 takes as a row runs alone, so its bits are the ones its own call gives.
+    cache_dtype = route_dtype(cache_dtype);
     return (cache_dtype == DType::BF16 || cache_dtype == DType::FP8_E4M3FN) && width > 0 &&
            supported_attention_shape(head_dim, q_heads, kv_heads) &&
            optimized_decode_shape(head_dim, q_heads, kv_heads, cache_dtype) &&

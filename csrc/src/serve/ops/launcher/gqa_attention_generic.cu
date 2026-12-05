@@ -500,8 +500,9 @@ void gqa_generic_attention_launch(const Tensor& q, const Tensor& positions, floa
 void gqa_generic_kv_append_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                   const Tensor& valid_columns, const Tensor& table_rows,
                                   const PagedKVBatchLayerView& cache, cudaStream_t stream) {
-    if (cache.dtype == DType::I8) {
-        // The int8 codec's group scales live with the tuned fill kernels.
+    if (cache.dtype == DType::I8 || cache.dtype == kPagedKVFp4Dtype) {
+        // The int8 codec's group scales live with the tuned fill kernels, as does the packed FP4
+        // rows' encoder.
         gqa_kv_append_batch_launch(k, v, positions, valid_columns, table_rows, cache, stream);
         return;
     }

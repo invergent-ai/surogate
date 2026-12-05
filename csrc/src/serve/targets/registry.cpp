@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <optional>
 #include <api/family/text_geometry.h>
+#include "family/impl/frontend/vision_item_bound.h"
 #include "family/impl/moe/expert_cache.h"
 
 #include "targets/registry.h"
@@ -301,8 +302,34 @@ EngineOptions with_resolved_proposal_head(const EngineOptions& options, const ar
 }
 
 family::VisionGeometry declared_vision_geometry(const artifact::Reader& reader) {
-    return reader.vision_geometry().empty() ? family::VisionGeometry{}
-                                            : family::VisionGeometry::resolved(reader.vision_geometry());
+    if (reader.vision_geometry().empty()) { return family::VisionGeometry{}; }
+    family::VisionGeometry g = family::VisionGeometry::resolved(reader.vision_geometry());
+    // A Qwen-VL tower declares no image limit: the planner sizes its encode for the largest image
+    // this artifact's pixel processor makes (layouts_impl.h planned_vision_item_tokens), not for the
+    // request's 32,768 merged tokens. Planning only: the loaded model's tower keeps the declared
+    // geometry, and a larger video item is refused by the request plan's workspace check. Only for
+    // the checkpoint this was checked on (Qwen4-35B-A3B: qwen4exp with the K/V FP4 round trip); other
+    // Qwen-VL towers, Qwen3.8-Flash-Next's included, keep the 32,768 plan.
+    constexpr std::string_view kImageConfig = "frontend/preprocessor_config.json";
+    constexpr std::string_view kVideoConfig = "frontend/video_preprocessor_config.json";
+    const auto round_trip = reader.geometry().find("kv_fp4_round_trip");
+    const bool checked = reader.identity().model_id == "qwen4exp" && round_trip != reader.geometry().end() &&
+                         round_trip->second == 1.0;
+    if (checked &&
+        !g.muse_glimmer && !g.inkling && !g.gemma_version && !g.siglip2 && !g.encoder_free &&
+        g.max_image_tokens == 0 && reader.find(kImageConfig) != nullptr &&
+        reader.find(kVideoConfig) != nullptr) {
+        const auto text = [&](std::string_view name) {
+            const auto bytes = reader.payload(name).data;
+            return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        };
+        const std::uint64_t largest =
+            family::qwen_vl_largest_image_tokens(text(kImageConfig), text(kVideoConfig));
+        if (largest > 0 && largest <= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            g.max_image_tokens = static_cast<std::int32_t>(largest);
+        }
+    }
+    return g;
 }
 
 /// The dimensions to plan against: the target's declared geometry with --rope-scaling laid over
@@ -512,7 +539,8 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     device.synchronize();
     const std::size_t free_after_adapter_banks = current_free_device_bytes();
     const std::size_t sizing_free_bytes = runtime::kv_sizing_free_bytes(
-        kv_policy, effective.speculative.backend, free_before_adapter_banks, free_after_adapter_banks);
+        kv_policy, effective.speculative.backend, free_before_adapter_banks, free_after_adapter_banks,
+        curve.graph_allowance_bytes);
     if (memory_trace_enabled()) {
         std::fprintf(stderr,
                      "mem-trace sizing: derived planes projected %zu MiB, adapter banks %zu MiB "

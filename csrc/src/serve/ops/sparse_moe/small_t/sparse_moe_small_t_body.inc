@@ -342,10 +342,19 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 // passes the same tensor twice. Gemma 4 does not: its router reads the post-attention residual
 // normalised with no weight and scaled by a learned per-channel vector, its experts the same
 // residual through `pre_feedforward_layernorm_2`. Two projections of one token.
-void small_t_launch(const Tensor& x, const Tensor& router_x, const PreparedSparseMoeWeights& weights,
+void small_t_launch(const Tensor& x, const Tensor& router_x, const PreparedSparseMoeWeights& base_weights,
                     Tensor& destination, const SparseMoeSmallTPlan& plan,
                     const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
                     const SparseMoeRoundHook* hook) {
+    // An adapter round (routed-expert adapters of a native-shared mixture, the caller's
+    // routed_adapters with the workspace's lora_low): the base round's kernels and routing, the
+    // deltas added inside D3 / D4 (sparse_moe_d3_path_tiled_kernel, sparse_moe_d4_token_kernel).
+    PreparedSparseMoeWeights weights = base_weights;
+    const bool adapted = weights.routed_adapters.banks != nullptr && workspace.lora_low.data != nullptr;
+    weights.routed_adapters.small_t_low = adapted ? static_cast<float*>(workspace.lora_low.data) : nullptr;
+    if (weights.routed_adapters.banks != nullptr && !adapted) {
+        throw std::logic_error("sparse_moe small-T: an adapter round without its low-rank workspace");
+    }
     dispatch_tokens(plan.tokens, [&]<int Tokens>() {
         launch_s1<Tokens>(static_cast<const __nv_bfloat16*>(router_x.data),
                           static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata),
@@ -364,7 +373,7 @@ void small_t_launch(const Tensor& x, const Tensor& router_x, const PreparedSpars
         hook->capture(hook->capture_context, workspace.token_ids, hook->capture_base,
                       static_cast<std::int32_t>(x.ne[1]), stream);
     }
-    if (sparse_moe_expert_major_enabled() &&
+    if (!adapted && sparse_moe_expert_major_enabled() &&
         sparse_moe_decode_launch_expert_major(
             kGeometry, x, weights, destination, static_cast<const int*>(workspace.token_ids.data),
             static_cast<const float*>(workspace.token_alpha.data),
