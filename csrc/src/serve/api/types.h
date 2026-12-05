@@ -1004,7 +1004,11 @@ struct GenerationResult {
     std::string content;
     std::string reasoning;
     std::string tool_content;
+    /// Every token read while a thought was open, its closing marker included (what a thinking budget counts).
     std::uint32_t reasoning_tokens     = 0;
+    /// The tokens read inside a thought, without the token that completes its close marker and without a stop token
+    /// (OutputSession::thought_tokens): the thought's own tokens where the markers are single tokens.
+    std::uint32_t thought_tokens       = 0;
     FinishReason finish_reason         = FinishReason::None;
     std::string stop_sequence;
     std::uint32_t reused_prompt_tokens = 0;

@@ -132,6 +132,29 @@ struct DecisionsOutcome {
     std::uint32_t thinking_attempts = 0;
 };
 
+/// Whether a request's usage reports the thought's own tokens (GenerationResult::thought_tokens) on every reply: a
+/// Qwen4 chat whose prompt the server renders natively, served with a reasoning parser. Not a raw completion, a
+/// token-id prompt (its output session does not know the prompt opened a thought) or parallel field decoding.
+[[nodiscard]] inline bool reports_thought_tokens(const sinfer::PromptCapabilities& capabilities,
+                                                 const GenerationRequest& request, ReasoningFormat reasoning_format) {
+    return capabilities.qwen4_native_chat && reasoning_format != ReasoningFormat::None &&
+           !request.raw_prompt.has_value() && request.prompt_token_ids.empty() && !request.parallel_decoding;
+}
+
+/// The reasoning tokens a reply the output session split reports (Inkling-2's are counted by its own parser). A request
+/// that reports_thought_tokens (`thought_count`) reports the thought's own tokens on every reply; any other reports
+/// them under a thinking_token_budget only, counted as the budget counts them (closing markers included). The
+/// Responses API writes `tokens` either way.
+struct ReasoningUsage {
+    int tokens  = 0;
+    bool report = false;
+};
+[[nodiscard]] inline ReasoningUsage reasoning_usage(const sinfer::GenerationResult& result, bool has_reasoning_budget,
+                                                    bool thought_count) {
+    if (thought_count) { return {.tokens = static_cast<int>(result.thought_tokens), .report = true}; }
+    return {.tokens = static_cast<int>(result.reasoning_tokens), .report = has_reasoning_budget};
+}
+
 /// The usage the Chat Completions, Completions and Anthropic Messages endpoints report.
 [[nodiscard]] inline CompletionUsage completion_usage(const GenerationOutcome& outcome) {
     CompletionUsage usage = completion_usage(outcome.prompt_tokens, outcome.completion_tokens,
@@ -206,6 +229,8 @@ struct PreparedRequest {
     bool return_routed_experts = false;
     std::vector<sinfer::TokenId> prompt_token_ids;
     bool has_reasoning_budget = false;
+    /// reports_thought_tokens: usage reports the thought's own tokens on every reply (reasoning_usage).
+    bool report_thought_tokens = false;
     /// Set when the thinking guard is armed for this request (GenerationService::prepare says when).
     std::shared_ptr<ThinkingGuardContinuation> thinking_guard;
     /// Inkling-2: the request as vLLM's request model holds it (PromptCapabilities::inkling2_chat), for reading the

@@ -889,6 +889,8 @@ struct DecoderState {
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
     std::uint32_t reasoning_tokens = 0;
+    /// OutputSession::thought_tokens: the tokens read inside a thought that did not complete its close marker.
+    std::uint32_t thought_tokens   = 0;
 };
 
 struct StopMatch {
@@ -2011,7 +2013,8 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                                     std::to_string(token));
         }
 
-        if (impl_->preview_state.in_reasoning) {
+        const bool was_in_reasoning = impl_->preview_state.in_reasoning;
+        if (was_in_reasoning) {
             ++impl_->preview_state.reasoning_tokens;
             if (guard.loop) { (void)impl_->thinking_loop.push(token); }
         }
@@ -2055,6 +2058,8 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         } else {
             feed_token_bytes(state, bytes, impl_->policy, impl_->preview_output, count, &match);
         }
+        // The thought's own tokens: read inside it, not the token that completed its close marker, not a stop token.
+        if (was_in_reasoning && state.in_reasoning && !stop_token) { ++state.thought_tokens; }
 
         if (match.found) {
             impl_->preview_state  = terminal_state(std::move(impl_->preview_state));
@@ -2120,6 +2125,10 @@ PublishedOutput OutputSession::commit_preview() noexcept {
 
 std::uint32_t OutputSession::reasoning_tokens() const noexcept {
     return impl_ != nullptr ? impl_->state.reasoning_tokens : 0;
+}
+
+std::uint32_t OutputSession::thought_tokens() const noexcept {
+    return impl_ != nullptr ? impl_->state.thought_tokens : 0;
 }
 
 std::string_view OutputSession::matched_stop_string() const noexcept {
