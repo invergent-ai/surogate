@@ -15,8 +15,8 @@
 //   - without a draft head its sizing read free memory with the banks already allocated: what
 //     it saw after the weights is what the engine without adapters saw, less the banks, and its
 //     pool is smaller by the pages those bytes would have bought, no more and no less;
-//   - with MTP it is sized as before, against what the engine without adapters saw
-//     (runtime::kv_sizing_free_bytes: the MTP graph allowance holds the banks).
+//   - with MTP it is sized against what the engine without adapters saw, less the banks beyond the MTP graph
+//     allowance (runtime::kv_sizing_free_bytes: the allowance holds the banks up to its size; 2026-12-05).
 //
 // Each engine is built in a child process of its own: an engine destroyed in this process leaves
 // a few hundred MiB behind (CUDA context state, library workspaces), which a second engine here
@@ -59,6 +59,7 @@ struct Sized {
     unsigned long long after_startup = 0;
     unsigned long long banks        = 0;
     unsigned long long minimum      = 0;
+    unsigned long long allowance    = 0;
 };
 
 EngineOptions options_for(bool adapters) {
@@ -92,10 +93,10 @@ int child(bool adapters) {
         for (int device : engine.lora_stores().devices()) {
             banks += engine.lora_stores().peek(device)->device_bytes();
         }
-        std::printf("SIZED %u %u %u %zu %zu %zu %zu %zu\n", m.kv_capacity, m.kv_capacity_page_groups,
+        std::printf("SIZED %u %u %u %zu %zu %zu %zu %zu %zu\n", m.kv_capacity, m.kv_capacity_page_groups,
                     m.kv_capacity_max_page_groups, m.kv_capacity_increment_bytes,
                     m.available_after_weights_bytes, m.available_after_startup_bytes, banks,
-                    m.minimum_runtime_reservation_bytes);
+                    m.minimum_runtime_reservation_bytes, m.cuda_graph_allowance_bytes);
         std::fflush(stdout);
         return 0;
     } catch (const std::exception& error) {
@@ -114,9 +115,9 @@ Sized run_child(const char* self, bool adapters, std::string& refusal) {
     while (std::fgets(line, sizeof line, pipe) != nullptr) {
         const std::string_view view(line);
         if (view.starts_with("SIZED ")) {
-            out.started = std::sscanf(line, "SIZED %llu %llu %llu %llu %llu %llu %llu %llu", &out.kv,
+            out.started = std::sscanf(line, "SIZED %llu %llu %llu %llu %llu %llu %llu %llu %llu", &out.kv,
                                       &out.groups, &out.max_groups, &out.stride, &out.after_weights,
-                                      &out.after_startup, &out.banks, &out.minimum) == 8;
+                                      &out.after_startup, &out.banks, &out.minimum, &out.allowance) == 9;
         } else if (view.starts_with("REFUSED ")) {
             refusal = std::string(view.substr(8));
         }
@@ -154,15 +155,17 @@ int main(int argc, char** argv) {
     constexpr std::size_t kTolerance = std::size_t{64} << 20;
     const bool counted     = options_for(false).speculative.backend == SpeculativeBackend::None;
     const std::size_t seen = adapted.after_weights;
-    const std::size_t expected =
-        counted ? (plain.after_weights > adapted.banks ? plain.after_weights - adapted.banks : 0)
-                : plain.after_weights;
+    // With MTP: the banks beyond the armed plan's graph allowance count, the rest is held by the allowance.
+    const std::size_t charged =
+        counted ? adapted.banks : (adapted.banks > adapted.allowance ? adapted.banks - adapted.allowance : 0);
+    const std::size_t expected = plain.after_weights > charged ? plain.after_weights - charged : 0;
     const std::size_t distance = seen > expected ? seen - expected : expected - seen;
     check(distance <= kTolerance,
           std::string(counted ? "the sizing read free memory after the banks: "
-                              : "with a draft head the sizing read free memory as before: ") +
+                              : "with a draft head the sizing read free memory less the banks beyond the graph "
+                                "allowance (" + mib(adapted.allowance) + "): ") +
               mib(seen) + " against " + mib(expected) +
-              (counted ? " (without adapters, less the banks)" : " (without adapters)"));
+              (counted ? " (without adapters, less the banks)" : " (without adapters, less that excess)"));
 
     // The pool gives up what the banks cost and nothing else: the page groups the difference in
     // what each engine saw would have bought, plus what the armed plan's larger minimum (graphs
@@ -183,5 +186,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::cout << (counted ? "adapter KV sizing: the automatic capacity counts the adapter banks\n"
-                          : "adapter KV sizing: with a draft head the automatic capacity is sized as before\n");
+                          : "adapter KV sizing: with a draft head the automatic capacity counts the banks beyond "
+                            "the graph allowance\n");
 }

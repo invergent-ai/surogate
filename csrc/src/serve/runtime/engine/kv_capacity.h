@@ -3,6 +3,7 @@
 #include "runtime/contract/types.h"
 
 #include <cstddef>
+#include <limits>
 
 namespace sinfer::runtime {
 
@@ -30,9 +31,13 @@ namespace sinfer::runtime {
 /// 40,960 tokens and 301 MiB at 262,144 against 2.56 GiB at 32 lanes) and that room has held
 /// the banks; counting them on top refused plans that serve (32 lanes, MTP 2: 6.21 GB of minimum
 /// reservation and 1 GiB of headroom against 6.57 GB).
-[[nodiscard]] std::size_t kv_sizing_free_bytes(const KvCapacityPolicy& policy,
-                                               SpeculativeBackend speculative,
-                                               std::size_t free_before_adapter_banks,
-                                               std::size_t free_after_adapter_banks) noexcept;
+///
+/// MTP since 2026-12-05: sized before the banks only as far as its graph allowance holds them; the banks beyond the
+/// allowance count (Qwen4-35B-A3B at 8 lanes: ~2.4 GiB of banks against a 656 MiB allowance refused to start at
+/// 131,072 / 262,144 tokens). The default allowance (unbounded) keeps the old MTP sizing for callers that pass none.
+[[nodiscard]] std::size_t kv_sizing_free_bytes(
+    const KvCapacityPolicy& policy, SpeculativeBackend speculative, std::size_t free_before_adapter_banks,
+    std::size_t free_after_adapter_banks,
+    std::size_t mtp_graph_allowance_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 
 } // namespace sinfer::runtime

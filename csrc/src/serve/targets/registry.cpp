@@ -512,7 +512,8 @@ ConstructedTarget construct_registered(const EngineOptions& options, DeviceConte
     device.synchronize();
     const std::size_t free_after_adapter_banks = current_free_device_bytes();
     const std::size_t sizing_free_bytes = runtime::kv_sizing_free_bytes(
-        kv_policy, effective.speculative.backend, free_before_adapter_banks, free_after_adapter_banks);
+        kv_policy, effective.speculative.backend, free_before_adapter_banks, free_after_adapter_banks,
+        curve.graph_allowance_bytes);
     if (memory_trace_enabled()) {
         std::fprintf(stderr,
                      "mem-trace sizing: derived planes projected %zu MiB, adapter banks %zu MiB "
