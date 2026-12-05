@@ -175,8 +175,8 @@ int main() {
     {
         check(::chmod(user_dir.c_str(), 0755) == 0, "user directory opened to others");
         SharedHostCopy refused;
-        check(!acquire_shared_host_copy(parent, identity, stretch, refused, why) &&
-                  why.find("private directory") != std::string::npos,
+        const bool open_dir = acquire_shared_host_copy(parent, identity, stretch, refused, why);
+        check(!open_dir && why.find("private directory") != std::string::npos,
               "a user directory others can enter is refused (" + why + ")");
         check(::chmod(user_dir.c_str(), 0700) == 0, "user directory closed again");
         const std::string elsewhere = parent + "/elsewhere";
@@ -185,7 +185,8 @@ int main() {
         fs::remove_all(user_dir);
         fs::create_directory_symlink(elsewhere, user_dir);
         SharedHostCopy through_link;
-        check(!acquire_shared_host_copy(parent, identity, stretch, through_link, why),
+        const bool linked = acquire_shared_host_copy(parent, identity, stretch, through_link, why);
+        check(!linked && why.find("not a directory of its own") != std::string::npos,
               "a user directory that is a symlink is refused (" + why + ")");
         check(count_entries(elsewhere, ".bin") == 0, "nothing was written through the link");
     }
