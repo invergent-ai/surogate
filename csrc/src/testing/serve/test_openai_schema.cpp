@@ -1173,6 +1173,63 @@ int test_finish_reason_wire() {
     return failures;
 }
 
+// A generation the server cancelled is answered with an error, never a completion: a shutdown
+// is retryable (503), a departed client keeps the 499 of a cancel during preparation, and any
+// other cancel is the server's own (500). The body is the OpenAI error object.
+int test_cancelled_generation_error() {
+    int failures = 0;
+    const ApiError shutdown = cancelled_generation_error(true, false);
+    failures += check(shutdown.status == 503, "shutdown cancel status");
+    failures += check(shutdown.code == "service_unavailable", "shutdown cancel code");
+    failures += check(shutdown.type == "server_error", "shutdown cancel type");
+    failures += check(cancelled_generation_error(true, true).status == 503,
+                      "shutdown wins over a departed client");
+    const ApiError gone = cancelled_generation_error(false, true);
+    failures += check(gone.status == 499 && gone.code == "client_disconnected", "client cancel");
+    const ApiError own = cancelled_generation_error(false, false);
+    failures += check(own.status == 500 && own.code == "generation_cancelled", "server's own cancel");
+    const Json body = Json::parse(make_error_body(shutdown));
+    failures += check(body.at("error").at("code") == "service_unavailable", "shutdown error body code");
+    failures += check(!body.at("error").at("message").get<std::string>().empty(), "shutdown error message");
+    failures += check(!body.contains("choices"), "shutdown error carries no choices");
+    return failures;
+}
+
+// /tokenize with token strings: a token that holds part of a UTF-8 sequence must not fail the
+// response (nlohmann::json throws type_error.316 on such a string). The strings get U+FFFD for
+// the incomplete bytes and token_bytes keeps them exactly.
+int test_tokenize_response() {
+    int failures = 0;
+    const std::vector<sinfer::TokenId> ids{9707, 100, 101, 102};
+    // "Hi", then U+4F60 (e4 bd a0) split over two tokens, then a lone continuation byte.
+    const std::vector<std::string> texts{"Hi", "\xe4\xbd", "\xa0", "\x89"};
+    std::string dumped;
+    try {
+        dumped = make_tokenize_response(ids, 4096, &texts);
+    } catch (const std::exception& error) {
+        return fail(std::string("tokenize response threw: ") + error.what());
+    }
+    const Json body = Json::parse(dumped);
+    failures += check(body.at("count") == 4, "tokenize count");
+    failures += check(body.at("max_model_len") == 4096, "tokenize max_model_len");
+    failures += check(body.at("tokens") == Json(ids), "tokenize ids");
+    const Json& strs = body.at("token_strs");
+    failures += check(strs.size() == 4 && strs.at(0) == "Hi", "valid token string kept");
+    failures += check(strs.at(1).get<std::string>().find("\xef\xbf\xbd") != std::string::npos,
+                      "incomplete sequence replaced by U+FFFD");
+    failures += check(strs.at(3) == "\xef\xbf\xbd", "lone continuation byte replaced by U+FFFD");
+    const Json& bytes = body.at("token_bytes");
+    failures += check(bytes.size() == 4, "one byte list per token");
+    failures += check(bytes.at(0) == Json::array({72, 105}), "ascii token bytes");
+    failures += check(bytes.at(1) == Json::array({0xe4, 0xbd}), "split character first bytes exact");
+    failures += check(bytes.at(2) == Json::array({0xa0}), "split character last byte exact");
+    failures += check(bytes.at(3) == Json::array({0x89}), "lone byte exact");
+    const Json plain = Json::parse(make_tokenize_response(ids, 4096, nullptr));
+    failures += check(!plain.contains("token_strs") && !plain.contains("token_bytes"),
+                      "no token strings unless asked");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -1216,6 +1273,8 @@ int main() {
     failures += test_tool_chunk_serialization();
     failures += test_models_and_error();
     failures += test_finish_reason_wire();
+    failures += test_cancelled_generation_error();
+    failures += test_tokenize_response();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

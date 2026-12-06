@@ -111,6 +111,10 @@ private:
     std::mutex adapter_management_mutex_;
     PreparationGate wake_gate();
     std::function<bool()> request_cancelled(const httplib::Request& request);
+    /// The answer to a generation that ended cancelled (translate.h: cancelled_generation_error):
+    /// a shutdown, the caller's disconnect (non-streaming `request` only; a stream notices it on
+    /// its next write), or the server's own cancel. Never a completion with a normal finish reason.
+    [[nodiscard]] ApiError cancelled_request_error(const httplib::Request* request) const;
     void register_routes();
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
     void handle_tokenize(const httplib::Request& req, httplib::Response& res);

@@ -38,7 +38,17 @@ sinfer::PromptInput to_prompt_input(const GenerationRequest& req,
 sinfer::RequestOptions to_request_options(const GenerationRequest& req, const ServeOptions& server);
 
 // Map an internal finish reason onto the OpenAI wire value. Cancelled maps to
-// "stop" (a disconnected client is not an error state on the wire).
+// "stop" for the request log; a response never carries it, because a cancelled
+// generation is answered with cancelled_generation_error() instead.
 const char* finish_reason_wire(sinfer::FinishReason reason);
+
+/// The answer to a generation that ended cancelled (FinishReason::Cancelled). Its text stops
+/// wherever the cancel landed, mid-word or mid-thought, so it is never sent as a completion:
+/// with a normal finish reason a client could not tell it from the model's own reply.
+/// - `shutting_down`: the server is stopping. 503 `service_unavailable`, which clients retry.
+/// - `client_gone`: the caller disconnected. 499 `client_disconnected`, the answer a request
+///   cancelled during preparation gets; nobody reads it.
+/// - neither: the server cancelled it for its own reasons. 500.
+ApiError cancelled_generation_error(bool shutting_down, bool client_gone);
 
 } // namespace sinfer::serve

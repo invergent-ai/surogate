@@ -1333,6 +1333,12 @@ std::function<bool()> HttpServer::request_cancelled(const httplib::Request& requ
     };
 }
 
+ApiError HttpServer::cancelled_request_error(const httplib::Request* request) const {
+    const bool client_gone =
+        request != nullptr && request->is_connection_alive && !request->is_connection_alive();
+    return cancelled_generation_error(stopping_.load(std::memory_order_relaxed), client_gone);
+}
+
 // What a prompt tokenises to, without generating anything.
 // A multi-turn RL client uses this to stitch turns: it asks what the next prompt
 // renders to so it can check that the ids it already holds are a prefix of it. So
@@ -1376,13 +1382,10 @@ void HttpServer::handle_tokenize(const httplib::Request& req, httplib::Response&
                                         conversation_routing_key(request));
         const std::vector<sinfer::TokenId> ids =
             svc().tokenize(request, request_cancelled(req), wake_gate());
-        nlohmann::json out{{"count", ids.size()},
-                           {"max_model_len", svc().max_context()},
-                           {"tokens", ids}};
-        if (body.value("with_token_strings", false)) {
-            out["token_strs"] = svc().token_texts(ids);
-        }
-        res.set_content(out.dump(), "application/json");
+        std::optional<std::vector<std::string>> texts;
+        if (body.value("with_token_strings", false)) { texts = svc().token_texts(ids); }
+        res.set_content(make_tokenize_response(ids, svc().max_context(), texts ? &*texts : nullptr),
+                        "application/json");
     } catch (const ApiException& e) {
         write_error(res, e.error());
     } catch (const std::exception& e) {
@@ -1473,6 +1476,10 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             });
             retain_answer_thinking(request.thinking_retention, outcome);
             log_request_done(log_context, outcome);
+            if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                write_error(res, cancelled_request_error(&req));
+                return;
+            }
             const CompletionUsage usage = completion_usage(outcome);
             TokenDetail detail;
             detail.include_token_ids = request.return_token_ids;
@@ -1593,6 +1600,12 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                 done_logged = true;
                 // A client that left mid-stream has its usage in that record; nobody is reading.
                 if (stream->cancelled.load(std::memory_order_acquire)) { return false; }
+                if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                    // No final chunk and no [DONE]: the text so far is not a whole reply.
+                    write_stream_item(sink, *stream, sse_error_event(cancelled_request_error(nullptr)));
+                    sink.done();
+                    return true;
+                }
                 ensure_role();
                 if (stream->prepared.return_token_ids) {
                     TokenDetail detail;
@@ -1779,6 +1792,10 @@ void HttpServer::handle_completions(const httplib::Request& req, httplib::Respon
                        (req.is_connection_alive && !req.is_connection_alive());
             });
             log_request_done(log_context, outcome);
+            if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                write_error(res, cancelled_request_error(&req));
+                return;
+            }
             const CompletionUsage usage = completion_usage(outcome);
             // A completion has no assistant turn and so no reasoning channel to split off:
             // whatever the model continued with is the text.
@@ -1839,6 +1856,12 @@ void HttpServer::handle_completions(const httplib::Request& req, httplib::Respon
                 done_logged = true;
                 // A client that left mid-stream has its usage in that record; nobody is reading.
                 if (stream->cancelled.load(std::memory_order_acquire)) { return false; }
+                if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                    // No final chunk and no [DONE]: the text so far is not a whole completion.
+                    write_stream_item(sink, *stream, sse_error_event(cancelled_request_error(nullptr)));
+                    sink.done();
+                    return true;
+                }
                 if (stream->prepared.return_token_ids) {
                     auto detail = completion_detail(outcome, stream->prepared);
                     detail.include_logprobs = false;
@@ -2170,6 +2193,10 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                        (req.is_connection_alive && !req.is_connection_alive());
             });
             log_request_done(log_context, outcome);
+            if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                write_messages_error(res, cancelled_request_error(&req));
+                return;
+            }
             const CompletionUsage usage = completion_usage(outcome);
             const char* stop_reason =
                 messages_stop_reason(outcome.finish_reason, !outcome.tool_calls.empty());
@@ -2249,6 +2276,13 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 done_logged = true;
                 // A client that left mid-stream has its usage in that record; nobody is reading.
                 if (stream->cancelled.load(std::memory_order_acquire)) { return false; }
+                if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                    // An error event in place of message_delta and message_stop: the blocks so far
+                    // are not a whole message.
+                    write_stream_item(sink, *stream, messages_sse_error_event(cancelled_request_error(nullptr)));
+                    sink.done();
+                    return true;
+                }
                 start_message(completion_usage(outcome).cached_tokens);
                 const std::string_view remaining = outcome.unstreamed_content;
 

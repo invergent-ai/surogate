@@ -147,6 +147,14 @@ std::string make_model_object(const std::string& model_id, std::int64_t created,
 // Error object body.
 std::string make_error_body(const ApiError& error);
 
+/// POST /tokenize: `count`, `max_model_len` and `tokens`; with `token_texts` (with_token_strings)
+/// also `token_strs` and `token_bytes`, one entry per token. A token is bytes, not characters,
+/// and can end inside a UTF-8 sequence: `token_strs` substitutes U+FFFD for bytes that are not
+/// valid UTF-8 on their own, as a logprobs `token` does, and `token_bytes` carries each token's
+/// exact bytes, as a logprobs `bytes` does.
+std::string make_tokenize_response(const std::vector<sinfer::TokenId>& tokens, std::uint32_t max_model_len,
+                                   const std::vector<std::string>* token_texts);
+
 // Identifiers / timestamps.
 std::string new_chat_completion_id();
 std::int64_t unix_time_now();

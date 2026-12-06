@@ -350,4 +350,25 @@ const char* finish_reason_wire(sinfer::FinishReason reason) {
     return "stop";
 }
 
+ApiError cancelled_generation_error(bool shutting_down, bool client_gone) {
+    ApiError error;
+    if (shutting_down) {
+        error.status  = 503;
+        error.type    = "server_error";
+        error.code    = "service_unavailable";
+        error.message = "the server is shutting down; the request was cancelled before generation finished";
+    } else if (client_gone) {
+        error.status  = 499;
+        error.type    = "request_cancelled";
+        error.code    = "client_disconnected";
+        error.message = "client disconnected";
+    } else {
+        error.status  = 500;
+        error.type    = "internal_error";
+        error.code    = "generation_cancelled";
+        error.message = "the server cancelled the request before generation finished";
+    }
+    return error;
+}
+
 } // namespace sinfer::serve

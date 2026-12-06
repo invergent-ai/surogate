@@ -1269,6 +1269,22 @@ std::string make_error_body(const ApiError& error) {
     return Json{{"error", err}}.dump();
 }
 
+std::string make_tokenize_response(const std::vector<sinfer::TokenId>& tokens, std::uint32_t max_model_len,
+                                   const std::vector<std::string>* token_texts) {
+    Json out{{"count", tokens.size()}, {"max_model_len", max_model_len}, {"tokens", tokens}};
+    if (token_texts != nullptr) {
+        Json bytes = Json::array();
+        for (const std::string& text : *token_texts) {
+            Json raw = Json::array();
+            for (const unsigned char byte : text) { raw.push_back(static_cast<int>(byte)); }
+            bytes.push_back(std::move(raw));
+        }
+        out["token_strs"]  = *token_texts;
+        out["token_bytes"] = std::move(bytes);
+    }
+    return dump_lossy(out);
+}
+
 GenerationRequest parse_completion_request(const OJson& body, const RequestLimits& limits) {
     require_object(body);
     reject_unsupported_completion_features(body);
