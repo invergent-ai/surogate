@@ -1850,31 +1850,15 @@ NB_MODULE(_surogate, m) {
                         "position_ids must have shape [planes, batch_size * local_gpus, seq_length]");
                 }
 
-                if (local_gpus == 1) {
-                    trainer->step(inputs.data(), targets.data(), position_ids.data());
-                    return;
-                }
-
-                const int planes = static_cast<int>(position_ids.shape(0));
-                const std::size_t per_rank = static_cast<std::size_t>(planes) * static_cast<std::size_t>(batch_size) *
-                                             static_cast<std::size_t>(seq_len);
-                std::vector<std::int32_t> reordered(static_cast<std::size_t>(local_gpus) * per_rank);
-                const std::int32_t* src = position_ids.data();
-                for (int r = 0; r < local_gpus; ++r) {
-                    std::int32_t* dst_rank = reordered.data() + static_cast<std::size_t>(r) * per_rank;
-                    for (int p = 0; p < planes; ++p) {
-                        for (int b = 0; b < batch_size; ++b) {
-                            const std::size_t src_base =
-                                (static_cast<std::size_t>(p) * batch_size * local_gpus +
-                                 static_cast<std::size_t>(r) * batch_size + static_cast<std::size_t>(b)) *
-                                seq_len;
-                            const std::size_t dst_base =
-                                (static_cast<std::size_t>(p) * batch_size + static_cast<std::size_t>(b)) * seq_len;
-                            std::memcpy(dst_rank + dst_base, src + src_base, sizeof(std::int32_t) * seq_len);
-                        }
-                    }
-                }
-                trainer->step(inputs.data(), targets.data(), reordered.data());
+                // [planes, rows, T] goes through as is: each GPU reads its rows out of every plane, one
+                // plane per MRoPE axis (an image's tokens differ in height and width, not in time).
+                const std::size_t plane_stride =
+                    static_cast<std::size_t>(batch_size) * local_gpus * static_cast<std::size_t>(seq_len);
+                trainer->step(inputs.data(),
+                              targets.data(),
+                              position_ids.data(),
+                              static_cast<int>(position_ids.shape(0)),
+                              plane_stride);
             },
             nb::arg("inputs"),
             nb::arg("targets"),
@@ -1883,7 +1867,8 @@ NB_MODULE(_surogate, m) {
             "Parameters:\n"
             "- inputs: int32 token ids shaped [batch_size * local_gpus, seq_length].\n"
             "- targets: int32 token ids shaped [batch_size * local_gpus, seq_length].\n"
-            "- position_ids: int32 position ids shaped [planes, batch_size * local_gpus, seq_length].")
+            "- position_ids: int32 position ids shaped [planes, batch_size * local_gpus, seq_length], one plane per\n"
+            "  MRoPE axis (the model must take that many; one plane is repeated into all).")
         .def(
             "set_visual_inputs",
             [](MultiGPUPyTrainer* trainer,
@@ -2058,31 +2043,15 @@ NB_MODULE(_surogate, m) {
                         "position_ids must have shape [planes, batch_size * local_gpus, seq_length]");
                 }
 
-                if (local_gpus == 1) {
-                    return trainer->validate(inputs.data(), targets.data(), position_ids.data());
-                }
-
-                const int planes = static_cast<int>(position_ids.shape(0));
-                const std::size_t per_rank = static_cast<std::size_t>(planes) * static_cast<std::size_t>(batch_size) *
-                                             static_cast<std::size_t>(seq_len);
-                std::vector<std::int32_t> reordered(static_cast<std::size_t>(local_gpus) * per_rank);
-                const std::int32_t* src = position_ids.data();
-                for (int r = 0; r < local_gpus; ++r) {
-                    std::int32_t* dst_rank = reordered.data() + static_cast<std::size_t>(r) * per_rank;
-                    for (int p = 0; p < planes; ++p) {
-                        for (int b = 0; b < batch_size; ++b) {
-                            const std::size_t src_base =
-                                (static_cast<std::size_t>(p) * batch_size * local_gpus +
-                                 static_cast<std::size_t>(r) * batch_size + static_cast<std::size_t>(b)) *
-                                seq_len;
-                            const std::size_t dst_base =
-                                (static_cast<std::size_t>(p) * batch_size + static_cast<std::size_t>(b)) * seq_len;
-                            std::memcpy(dst_rank + dst_base, src + src_base, sizeof(std::int32_t) * seq_len);
-                        }
-                    }
-                }
-
-                return trainer->validate(inputs.data(), targets.data(), reordered.data());
+                // [planes, rows, T] goes through as is: each GPU reads its rows out of every plane, one
+                // plane per MRoPE axis (an image's tokens differ in height and width, not in time).
+                const std::size_t plane_stride =
+                    static_cast<std::size_t>(batch_size) * local_gpus * static_cast<std::size_t>(seq_len);
+                return trainer->validate(inputs.data(),
+                                         targets.data(),
+                                         position_ids.data(),
+                                         static_cast<int>(position_ids.shape(0)),
+                                         plane_stride);
             },
             nb::arg("inputs"),
             nb::arg("targets"),
@@ -2091,7 +2060,8 @@ NB_MODULE(_surogate, m) {
             "Parameters:\n"
             "- inputs: int32 token ids shaped [batch_size * local_gpus, seq_length].\n"
             "- targets: int32 token ids shaped [batch_size * local_gpus, seq_length].\n"
-            "- position_ids: int32 position ids shaped [planes, batch_size * local_gpus, seq_length].\n\n"
+            "- position_ids: int32 position ids shaped [planes, batch_size * local_gpus, seq_length], one plane per\n"
+            "  MRoPE axis (the model must take that many; one plane is repeated into all).\n\n"
             "Returns: loss (float).")
         .def(
             "update_with_config",

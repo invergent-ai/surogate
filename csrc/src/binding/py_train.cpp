@@ -174,6 +174,18 @@ static void copy_position_planes(Tensor& pos_buf,
     }
 }
 
+/// The chunked SFT step and eval read each chunk's packed-document window off position resets
+/// (chunk_pack_meta_from_positions), which assumes one plane counting up by one; MRoPE planes do not
+/// (an image's tokens hold one temporal position), so chunking them would misplace documents.
+static void refuse_chunked_position_planes(const char* what, int position_planes) {
+    if (position_planes > 1) {
+        throw std::invalid_argument(fmt::format(
+            "{}: per-axis (MRoPE) position ids are not supported with sequence chunks; "
+            "use sequence_chunks: 1 for image training",
+            what));
+    }
+}
+
 /**
  * @brief Construct a multi-GPU trainer and launch one worker thread per GPU.
  *
@@ -617,8 +629,11 @@ void MultiGPUPyTrainer::save_checkpoint(std::string directory, int step, DataLoa
  */
 void MultiGPUPyTrainer::step(const std::int32_t* inputs,
                              const std::int32_t* targets,
-                             const std::int32_t* position_ids) {
+                             const std::int32_t* position_ids,
+                             int position_planes,
+                             std::size_t position_plane_stride) {
     if (mOptions.SequenceChunks > 1) {
+        refuse_chunked_position_planes("step", position_planes);
         step_chunked(inputs, targets, position_ids, mOptions.SequenceChunks);
         return;
     }
@@ -639,12 +654,7 @@ void MultiGPUPyTrainer::step(const std::int32_t* inputs,
         std::memcpy(ib, inputs + src_row * B * T, B * T * sizeof(std::int32_t));
         std::memcpy(tb, targets + src_row * B * T, B * T * sizeof(std::int32_t));
         if (position_ids) {
-            // Python binding provides 2D [B, T] position IDs (one plane per GPU).
-            // For mRoPE models the buffer is [3, B, T] — replicate the single plane.
-            const auto* src = position_ids + static_cast<std::ptrdiff_t>(src_row) * static_cast<std::ptrdiff_t>(bt);
-            for (int p = 0; p < pos_planes; ++p) {
-                std::memcpy(pb + p * bt, src, bt * sizeof(std::int32_t));
-            }
+            copy_position_planes(pos_buf, position_ids, position_planes, position_plane_stride, src_row, bt);
         } else {
             fill_sequential_position_ids(pb, pos_planes, B, T);
         }
@@ -925,8 +935,11 @@ std::vector<std::pair<long, long>> MultiGPUPyTrainer::routing_replay_diagnostics
  */
 float MultiGPUPyTrainer::validate(const std::int32_t* inputs,
                                   const std::int32_t* targets,
-                                  const std::int32_t* position_ids) {
+                                  const std::int32_t* position_ids,
+                                  int position_planes,
+                                  std::size_t position_plane_stride) {
     if (mOptions.SequenceChunks > 1) {
+        refuse_chunked_position_planes("validate", position_planes);
         return validate_chunked(inputs, targets, position_ids, mOptions.SequenceChunks);
     }
     const int ep_size = std::max(1, mOptions.EPSize);
@@ -943,12 +956,7 @@ float MultiGPUPyTrainer::validate(const std::int32_t* inputs,
         std::memcpy(ib, inputs + src_row * B * T, B * T * sizeof(std::int32_t));
         std::memcpy(tb, targets + src_row * B * T, B * T * sizeof(std::int32_t));
         if (position_ids) {
-            // Python binding provides 2D [B, T] position IDs (one plane per GPU).
-            // For mRoPE models the buffer is [3, B, T] — replicate the single plane.
-            const auto* src = position_ids + static_cast<std::ptrdiff_t>(src_row) * static_cast<std::ptrdiff_t>(bt);
-            for (int p = 0; p < pos_planes; ++p) {
-                std::memcpy(pb + p * bt, src, bt * sizeof(std::int32_t));
-            }
+            copy_position_planes(pos_buf, position_ids, position_planes, position_plane_stride, src_row, bt);
         } else {
             fill_sequential_position_ids(pb, pos_planes, B, T);
         }

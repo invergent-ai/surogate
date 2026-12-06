@@ -110,7 +110,13 @@ public:
     // rank-0 worker touches it, since one loader serves every local rank.
     void load_checkpoint(std::string directory, int step, DataLoader* loader = nullptr);
     void save_checkpoint(std::string directory, int step, DataLoader* loader = nullptr);
-    void step(const std::int32_t* inputs, const std::int32_t* targets, const std::int32_t* position_ids = nullptr);
+    // position_ids: [rows, T] (one plane, repeated into every plane the model has), or with
+    // position_planes > 1, [position_planes, rows, T] with position_plane_stride = rows * T (MRoPE).
+    void step(const std::int32_t* inputs,
+              const std::int32_t* targets,
+              const std::int32_t* position_ids = nullptr,
+              int position_planes = 1,
+              std::size_t position_plane_stride = 0);
 
     /// Chunked-sequence step (KV-checkpointed chunks): forward KV sweep over
     /// chunks 0..N-1, then reverse-order re-forward + backward with exact
@@ -119,7 +125,12 @@ public:
                       const std::int32_t* targets,
                       const std::int32_t* position_ids,
                       int seq_chunks);
-    float validate(const std::int32_t* inputs, const std::int32_t* targets, const std::int32_t* position_ids = nullptr);
+    // position_ids: as for step().
+    float validate(const std::int32_t* inputs,
+                   const std::int32_t* targets,
+                   const std::int32_t* position_ids = nullptr,
+                   int position_planes = 1,
+                   std::size_t position_plane_stride = 0);
 
     /// Chunked-sequence eval: forward-only chunk sweep with per-chunk losses
     /// combined weighted by valid-token counts. Arrays are [rows, B, N*T].
