@@ -2112,6 +2112,34 @@ void TextContext::run_visit_round(Tensor& x, Tap& tap, std::span<const family::V
 // exists while the switch is set.
 
 template <class Tap>
+void TextContext::capture_feature(Tap& tap, int layer, const Tensor& x, cudaStream_t stream) {
+    // Dependent on Tap, so the hook is looked up only where this is instantiated.
+    using V = std::conditional_t<sizeof(Tap) != 0, Variant, void>;
+    if constexpr (requires(const typename V::FullAttentionProjectionWeights* full,
+                           const typename V::GdnProjectionWeights* gdn, Tensor& feature) {
+                      V::dflash_feature(full, gdn, x, feature, work_, stream);
+                  }) {
+        if (std::find(tap.layers.begin(), tap.layers.end(), layer) == tap.layers.end()) { return; }
+        const int next = layer + 1;
+        if (next >= cfg_.n_layers || next >= stage_last_) {
+            throw std::logic_error("DFlash: a block-input feature needs the next layer on this stage");
+        }
+        auto scope     = work_.scope();
+        Tensor feature = work_.alloc(DType::BF16, {cfg_.hidden, x.ne[1]});
+        if (cfg_.is_full(next)) {
+            V::dflash_feature(full_.at(static_cast<std::size_t>(cfg_.full_idx(next))).projection,
+                                    nullptr, x, feature, work_, stream);
+        } else {
+            V::dflash_feature(nullptr, gdn_.at(static_cast<std::size_t>(cfg_.gdn_idx(next))).projection,
+                                    x, feature, work_, stream);
+        }
+        tap.capture_layer(layer, feature, stream);
+    } else {
+        tap.capture_layer(layer, x, stream);
+    }
+}
+
+template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepstack,
                               std::span<const std::int32_t> visual_indices,
                               int first_layer, int last_layer) {
@@ -2229,7 +2257,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepst
             family::detail::add_visual_embeddings(x, deepstack->slice(2, layer, 1),
                                                   visual_indices, ctx_.stream);
         }
-        if constexpr (Tap::enabled) { tap.capture_layer(layer, x, ctx_.stream); }
+        if constexpr (Tap::enabled) { capture_feature(tap, layer, x, ctx_.stream); }
     }
     if (timing) {
         timer.t_attn += acc_attn; timer.t_mlp_full += acc_mlp_full;
@@ -3126,7 +3154,7 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
             Tensor additions = visual->deepstack.slice(1, visual_begins[sg], visual_indices[sg].size()).slice(2, layer, 1);
             family::detail::add_visual_embeddings(residual, additions, visual_indices[sg], s);
         }
-        if (sink) { sink->capture_layer(layer, x, s); }
+        if (sink) { capture_feature(*sink, layer, x, s); }
     }
     if (sink) { sink->capture_positions(positions, s); }
     if (timing) {

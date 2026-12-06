@@ -746,6 +746,11 @@ private:
 
     void mlp_tail(const Tensor* post_norm, const MlpW& weights, Tensor& x, int layer, Phase phase);
     void run_layers(Tensor& x, Phase phase);
+    /// Hands a DFlash tap target layer `layer`'s feature: the residual after it, or, for a target
+    /// that defines `Variant::dflash_feature` (a wide residual, qwen4exp), the block input of the
+    /// next layer computed from it.
+    template <class Tap>
+    void capture_feature(Tap& tap, int layer, const Tensor& x, cudaStream_t stream);
     template <class Tap>
     void run_layers(Tensor& x, Phase phase, Tap& tap, const Tensor* deepstack = nullptr,
                     std::span<const std::int32_t> visual_indices = {},

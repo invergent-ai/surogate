@@ -20,9 +20,10 @@ using namespace sinfer::test;
 namespace {
 
 constexpr int kD       = 128;
-constexpr int kQHeads  = 32;
-constexpr int kKVHeads = 8;
-constexpr int kGroup   = 4;
+// The head layout under test: 32 / 8 (Qwen3.5, Inkling-2 drafters), then 16 / 2 (Qwen4's).
+int kQHeads  = 32;
+int kKVHeads = 8;
+int kGroup   = 4;
 int kWindow = 4096;
 // The op's `causal_block` mode: a query column sees the block's own keys up to itself only.
 bool kCausal = false;
@@ -283,7 +284,9 @@ int run_case(int tokens, int context_length, InputProfile profile = InputProfile
     failures += verify_exact((label + " context v unchanged").c_str(),
                              from_device<CacheBits>(d_context_v, context_count),
                              context_v_expected);
-    if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
+    // The capacity query is sized for the widest layout (32 query heads); a narrower one uses less.
+    if (workspace.used() != 0 || (kQHeads == 32 ? workspace.peak_used() != workspace_bytes
+                                                : workspace.peak_used() > workspace_bytes)) {
         std::cerr << label << ": workspace query/execution high-water mismatch\n";
         ++failures;
     }
@@ -431,7 +434,22 @@ int main() {
     failures += run_case(16, 2048, InputProfile::WindowBoundary);
     failures += run_case(16, 4098);
     failures += run_case<std::uint8_t>(16, 4098);
+    // Qwen4's drafter: 16 query heads over 2 K/V heads, window 2048, causal, T <= 8.
+    kQHeads = 16;
+    kKVHeads = 2;
+    kGroup = 8;
+    for (int width = 1; width <= 8; ++width) {
+        failures += run_case(width, 97);
+    }
+    failures += run_case(8, 0);
+    failures += run_case(8, 2048, InputProfile::WindowBoundary);
+    failures += run_case(8, 4098);
+    failures += run_case<std::uint8_t>(8, 4098);
+    failures += run_batch_case(2, 2);
+    failures += run_batch_case(8, 8);
     kCausal = false;
+    failures += run_case(8, 97);
+    failures += run_batch_case(8, 8);
     if (failures != 0) {
         std::cerr << "swa failures=" << failures << '\n';
         return 1;

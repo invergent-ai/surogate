@@ -18,7 +18,7 @@ using namespace sinfer::test;
 namespace {
 
 constexpr int kHeadDim       = 128;
-constexpr int kKVHeads       = 8;
+int kKVHeads                 = 8; // 8 (Qwen3.5, Inkling-2 drafters), then 2 (Qwen4's)
 constexpr int kPage          = 64;
 constexpr int kLogicalPages  = 3;
 constexpr int kPhysicalPages = 6;
@@ -511,6 +511,19 @@ int main() {
     failures += run_case<std::uint8_t>(16, 7, 3 * kWindow - 2, true);
     failures += cyclic_graph_replay_case();
     failures += batch_selector_case(true);
+
+    // Qwen4's drafter: 2 K/V heads, two tokens per warp in the paged kernel.
+    kKVHeads = 2;
+    failures += run_case(1, 0, 0, false, {0, 1, 2});
+    failures += run_case(8, 5, 60, false, {5, 1, 4}, 5);
+    failures += run_case(16, 16, 120, false, {2, 5, 0});
+    failures += run_case(8, 8, 2 * kWindow - 2, true);
+    failures += run_case(16, 16, 3 * kWindow - 8, true, {}, 16);
+    failures += cyclic_graph_replay_case();
+    failures += paged_graph_replay_case();
+    failures += batch_selector_case(true);
+    failures += batch_selector_case(false);
+    failures += run_case<std::uint8_t>(8, 7, 3 * kWindow - 2, true);
     if (failures != 0) {
         std::cerr << "kv_cache_append_prefix failures=" << failures << '\n';
         return 1;

@@ -12,8 +12,7 @@ namespace {
 
 template <int Tokens, class Launch>
 void dispatch_token_case(Launch&& launch) {
-    constexpr int Warps = (Tokens + 3) / 4;
-    launch.template operator()<Tokens, Warps>();
+    launch.template operator()<Tokens>();
 }
 
 template <class Launch>
@@ -80,15 +79,21 @@ const char* swa_route_name(SwaRoute route) {
     return "unknown";
 }
 
-template <typename CacheT, int Window>
+template <typename CacheT, int Window, int KVH, int G>
 void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                       const Tensor& positions, const Tensor& valid_columns, const Tensor& lanes,
                       float scale, const CyclicKVCacheLayerView& context, const SwaPlan& plan,
                       Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l, Tensor& out,
                       cudaStream_t stream, bool causal_block) {
-    dispatch_tokens(q.ne[2], [&]<int Tokens, int Warps>() {
+    dispatch_tokens(q.ne[2], [&]<int Tokens>() {
+        // A CTA holds one K/V head's G query heads for every token: 16 rows a warp, at most
+        // two key tiles of rows (Q is staged through the K/V buffers).
+        constexpr int Warps = (Tokens * G + 15) / 16;
+        if constexpr (Warps * 16 > 64) {
+            throw std::invalid_argument("swa: too many query rows per K/V head for this T");
+        } else {
         const bool direct = plan.route == SwaRoute::Direct;
-        if (plan.warps != Warps || plan.split_capacity < 1 ||
+        if (plan.warps != (Tokens + 3) / 4 || plan.split_capacity < 1 ||
             plan.split_capacity > kSwaMaxCandidateSplit || (direct && plan.split_capacity != 1)) {
             throw std::invalid_argument("swa: inconsistent plan");
         }
@@ -96,8 +101,8 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
         constexpr std::size_t SmemBytes =
             2u * KeyBlock * kBidirectionalGqaHeadDim * sizeof(__nv_bfloat16);
         if (direct) {
-            const dim3 direct_grid(kBidirectionalGqaKVHeads, 1, q.ne[3]);
-            swa_split_partial_kernel<Tokens, Warps, KeyBlock, true, CacheT, Window>
+            const dim3 direct_grid(KVH, 1, q.ne[3]);
+            swa_split_partial_kernel<Tokens, Warps, KeyBlock, true, CacheT, Window, KVH, G>
                 <<<direct_grid, Warps * 32, SmemBytes, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
                     static_cast<const __nv_bfloat16*>(query_k.data),
@@ -115,8 +120,8 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
             return;
         }
 
-        const dim3 partial_grid(kBidirectionalGqaKVHeads, plan.split_capacity, q.ne[3]);
-        swa_split_partial_kernel<Tokens, Warps, KeyBlock, false, CacheT, Window>
+        const dim3 partial_grid(KVH, plan.split_capacity, q.ne[3]);
+        swa_split_partial_kernel<Tokens, Warps, KeyBlock, false, CacheT, Window, KVH, G>
             <<<partial_grid, Warps * 32, SmemBytes, stream>>>(
                 static_cast<const __nv_bfloat16*>(q.data),
                 static_cast<const __nv_bfloat16*>(query_k.data),
@@ -133,9 +138,9 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
         CUDA_CHECK(cudaGetLastError());
 
         constexpr int ReduceWarps = 1;
-        constexpr int ReduceRows  = kBidirectionalGqaQHeads * Tokens;
+        constexpr int ReduceRows  = KVH * G * Tokens;
         const dim3 reduce_grid((ReduceRows + ReduceWarps - 1) / ReduceWarps, 1, q.ne[3]);
-        swa_reduce_kernel<Tokens, KeyBlock, ReduceWarps, Window>
+        swa_reduce_kernel<Tokens, KeyBlock, ReduceWarps, Window, KVH * G>
             <<<reduce_grid, ReduceWarps * 32, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(partial_acc.data),
                 static_cast<const float*>(partial_m.data),
@@ -144,6 +149,7 @@ void swa_launch_typed(const Tensor& q, const Tensor& query_k, const Tensor& quer
                 static_cast<const std::int32_t*>(valid_columns.data), plan.max_context,
                 plan.split_capacity, static_cast<__nv_bfloat16*>(out.data));
         CUDA_CHECK(cudaGetLastError());
+        }
     });
 }
 
@@ -152,15 +158,26 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                 float scale, const CyclicKVCacheLayerView& context, const SwaPlan& plan,
                 Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l, Tensor& out,
                 cudaStream_t stream, bool causal_block) {
-    const auto launch = [&]<int Window>() {
+    const auto typed = [&]<int Window, int KVH, int G>() {
         if (context.k.dtype == DType::FP8_E4M3FN) {
-            swa_launch_typed<std::uint8_t, Window>(q, query_k, query_v, positions, valid_columns,
+            swa_launch_typed<std::uint8_t, Window, KVH, G>(q, query_k, query_v, positions, valid_columns,
                 lanes, scale, context, plan, partial_acc, partial_m, partial_l, out, stream,
                 causal_block);
         } else {
-            swa_launch_typed<__nv_bfloat16, Window>(q, query_k, query_v, positions, valid_columns,
+            swa_launch_typed<__nv_bfloat16, Window, KVH, G>(q, query_k, query_v, positions, valid_columns,
                 lanes, scale, context, plan, partial_acc, partial_m, partial_l, out, stream,
                 causal_block);
+        }
+    };
+    // The head layouts served: 32 query heads over 8 K/V heads (Qwen3.5 and Inkling-2 drafters)
+    // and 16 over 2 (Qwen4's).
+    const auto launch = [&]<int Window>() {
+        if (query_k.ne[1] == 8 && q.ne[1] == 32) {
+            typed.template operator()<Window, 8, 4>();
+        } else if (query_k.ne[1] == 2 && q.ne[1] == 16) {
+            typed.template operator()<Window, 2, 8>();
+        } else {
+            throw std::invalid_argument("swa: unsupported query / K/V head layout");
         }
     };
     if (context.capacity == 2048) { launch.template operator()<2048>(); }

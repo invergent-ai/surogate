@@ -59,6 +59,7 @@ from surogate.serve.convert.common.recipe import (
 )
 from surogate.serve.convert.common.safetensors import ShardReader
 
+from surogate.serve.convert.qwen4exp import dflash as dflash_drafter
 from surogate.serve.convert.qwen3_5 import draft_head as shortlist
 from . import inventory as inv
 
@@ -743,7 +744,9 @@ def vision_parts(config: Mapping, g) -> tuple[dict, tuple, tuple]:
 def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None = None,
             mtp: bool = True, draft_head: bool = True, dense: str = "w8",
             ple_table: str = "iq4nl", kv_fp4_round_trip: str = "auto",
-            vision: bool = False) -> Path:
+            vision: bool = False, dflash_model: str | Path | None = None) -> Path:
+    """``dflash_model``: a DFlash checkpoint drafter (RadixArk/Qwen4-35B-A3B-Dflash2) carried as ``dflash/*``
+    (``dflash.py``); the engine serves it under ``--spec dflash``."""
     if dense not in ("w8", "bf16") or ple_table not in ("iq4nl", "fp8"):
         raise ValueError(f"unknown storage choice dense={dense!r} ple_table={ple_table!r}")
     started = time.perf_counter()
@@ -796,6 +799,13 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
             tensor_specs += draft_head_specs(g)
             object_specs += draft_head_specs(g)
         draft_vocab = g.draft_vocab if draft is not None else 0
+        drafter = drafter_reader = None
+        drafter_objects: list = []
+        if dflash_model is not None:
+            drafter = dflash_drafter.geometry(dflash_model, g)
+            drafter_objects = dflash_drafter.objects(drafter, g)
+            drafter_reader = dflash_drafter.Reader(dflash_model)
+            dflash_drafter.preflight(drafter_reader, drafter_objects)
 
         recipes = {item.object_name: item
                    for item in build_recipes(g) + (build_mtp_recipes(g) if mtp else ()) + tuple(vision_recipes)}
@@ -828,14 +838,18 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
         plan = family_conversion.build_object_plan(object_specs, resources)
         routed = RoutedLayers(reader, g)
         specs = list(plan.specs)
+        dflash_metadata = {} if drafter is None else {
+            "dflash_geometry": dflash_drafter.common.geometry_block(drafter),
+            "dflash_target_layers": list(drafter.target_feature_layers)}
         print(f"converting {len(specs)} objects to {output}", flush=True)
         with ArtifactWriter(
             output,
             ArtifactIdentity(inv.MODEL_ID, WEIGHTS_ID, architecture="qwen4exp"),
-            plan.specs,
+            tuple(plan.specs) + tuple(o.spec for o in drafter_objects),
             geometry={**geometry_block(g, draft_vocab=draft_vocab), **({"kv_fp4_round_trip": 1} if round_trip else {})},
             vision_geometry=vision_geometry,
             layer_types=g.layer_types,
+            **dflash_metadata,
         ) as writer:
             for index, spec in enumerate(specs, start=1):
                 t0 = time.perf_counter()
@@ -871,6 +885,13 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
                 del payload
                 if index % 50 == 0 or index == len(specs):
                     print(f"[{index}/{len(specs)}] {spec.name} ({time.perf_counter() - t0:.1f}s)", flush=True)
+            for o in drafter_objects:
+                writer.write(o.spec.name, dflash_drafter.payload(drafter_reader, o))
+            if drafter_objects:
+                if drafter_reader.unread:
+                    raise ValueError(f"drafter tensors not written: {sorted(drafter_reader.unread)[:5]}")
+                print(f"DFlash drafter {dflash_model}: {len(drafter_objects)} objects, {drafter.layers} layers, "
+                      f"features {list(drafter.target_feature_layers)} (block inputs of the next layers)", flush=True)
 
     report = {
         "recipe_id": RECIPE_ID,
@@ -888,7 +909,10 @@ def convert(model_dir: str | Path, out_path: str | Path, *, device: str | None =
         "device": str(target),
         "elapsed_seconds": time.perf_counter() - started,
         "bytes": output.stat().st_size,
-        "objects": len(specs),
+        "objects": len(specs) + len(drafter_objects),
+        "dflash": None if drafter is None else {"source": str(dflash_model),
+                                                "geometry": dflash_drafter.common.geometry_block(drafter),
+                                                "target_layers": list(drafter.target_feature_layers)},
     }
     Path(str(output) + ".conversion.json").write_text(json.dumps(report, indent=2))
     print(f"conversion finished in {report['elapsed_seconds']:.0f} s -> {output} "
@@ -914,10 +938,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="n-gram table: IQ4_NL (default) or the release's FP8 codes")
     parser.add_argument("--kv-fp4-round-trip", choices=("auto", "0", "1"), default="auto",
                         help="whether attention reads K/V after the FP4 round trip (auto: Qwen4 configs)")
+    parser.add_argument("--dflash-model", default=None,
+                        help="a DFlash checkpoint drafter directory (RadixArk/Qwen4-35B-A3B-Dflash2) to carry as "
+                             "dflash/*; served under --spec dflash")
     args = parser.parse_args(argv)
     convert(args.model, args.out, device=args.device, mtp=not args.no_mtp,
             draft_head=not args.no_draft_head, dense=args.dense, ple_table=args.ple_table,
-            kv_fp4_round_trip=args.kv_fp4_round_trip, vision=args.vision and not args.no_vision)
+            kv_fp4_round_trip=args.kv_fp4_round_trip, vision=args.vision and not args.no_vision,
+            dflash_model=args.dflash_model)
     return 0
 
 
