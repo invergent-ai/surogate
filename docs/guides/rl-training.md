@@ -494,6 +494,30 @@ which makes them easy to scroll past when there are many.
 
 The `surogate grpo` process owns the server subprocess: on shutdown it terminates the child, and kills it if necessary. If the parent is `SIGKILL`ed, the server can be left orphaned and holding GPU memory. If that happens, clean up with `nvidia-smi`.
 
+## Images in prompts
+
+GRPO can train a vision-language model such as Qwen3.5 on prompts that carry an image. The environment puts the image in the user message as an OpenAI-style `image_url` part (a `data:image/png;base64,...` URL), next to the text part:
+
+```python
+{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}},
+    {"type": "text", "text": "How many red circles are in the image?"},
+]}
+```
+
+Turn it on in two places:
+
+- `infer.yaml`: `vision: true`, so the rollout server accepts image parts.
+- `train.yaml`: `train_vision: true`, so the trainer rebuilds the image inputs and trains with the image's own row and column positions.
+
+Limits:
+
+- **Single-turn only.** The token endpoint that joins the turns of a multi-turn episode refuses images.
+- **Split-GPU or multi-process mode.** Co-locate mode serves text only and refuses `vision`.
+- **No chunked GRPO.** Long-sequence chunking (`sequence_chunks` above 1) refuses image prompts.
+
+In a test, Qwen3.5-0.8B counted red circles among red squares and other shapes. After 15 steps with LoRA r16 on one L40S, it went from 55.5% to 65.5% on 200 held-out pictures. With the image removed from the same questions it stayed at 10.5%, so the gain came from the image.
+
 ## QLoRA for RL Training
 
 All QLoRA formats work with GRPO. QLoRA helps in RL training because it shrinks the frozen base model's memory footprint, which leaves more room for the sequence buffers and logprob computations:

@@ -4,6 +4,22 @@ Here is what changed in each Surogate Engine release, newest first.
 
 The full list of changes in every release is on the [GitHub Releases](https://github.com/invergent-ai/surogate/releases) page.
 
+## December 6, 2026: Surogate Engine 1.5.18
+
+### Training on images
+
+- **GRPO on image prompts.** A GRPO environment can send an image with the prompt, and Qwen3.5 trains on it with the image's own positions. Single-turn only for now. See [Images in prompts](../guides/rl-training.md#images-in-prompts).
+- **Image fine-tuning (SFT) works again on Qwen3.5.** `train_vision` crashed at step 0 with `std::bad_alloc`. The engine copied one position plane into all three MRoPE planes, so every image token looked like the start of a new document. Each plane is now copied on its own. Image tokens get their row and column positions, and on several GPUs each GPU reads its own rows. Text-only training is unchanged.
+- An adapter exported to a separate rollout server no longer crashes the first time.
+
+### Kits
+
+- **A sixth GRPO kit, [research](../examples/kits/research.md)**: a 2B model learns to answer questions by searching a document collection, from 26.0% to 63.6% answer F1 in 40 steps on one GPU.
+
+### Serving
+
+- **Qwen4-35B-A3B**: serving and routed-expert LoRA training from its NVFP4 release, a packed FP4 K/V cache (`--kv-cache-dtype fp4`), image input, and `reasoning_tokens` in the chat usage.
+
 ## December 4, 2026: Surogate Engine 1.5.17
 
 ### GRPO
