@@ -140,6 +140,40 @@ static void fill_sequential_position_ids(std::int32_t* dst, int planes, int B, i
     }
 }
 
+/// One GPU's [B, T] slice of host position ids, written into its position buffer.
+///
+/// `src_planes == 1` is the text layout: one plane, repeated into every plane the buffer has
+/// (MRoPE text positions agree on all three axes). `src_planes > 1` is [planes, rows, T] with
+/// `plane_stride` = rows * T elements between planes: one plane per rotary axis, as an image needs
+/// (its tokens share a temporal position and differ in height and width). The count must match
+/// the buffer's; a model with one plane has no use for more.
+static void copy_position_planes(Tensor& pos_buf,
+                                 const std::int32_t* position_ids,
+                                 int src_planes,
+                                 std::size_t plane_stride,
+                                 int src_row,
+                                 std::size_t bt) {
+    auto* pb = pos_buf.get<std::int32_t>();
+    const int pos_planes = (pos_buf.Rank == 3) ? static_cast<int>(pos_buf.Sizes[0]) : 1;
+    const auto row_offset = static_cast<std::ptrdiff_t>(src_row) * static_cast<std::ptrdiff_t>(bt);
+    if (src_planes <= 1) {
+        const auto* src = position_ids + row_offset;
+        for (int p = 0; p < pos_planes; ++p) {
+            std::memcpy(pb + p * bt, src, bt * sizeof(std::int32_t));
+        }
+        return;
+    }
+    if (src_planes != pos_planes) {
+        throw std::invalid_argument(fmt::format(
+            "position_ids carry {} planes but the model takes {}", src_planes, pos_planes));
+    }
+    for (int p = 0; p < pos_planes; ++p) {
+        const auto* src = position_ids + static_cast<std::ptrdiff_t>(p) * static_cast<std::ptrdiff_t>(plane_stride) +
+                          row_offset;
+        std::memcpy(pb + p * bt, src, bt * sizeof(std::int32_t));
+    }
+}
+
 /**
  * @brief Construct a multi-GPU trainer and launch one worker thread per GPU.
  *
@@ -4515,13 +4549,15 @@ void MultiGPUPyTrainer::step_grpo_native(const std::int32_t* inputs,
                                          float adv_tau,
                                          float teacher_tau,
                                          float kl_tau,
-                                         float ratio_clip) {
+                                         float ratio_clip,
+                                         int position_planes,
+                                         std::size_t position_plane_stride) {
     if (mOptions.SequenceChunks > 1) {
         step_grpo_native_chunked(inputs, targets, inference_logprobs, advantages, loss_mask,
                                  sample_starts, sample_ends, sample_count, position_ids,
                                  temperatures, teacher_logprobs, loss_scale, ipo_mask_low,
                                  ipo_mask_high, adv_tau, teacher_tau, kl_tau, ratio_clip,
-                                 mOptions.SequenceChunks);
+                                 mOptions.SequenceChunks, position_planes);
         return;
     }
     const int ep_size = std::max(1, mOptions.EPSize);
@@ -4541,10 +4577,7 @@ void MultiGPUPyTrainer::step_grpo_native(const std::int32_t* inputs,
         std::memcpy(ib, inputs + src_row * B * T, B * T * sizeof(std::int32_t));
         std::memcpy(tb, targets + src_row * B * T, B * T * sizeof(std::int32_t));
         if (position_ids) {
-            const auto* src = position_ids + static_cast<std::ptrdiff_t>(src_row) * static_cast<std::ptrdiff_t>(bt);
-            for (int p = 0; p < pos_planes; ++p) {
-                std::memcpy(pb + p * bt, src, bt * sizeof(std::int32_t));
-            }
+            copy_position_planes(pos_buf, position_ids, position_planes, position_plane_stride, src_row, bt);
         } else {
             fill_sequential_position_ids(pb, pos_planes, B, T);
         }
@@ -4668,10 +4701,18 @@ void MultiGPUPyTrainer::step_grpo_native_chunked(const std::int32_t* inputs,
                                                  float teacher_tau,
                                                  float kl_tau,
                                                  float ratio_clip,
-                                                 int seq_chunks) {
+                                                 int seq_chunks,
+                                                 int position_planes) {
     if (mTrainMicroStep >= mGradAccumulation) {
         throw std::runtime_error(fmt::format(
             "step_grpo_native_chunked: micro_step {} >= grad_accumulation {}", mTrainMicroStep, mGradAccumulation));
+    }
+    // A chunk's packed-document window is read off position resets (chunk_pack_meta_from_positions), which
+    // assumes one plane counting up by one; MRoPE planes do not, so chunking them would misplace documents.
+    if (position_planes > 1) {
+        throw std::invalid_argument(
+            "step_grpo_native_chunked: per-axis (MRoPE) position ids are not supported with sequence chunks; "
+            "use sequence_chunks: 1 for image prompts");
     }
     const int ep_size = std::max(1, mOptions.EPSize);
     const long T_full = static_cast<long>(T) * seq_chunks;
@@ -5288,7 +5329,9 @@ std::vector<float> MultiGPUPyTrainer::compute_ref_logprobs_dpo(const std::int32_
 std::vector<float> MultiGPUPyTrainer::forward_for_grpo(const std::int32_t* inputs,
                                                        const std::int32_t* targets,
                                                        const std::int32_t* position_ids,
-                                                       const float* temperatures) {
+                                                       const float* temperatures,
+                                                       int position_planes,
+                                                       std::size_t position_plane_stride) {
     // Distribute inputs, targets, and position_ids to each GPU's CPU-side buffers.
     const int ep_size = std::max(1, mOptions.EPSize);
     for (int i = 0; i < (int)mContexts.size(); ++i) {
@@ -5307,10 +5350,7 @@ std::vector<float> MultiGPUPyTrainer::forward_for_grpo(const std::int32_t* input
         std::memcpy(ib, inputs + src_row * B * T, B * T * sizeof(std::int32_t));
         std::memcpy(tb, targets + src_row * B * T, B * T * sizeof(std::int32_t));
         if (position_ids) {
-            const auto* src = position_ids + static_cast<std::ptrdiff_t>(src_row) * static_cast<std::ptrdiff_t>(bt);
-            for (int p = 0; p < pos_planes; ++p) {
-                std::memcpy(pb + p * bt, src, bt * sizeof(std::int32_t));
-            }
+            copy_position_planes(pos_buf, position_ids, position_planes, position_plane_stride, src_row, bt);
         } else {
             fill_sequential_position_ids(pb, pos_planes, B, T);
         }

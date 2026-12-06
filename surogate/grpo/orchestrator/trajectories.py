@@ -3,6 +3,7 @@ import verifiers as vf
 from surogate.grpo.routing_replay import SampleRouting
 from surogate.grpo.transport import TrainingSample
 from surogate.grpo.utils.logger import get_logger
+from surogate.grpo.utils.vlm import prompt_images
 
 # We use list() instead of deepcopy() for flat lists (token IDs, logprobs) - safe because
 # primitives are immutable.
@@ -147,6 +148,15 @@ def interleave_rollout(output: vf.RolloutOutput, routing_replay: bool = False) -
             sample.routed_experts, sample.routed_experts_dims = packed
 
     samples = [sample for _, sample, _ in active_samples]
+
+    # Images ride with the sample whose prompt holds their placeholder tokens. Only single-turn prompts for now:
+    # the token endpoint that stitches later turns refuses images, so a later turn could not be scored as served.
+    images = prompt_images(trajectory[0].get("prompt") or output.get("prompt"))
+    if images:
+        if len(trajectory) > 1:
+            raise ValueError("GRPO trains on images in single-turn prompts only; this trajectory has "
+                             f"{len(trajectory)} turns")
+        samples[0].images = images
 
     # Turn ids stay the trajectory step index and are deliberately NOT re-based
     # per sample. A trajectory frequently splits into several samples — chat

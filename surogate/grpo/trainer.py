@@ -204,8 +204,10 @@ def _find_sample_boundaries(position_ids_flat: np.ndarray) -> list[tuple[int, in
     token. The delta rule splits those correctly instead of guessing.
 
     Assumes non-mrope position ids. mrope packs multi-axis positions that do not
-    increment by one, and the engine branches on ``curr < prev`` for that case;
-    GRPO packs text positions only.
+    increment by one, and the engine branches on ``curr < prev`` for that case.
+    Image samples still arrive with one-plane ``range(n)`` positions; their MRoPE
+    planes are built in the trainer (``surogate.grpo.vision``) and only reach the
+    engine.
     """
     boundaries = [0]
     for i in range(1, len(position_ids_flat)):
@@ -331,6 +333,18 @@ class GRPOTrainer:
         self._r3_stats: dict[str, float] = {}
         self._r3_warned_pp = False
         self._r3_step_summary: dict[str, float] = {}
+
+        # Image prompts (train_vision): the engine's vision tower encodes each image micro-batch's images again and
+        # MRoPE positions go to the engine one plane per axis. Off, a micro-batch with images is refused.
+        self._vision = None
+        if getattr(config, "train_vision", False):
+            if self._dispatch_pp:
+                raise ValueError("train_vision does not support dispatch_pp in GRPO")
+            if int(getattr(config, "sequence_chunks", 1) or 1) > 1:
+                raise ValueError("train_vision in GRPO needs sequence_chunks: 1 (chunks cannot carry MRoPE planes)")
+            from surogate.grpo.vision import GRPOVision
+
+            self._vision = GRPOVision(config.model_dir, gpus=config.gpus)
 
         # Import pretrained weights.
         #
@@ -574,6 +588,29 @@ class GRPOTrainer:
         if stats.get("train/r3_shape_mismatches") or stats.get("train/r3_bad_rows"):
             logger.warning(f"routing replay: {stats} (mismatched forwards ran with the trainer's own routing)")
         return stats
+
+    def _set_visual_inputs(self, mb, input_padded, pos_padded, sample_ranges, ngpu: int, pos_step):
+        """Hand the engine this micro-batch's image features; return the positions to step with.
+
+        A micro-batch with images holds that one sample (batch.py never packs it), so its images fill the
+        placeholders of the first range and its positions become [3, rows, T] MRoPE planes. A text micro-batch
+        keeps its one-plane positions -- the same array as without vision -- and clears the previous features.
+        """
+        images = mb.get("images")
+        if self._vision is None:
+            if images:
+                raise ValueError("this batch has image prompts: set train_vision: true in the GRPO train config")
+            return pos_step
+        from surogate.grpo.vision import tile_rows
+
+        if not images:
+            if (input_padded == self._vision.tower.image_token_id).any():
+                raise ValueError("a micro-batch holds image placeholder tokens but no images reached the trainer")
+            self.trainer.set_visual_inputs(*tile_rows(self._vision.empty(input_padded.shape[1]), ngpu))
+            return pos_step
+        row = self._vision.row(input_padded[0], sample_ranges[0][1], images, pos_padded[0])
+        self.trainer.set_visual_inputs(*tile_rows(row, ngpu))
+        return np.ascontiguousarray(np.tile(row["position_ids"], (1, ngpu, 1)))
 
     def _prepare_micro_batch(self, mb, seq_len: int) -> dict:
         """Pad one micro-batch's per-token arrays to seq_len.
@@ -1212,6 +1249,8 @@ class GRPOTrainer:
                 logger.warning("routing replay rows arrived but dispatch-PP does not replay them yet; "
                                "this run trains with the trainer's own MoE routing")
                 self._r3_warned_pp = True
+            if self._dispatch_pp and any(mb.get("images") for mb in micro_batches):
+                raise ValueError("dispatch_pp GRPO does not train on image prompts")
             if self._dispatch_pp:
                 # dispatch-PP folds forward+backward+optimizer into one staged pass
                 # over all micro-batches, so it replaces both the loop below and the
@@ -1322,6 +1361,7 @@ class GRPOTrainer:
                 sample_starts = np.asarray([start for start, _ in sample_ranges], dtype=np.int32)
                 sample_ends = np.asarray([end for _, end in sample_ranges], dtype=np.int32)
 
+                pos_step = self._set_visual_inputs(mb, input_padded, pos_padded, sample_ranges, ngpu, pos_step)
                 self._r3_set_rows(mb, seq_len, ngpu)
 
                 if turn_acc is not None:

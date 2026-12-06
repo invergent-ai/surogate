@@ -401,10 +401,14 @@ public:
     // GRPO single-pass: training forward that saves activations AND returns logprobs.
     // Returns B*T float logprobs extracted from the loss buffer (logprob = -loss).
     // Call backward_grpo() after computing per-token grads from these logprobs.
+    // position_ids: [rows, T] (one plane, repeated into every plane the model has), or with
+    // position_planes > 1, [position_planes, rows, T] with position_plane_stride = rows * T (MRoPE).
     std::vector<float> forward_for_grpo(const std::int32_t* inputs,
                                         const std::int32_t* targets,
                                         const std::int32_t* position_ids = nullptr,
-                                        const float* temperatures = nullptr);
+                                        const float* temperatures = nullptr,
+                                        int position_planes = 1,
+                                        std::size_t position_plane_stride = 0);
 
     // GRPO backward pass using activations saved by forward_for_grpo().
     // Inputs/targets/position_ids are reused from forward_for_grpo (already in GPU buffers).
@@ -427,7 +431,9 @@ public:
                           float adv_tau,
                           float teacher_tau,
                           float kl_tau,
-                          float ratio_clip);
+                          float ratio_clip,
+                          int position_planes = 1,
+                          std::size_t position_plane_stride = 0);
     /// Chunked-sequence GRPO micro-step (mirrors step_chunked): KV sweep over
     /// chunks, then reverse re-forward + windowed GRPO dloss + backward.
     /// Taken automatically by step_grpo_native when SequenceChunks > 1;
@@ -450,7 +456,8 @@ public:
                                   float teacher_tau,
                                   float kl_tau,
                                   float ratio_clip,
-                                  int seq_chunks);
+                                  int seq_chunks,
+                                  int position_planes = 1);
     std::unordered_map<std::string, float> get_grpo_native_metrics();
 
     // Knowledge-distillation training micro-step: standard SFT forward/backward

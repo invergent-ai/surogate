@@ -39,7 +39,7 @@ monkey_patch_multiturn_env_depth_cap()
 
 import pandas as pd
 import verifiers as vf
-from transformers import AutoProcessor, AutoTokenizer
+from transformers import AutoTokenizer
 
 from surogate.core.config.grpo_orch_config import GRPOBufferConfig, GRPOOrchestratorConfig
 from surogate.utils.dict import DictDefault
@@ -150,7 +150,7 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
     # Check if this is a vision-language model (used throughout for VLM-specific paths)
     is_vlm = is_vlm_model(config.model.name)
 
-    # Load tokenizer and processor (processor only for VLM models)
+    # Load tokenizer
     logger.info(f"Initializing tokenizer for {config.model.name}")
     from surogate.core.model.registry import check_no_remote_code
 
@@ -177,10 +177,11 @@ async def orchestrate(config: GRPOOrchestratorConfig, *, inference_pool=None, in
             logger.info(f"Teacher of env {env.resolved_name} scores with a {len(rule.appended_ids)}-token rule")
         teacher_routes[env.resolved_name] = TeacherRoute(teacher_pools[pool_key], teacher.model.name, rule)
 
-    processor = None
-    if is_vlm:
-        logger.info(f"Loading VLM processor for {config.model.name}")
-        processor = AutoProcessor.from_pretrained(config.model.name, trust_remote_code=True, use_fast=True)
+    # Image prompts need no processor here: the server expands them into prompt_ids, and the trainer encodes the
+    # images that travel with each sample. They do need the chat client: the token endpoint refuses images.
+    if is_vlm and config.use_token_client:
+        logger.warning(f"{config.model.name} takes images, but use_token_client is set and the token endpoint refuses "
+                       "them: set use_token_client: false for image prompts")
 
     # Build rollout filters
     rollout_filters = setup_filters(config.filters, vocab_size=tokenizer.vocab_size)

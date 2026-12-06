@@ -536,7 +536,10 @@ void SafeTensorWriter::write_tensor(const std::string& name, const TensorShard& 
 
     long shard_begin = found->second.Begin + mHeaderSize + tensor.ShardIndex * tensor.bytes();
     std::vector<std::byte> data(tensor.bytes());
-    CUDA_CHECK(cudaMemcpy(data.data(), tensor.Data, tensor.bytes(), cudaMemcpyDeviceToHost));
+    // Default, not DeviceToHost: an exported LoRA adapter arrives already staged in host memory
+    // (ModularLoRAWeightsManager::stage_tensor), and a DeviceToHost copy from a host pointer fails
+    // with cudaErrorInvalidValue -- every split-GPU broadcast died on its first adapter.
+    CUDA_CHECK(cudaMemcpy(data.data(), tensor.Data, tensor.bytes(), cudaMemcpyDefault));
     std::memcpy(mMappedFile + shard_begin, data.data(), tensor.bytes());
     found->second.Done = true;
 }

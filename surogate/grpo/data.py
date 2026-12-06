@@ -29,6 +29,7 @@ def microbatch_to_numpy(micro_batch) -> dict[str, np.ndarray]:
         trial_idx: int32 [1, T] or None  (the sample's trial; -1 = padding or a sample without one)
         policy_version: int32 [1, T] or None  (the policy version that sampled the token; -1 = not sampled or unknown)
         group_idx: int32 [1, T] or None  (the sample's GRPO group; -1 = padding or a sample without one)
+        images: list[bytes] or None  (the prompt images of the micro-batch's one sample, as encoded files)
     """
     T = len(micro_batch.input_ids)
 
@@ -80,6 +81,7 @@ def microbatch_to_numpy(micro_batch) -> dict[str, np.ndarray]:
         "trial_idx": trial_idx,
         "policy_version": policy_version,
         "group_idx": group_idx,
+        "images": getattr(micro_batch, "images", None) or None,
     }
 
 

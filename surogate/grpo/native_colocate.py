@@ -58,6 +58,9 @@ def validate_configs(train, infer, orch):
     output = Path(train.output_dir)
     if any(p.resolve() != run.resolve() for p in output.glob("run_*")):
         raise ValueError("native GRPO colocate requires one orchestrator run directory")
+    if getattr(train, "train_vision", False) or getattr(infer, "vision", False):
+        raise ValueError("native GRPO colocate serves text only; run image prompts with a separate server "
+                         "(surogate grpo, or grpo-infer + grpo-train + grpo-orch)")
     if getattr(train, "lora_dropout", 0):
         raise ValueError("native GRPO colocate requires lora_dropout: 0 for policy scoring")
     config = json.loads((Path(train.model_dir) / "config.json").read_text())
