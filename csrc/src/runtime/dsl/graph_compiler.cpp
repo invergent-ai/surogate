@@ -503,6 +503,7 @@ CompiledOpType op_type_from_string(const std::string& op_type) {
         {"kv_fp4_round_trip", CompiledOpType::KvFp4RoundTrip},
         {"qwen4_ple", CompiledOpType::Qwen4Ple},
         {"qwen4_ple_backward", CompiledOpType::Qwen4PleBackward},
+        {"qsa_select", CompiledOpType::QsaSelect},
         {"qwen3_5_decay", CompiledOpType::Qwen3_5Decay},
         {"repeat_interleave_heads", CompiledOpType::RepeatInterleaveHeads},
         // Qwen3.5 gated delta rule backward operations

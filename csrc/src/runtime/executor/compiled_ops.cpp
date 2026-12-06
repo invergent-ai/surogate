@@ -368,6 +368,7 @@ const char* op_type_to_string(CompiledOpType type) {
         case CompiledOpType::KvFp4RoundTrip: return "kv_fp4_round_trip";
         case CompiledOpType::Qwen4Ple: return "qwen4_ple";
         case CompiledOpType::Qwen4PleBackward: return "qwen4_ple_backward";
+        case CompiledOpType::QsaSelect: return "qsa_select";
         case CompiledOpType::Clamp: return "clamp";
         case CompiledOpType::ClampBackward: return "clamp_backward";
         case CompiledOpType::Qwen3_5Decay: return "qwen3_5_decay";
@@ -412,6 +413,7 @@ CompiledExecutor::CompiledExecutor(DslRunState& run_state,
         mGdrKernels.load(options.JitKernelManifests);
         mKdaKernels.load(options.JitKernelManifests);
         mDsaKernels.load(options.JitKernelManifests);
+        mQsaKernels.load(options.JitKernelManifests);
         mGlmMatmulKernels.load(options.JitKernelManifests);
     }
     if (options.GlmRolloutParity &&

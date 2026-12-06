@@ -41,6 +41,8 @@
 #include "kernels/glm5.h"
 #include "runtime/jit/kimi_delta_rule_kernels.h"
 #include "runtime/jit/glm_dsa_kernels.h"
+#include "runtime/jit/qwen4_qsa_kernels.h"
+#include "runtime/ops/qwen4_qsa.h"
 
 namespace nb = nanobind;
 
@@ -4323,6 +4325,127 @@ NB_MODULE(_surogate, m) {
             else throw std::invalid_argument("Invalid DSA operation");
         }, nb::arg("kind"), nb::arg("inputs"), nb::arg("outputs"), nb::arg("workspace"), nb::arg("stream"),
            nb::arg("cache").none() = nullptr);
+
+    // Qwen4 QSA selection and sparse attention over raw device addresses (tensor.data_ptr()), for the kernel tests.
+    {
+        using P = std::uintptr_t;
+        const auto rope = [](P positions, int axes, long axis_stride, int rotary_dim, float theta, int height,
+                             int width) {
+            Qwen4QsaRope r;
+            r.positions = reinterpret_cast<const int*>(positions);
+            r.axes = axes;
+            r.axis_stride = axis_stride;
+            r.rotary_dim = rotary_dim;
+            r.theta = theta;
+            r.height_pairs = height;
+            r.width_pairs = width;
+            return r;
+        };
+        m.def("_qwen4_qsa_fold",
+              [rope](P block_keys, P raw_keys, int tokens, P key_gain, float eps, P positions, int axes,
+                     long axis_stride, int rotary_dim, float theta, int height, int width, P stream) {
+                  qwen4_qsa_fold_blocks(reinterpret_cast<nv_bfloat16*>(block_keys),
+                                        reinterpret_cast<const nv_bfloat16*>(raw_keys), tokens,
+                                        reinterpret_cast<const float*>(key_gain), eps,
+                                        rope(positions, axes, axis_stride, rotary_dim, theta, height, width),
+                                        reinterpret_cast<cudaStream_t>(stream));
+              });
+        m.def("_qwen4_qsa_project", [](P weight, int rows, int k, P x, int tokens, P out, P stream) {
+            static cublasLtHandle_t handle = [] {
+                cublasLtHandle_t h = nullptr;
+                if (cublasLtCreate(&h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasLtCreate failed");
+                return h;
+            }();
+            dsl::qsa::project(handle, reinterpret_cast<const nv_bfloat16*>(weight), rows, k,
+                              reinterpret_cast<const void*>(x), tokens, reinterpret_cast<void*>(out),
+                              reinterpret_cast<cudaStream_t>(stream));
+        });
+        m.def("_qwen4_qsa_queries",
+              [rope](P queries, P raw_queries, int tokens, int heads, P q_gain, float eps, P positions, int axes,
+                     long axis_stride, int rotary_dim, float theta, int height, int width, P stream) {
+                  qwen4_qsa_queries(reinterpret_cast<nv_bfloat16*>(queries),
+                                    reinterpret_cast<const nv_bfloat16*>(raw_queries), tokens, heads,
+                                    reinterpret_cast<const float*>(q_gain), eps,
+                                    rope(positions, axes, axis_stride, rotary_dim, theta, height, width),
+                                    reinterpret_cast<cudaStream_t>(stream));
+              });
+        m.def("_qwen4_qsa_select",
+              [rope](P queries, bool raw, P q_gain, float eps, P positions, int axes, long axis_stride, int rotary_dim,
+                     float theta, int height, int width, P block_keys, int rows, int p0, int kv_len, int heads,
+                     int top_k, int block, P selected, P stream) {
+                  dsl::qsa::SelectArgs a;
+                  a.queries = reinterpret_cast<const nv_bfloat16*>(queries);
+                  a.raw_queries = raw;
+                  a.q_gain = reinterpret_cast<const float*>(q_gain);
+                  a.eps = eps;
+                  a.rope = rope(positions, axes, axis_stride, rotary_dim, theta, height, width);
+                  a.block_keys = reinterpret_cast<const nv_bfloat16*>(block_keys);
+                  a.rows = rows;
+                  a.p0 = p0;
+                  a.kv_len = kv_len;
+                  a.heads = heads;
+                  a.top_k = top_k;
+                  a.block = block;
+                  auto s = reinterpret_cast<cudaStream_t>(stream);
+                  void* ws = nullptr;
+                  CUDA_CHECK(cudaMallocAsync(&ws, dsl::qsa::select_workspace_bytes(a), s));
+                  dsl::qsa::select(a, reinterpret_cast<int*>(selected), static_cast<std::byte*>(ws), s);
+                  CUDA_CHECK(cudaFreeAsync(ws, s));
+              });
+        const auto attention_args = [](P qkv, P k, P v, int kv_stride, P selected, int T, int p0, int kv_len, int Hq,
+                                       int Hkv, int Hs, int top_k, int block, float scale) {
+            dsl::qsa::AttentionArgs a;
+            a.qkv = reinterpret_cast<const void*>(qkv);
+            a.k = reinterpret_cast<const void*>(k);
+            a.v = reinterpret_cast<const void*>(v);
+            a.kv_stride = kv_stride;
+            a.selected = reinterpret_cast<const int*>(selected);
+            a.T = T;
+            a.p0 = p0;
+            a.kv_len = kv_len;
+            a.Hq = Hq;
+            a.Hkv = Hkv;
+            a.Hs = Hs;
+            a.top_k = top_k;
+            a.block = block;
+            a.scale = scale;
+            return a;
+        };
+        nb::class_<Qwen4QsaKernels>(m, "_QsaKernels")
+            .def(nb::init<>())
+            .def("load", &Qwen4QsaKernels::load)
+            .def("tile_rows", &Qwen4QsaKernels::tile_rows)
+            .def("key_tile", &Qwen4QsaKernels::key_tile)
+            .def("forward",
+                 [attention_args](const Qwen4QsaKernels& kernels, P qkv, P k, P v, int kv_stride, P selected, int T,
+                                  int p0, int kv_len, int Hq, int Hkv, int Hs, int top_k, int block, float scale,
+                                  P out, P lse, P stream) {
+                     const auto a =
+                         attention_args(qkv, k, v, kv_stride, selected, T, p0, kv_len, Hq, Hkv, Hs, top_k, block, scale);
+                     auto s = reinterpret_cast<cudaStream_t>(stream);
+                     void* ws = nullptr;
+                     CUDA_CHECK(cudaMallocAsync(&ws, dsl::qsa::attention_workspace_bytes(kernels, a, false), s));
+                     dsl::qsa::attention_forward(kernels, a, reinterpret_cast<void*>(out), reinterpret_cast<void*>(lse),
+                                                 static_cast<std::byte*>(ws), s);
+                     CUDA_CHECK(cudaFreeAsync(ws, s));
+                 })
+            .def("backward",
+                 [attention_args](const Qwen4QsaKernels& kernels, P qkv, P k, P v, int kv_stride, P selected, int T,
+                                  int p0, int kv_len, int Hq, int Hkv, int Hs, int top_k, int block, float scale,
+                                  P out, P d_out, P lse, P dqkv, P dk_accum, P dv_accum, P stream) {
+                     const auto a =
+                         attention_args(qkv, k, v, kv_stride, selected, T, p0, kv_len, Hq, Hkv, Hs, top_k, block, scale);
+                     auto s = reinterpret_cast<cudaStream_t>(stream);
+                     void* ws = nullptr;
+                     CUDA_CHECK(cudaMallocAsync(&ws, dsl::qsa::attention_workspace_bytes(kernels, a, true), s));
+                     dsl::qsa::attention_backward(kernels, a, reinterpret_cast<const void*>(out),
+                                                  reinterpret_cast<const void*>(d_out),
+                                                  reinterpret_cast<const void*>(lse), reinterpret_cast<void*>(dqkv),
+                                                  reinterpret_cast<float*>(dk_accum), reinterpret_cast<float*>(dv_accum),
+                                                  static_cast<std::byte*>(ws), s);
+                     CUDA_CHECK(cudaFreeAsync(ws, s));
+                 });
+    }
 
     nb::class_<KimiDeltaRuleKernels>(m, "_KdaKernels")
         .def(nb::init<>())

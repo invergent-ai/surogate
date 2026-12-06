@@ -597,6 +597,7 @@ class Qwen3_5Attention(Module):
         partial_rotary_factor: float = 0.25,
         mrope_section: tuple[int, int, int] | list[int] = (11, 11, 10),
         kv_fp4_round_trip: bool = False,
+        qsa_indexer: dict | None = None,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -613,6 +614,9 @@ class Qwen3_5Attention(Module):
         # Qwen4: attention reads K and V after an FP4 round trip (one E4M3 scale per 16 values, after the key
         # norm and RoPE), as the model was trained and is served; straight-through in the backward.
         self.kv_fp4_round_trip = bool(kv_fp4_round_trip)
+        # Qwen4 QSA: dict(heads, head_dim, top_k, block, rope_theta) of the frozen indexer whose block selection the
+        # attention follows past top_k + block - 1 positions (csrc runtime/ops/qwen4_qsa.cpp); None = dense.
+        self.qsa_indexer = dict(qsa_indexer) if qsa_indexer else None
 
         self.C = Dim("C")
         self.Hq = Dim("Hq")
@@ -811,12 +815,18 @@ class Qwen3_5Attention(Module):
             )
             qkv_rope = g.custom("kv_fp4_round_trip", qkv_rope, out_name=qkv_fp4_slot)
 
+        qsa_mask, qsa = None, None
+        if self.qsa_indexer is not None:
+            qsa_mask, qsa = self._trace_qsa_select(tracer, x_flat, position_ids)
+
         # Flash Attention
         attn_out, lse = g.flash_attention(
             qkv_rope,
             causal=True,
             out_name=att_slot,
             lse_name=tracer.prefixed("lse"),
+            qsa_mask=qsa_mask,
+            qsa=qsa,
         )
 
         # Sigmoid-gated output
@@ -852,6 +862,46 @@ class Qwen3_5Attention(Module):
         )
 
         return Proxy(att_out_slot, out)
+
+    def _trace_qsa_select(self, tracer: Tracer, x_flat, position_ids):
+        """The frozen QSA indexer: its block selection [B, T, top_k / block + 1] for the attention (no gradient)."""
+        g = tracer.graph
+        idx = self.qsa_indexer
+        heads, head_dim, top_k, block = (int(idx[k]) for k in ("heads", "head_dim", "top_k", "block"))
+        if float(idx["rope_theta"]) != int(idx["rope_theta"]):
+            raise ValueError(f"QSA indexer: rope_theta {idx['rope_theta']} is not an integer (int_params carry it)")
+        frozen = dict(frozen=True, quantizable=False)
+        tracer.register_param("indexer_qk_weight", ((heads + 1) * head_dim, "C"), **frozen)
+        tracer.register_param("indexer_q_norm_weight", (head_dim,), **frozen)
+        tracer.register_param("indexer_k_norm_weight", (head_dim,), **frozen)
+        mask_slot = tracer.register_activation(
+            "qsa_blocks",
+            ("B", "T", top_k // block + 1),
+            dtype="int32",
+            save=True,
+            share_policy="per_layer",
+            description="QSA block selection of the window's rows (ascending block ids, -1 padded)",
+        )
+        mask = g.custom(
+            "qsa_select",
+            x_flat,
+            tracer.prefixed("indexer_qk_weight"),
+            tracer.prefixed("indexer_q_norm_weight"),
+            tracer.prefixed("indexer_k_norm_weight"),
+            position_ids.ref,
+            out_name=mask_slot,
+            eps=self.eps,
+            int_params=[
+                heads,
+                head_dim,
+                top_k,
+                block,
+                self.RotaryDim,
+                int(idx["rope_theta"]),
+                *(int(s) for s in self.mrope_section[:3]),
+            ],
+        )
+        return mask, (top_k, block)
 
 
 class Gemma4Attention(Module):

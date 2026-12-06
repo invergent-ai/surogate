@@ -131,7 +131,7 @@ class TestQwen4MoeMini:
         rt = [op for op in ops if op.get("kernel_type") == "kv_fp4_round_trip"]
         assert len(rt) == 1 and rt[0]["inputs"] == ["blocks[3].qkv_rope"]
         attn = [op for op in ops if op.get("kernel_type") == "flash_attention"]
-        assert len(attn) == 1 and attn[0]["inputs"] == rt[0]["outputs"]
+        assert len(attn) == 1 and attn[0]["inputs"][:1] == rt[0]["outputs"]
         flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}
         flash_ops = _module(_compile("Qwen4ExpForCausalLM", flash))["forward"]["operations"]
         assert not [op for op in flash_ops if op.get("kernel_type") == "kv_fp4_round_trip"]
@@ -158,6 +158,57 @@ class TestQwen4MoeMini:
         flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}
         flash_ops = _module(_compile("Qwen4ExpForCausalLM", flash))["forward"]["operations"]
         assert not [o for o in flash_ops if o.get("kernel_type") == "qwen4_ple"]
+
+    def test_qsa_selection_feeds_attention(self):
+        """The frozen QSA indexer selects the blocks full attention reads past the budget (Qwen4 only)."""
+        cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_mini_text_config()}
+        mod = _module(_compile("Qwen4MoeForCausalLM", cfg))
+        ops = mod["forward"]["operations"]
+        select = [op for op in ops if op.get("kernel_type") == "qsa_select"]
+        assert len(select) == 1
+        op = select[0]
+        assert op["inputs"] == [
+            "blocks[3].x_flat",
+            "blocks[3].self_attn_indexer_qk_weight",
+            "blocks[3].self_attn_indexer_q_norm_weight",
+            "blocks[3].self_attn_indexer_k_norm_weight",
+            "position_ids",
+        ]
+        # heads, head_dim, top_k, block, rotary_dim, rope_theta, mrope sections
+        assert op["attrs"]["int_params"] == [4, 8, 2048, 4, 4, 10000000, 1, 1, 0]
+        attn = [o for o in ops if o.get("kernel_type") == "flash_attention"]
+        assert len(attn) == 1 and attn[0]["inputs"][1:] == op["outputs"]
+        assert attn[0]["attrs"]["int_params"] == [2048, 4]
+        mapping = mod.get("hf_mapping") or {}
+        assert mapping["blocks[3].self_attn_indexer_qk_weight"] == "model.layers.3.self_attn.indexer.index_qk_proj.weight"
+        assert mapping["blocks[3].self_attn_indexer_k_norm_weight"] == "model.layers.3.self_attn.indexer.k_layernorm.weight"
+        flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}
+        flash_ops = _module(_compile("Qwen4ExpForCausalLM", flash))["forward"]["operations"]
+        assert not [o for o in flash_ops if o.get("kernel_type") == "qsa_select"]
+
+    def test_qsa_off_is_the_dense_graph(self, monkeypatch):
+        """SUROGATE_TRAIN_QSA=0: the graph differs from the QSA graph only by the selection op, its parameters and
+        the attention's selection input -- the dense attention graph every short-row run trained with."""
+        cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_mini_text_config()}
+        on = _module(_compile("Qwen4MoeForCausalLM", cfg))
+        monkeypatch.setenv("SUROGATE_TRAIN_QSA", "0")
+        off = _module(_compile("Qwen4MoeForCausalLM", cfg))
+
+        def strip(op: dict) -> dict:
+            op = {k: v for k, v in op.items() if k != "id"}
+            if op.get("kernel_type") == "flash_attention":
+                op["inputs"] = op["inputs"][:1]
+                op["attrs"] = {k: v for k, v in op["attrs"].items() if k != "int_params"}
+            return op
+
+        dense = [strip(o) for o in off["forward"]["operations"]]
+        sparse = [strip(o) for o in on["forward"]["operations"] if o.get("kernel_type") != "qsa_select"]
+        assert dense == sparse
+        assert not [o for o in off["forward"]["operations"] if "int_params" in o.get("attrs", {})
+                    and o.get("kernel_type") == "flash_attention"]
+        # The per-layer mapping lists only the parameters the graph declares.
+        assert not [k for k in (off.get("hf_mapping") or {}) if k.startswith("blocks[") and "indexer" in k]
+        assert [k for k in (on.get("hf_mapping") or {}) if k.startswith("blocks[") and "indexer" in k]
 
     def test_causal_names(self):
         cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_mini_text_config()}

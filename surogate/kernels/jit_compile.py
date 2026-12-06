@@ -69,6 +69,13 @@ def compile_jit_kernels(ir_json: str, *, rollout_parity: bool = False) -> dict[s
         )
         manifests.update(_compile_glm_dsa(config))
 
+    if _ir_uses_op(ir, "qsa_select"):
+        config = next(
+            (m["config"] for m in ir.get("modules", []) if isinstance(m, dict) and m.get("config")),
+            ir.get("config", {}),
+        )
+        manifests.update(_compile_qwen4_qsa(config))
+
     if manifests:
         logger.info("Compiled %d JIT kernels total.", len(manifests))
 
@@ -199,6 +206,30 @@ def _compile_glm_matmul(experts: int) -> dict[str, str]:
         name="glm_matmul", src_files=[root / "triton/glm_matmul.py", root / "compiler.py"],
         dims={"experts": experts, "triton": triton.__version__}, sm=sm,
         compile_fn=lambda output_dir: compile_glm_matmul(experts, output_dir, sm),
+    )
+
+
+def _compile_qwen4_qsa(config: dict) -> dict[str, str]:
+    import triton
+
+    from surogate.kernels.cache import KernelCache
+    from surogate.kernels.triton.qwen4_qsa import compile_qwen4_qsa
+
+    geometry = dict(
+        H=config.get("num_query_heads", config.get("num_attention_heads", 0)),
+        HKV=config.get("num_kv_heads", config.get("num_key_value_heads", 0)),
+        D=config.get("head_size", config.get("head_dim", 0)),
+    )
+    if min(geometry.values()) <= 0:
+        raise ValueError(f"QSA attention: head geometry missing from the IR config ({geometry})")
+    root = Path(__file__).parent
+    sm = _detect_sm()
+    return KernelCache().get_or_compile(
+        "qwen4_qsa",
+        [root / "triton/qwen4_qsa.py", root / "compiler.py"],
+        geometry | {"triton": triton.__version__},
+        sm,
+        lambda output_dir: compile_qwen4_qsa(**geometry, output_dir=output_dir, sm=sm),
     )
 
 
