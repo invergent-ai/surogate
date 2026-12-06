@@ -52,6 +52,7 @@ constexpr Route kRoutes[] = {
     {"mma_r32_c64", launch_w8_mma_r32_c64},   {"mma_r32_c128", launch_w8_mma_r32_c128},
     {"mma_r64_c96", launch_w8_mma_r64_c96},   {"mma_r64_c128", launch_w8_mma_r64_c128},
     {"mma_r128_c64", launch_w8_mma_r128_c64}, {"consistent", launch_w8_consistent},
+    {"small_t", launch_w8_small_t},           {"exact_t_splitk", launch_w8_exact_t_splitk},
 };
 
 std::vector<int> widths() {
