@@ -186,16 +186,21 @@ def random_selection(p0: int, T: int, g: torch.Generator) -> torch.Tensor:
     return out
 
 
-def dense_reference(q, k, v, selection, p0, scale):
-    """q [T, H, D], k / v [kv_len, HKV, D] (float64, requiring grad); selection [T, WIDTH] -> out [T, H, D], lse [H, T]."""
-    T, kv_len = q.shape[0], k.shape[0]
+def visible_keys(selection, p0, T, kv_len) -> torch.Tensor:
+    """[T, kv_len] bool: the keys of each row's selected blocks up to its own position."""
     allowed = torch.zeros((T, kv_len), dtype=torch.bool)
     for r in range(T):
         blocks = selection[r][selection[r] >= 0].long()
         keys = (blocks[:, None] * BLOCK + torch.arange(BLOCK)).flatten()
         keys = keys[keys <= p0 + r]
         allowed[r, keys] = True
-    allowed = allowed.to(q.device)
+    return allowed
+
+
+def dense_reference(q, k, v, selection, p0, scale):
+    """q [T, H, D], k / v [kv_len, HKV, D] (float64, requiring grad); selection [T, WIDTH] -> out [T, H, D], lse [H, T]."""
+    T, kv_len = q.shape[0], k.shape[0]
+    allowed = visible_keys(selection, p0, T, kv_len).to(q.device)
     kk = k.repeat_interleave(H // HKV, dim=1)
     vv = v.repeat_interleave(H // HKV, dim=1)
     s = torch.einsum("thd,khd->htk", q, kk) * scale
@@ -299,12 +304,15 @@ def test_sparse_attention_attends_exactly_the_selected_keys():
     """Zero queries: every key a row sees weighs 1 / n, so lse = log n and out = the mean of the values it sees; a
     dropped block moves lse by about 4 / n (2e-3 here), a swapped one moves out by |dV| / n. With dO of row r one-hot
     at dimension r mod D, an element of dV sums at most 10 positive terms 1 / n_r (one per row that sees the key, per
-    query head): one missing or extra (row, key) pair moves it by a tenth or more. All far outside rounding."""
+    query head); with key j one-hot at dimension (j / 4) mod D, an element of dQ sums the terms of the few blocks of
+    one residue class. One missing or extra (row, key) pair moves either far outside rounding."""
     g = torch.Generator().manual_seed(19)
     T = 2560
     scale = 1.0 / math.sqrt(D)
     qkv = torch.randn((T, H + 2 * HKV, D), generator=g).to(torch.bfloat16)
     qkv[:, :H] = 0
+    qkv[:, H:H + HKV] = 0
+    qkv[torch.arange(T), H:H + HKV, (torch.arange(T) // BLOCK) % D] = 1
     d_out = torch.zeros((T, H, D), dtype=torch.bfloat16)
     d_out[torch.arange(T), :, torch.arange(T) % D] = 1
     selection = random_selection(0, T, g)
@@ -334,4 +342,15 @@ def test_sparse_attention_attends_exactly_the_selected_keys():
     dv_out = dqkv[:, H + HKV:].double()
     assert ((dv_out - vr.grad).abs() <= vr.grad / 64 + 1e-7).all()
     assert (vr.grad[TOPK:] > 0).float().mean().item() > 0.25  # late keys are seen by sparse rows
-    assert torch.equal(dqkv[:, H:H + HKV], torch.zeros_like(dqkv[:, H:H + HKV]))  # zero queries: dK = 0
+    # dQ = scale * sum_j P (dP - delta) k_j: its rounding is bounded by the sum of |terms|, delta read from the
+    # BF16 output counted at its rounding.
+    allowed = visible_keys(selection, 0, T, T).cuda().double()
+    p = allowed / allowed.sum(1, keepdim=True)
+    kk, vv = (t.detach().repeat_interleave(H // HKV, dim=1) for t in (kr, vr))
+    dp = torch.einsum("thd,khd->htk", d_out.double().cuda(), vv)
+    delta = (p[None] * dp).sum(-1, keepdim=True)
+    terms = p[None] * ((dp - delta).abs() + delta.abs() / 128)
+    dq_terms = scale * torch.einsum("htk,khd->thd", terms, kk.abs())
+    dq_out = dqkv[:, :H].double()
+    assert ((dq_out - qr.grad).abs() <= dq_terms / 64 + 1e-7).all()
+    assert (qr.grad.abs() > 1e-5).float().mean().item() > 0.25  # dQ is not trivially zero

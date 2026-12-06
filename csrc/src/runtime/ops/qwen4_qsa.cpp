@@ -80,6 +80,9 @@ Geometry geometry(const CompiledOp& op) {
     return g;
 }
 
+/// The longest row the sparse route takes (the served context); the stack bounds are sized for it.
+constexpr long kMaxHistory = 262144;
+
 /// The kernels' indexer geometry (the model builds the dense graph for any other, surogate/dsl/models/qwen4_exp.py).
 void validate(const Geometry& g) {
     if (g.head_dim != 128 || g.block != 4 || (g.heads != 4 && g.heads != 8) || g.top_k % g.block != 0) {
@@ -110,21 +113,33 @@ void dense_fallback(const char* layout, long limit) {
 
 /// The serving engine's BF16 cuBLASLt projection (serve ops/linear/bf16/bf16_cublaslt.cpp): out [tokens, rows] =
 /// x [tokens, k] . weight [rows, k]^T, FP32 compute, the first heuristic answer under a 32 MiB workspace, cached per
-/// device and shape.
+/// device and shape (a workspace per device and stream).
 class EngineGemm {
 public:
     void run(cublasLtHandle_t handle, const void* weight, int rows, int k, const void* x, int tokens, void* out,
              cudaStream_t stream) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        if (capture != cudaStreamCaptureStatusNone) {
+            throw std::runtime_error("qsa_select: the indexer projection cannot run under stream capture");
+        }
         int device = 0;
         CUDA_CHECK(cudaGetDevice(&device));
-        std::lock_guard<std::mutex> lock(mMutex);
-        auto& ws = mWorkspace[device];
-        // Stream-ordered, once per device (a plain cudaMalloc takes the driver lock mid-dispatch: see chunk_attn_state).
-        if (ws == nullptr) CUDA_CHECK(cudaMallocAsync(&ws, kWorkspaceBytes, stream));
-        const Plan& plan = plan_for(handle, device, rows, k, tokens);
+        void* ws = nullptr;
+        const Plan* plan = nullptr;
+        {
+            // The lock covers the caches only (map entries stay where they are), never the launch.
+            std::lock_guard<std::mutex> lock(mMutex);
+            void*& slot = mWorkspace[{device, stream}];
+            // Stream-ordered, once per device and stream (a plain cudaMalloc takes the driver lock mid-dispatch: see
+            // chunk_attn_state); one workspace per stream, so launches on different streams never share it.
+            if (slot == nullptr) CUDA_CHECK(cudaMallocAsync(&slot, kWorkspaceBytes, stream));
+            ws = slot;
+            plan = &plan_for(handle, device, rows, k, tokens);
+        }
         const float alpha = 1.0F, beta = 0.0F;
-        check(cublasLtMatmul(handle, plan.op, &alpha, weight, plan.a, x, plan.b, &beta, out, plan.c, out, plan.c,
-                             &plan.algo, ws, kWorkspaceBytes, stream),
+        check(cublasLtMatmul(handle, plan->op, &alpha, weight, plan->a, x, plan->b, &beta, out, plan->c, out, plan->c,
+                             &plan->algo, ws, kWorkspaceBytes, stream),
               "matmul");
     }
 
@@ -168,7 +183,7 @@ private:
         return mPlans.emplace(key, plan).first->second;
     }
     std::mutex mMutex;
-    std::map<int, void*> mWorkspace;
+    std::map<std::pair<int, cudaStream_t>, void*> mWorkspace;
     std::map<std::tuple<int, int, int, int>, Plan> mPlans;
 };
 
@@ -344,7 +359,7 @@ void attention_backward(const Qwen4QsaKernels& kernels, const AttentionArgs& a, 
 }
 
 long attention_backward_stack_bound(long rows, long hq, long hkv, long hs, int top_k, int block) {
-    constexpr long kHistory = 262144;  // as qsa_select's bound
+    constexpr long kHistory = kMaxHistory;
     const long width = top_k / block + 1;
     const long words = qwen4_qsa_mask_words(static_cast<int>(kHistory));
     const auto carved = [](long bytes) { return (bytes + 255) / 256 * 256; };
@@ -382,6 +397,16 @@ CompiledExecutor::QsaRoute CompiledExecutor::qsa_route(int top_k, int block) {
     }
     const long total = chunk ? static_cast<long>(mChunkCount) * mT : mT;
     if (total <= limit) return r;  // every window attends densely; no block key is ever read
+    // Unpacked windows read the block keys of every earlier window of the row; positions that do not count from 0 at
+    // the row start (a continued document, a jump) may follow a window that was packed and kept no keys.
+    if (chunk && mChunkPack.kv_len > 0 && mChunkPack.first_pos >= 0 && mChunkPack.first_pos != r.p0) {
+        dense_fallback("rows whose positions do not count from 0 at the row start", limit);
+        return r;
+    }
+    if (total > kMaxHistory) {
+        dense_fallback("rows of more than 262,144 positions", limit);
+        return r;
+    }
     if (mB != 1) {
         dense_fallback("micro-batches of several rows", limit);
         return r;
@@ -430,6 +455,7 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
                                  "C] and the norms [128]");
     }
     if (C % 8 != 0) throw std::runtime_error("qsa_select: the hidden size must be a multiple of 8 (cuBLASLt rows)");
+    if (pos_ids.DType != ETensorDType::INT32) throw std::runtime_error("qsa_select: position_ids must be INT32");
     const bool chunk = sequence_chunk_active();
     const long p0 = route.p0;
     const long kv_len = route.kv_len;
@@ -539,8 +565,9 @@ bool CompiledExecutor::qsa_attention_forward(const CompiledOp& op, const Tensor&
     a.top_k = top_k;
     a.block = block;
     a.scale = op.attrs.softmax_scale != 0.0F ? op.attrs.softmax_scale : 1.0F / std::sqrt(static_cast<float>(Hs));
-    if (static_cast<long>(selected.nelem()) != static_cast<long>(a.T) * (a.top_k / a.block + 1)) {
-        throw std::runtime_error("flash_attention (QSA): the selection is not [B, T, top_k / block + 1]");
+    if (selected.DType != ETensorDType::INT32 ||
+        static_cast<long>(selected.nelem()) != static_cast<long>(a.T) * (a.top_k / a.block + 1)) {
+        throw std::runtime_error("flash_attention (QSA): the selection is not INT32 [B, T, top_k / block + 1]");
     }
     Tensor ws = mRunState.temp_alloc(
         ETensorDType::BYTE, {static_cast<long>(qsa::attention_workspace_bytes(mQsaKernels, a, false))},
@@ -602,8 +629,8 @@ bool CompiledExecutor::qsa_attention_backward(const CompiledOp& op, const Tensor
     a.top_k = top_k;
     a.block = block;
     a.scale = op.attrs.softmax_scale != 0.0F ? op.attrs.softmax_scale : 1.0F / std::sqrt(static_cast<float>(Hs));
-    if (static_cast<long>(selected.nelem()) != T * (a.top_k / a.block + 1)) {
-        throw std::runtime_error("flash_attention_backward (QSA): the selection is not [B, T, top_k / block + 1]");
+    if (selected.DType != ETensorDType::INT32 || static_cast<long>(selected.nelem()) != T * (a.top_k / a.block + 1)) {
+        throw std::runtime_error("flash_attention_backward (QSA): the selection is not INT32 [B, T, top_k / block + 1]");
     }
     Tensor ws = mRunState.temp_alloc(
         ETensorDType::BYTE, {static_cast<long>(qsa::attention_workspace_bytes(mQsaKernels, a, true))},
@@ -636,7 +663,7 @@ long qsa_select_stack_bound(const CompiledOp& op, const BufferPlan& plan) {
     if (p.size() != kCount || p[kBlock] <= 0) return 0;
     const long T = plan.B * plan.T;
     const long heads = p[kHeads], head_dim = p[kHeadDim];
-    constexpr int kHistory = 262144;
+    constexpr int kHistory = static_cast<int>(kMaxHistory);
     long bytes = align_stack_bytes(2 * head_dim * 4) + align_stack_bytes(T * head_dim * 2) +
                  align_stack_bytes(T / 4 * head_dim * 2) + 2 * align_stack_bytes(T * heads * head_dim * 2);
     bytes += align_stack_bytes(

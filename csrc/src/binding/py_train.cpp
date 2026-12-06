@@ -794,11 +794,14 @@ void MultiGPUPyTrainer::step_chunked(const std::int32_t* inputs,
     for (int c = seq_chunks - 1; c >= 0; --c) {
         copy_chunk(c);
         const int micro_eff = mTrainMicroStep * seq_chunks + (seq_chunks - 1 - c);
-        run_work([c, seq_chunks, micro_eff, accum_eff](sThreadContext& ctx) {
-            ctx.Model->set_sequence_chunk(c, seq_chunks);
+        run_work([c, seq_chunks, micro_eff, accum_eff, this](sThreadContext& ctx) {
             Tensor in = ctx.Model->get_input_buffer();
             Tensor pos = ctx.Model->get_position_ids_buffer();
             Tensor tgt = ctx.Model->get_target_buffer();
+            // The same document geometry as the phase-A forward of this chunk.
+            const auto meta = chunk_pack_meta_from_positions(pos.get<std::int32_t>(), static_cast<int>(this->T),
+                                                            static_cast<long>(c) * this->T);
+            ctx.Model->set_sequence_chunk(c, seq_chunks, &meta);
             ctx.Model->forward(in, pos, *ctx.Communicator, micro_eff);
             ctx.Model->backward(in, tgt, *ctx.Communicator, accum_eff, micro_eff);
         });
@@ -1035,6 +1038,7 @@ float MultiGPUPyTrainer::validate_chunked(const std::int32_t* inputs,
             close_seg(T);
             m.num_segs = static_cast<int>(m.cu_q.size()) - 1;
             m.kv_len = t0 + static_cast<int>(T) - m.win_start;
+            m.first_pos = pr[0];
             ctx.Model->set_sequence_chunk(c, seq_chunks, &m);
             const float l = ctx.Model->validate(in, pos, tgt, *ctx.Communicator, micro_idx);
             if (ctx.Communicator->rank() == 0) {
@@ -1438,6 +1442,7 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                     close_seg(t1);
                     m.num_segs = static_cast<int>(m.cu_q.size()) - 1;
                     m.kv_len = t1 - m.win_start;
+                    m.first_pos = pos_row[t0];
                     if (std::getenv("SUROGATE_CHUNK_TRACE") && ctx.Communicator->rank() == 0) {
                         fprintf(stderr, "[pack] c=%d win=%d kv=%d segs=%d maxq=%d maxk=%d\n", c, m.win_start,
                                 m.kv_len, m.num_segs, m.max_q, m.max_k);
@@ -4687,6 +4692,7 @@ IModel::ChunkPackMeta chunk_pack_meta_from_positions(const std::int32_t* pr, int
     close_seg(T);
     m.num_segs = static_cast<int>(m.cu_q.size()) - 1;
     m.kv_len = t0 + static_cast<int>(T) - m.win_start;
+    m.first_pos = pr[0];
     return m;
 }
 }  // namespace

@@ -493,6 +493,8 @@ class _Qwen4ExpBase(nn.Model):
         (an unsupported geometry here, an uncovered layout at run time); unset = sparse where the trainer can follow,
         dense with a warning elsewhere."""
         mode = os.environ.get("SUROGATE_TRAIN_QSA", "")
+        if mode not in ("", "0", "1"):
+            raise ValueError(f"SUROGATE_TRAIN_QSA must be 0, 1 or unset, got {mode!r}")
         if not type(self)._qsa_in_graph_ or mode == "0":
             return None
         if not self.indexer_n_heads or not self.indexer_budget:
