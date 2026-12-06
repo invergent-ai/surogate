@@ -97,11 +97,13 @@ status 1, so a supervisor such as systemd can restart it and health checks stop 
 
 When the server shuts down (`SIGINT` or `SIGTERM`), requests that are still generating are
 cancelled. The partial output is never returned as a finished reply. A non-streaming request
-gets `503` with error code `service_unavailable`, which clients may retry. A stream that has
-already started ends with an error event carrying the same code instead of its normal ending:
+gets `503` with error code `service_unavailable` (an `api_error` on Messages), which clients may
+retry. A stream that has already started ends with an error event instead of its normal ending:
 Chat Completions and Completions streams send no final chunk and no `[DONE]`, Messages streams
 send no `message_delta` or `message_stop`, and Responses streams end with `response.failed`.
 The request log still records the request as `request_done` with `finish_reason: "cancelled"`.
+A generation that the server cancels for any other reason is answered the same way, with `500`
+and error code `generation_cancelled`.
 
 ## Chat Completions
 

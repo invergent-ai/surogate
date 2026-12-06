@@ -38,8 +38,8 @@ sinfer::PromptInput to_prompt_input(const GenerationRequest& req,
 sinfer::RequestOptions to_request_options(const GenerationRequest& req, const ServeOptions& server);
 
 // Map an internal finish reason onto the OpenAI wire value. Cancelled maps to
-// "stop" for the request log; a response never carries it, because a cancelled
-// generation is answered with cancelled_generation_error() instead.
+// "stop", but no response carries it: the HTTP layer answers a cancelled
+// generation with cancelled_generation_error() instead.
 const char* finish_reason_wire(sinfer::FinishReason reason);
 
 /// The answer to a generation that ended cancelled (FinishReason::Cancelled). Its text stops

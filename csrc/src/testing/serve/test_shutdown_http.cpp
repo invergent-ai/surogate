@@ -65,12 +65,11 @@ struct Reply {
     std::string body;
 };
 
-// Sends `body` and collects the reply as it arrives. `keep_reading` returning false drops the
-// connection, as a client that goes away does; so does a read that times out.
-static Reply send(int port, const std::string& path, const Json& body, std::atomic<std::size_t>& received,
-                  const std::function<bool()>& keep_reading, time_t read_timeout_seconds = 20) {
-    httplib::Client connection("127.0.0.1", port);
-    connection.set_read_timeout(read_timeout_seconds, 0);
+// Sends `body` on `connection` and collects the reply as it arrives. `keep_reading` returning
+// false drops the connection, as a client that goes away does; so does `connection.stop()`.
+static Reply post_and_collect(httplib::Client& connection, const std::string& path, const Json& body,
+                              std::atomic<std::size_t>& received, const std::function<bool()>& keep_reading) {
+    connection.set_read_timeout(20, 0);
     httplib::Request request;
     request.method = "POST";
     request.path = path;
@@ -146,7 +145,8 @@ int main() {
         eventually([&] { return server.is_running(); });
         std::atomic<std::size_t> received{0};
         auto client = std::async(std::launch::async, [&, path = path, stream = stream] {
-            return send(options.port, path, generation_request(path, stream, 4096), received, read_all);
+            httplib::Client connection("127.0.0.1", options.port);
+            return post_and_collect(connection, path, generation_request(path, stream, 4096), received, read_all);
         });
         eventually([&] {
             return service.runtime_stats().decode_ready_requests != 0 && (!stream || received != 0);
@@ -173,16 +173,18 @@ int main() {
     for (const bool stream : {true, false}) {
         std::atomic<std::size_t> received{0};
         std::atomic<bool> leave{false};
+        httplib::Client connection("127.0.0.1", options.port);
         auto client = std::async(std::launch::async, [&] {
-            // Streaming: refuses the next chunk once told to leave. Non-streaming: gives up
-            // waiting after 3 s, while the reply is still decoding.
-            return send(options.port, chat, generation_request(chat, stream, 7000), received,
-                        [&] { return !leave.load(); }, stream ? 20 : 3);
+            return post_and_collect(connection, chat, generation_request(chat, stream, 7000), received,
+                                    [&] { return !leave.load(); });
         });
         eventually([&] {
             return service.runtime_stats().decode_ready_requests != 0 && (!stream || received != 0);
         });
+        // Streaming: the client refuses the next chunk. Non-streaming: it closes its socket while the
+        // reply is still decoding.
         leave = true;
+        if (!stream) { connection.stop(); }
         const Reply reply = client.get();
         const auto left = std::chrono::steady_clock::now();
         if (!stream) { assert(reply.status == 0); }
@@ -195,7 +197,8 @@ int main() {
     }
     for (const bool stream : {false, true}) {
         std::atomic<std::size_t> received{0};
-        const Reply reply = send(options.port, chat, generation_request(chat, stream, 8), received, read_all);
+        httplib::Client connection("127.0.0.1", options.port);
+        const Reply reply = post_and_collect(connection, chat, generation_request(chat, stream, 8), received, read_all);
         assert(reply.status == 200);
         if (stream) {
             assert(contains(reply.body, "\"finish_reason\":\"length\"") && contains(reply.body, "[DONE]"));
