@@ -1,4 +1,5 @@
 #include "ops/linear/w8/w8_dispatch.h"
+#include "core/device.h"
 #include "ops/linear/w8/w8_q4.h"
 
 #include "ops/linear/w8/w8_rowsplit_wgmma_sm90.h"
@@ -13,8 +14,26 @@ void launch_w8_consistent(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 
 namespace {
 
+/// GB10-class GPUs (fewer than 96 SMs). On a DGX Spark (sinfer_w8_route_bench, 2026-12-06) the
+/// hidden-2048 shapes below lost 2-3.6x past four columns on SIMT, whose four-column tile reads
+/// the weights again for every four columns; the batch-consistent kernel stays at the weights' read time
+/// through 16: Qwen4's GDN input projection (12288 rows) 150 -> 70 us at five columns, its
+/// attention projection (9216) 65 -> 23, the 248320-row head 4.56 -> 2.44 ms, the 131072-row
+/// shortlist 2.43 -> 1.30 ms. Wide verify rounds (DFlash) and batched MTP rounds take it.
+bool few_sm_device() {
+    static const bool few = [] {
+        const int sms = current_device_sm_count(0);
+        return sms > 0 && sms < 96;
+    }();
+    return few;
+}
+
 /// The route a benchmarked shape's T bands give, or null for a shape nobody has measured.
 W8Launch measured_w8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
+    if (k == 2048 && t >= 5 && t <= 16 && few_sm_device() &&
+        (n == 248320 || n == 131072 || n == 12288 || n == 9216 || n == 2048 || n == 1024 || n == 512)) {
+        return launch_w8_consistent;
+    }
     switch (k) {
     case 10240:
         if (n == 5120) {
