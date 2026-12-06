@@ -337,7 +337,14 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
     const long B = mB, T = mT;
     const long C = static_cast<long>(x.nelem()) / (B * T);
     cudaStream_t stream = mRunState.MainStream;
+    // The selection [B, T, top_k / block + 1] (INT32). A custom op's output slot may come without its shape or dtype:
+    // then it is a stack temporary like qwen4_ple's rows (the saves keep what the backward needs).
+    const int width = g.top_k / g.block + 1;
     Tensor selected = ensure_output_tensor(op.outputs[0]);
+    if (selected.DType != ETensorDType::INT32 || static_cast<long>(selected.nelem()) != B * T * width) {
+        selected = mRunState.temp_alloc(ETensorDType::INT32, {B, T, static_cast<long>(width)}, "qsa_blocks");
+        mTemps.push_back(selected);
+    }
     store_tensor(op.outputs[0], selected);
 
     if (mExecutionRequest && mExecutionRequest->decoding()) {
@@ -373,10 +380,6 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
     if (T % g.block != 0) throw std::runtime_error("qsa_select: the window length must be a multiple of 4");
     const long p0 = chunk ? static_cast<long>(mChunkIdx) * T : 0;
     const long kv_len = p0 + T;
-    const int width = g.top_k / g.block + 1;
-    if (selected.DType != ETensorDType::INT32 || static_cast<long>(selected.nelem()) != T * width) {
-        throw std::runtime_error(fmt::format("qsa_select: the selection slot must be INT32 [B, T, {}]", width));
-    }
     const Qwen4QsaRope rope = rope_of(pos_ids, g, B, T);
     const nv_bfloat16* w_query = weight.get<nv_bfloat16>();
     const nv_bfloat16* w_key = w_query + static_cast<long>(g.heads) * g.head_dim * C;
