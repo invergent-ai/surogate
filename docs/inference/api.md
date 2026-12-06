@@ -95,6 +95,16 @@ usual. An engine that fails in a way it cannot recover from makes `/health`
 answer `503` with `"status": "unavailable"`. About two seconds later the process exits with
 status 1, so a supervisor such as systemd can restart it and health checks stop routing to it.
 
+When the server shuts down (`SIGINT` or `SIGTERM`), requests that are still generating are
+cancelled. The partial output is never returned as a finished reply. A non-streaming request
+gets `503` with error code `service_unavailable` (an `api_error` on Messages), which clients may
+retry. A stream that has already started ends with an error event instead of its normal ending:
+Chat Completions and Completions streams send no final chunk and no `[DONE]`, Messages streams
+send no `message_delta` or `message_stop`, and Responses streams end with `response.failed`.
+The request log still records the request as `request_done` with `finish_reason: "cancelled"`.
+A generation that the server cancels for any other reason is answered the same way, with `500`
+and error code `generation_cancelled` (an `api_error` on Messages).
+
 ## Chat Completions
 
 ### Supported request fields
@@ -453,9 +463,12 @@ in `prompt` are refused. Requests for `echo`, `suffix`, or `best_of > 1` are uns
 this endpoint.
 
 `POST /tokenize` accepts either `messages` or a raw `prompt` and returns `count`,
-`max_model_len`, and `tokens`. Set `with_token_strings: true` to include `token_strs`, or
-`add_generation_prompt: false` to render a chat fragment without the assistant-generation
-prefix. The ids use the loaded model's tokenizer and template.
+`max_model_len`, and `tokens`. Set `with_token_strings: true` to include `token_strs` and
+`token_bytes`, or `add_generation_prompt: false` to render a chat fragment without the
+assistant-generation prefix. The ids use the loaded model's tokenizer and template. A token is a
+sequence of bytes and can end inside a multi-byte UTF-8 character. In `token_strs` such bytes
+are replaced with U+FFFD. `token_bytes` lists each token's exact bytes as integers, like the
+`bytes` field of a logprobs entry.
 
 `/v1/chat/completions/tokens` uses the same schema as `/v1/chat/completions`: include
 `messages` and a nonempty `tokens` array. The explicit ids become the model's prompt, which

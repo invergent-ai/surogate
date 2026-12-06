@@ -180,6 +180,13 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         try {
             const GenerationOutcome outcome =
                 svc().run(prepared, nullptr, request_cancelled(req));
+            if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                // Not a 200 with status "cancelled": the Responses API gives that status to a response
+                // its own client cancelled.
+                log_request_done(log_context, outcome);
+                write_error(res, cancelled_request_error(&req));
+                return;
+            }
             const ResponsesRuntimeValues runtime = runtime_values(prepared, &outcome);
             BuiltResponse response = make_response_object(id, created, request, runtime, outcome);
             log_request_done(log_context, outcome);
@@ -243,6 +250,13 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                 if (stream->cancelled.load(std::memory_order_acquire) ||
                     (sink.is_writable && !sink.is_writable())) {
                     return false;
+                }
+                if (outcome.finish_reason == sinfer::FinishReason::Cancelled) {
+                    // response.failed with the error, not response.cancelled (a client's own cancel).
+                    write_stream_item(sink, *stream,
+                                      stream->encoder->failed(cancelled_request_error(nullptr)));
+                    sink.done();
+                    return true;
                 }
                 ResponsesStreamFinish finished  = stream->encoder->finish(outcome);
                 write_stream_items(sink, *stream, std::move(finished.events_before_terminal));

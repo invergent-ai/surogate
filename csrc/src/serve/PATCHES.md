@@ -5789,3 +5789,28 @@ report it on every reply, so a client that reads its thinking-token count from t
   without a budget and the budget's count with one; `reports_thought_tokens` is true for a Qwen4 chat only (not
   another model, no parser, raw prompt, token-id prompt, parallel decoding). The thinking-guard continuation's
   count has no unit test (it needs an engine).
+
+## 161
+
+**A cancelled generation is answered with an error; /tokenize token strings never fail (2026-12-06).**
+
+- **Cancelled generations.** A generation the server cancelled while its client was still connected (a shutdown, or
+  the server's own cancel such as `SUROGATE_SERVE_SURVIVE_CORRUPTION`) was answered like a finished one: HTTP 200 with
+  finish_reason `stop` (`end_turn` on Messages, status `cancelled` on Responses) and the text cut wherever the cancel
+  landed, often mid-word and inside an unclosed thought. A client could not tell it from the model's reply. Chat
+  Completions, Completions, Messages and Responses now answer it with an error (`cancelled_generation_error`,
+  `serve/translate.h`): a non-streaming request gets 503 `service_unavailable` at shutdown and 500
+  `generation_cancelled` for any other server-side cancel; a stream that has started ends with an error event instead
+  of its normal ending (no final chunk and no `[DONE]`; no `message_delta` or `message_stop`; `response.failed` in
+  place of `response.cancelled`). The `request_done` record still carries `finish_reason: "cancelled"` and the tokens
+  generated. A client that disconnects still cancels its request; nobody reads the answer it is given (499 as before
+  for a cancel during preparation). Parallel decoding and decisions already refused a cancelled request with an error
+  and are unchanged.
+- **/tokenize.** With `with_token_strings`, a token holding part of a multi-byte UTF-8 character failed the request
+  with HTTP 400 (`type_error.316`, the strict JSON dump). `token_strs` now substitutes U+FFFD for such bytes, as
+  logprobs token strings do, and the new `token_bytes` carries each token's exact bytes (`make_tokenize_response`).
+- **Tests.** `sinfer_openai_schema_test`: the three cancel errors and their body; a tokenize body with a character
+  split over two tokens and a lone continuation byte. `sinfer_shutdown_http_test` (GPU, opt-in): shutdown during
+  decode on all four endpoints, streaming and not, answers with the error and never with a normal ending; on a running
+  server a client that leaves mid-generation (streaming, or non-streaming by closing its socket mid-decode) cancels
+  its request at once, and short requests afterwards finish normally.
