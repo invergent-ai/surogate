@@ -94,7 +94,8 @@ public:
         CUDA_CHECK(cudaGetDevice(&device));
         std::lock_guard<std::mutex> lock(mMutex);
         auto& ws = mWorkspace[device];
-        if (ws == nullptr) CUDA_CHECK(cudaMalloc(&ws, kWorkspaceBytes));
+        // Stream-ordered, once per device (a plain cudaMalloc takes the driver lock mid-dispatch: see chunk_attn_state).
+        if (ws == nullptr) CUDA_CHECK(cudaMallocAsync(&ws, kWorkspaceBytes, stream));
         const Plan& plan = plan_for(handle, device, rows, k, tokens);
         const float alpha = 1.0F, beta = 0.0F;
         check(cublasLtMatmul(handle, plan.op, &alpha, weight, plan.a, x, plan.b, &beta, out, plan.c, out, plan.c,
@@ -243,6 +244,9 @@ Qwen4QsaKernels::Args kernel_args(const qsa::AttentionArgs& a, const AttentionBu
     k.kv_stride = a.kv_stride;
     k.mask = b.mask;
     k.mask_stride = b.words;
+    k.heads = a.Hq;
+    k.kv_heads = a.Hkv;
+    k.head_dim = a.Hs;
     k.T = a.T;
     k.p0 = a.p0;
     k.kv_len = a.kv_len;
@@ -310,11 +314,18 @@ void attention_backward(const Qwen4QsaKernels& kernels, const AttentionArgs& a, 
     qwen4_qsa_key_tile_rows(b.row_lists, b.row_offsets, b.row_counts, b.mask, b.words, a.T, b.key_tiles,
                             kernels.key_tile() / a.block, stream);
     kernels.backward(kernel_args(a, b), b.lists, b.counts, b.list_stride, b.row_lists, b.row_offsets, b.row_counts,
-                     b.key_tiles, out, d_out, lse, b.delta, dqkv, dk_accum, dv_accum, a.Hkv, stream);
+                     b.key_tiles, out, d_out, lse, b.delta, dqkv, dk_accum, dv_accum, stream);
     emit_chunk_dkv(static_cast<nv_bfloat16*>(dqkv), dk_accum, dv_accum, a.p0, a.T, a.Hq, a.Hkv, a.Hs, stream);
 }
 
 }  // namespace qsa
+
+bool CompiledExecutor::qsa_packed_window() const {
+    if (mCuSeqlensGpu != nullptr && mNumDocs > 1) return true;
+    // A chunk's document geometry is set for unpacked rows too (one segment from position 0); only several
+    // segments, or a document that started after position 0, make the window packed.
+    return sequence_chunk_active() && mChunkPack.kv_len > 0 && (mChunkPack.num_segs > 1 || mChunkPack.win_start > 0);
+}
 
 void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
     Tensor& x = resolve_tensor(op.inputs[0]);
@@ -342,8 +353,8 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
     const bool chunk = sequence_chunk_active();
     // Packed documents: each is its own sequence; dense attention is the served function while every document is
     // within the budget.
-    if ((mCuSeqlensGpu != nullptr && mNumDocs > 1) || (chunk && mChunkPack.kv_len > 0)) {
-        const long longest = chunk ? mChunkPack.max_k : mMaxDocSeqlen;
+    if (qsa_packed_window()) {
+        const long longest = chunk && mChunkPack.kv_len > 0 ? mChunkPack.max_k : mMaxDocSeqlen;
         if (longest > g.dense_limit()) {
             throw std::runtime_error(fmt::format("qsa_select: packed documents longer than {} positions are not "
                                                  "supported (longest {})", g.dense_limit(), longest));
@@ -362,6 +373,10 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
     if (T % g.block != 0) throw std::runtime_error("qsa_select: the window length must be a multiple of 4");
     const long p0 = chunk ? static_cast<long>(mChunkIdx) * T : 0;
     const long kv_len = p0 + T;
+    const int width = g.top_k / g.block + 1;
+    if (selected.DType != ETensorDType::INT32 || static_cast<long>(selected.nelem()) != T * width) {
+        throw std::runtime_error(fmt::format("qsa_select: the selection slot must be INT32 [B, T, {}]", width));
+    }
     const Qwen4QsaRope rope = rope_of(pos_ids, g, B, T);
     const nv_bfloat16* w_query = weight.get<nv_bfloat16>();
     const nv_bfloat16* w_key = w_query + static_cast<long>(g.heads) * g.head_dim * C;
@@ -391,10 +406,6 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
     }
 
     if (kv_len > g.dense_limit()) {
-        const int width = g.top_k / g.block + 1;
-        if (selected.DType != ETensorDType::INT32 || static_cast<long>(selected.nelem()) != T * width) {
-            throw std::runtime_error(fmt::format("qsa_select: the selection slot must be INT32 [B, T, {}]", width));
-        }
         Tensor raw_queries = mRunState.temp_alloc(ETensorDType::BF16, {T, g.heads * g.head_dim}, "qsa_raw_queries");
         engine_gemm().run(mRunState.CublasLtHandle, w_query, g.heads * g.head_dim, static_cast<int>(C), x.Data,
                           static_cast<int>(T), raw_queries.Data, stream);
@@ -448,8 +459,7 @@ bool CompiledExecutor::qsa_attention_forward(const CompiledOp& op, const Tensor&
     const bool chunk = sequence_chunk_active();
     const bool decoding = mExecutionRequest && mExecutionRequest->decoding();
     // qsa_select refused packed documents past the budget and decoding past it: those run dense here.
-    const bool packed = (mCuSeqlensGpu != nullptr && mNumDocs > 1) || (chunk && mChunkPack.kv_len > 0);
-    const QsaWindow w = qsa_window(op, chunk, mChunkIdx, mT, decoding || packed);
+    const QsaWindow w = qsa_window(op, chunk, mChunkIdx, mT, decoding || qsa_packed_window());
     if (!w.sparse) return false;
     if (mB != 1 || qkv.DType != ETensorDType::BF16) {
         throw std::runtime_error("flash_attention (QSA): sparse windows need one BF16 row per micro-batch");
@@ -504,8 +514,7 @@ bool CompiledExecutor::qsa_attention_forward(const CompiledOp& op, const Tensor&
 bool CompiledExecutor::qsa_attention_backward(const CompiledOp& op, const Tensor& d_out, const Tensor& out,
                                               const Tensor& lse, const Tensor& qkv, Tensor& d_qkv) {
     const bool chunk = sequence_chunk_active();
-    const bool packed = (mCuSeqlensGpu != nullptr && mNumDocs > 1) || (chunk && mChunkPack.kv_len > 0);
-    const QsaWindow w = qsa_window(op, chunk, mChunkIdx, mT, packed);
+    const QsaWindow w = qsa_window(op, chunk, mChunkIdx, mT, qsa_packed_window());
     if (!w.sparse) return false;
     if (mB != 1 || d_out.DType != ETensorDType::BF16 || d_qkv.DType != ETensorDType::BF16) {
         throw std::runtime_error("flash_attention (QSA): sparse windows need one BF16 row per micro-batch");

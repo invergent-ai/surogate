@@ -4317,7 +4317,8 @@ void CompiledGraph::compute_layer_segments(bool decode) {
             // replayed from a capture made for another step's documents.
             const bool document_dynamic = ty == CompiledOpType::MambaConv1d || ty == CompiledOpType::ChunkGatedDeltaRule;
             const bool graph_breaking = decode_dynamic || document_dynamic || ty == CompiledOpType::FlashAttention ||
-                                        ty == CompiledOpType::FlashAttentionBackward || is_capture_unsafe_op_type(ty);
+                                        ty == CompiledOpType::FlashAttentionBackward || ty == CompiledOpType::QsaSelect ||
+                                        is_capture_unsafe_op_type(ty);
 
             // Check if this op starts an MLP tile group
             auto tile_it = mlp_tile_starts.find(i);

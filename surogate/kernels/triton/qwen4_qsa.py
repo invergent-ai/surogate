@@ -27,7 +27,7 @@ LN2 = 0.6931471805599453
 @triton.jit
 def _visible(Mask, row, rvalid, pos, key, kvalid, WS):
     blk = key // 4
-    word = tl.load(Mask + row[:, None] * WS + (blk // 32)[None, :], mask=rvalid[:, None] & kvalid[None, :], other=0)
+    word = tl.load(Mask + row.to(tl.int64)[:, None] * WS + (blk // 32)[None, :], mask=rvalid[:, None] & kvalid[None, :], other=0)
     bit = ((word >> (blk % 32)[None, :]) & 1) != 0
     return rvalid[:, None] & kvalid[None, :] & (key[None, :] <= pos[:, None]) & bit
 
@@ -63,7 +63,7 @@ def qsa_fwd(
     head = g * G + i % G
     rvalid = row < T
     pos = P0 + row
-    q = tl.load(QKV + (row * QS + head * D)[:, None] + d[None, :], mask=rvalid[:, None], other=0.0)
+    q = tl.load(QKV + (row.to(tl.int64) * QS + head * D)[:, None] + d[None, :], mask=rvalid[:, None], other=0.0)
     n = tl.load(Counts + tile) * 4
     qk_scale = scale * 1.4426950408889634
     m_i = tl.full([M], float("-inf"), tl.float32)
@@ -87,7 +87,7 @@ def qsa_fwd(
         m_i = m_new
     l_safe = tl.where(l_i > 0, l_i, 1.0)
     out = acc / l_safe[:, None]
-    tl.store(Out + (row * (H * D) + head * D)[:, None] + d[None, :], out.to(tl.bfloat16), mask=rvalid[:, None])
+    tl.store(Out + (row.to(tl.int64) * (H * D) + head * D)[:, None] + d[None, :], out.to(tl.bfloat16), mask=rvalid[:, None])
     lse = tl.where(l_i > 0, (m_i + tl.log2(l_safe)) * 0.6931471805599453, float("-inf"))
     tl.store(LSE + head * T + row, lse, mask=rvalid)
 
@@ -96,7 +96,7 @@ def qsa_fwd(
 def qsa_delta(Out, DOut, Delta, T, H: tl.constexpr, D: tl.constexpr):
     row = tl.program_id(0)
     h, d = tl.arange(0, H), tl.arange(0, D)
-    off = row * (H * D) + h[:, None] * D + d[None, :]
+    off = row.to(tl.int64) * (H * D) + h[:, None] * D + d[None, :]
     o = tl.load(Out + off).to(tl.float32)
     do = tl.load(DOut + off).to(tl.float32)
     tl.store(Delta + h * T + row, tl.sum(o * do, 1))
@@ -135,9 +135,9 @@ def qsa_dq(
     head = g * G + i % G
     rvalid = row < T
     pos = P0 + row
-    q_off = (row * QS + head * D)[:, None] + d[None, :]
+    q_off = (row.to(tl.int64) * QS + head * D)[:, None] + d[None, :]
     q = tl.load(QKV + q_off, mask=rvalid[:, None], other=0.0)
-    do = tl.load(DOut + (row * (H * D) + head * D)[:, None] + d[None, :], mask=rvalid[:, None], other=0.0)
+    do = tl.load(DOut + (row.to(tl.int64) * (H * D) + head * D)[:, None] + d[None, :], mask=rvalid[:, None], other=0.0)
     lse = tl.load(LSE + head * T + row, mask=rvalid, other=0.0) * 1.4426950408889634
     delta = tl.load(Delta + head * T + row, mask=rvalid, other=0.0)
     n = tl.load(Counts + tile) * 4
@@ -206,8 +206,8 @@ def qsa_dkdv(
             rvalid = index < count
             row = tl.load(RowLists + first + index, mask=rvalid, other=0)
             pos = P0 + row
-            q = tl.load(QKV + (row * QS + head * D)[:, None] + d[None, :], mask=rvalid[:, None], other=0.0)
-            do = tl.load(DOut + (row * (H * D) + head * D)[:, None] + d[None, :], mask=rvalid[:, None], other=0.0)
+            q = tl.load(QKV + (row.to(tl.int64) * QS + head * D)[:, None] + d[None, :], mask=rvalid[:, None], other=0.0)
+            do = tl.load(DOut + (row.to(tl.int64) * (H * D) + head * D)[:, None] + d[None, :], mask=rvalid[:, None], other=0.0)
             lse = tl.load(LSE + head * T + row, mask=rvalid, other=0.0) * 1.4426950408889634
             delta = tl.load(Delta + head * T + row, mask=rvalid, other=0.0)
             s = tl.dot(q, tl.trans(k)) * qk_scale
@@ -232,8 +232,10 @@ KEY_TILE_ROWS = 2
 
 
 def compile_qwen4_qsa(H: int, HKV: int, D: int, output_dir: str | Path, sm: int) -> dict[str, str]:
-    if min(H, HKV, D) <= 0 or H % HKV or D & (D - 1) or (H // HKV) * TILE_ROWS < 16:
-        raise ValueError(f"Invalid QSA attention geometry H={H} HKV={HKV} D={D}")
+    pow2 = lambda n: n > 0 and n & (n - 1) == 0  # noqa: E731
+    m, mb = (H // HKV) * TILE_ROWS if HKV else 0, (H // HKV) * KEY_TILE_ROWS if HKV else 0
+    if min(H, HKV, D) <= 0 or H % HKV or not pow2(D) or not pow2(H) or not pow2(m) or not pow2(mb) or min(m, mb) < 16:
+        raise ValueError(f"Invalid QSA attention geometry H={H} HKV={HKV} D={D} (tiles of {m} / {mb} query rows)")
     manifests = {}
 
     def add(name, fn, constants, fp32=(), integers=(), warps=4, stages=2):

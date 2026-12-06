@@ -29,23 +29,28 @@ int Qwen4QsaKernels::tile_rows() const { return constant("qsa_fwd", "R"); }
 
 int Qwen4QsaKernels::key_tile() const { return constant("qsa_dkdv", "BKT"); }
 
+void Qwen4QsaKernels::check_geometry(const Args& a) const {
+    require(a.heads == constant("qsa_fwd", "H") && a.kv_heads == constant("qsa_fwd", "HKV") &&
+                a.head_dim == constant("qsa_fwd", "D"),
+            "the attention geometry differs from the compiled kernels");
+    require(a.T % tile_rows() == 0, "the window's rows must fill whole tiles");
+}
+
 void Qwen4QsaKernels::forward(const Args& a, const void* lists, const void* counts, int list_stride, void* out,
                               void* lse, cudaStream_t stream) const {
+    check_geometry(a);
     const int R = tile_rows();
-    const int hkv = constant("qsa_fwd", "HKV");
-    require(a.T % R == 0, "the window's rows must fill whole tiles");
-    launch("qsa_fwd", dim3(a.T / R, hkv), stream, a.qkv, a.k, a.v, a.mask, lists, counts, out, lse, a.T, a.p0,
+    launch("qsa_fwd", dim3(a.T / R, a.kv_heads), stream, a.qkv, a.k, a.v, a.mask, lists, counts, out, lse, a.T, a.p0,
            a.kv_stride, a.mask_stride, list_stride, a.scale);
 }
 
 void Qwen4QsaKernels::backward(const Args& a, const void* lists, const void* counts, int list_stride,
                                const void* row_lists, const void* row_offsets, const void* row_counts, int key_tiles,
                                const void* out, const void* d_out, const void* lse, void* delta, void* dqkv,
-                               void* dk_accum, void* dv_accum, int kv_heads, cudaStream_t stream) const {
+                               void* dk_accum, void* dv_accum, cudaStream_t stream) const {
+    check_geometry(a);
     const int R = tile_rows();
-    const int hkv = constant("qsa_dq", "HKV");
-    require(hkv == kv_heads, "KV head count differs from the compiled kernels");
-    require(a.T % R == 0, "the window's rows must fill whole tiles");
+    const int hkv = a.kv_heads;
     launch("qsa_delta", dim3(a.T), stream, out, d_out, delta, a.T);
     launch("qsa_dq", dim3(a.T / R, hkv), stream, a.qkv, a.k, a.v, a.mask, lists, counts, d_out, lse,
            static_cast<const void*>(delta), dqkv, a.T, a.p0, a.kv_stride, a.mask_stride, list_stride, a.scale);

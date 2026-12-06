@@ -715,6 +715,7 @@ public:
     /// whose prefix exceeds the dense budget (flash_attention carries the selection as input 1 and the marker attr
     /// int_params = [top_k, block]).
     void dispatch_qsa_select(const CompiledOp& op);
+    [[nodiscard]] bool qsa_packed_window() const;
     bool qsa_attention_forward(const CompiledOp& op, const Tensor& qkv, Tensor& out, Tensor& lse);
     bool qsa_attention_backward(const CompiledOp& op, const Tensor& d_out, const Tensor& out, const Tensor& lse,
                                 const Tensor& qkv, Tensor& d_qkv);

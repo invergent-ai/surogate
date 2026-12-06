@@ -35,6 +35,9 @@ public:
         int kv_stride = 0;
         const void* mask = nullptr;    ///< [T, mask_stride] INT32
         int mask_stride = 0;
+        int heads = 0;     ///< query heads (checked against the compiled kernels)
+        int kv_heads = 0;
+        int head_dim = 0;
         int T = 0;
         int p0 = 0;
         int kv_len = 0;
@@ -46,11 +49,11 @@ public:
     /// [kv_len, HKV, D]; delta [H, T] FP32 scratch.
     void backward(const Args& a, const void* lists, const void* counts, int list_stride, const void* row_lists,
                   const void* row_offsets, const void* row_counts, int key_tiles, const void* out, const void* d_out,
-                  const void* lse, void* delta, void* dqkv, void* dk_accum, void* dv_accum, int kv_heads,
-                  cudaStream_t stream) const;
+                  const void* lse, void* delta, void* dqkv, void* dk_accum, void* dv_accum, cudaStream_t stream) const;
 
 private:
     [[nodiscard]] int constant(const char* kernel, const char* name) const;
+    void check_geometry(const Args& a) const;
     template <typename... Args>
     void launch(const char* name, dim3 grid, cudaStream_t stream, Args... args) const {
         std::array<void*, sizeof...(Args)> params{static_cast<void*>(&args)...};
