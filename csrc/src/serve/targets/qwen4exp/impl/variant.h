@@ -58,6 +58,16 @@ struct Variant {
         return geometry.kv_fp4_round_trip != 0;
     }
     static constexpr bool supports_dflash                      = DFlashConfig::supported;
+    // RadixArk's Qwen4-35B-A3B-Dflash2 attends causally inside the draft block (`is_causal: true`).
+    static constexpr bool dflash_causal_local                  = true;
+    /// The DFlash feature of target layer L: the block input of layer L + 1, i.e. that layer's
+    /// hyper-connection mix of the residual after L, the tensor its mixer (attention or GDN)
+    /// reads. Exactly one of `full` / `gdn` (layer L + 1's projection payload) is set. The mix
+    /// keeps its inject gates in workspace, so the mix and combine of the layers around it are
+    /// untouched.
+    static void dflash_feature(const FullAttentionProjectionWeights* full,
+                               const GdnProjectionWeights* gdn, const Tensor& residual,
+                               Tensor& feature, WorkspaceArena& workspace, cudaStream_t stream);
 
     [[nodiscard]] static std::vector<GraphExecutionProfile>
     ordinary_graph_profiles(std::uint32_t capacity);

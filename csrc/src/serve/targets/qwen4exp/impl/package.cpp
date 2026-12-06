@@ -70,9 +70,6 @@ Package::LoadPlan Package::plan_load(artifact::Binder& binder, const EngineOptio
                        static_cast<std::uint32_t>(options.pipeline_stage_first),
                        options.offload_vision, options.offload_embeddings, options.offload_output_head);
     const family::StartupFeatures features = family::startup_features(options);
-    if (features.dflash()) {
-        throw std::runtime_error("qwen3.8-flash-next: DFlash is not served by this target");
-    }
     if (features.mtp() && !binder.has("mtp/input_projection")) {
         throw std::runtime_error(
             "qwen3.8-flash-next: --spec mtp needs the NextN draft head, which this artifact does "

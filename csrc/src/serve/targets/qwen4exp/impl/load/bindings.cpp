@@ -356,6 +356,17 @@ void validate_draft_ids(const artifact::Binder& binder, artifact::ObjectHandle h
 
 family::TextGeometry resolved_geometry(const artifact::Reader& reader) {
     auto geometry = family::TextGeometry::resolved_qwen4exp(reader.geometry(), reader.layer_types());
+    if (!reader.dflash_geometry().empty()) {
+        geometry.dflash = family::DFlashGeometry::resolved(reader.dflash_geometry(), reader.dflash_target_layers(),
+                                                           geometry.hidden, geometry.layers, geometry.output_rows);
+        // A tap reads the block input of the layer after it (Variant::dflash_feature): that layer
+        // must exist, and must not be the PLE layer, whose prologue would run after the tap.
+        for (const int layer : geometry.dflash.target_layers()) {
+            if (layer + 1 >= geometry.layers || (geometry.ple_ngram && layer + 1 == geometry.ple_layer)) {
+                throw artifact::ArtifactError("qwen4exp: a DFlash target layer needs an ordinary layer after it");
+            }
+        }
+    }
     artifact::resolve_linear_storage(reader, geometry);
     return geometry;
 }
@@ -582,6 +593,9 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, family::StartupFeatures
             family::bind_vision_merger_norm(binder, vision_placement, vg);
     }
 
+    out.has_dflash = g.dflash.layers > 0;
+    out.dflash     = family::bind_dflash(binder, g, features);
+
     load_plan.materialization = binder.finish();
     for (auto& object : out.host_bank.objects) {
         object.artifact_instance = binder.reader().instance_id();
@@ -748,6 +762,9 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     runtime.output_head = artifact::materialized_linear(backing, plan.output_head,
                                                         static_cast<std::int32_t>(g.output_rows),
                                                         static_cast<std::int32_t>(g.hidden));
+    if (plan.features.dflash()) {
+        runtime.dflash = family::materialize_dflash(plan.dflash, backing, g);
+    }
     if (plan.features.optimized_proposal()) {
         auto& proposal     = runtime.optimized_proposal.emplace();
         proposal.head      = artifact::materialized_linear(backing, plan.draft_head, g.draft_vocab,

@@ -28,19 +28,24 @@ __device__ __forceinline__ unsigned bidirectional_gqa_swz_addr(unsigned lane_bas
     return lane_base + ((ck | as) ^ r);
 }
 
+// The head layout is a template argument where it matters (KVH K/V heads, G query heads per K/V
+// head, QH = KVH * G query heads); the defaults are the 32 / 8 drafters' (Qwen3.5, Inkling-2), and
+// Qwen4's drafter instantiates 2 x 8.
+template <int QH = kBidirectionalGqaQHeads>
 __device__ __forceinline__ std::int64_t bidirectional_gqa_q_index(int q_head, int d, int token) {
     return static_cast<std::int64_t>(d) +
            static_cast<std::int64_t>(kBidirectionalGqaHeadDim) *
                (static_cast<std::int64_t>(q_head) +
-                static_cast<std::int64_t>(kBidirectionalGqaQHeads) * token);
+                static_cast<std::int64_t>(QH) * token);
 }
 
+template <int KVH = kBidirectionalGqaKVHeads>
 __device__ __forceinline__ std::int64_t bidirectional_gqa_query_kv_index(int kv_head, int d,
                                                                          int token) {
     return static_cast<std::int64_t>(d) +
            static_cast<std::int64_t>(kBidirectionalGqaHeadDim) *
                (static_cast<std::int64_t>(kv_head) +
-                static_cast<std::int64_t>(kBidirectionalGqaKVHeads) * token);
+                static_cast<std::int64_t>(KVH) * token);
 }
 
 __device__ __forceinline__ std::int64_t
@@ -50,32 +55,34 @@ bidirectional_gqa_cyclic_context_index(int kv_head, int d, int position, int pad
                                                static_cast<std::int64_t>(padded_context) * kv_head);
 }
 
-template <int Tokens>
+template <int Tokens, int QH = kBidirectionalGqaQHeads>
 __device__ __forceinline__ std::int64_t bidirectional_gqa_partial_index(int q_head, int d,
                                                                         int token, int split) {
     return static_cast<std::int64_t>(d) +
            static_cast<std::int64_t>(kBidirectionalGqaHeadDim) *
                (static_cast<std::int64_t>(q_head) +
-                static_cast<std::int64_t>(kBidirectionalGqaQHeads) *
+                static_cast<std::int64_t>(QH) *
                     (static_cast<std::int64_t>(token) + static_cast<std::int64_t>(Tokens) * split));
 }
 
-template <int Tokens>
+template <int Tokens, int QH = kBidirectionalGqaQHeads>
 __device__ __forceinline__ std::int64_t bidirectional_gqa_stat_index(int q_head, int token,
                                                                      int split) {
     return static_cast<std::int64_t>(q_head) +
-           static_cast<std::int64_t>(kBidirectionalGqaQHeads) *
+           static_cast<std::int64_t>(QH) *
                (static_cast<std::int64_t>(token) + static_cast<std::int64_t>(Tokens) * split);
 }
 
+template <int G = kBidirectionalGqaGroup>
 __device__ __forceinline__ void noncausal_gqa_row_to_qt(int row, int kv_head, int& q_head,
                                                         int& token) {
-    token             = row / kBidirectionalGqaGroup;
-    const int q_local = row - token * kBidirectionalGqaGroup;
-    q_head            = kv_head * kBidirectionalGqaGroup + q_local;
+    token             = row / G;
+    const int q_local = row - token * G;
+    q_head            = kv_head * G + q_local;
 }
 
-template <bool CyclicSwa, int KeyBlock, int Threads, typename CacheT, int Window = kSwaWindow>
+template <bool CyclicSwa, int KeyBlock, int Threads, typename CacheT, int Window = kSwaWindow,
+          int KVH = kBidirectionalGqaKVHeads>
 __device__ __forceinline__ void
 bidirectional_gqa_stage_tile(__nv_bfloat16* dst, const CacheT* context, const __nv_bfloat16* query,
                              int key0, int valid_keys, bool query_tile, int kv_head,
@@ -93,12 +100,12 @@ bidirectional_gqa_stage_tile(__nv_bfloat16* dst, const CacheT* context, const __
         std::int64_t src_index;
         if constexpr (CyclicSwa) {
             const int context_position = (live ? key0 + row : 0) & (Window - 1);
-            src_index = query_tile ? bidirectional_gqa_query_kv_index(kv_head, d, safe_row)
+            src_index = query_tile ? bidirectional_gqa_query_kv_index<KVH>(kv_head, d, safe_row)
                                    : bidirectional_gqa_cyclic_context_index(
                                          kv_head, d, context_position, context_stride);
         } else {
             src_index = query_tile
-                            ? bidirectional_gqa_query_kv_index(kv_head, d, safe_row)
+                            ? bidirectional_gqa_query_kv_index<KVH>(kv_head, d, safe_row)
                             : paged_base + d +
                                   static_cast<std::int64_t>(kBidirectionalGqaHeadDim) * safe_row;
         }
@@ -115,7 +122,8 @@ bidirectional_gqa_stage_tile(__nv_bfloat16* dst, const CacheT* context, const __
 }
 
 template <bool CyclicSwa, int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput,
-          typename CacheT, int Window = kSwaWindow>
+          typename CacheT, int Window = kSwaWindow, int KVH = kBidirectionalGqaKVHeads,
+          int G = kBidirectionalGqaGroup>
 __device__ __forceinline__ void noncausal_gqa_split_partial_body(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ query_k,
     const __nv_bfloat16* __restrict__ query_v, const std::int32_t* __restrict__ context_state,
@@ -126,14 +134,14 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
     float* __restrict__ partial_m, float* __restrict__ partial_l, __nv_bfloat16* __restrict__ out,
     bool causal_block = false) {
     static_assert(Tokens >= 1 && Tokens <= 16);
-    static_assert(WarpsPerCta == (Tokens + 3) / 4);
+    static_assert(WarpsPerCta == (Tokens * G + 15) / 16);
     static_assert(KeyBlock == 32 || KeyBlock == 64);
 
     constexpr int D             = kBidirectionalGqaHeadDim;
     constexpr int Wc            = WarpsPerCta;
     constexpr int Threads       = Wc * 32;
     constexpr int Br            = Wc * 16;
-    constexpr int RowCount      = Tokens * kBidirectionalGqaGroup;
+    constexpr int RowCount      = Tokens * G;
     constexpr int QKNt          = KeyBlock / 8;
     constexpr int QKKs          = D / 16;
     constexpr int PVNt          = D / 8;
@@ -152,12 +160,12 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
     const int lane    = tid & 31;
 
     constexpr std::int64_t QueryElements =
-        static_cast<std::int64_t>(D) * kBidirectionalGqaQHeads * Tokens;
+        static_cast<std::int64_t>(D) * (KVH * G) * Tokens;
     constexpr std::int64_t QueryKvElements =
-        static_cast<std::int64_t>(D) * kBidirectionalGqaKVHeads * Tokens;
+        static_cast<std::int64_t>(D) * KVH * Tokens;
     constexpr std::int64_t PartialElements = QueryElements;
     constexpr std::int64_t StatElements =
-        static_cast<std::int64_t>(kBidirectionalGqaQHeads) * Tokens;
+        static_cast<std::int64_t>((KVH * G)) * Tokens;
     q += QueryElements * batch;
     query_k += QueryKvElements * batch;
     query_v += QueryKvElements * batch;
@@ -169,7 +177,7 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
     if constexpr (CyclicSwa) {
         context_state += static_cast<std::int64_t>(Tokens) * batch;
         const std::int64_t lane_elements =
-            static_cast<std::int64_t>(D) * context_stride * kBidirectionalGqaKVHeads;
+            static_cast<std::int64_t>(D) * context_stride * KVH;
         context_k += lane_elements * selectors[batch];
         context_v += lane_elements * selectors[batch];
     } else {
@@ -177,7 +185,7 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
         block_tables += static_cast<std::int64_t>(logical_pages) * selectors[batch];
     }
     const int length = context_state[0];
-    if (kv_head >= kBidirectionalGqaKVHeads || split >= split_capacity || length < 0 ||
+    if (kv_head >= KVH || split >= split_capacity || length < 0 ||
         length > max_context || valid < 1 || valid > Tokens) {
         return;
     }
@@ -238,10 +246,10 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
         const int row = chunk / (D / 8);
         const int d   = (chunk - row * (D / 8)) * 8;
         int q_head = 0, token = 0;
-        noncausal_gqa_row_to_qt(row, kv_head, q_head, token);
+        noncausal_gqa_row_to_qt<G>(row, kv_head, q_head, token);
         const bool live = row < RowCount && token < valid;
         const __nv_bfloat16* src =
-            q + bidirectional_gqa_q_index(live ? q_head : 0, d, live ? token : 0);
+            q + bidirectional_gqa_q_index<KVH * G>(live ? q_head : 0, d, live ? token : 0);
         __nv_bfloat16* dst = &shared[row * D + bidirectional_gqa_swz(row, d)];
         cp_async_zfill<16, Cache::cg>(dst, src, live ? 16 : 0);
     }
@@ -263,9 +271,9 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
     const int row0      = warp_row0 + gid;
     const int row1      = row0 + 8;
     const int q_position0 =
-        CyclicSwa ? context_state[row0 < RowCount ? row0 / kBidirectionalGqaGroup : 0] : 0;
+        CyclicSwa ? context_state[row0 < RowCount ? row0 / G : 0] : 0;
     const int q_position1 =
-        CyclicSwa ? context_state[row1 < RowCount ? row1 / kBidirectionalGqaGroup : 0] : 0;
+        CyclicSwa ? context_state[row1 < RowCount ? row1 / G : 0] : 0;
     unsigned af_q[QKKs][4];
 #pragma unroll
     for (int ks = 0; ks < QKKs; ++ks) {
@@ -316,7 +324,7 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
     int current_valid     = 0;
     tile_metadata(0, current_is_query, current_key0, current_valid);
     int current_page = tile_page(current_is_query, current_key0);
-    bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window>(
+    bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVH>(
         k_s, context_k, query_k, current_key0, current_valid, current_is_query, kv_head,
         context_stride, current_page, tid);
     cp_commit();
@@ -325,7 +333,7 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
         cp_wait<0>();
         __syncthreads();
 
-        bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window>(
+        bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVH>(
             v_s, context_v, query_v, current_key0, current_valid, current_is_query, kv_head,
             context_stride, current_page, tid);
         cp_commit();
@@ -363,7 +371,7 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
                         ? current_page
                         : tile_page(next_is_query, next_key0);
             }
-            bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window>(
+            bidirectional_gqa_stage_tile<CyclicSwa, KeyBlock, Threads, CacheT, Window, KVH>(
                 k_s, context_k, query_k, next_key0, next_valid, next_is_query, kv_head,
                 context_stride, next_page, tid);
             cp_commit();
@@ -375,13 +383,13 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
         for (int nt = 0; nt < QKNt; ++nt) {
             const int col0       = nt * 8 + 2 * lid;
             const int col1       = col0 + 1;
-            const bool row0_live = row0 < RowCount && row0 / kBidirectionalGqaGroup < valid;
-            const bool row1_live = row1 < RowCount && row1 / kBidirectionalGqaGroup < valid;
+            const bool row0_live = row0 < RowCount && row0 / G < valid;
+            const bool row1_live = row1 < RowCount && row1 / G < valid;
             // `causal_block`: a query column sees the block's own keys up to itself only (the
             // query tile's key index is the column index within the block). Context keys are
             // unaffected. Off, every column sees the whole block, which is the op's default.
-            const int query0 = row0 / kBidirectionalGqaGroup;
-            const int query1 = row1 / kBidirectionalGqaGroup;
+            const int query0 = row0 / G;
+            const int query1 = row1 / G;
             const bool allow00 =
                 row0_live && col0 < current_valid &&
                 (!causal_block || !current_is_query || col0 <= query0) &&
@@ -492,15 +500,15 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
             const int row1 = row0 + 8;
             if (row0 < RowCount) {
                 int q_head = 0, token = 0;
-                noncausal_gqa_row_to_qt(row0, kv_head, q_head, token);
-                partial_m[bidirectional_gqa_stat_index<Tokens>(q_head, token, split)] = m0;
-                partial_l[bidirectional_gqa_stat_index<Tokens>(q_head, token, split)] = l0;
+                noncausal_gqa_row_to_qt<G>(row0, kv_head, q_head, token);
+                partial_m[bidirectional_gqa_stat_index<Tokens, KVH * G>(q_head, token, split)] = m0;
+                partial_l[bidirectional_gqa_stat_index<Tokens, KVH * G>(q_head, token, split)] = l0;
             }
             if (row1 < RowCount) {
                 int q_head = 0, token = 0;
-                noncausal_gqa_row_to_qt(row1, kv_head, q_head, token);
-                partial_m[bidirectional_gqa_stat_index<Tokens>(q_head, token, split)] = m1;
-                partial_l[bidirectional_gqa_stat_index<Tokens>(q_head, token, split)] = l1;
+                noncausal_gqa_row_to_qt<G>(row1, kv_head, q_head, token);
+                partial_m[bidirectional_gqa_stat_index<Tokens, KVH * G>(q_head, token, split)] = m1;
+                partial_l[bidirectional_gqa_stat_index<Tokens, KVH * G>(q_head, token, split)] = l1;
             }
         }
     }
@@ -512,25 +520,25 @@ __device__ __forceinline__ void noncausal_gqa_split_partial_body(
         const int row1 = row0 + 8;
         if (row0 < RowCount) {
             int q_head = 0, token = 0;
-            noncausal_gqa_row_to_qt(row0, kv_head, q_head, token);
+            noncausal_gqa_row_to_qt<G>(row0, kv_head, q_head, token);
             if constexpr (DirectOutput) {
                 const float inv_l = l0 > 0.0f ? 1.0f / l0 : 0.0f;
-                const auto dst    = bidirectional_gqa_q_index(q_head, d0, token);
+                const auto dst    = bidirectional_gqa_q_index<KVH * G>(q_head, d0, token);
                 store_vec(&out[dst], pack_bf16x2(acc[n][0] * inv_l, acc[n][1] * inv_l));
             } else {
-                const auto dst = bidirectional_gqa_partial_index<Tokens>(q_head, d0, token, split);
+                const auto dst = bidirectional_gqa_partial_index<Tokens, KVH * G>(q_head, d0, token, split);
                 store_vec(&partial_acc[dst], pack_bf16x2(acc[n][0], acc[n][1]));
             }
         }
         if (row1 < RowCount) {
             int q_head = 0, token = 0;
-            noncausal_gqa_row_to_qt(row1, kv_head, q_head, token);
+            noncausal_gqa_row_to_qt<G>(row1, kv_head, q_head, token);
             if constexpr (DirectOutput) {
                 const float inv_l = l1 > 0.0f ? 1.0f / l1 : 0.0f;
-                const auto dst    = bidirectional_gqa_q_index(q_head, d0, token);
+                const auto dst    = bidirectional_gqa_q_index<KVH * G>(q_head, d0, token);
                 store_vec(&out[dst], pack_bf16x2(acc[n][2] * inv_l, acc[n][3] * inv_l));
             } else {
-                const auto dst = bidirectional_gqa_partial_index<Tokens>(q_head, d0, token, split);
+                const auto dst = bidirectional_gqa_partial_index<Tokens, KVH * G>(q_head, d0, token, split);
                 store_vec(&partial_acc[dst], pack_bf16x2(acc[n][2], acc[n][3]));
             }
         }
@@ -554,7 +562,8 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void bidirectional_gqa_split_p
 }
 
 template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput,
-          typename CacheT = __nv_bfloat16, int Window = kSwaWindow>
+          typename CacheT = __nv_bfloat16, int Window = kSwaWindow,
+          int KVH = kBidirectionalGqaKVHeads, int G = kBidirectionalGqaGroup>
 __launch_bounds__(WarpsPerCta * 32, 2) __global__ void swa_split_partial_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ query_k,
     const __nv_bfloat16* __restrict__ query_v, const std::int32_t* __restrict__ positions,
@@ -563,7 +572,7 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__ void swa_split_partial_kernel(
     int max_context, int split_capacity, float scale, __nv_bfloat16* __restrict__ partial_acc,
     float* __restrict__ partial_m, float* __restrict__ partial_l, __nv_bfloat16* __restrict__ out,
     bool causal_block) {
-    noncausal_gqa_split_partial_body<true, Tokens, WarpsPerCta, KeyBlock, DirectOutput, CacheT, Window>(
+    noncausal_gqa_split_partial_body<true, Tokens, WarpsPerCta, KeyBlock, DirectOutput, CacheT, Window, KVH, G>(
         q, query_k, query_v, positions, valid_columns, lanes, context_k, context_v, nullptr,
         padded_context, 0, max_context, split_capacity, scale, partial_acc, partial_m, partial_l,
         out, causal_block);
@@ -662,7 +671,8 @@ __launch_bounds__(128, 2) __global__
                                                        split_capacity, out);
 }
 
-template <int Tokens, int KeyBlock, int WarpsPerBlock, int Window = kSwaWindow>
+template <int Tokens, int KeyBlock, int WarpsPerBlock, int Window = kSwaWindow,
+          int QH = kBidirectionalGqaQHeads>
 __launch_bounds__(WarpsPerBlock * 32, 2) __global__
     void swa_reduce_kernel(const __nv_bfloat16* __restrict__ partial_acc,
                            const float* __restrict__ partial_m, const float* __restrict__ partial_l,
@@ -678,14 +688,14 @@ __launch_bounds__(WarpsPerBlock * 32, 2) __global__
     const int lane       = static_cast<int>(threadIdx.x) & 31;
     const int batch      = static_cast<int>(blockIdx.z);
     const int output_row = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp;
-    const int token      = output_row / kBidirectionalGqaQHeads;
-    const int q_head     = output_row - token * kBidirectionalGqaQHeads;
+    const int token      = output_row / QH;
+    const int q_head     = output_row - token * QH;
     if (warp >= WarpsPerBlock || token >= Tokens) return;
 
     constexpr std::int64_t QueryElements =
-        static_cast<std::int64_t>(kBidirectionalGqaHeadDim) * kBidirectionalGqaQHeads * Tokens;
+        static_cast<std::int64_t>(kBidirectionalGqaHeadDim) * QH * Tokens;
     constexpr std::int64_t StatElements =
-        static_cast<std::int64_t>(kBidirectionalGqaQHeads) * Tokens;
+        static_cast<std::int64_t>(QH) * Tokens;
     partial_acc += QueryElements * split_capacity * batch;
     partial_m += StatElements * split_capacity * batch;
     partial_l += StatElements * split_capacity * batch;
@@ -697,7 +707,7 @@ __launch_bounds__(WarpsPerBlock * 32, 2) __global__
 #pragma unroll
         for (int item = 0; item < 4; ++item) {
             const int d                                      = lane + item * 32;
-            out[bidirectional_gqa_q_index(q_head, d, token)] = __float2bfloat16(0.0f);
+            out[bidirectional_gqa_q_index<QH>(q_head, d, token)] = __float2bfloat16(0.0f);
         }
         return;
     }
@@ -708,13 +718,13 @@ __launch_bounds__(WarpsPerBlock * 32, 2) __global__
     float local_m = -CUDART_INF_F;
     for (int split = lane; split < active_splits; split += 32) {
         local_m =
-            fmaxf(local_m, partial_m[bidirectional_gqa_stat_index<Tokens>(q_head, token, split)]);
+            fmaxf(local_m, partial_m[bidirectional_gqa_stat_index<Tokens, QH>(q_head, token, split)]);
     }
     const float global_m = warp_max<32>(local_m, Mask);
 
     float local_l = 0.0f;
     for (int split = lane; split < active_splits; split += 32) {
-        const auto stat      = bidirectional_gqa_stat_index<Tokens>(q_head, token, split);
+        const auto stat      = bidirectional_gqa_stat_index<Tokens, QH>(q_head, token, split);
         const float weight   = expf(partial_m[stat] - global_m);
         weights[warp][split] = weight;
         local_l += partial_l[stat] * weight;
@@ -729,11 +739,11 @@ __launch_bounds__(WarpsPerBlock * 32, 2) __global__
         for (int split = 0; split < active_splits; ++split) {
             numerator +=
                 __bfloat162float(
-                    partial_acc[bidirectional_gqa_partial_index<Tokens>(q_head, d, token, split)]) *
+                    partial_acc[bidirectional_gqa_partial_index<Tokens, QH>(q_head, d, token, split)]) *
                 weights[warp][split];
         }
         const float value = global_l > 0.0f ? numerator / global_l : 0.0f;
-        out[bidirectional_gqa_q_index(q_head, d, token)] = __float2bfloat16(value);
+        out[bidirectional_gqa_q_index<QH>(q_head, d, token)] = __float2bfloat16(value);
     }
 }
 

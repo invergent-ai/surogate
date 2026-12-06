@@ -1,3 +1,4 @@
+#include "family/impl/dflash_profiles.h"
 #include "family/impl/lora_gdn.h"
 #include "targets/qwen4exp/impl/variant.h"
 
@@ -342,9 +343,10 @@ std::vector<GraphExecutionProfile> Variant::mtp_graph_profiles(std::uint32_t cap
     return graph_profiles_through(capacity - 1, ends);
 }
 
-std::vector<GraphExecutionProfile> Variant::dflash_graph_profiles(std::uint32_t, std::uint32_t,
-                                                                  std::uint32_t) {
-    return {};
+std::vector<GraphExecutionProfile> Variant::dflash_graph_profiles(std::uint32_t capacity,
+                                                                  std::uint32_t draft_window,
+                                                                  std::uint32_t batch_size) {
+    return family::dflash_graph_profiles(capacity, draft_window, batch_size);
 }
 
 // --- residual hooks ---------------------------------------------------------------------------
@@ -409,6 +411,21 @@ void Variant::attention_norm(const Tensor& residual, const FullAttentionProjecti
                              Tensor& hidden, WorkspaceArena& workspace, cudaStream_t stream) {
     const auto& g = weights.geometry;
     mix_into(g, residual, weights.mix, hidden, workspace, stream);
+}
+
+void Variant::dflash_feature(const FullAttentionProjectionWeights* full,
+                             const GdnProjectionWeights* gdn, const Tensor& residual,
+                             Tensor& feature, WorkspaceArena& workspace, cudaStream_t stream) {
+    if ((full == nullptr) == (gdn == nullptr)) {
+        throw std::logic_error("qwen4exp: a DFlash feature needs exactly one next-layer mix");
+    }
+    const auto& g   = full != nullptr ? full->geometry : gdn->geometry;
+    const auto& mix = full != nullptr ? full->mix : gdn->mix;
+    auto scope      = workspace.scope();
+    // The same kernels as mix_into (the inject rows select the mixing path), into private gates.
+    Tensor inject = workspace.alloc(DType::FP32, {g.hc_streams, residual.ne[1]});
+    ops::hyper_connection_mix(residual, mix, g.hc_streams, g.rms_epsilon, feature, &inject,
+                              workspace, stream);
 }
 
 void Variant::post_mixer_norm(const Tensor& residual, const PostMixerWeights& weights,

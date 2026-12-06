@@ -125,25 +125,12 @@ struct VisionConfig : family::VisionBackboneConfig {
     static constexpr int output_hidden = TextConfig::hidden;
 };
 
+// A DFlash checkpoint's geometry is read from the artifact (family::DFlashGeometry); the target
+// only states that it can serve one. The drafter reads, for each of its target layer ids L, the
+// block input of layer L + 1 (Variant::dflash_feature): the convention RadixArk's
+// Qwen4-35B-A3B-Dflash2 was trained on.
 struct DFlashConfig {
-    static constexpr bool supported     = false;
-    static constexpr int layers         = 1;
-    static constexpr int local_layers   = 1;
-    static constexpr int feature_layers = 1;
-    static constexpr int feature_rows   = feature_layers * TextConfig::hidden;
-    static constexpr int hidden         = TextConfig::hidden;
-    static constexpr int intermediate   = TextConfig::intermediate;
-    static constexpr int query_heads    = TextConfig::query_heads;
-    static constexpr int kv_heads       = TextConfig::kv_heads;
-    static constexpr int head_dim       = TextConfig::head_dim;
-    static constexpr int query_size     = query_heads * head_dim;
-    static constexpr int kv_size        = kv_heads * head_dim;
-    static constexpr int local_capacity = 1;
-    static constexpr int mask_token     = 0;
-    static constexpr float rms_epsilon  = TextConfig::rms_epsilon;
-    static constexpr float rope_theta   = TextConfig::rope_theta;
-    static constexpr float attention_scale = 0.0625F;
-    static constexpr std::array<int, feature_layers> target_feature_layers{0};
+    static constexpr bool supported = true;
 };
 
 // 1/sqrt(head_dim) for both mixers (head 256 and GDN head 128).

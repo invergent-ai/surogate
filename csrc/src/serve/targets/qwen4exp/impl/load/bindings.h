@@ -15,6 +15,7 @@
 #include "artifact/materializer.h"
 #include "core/tensor.h"
 #include "targets/qwen4exp/impl/config.h"
+#include "family/impl/load/dflash.h"
 #include "family/impl/load/host_bank.h"
 
 #include <array>
@@ -177,6 +178,9 @@ struct BindingPlan {
     //: false when the source carried no tower (GGUF exports drop it).
     bool has_vision = false;
     MtpPlan mtp;
+    /// The DFlash drafter (`dflash/*`), when the artifact was converted with `--dflash-model`.
+    family::DFlashPlan dflash;
+    bool has_dflash = false;
     // Host-resident objects are copied out of the artifact mapping while the reader lives.
     HostBankPlan host_bank;
 };
