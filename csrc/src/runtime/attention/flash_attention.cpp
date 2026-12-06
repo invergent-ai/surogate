@@ -33,6 +33,7 @@
 #include "runtime/executor/graph_executor_helpers.h"
 #include "runtime/executor/graph_executor_utils.h"
 #include "runtime/executor/op_registry.h"
+#include "runtime/ops/qwen4_qsa.h"
 #include "utilities/comm.h"
 #include "utilities/dtype.h"
 #include "utilities/stack.h"
@@ -1245,6 +1246,13 @@ long flash_attention_backward_stack_bound(const CompiledOp& op, const BufferPlan
     // unaccounted mem_eff temps in practice. See
     // design/capture-safe-runtime-plan.md for the open memory-budget
     // follow-up.
+    // QSA (Qwen4): sparse windows run their own backward instead (ops/qwen4_qsa.cpp).
+    if (op.attrs.int_params.size() == 2 && op.attrs.int_params[1] > 0) {
+        const long qsa = qsa::attention_backward_stack_bound(total_q, Hq, Hkv, Hs,
+                                                             static_cast<int>(op.attrs.int_params[0]),
+                                                             static_cast<int>(op.attrs.int_params[1]));
+        return std::max(flash_varlen_bytes, qsa);
+    }
     return flash_varlen_bytes;
 }
 

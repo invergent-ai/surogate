@@ -4,9 +4,13 @@ surogate/kernels/triton/qwen4_qsa.py).
 * the selection: top budget blocks by score with ties to the lower block, the open tail block, the identity while the
   complete blocks fit the budget (exact, on integer-valued inputs whose scores have no rounding);
 * the indexer's block keys and queries against a float64 reference (to two BF16 units in the last place);
+* the selection of a long window, computed in row tiles of the score scratch, equals the selection of its rows
+  computed a few at a time (one tile each);
 * sparse attention forward / backward against dense attention under the same block mask, over several windows of
   one row (K / V cache, FP32 dK / dV accumulators emitted window by window) and over one window read from the QKV
-  buffer itself; the backward is bitwise reproducible.
+  buffer itself; the backward is bitwise reproducible;
+* the exact key set: with zero queries every visible key weighs the same, so lse = log(number of keys a row sees)
+  and out / dV are plain means and sums -- one dropped, extra or swapped block moves them far past rounding.
 """
 
 import functools
@@ -77,6 +81,31 @@ def test_selection_matches_the_served_rule(p0, rows):
                             rows, p0, kv_len, IH, TOPK, BLOCK, selected.data_ptr(), stream())
     torch.cuda.synchronize()
     assert torch.equal(selected.cpu(), reference_selection(scores, p0, rows))
+
+
+def test_selection_in_row_tiles_equals_rows_a_few_at_a_time():
+    """512 rows over 131,072 positions need 64 MiB of scores: the select runs in tiles of 128 rows (16 MiB); 64 rows
+    at a time fit one tile."""
+    g = torch.Generator().manual_seed(17)
+    kv_len, rows = 131_072, 512
+    p0 = kv_len - rows
+    q = torch.randn((rows, IH, ID), generator=g).to("cuda", torch.bfloat16).contiguous()
+    keys = torch.randn((kv_len // BLOCK, ID), generator=g).to("cuda", torch.bfloat16).contiguous()
+
+    def select(first: int, count: int) -> torch.Tensor:
+        out = torch.empty((count, WIDTH), dtype=torch.int32, device="cuda")
+        ext()._qwen4_qsa_select(q[first - p0:].data_ptr(), False, 0, EPS, 0, 1, 0, ROTARY, THETA, 0, 0,
+                                keys.data_ptr(), count, first, kv_len, IH, TOPK, BLOCK, out.data_ptr(), stream())
+        return out
+
+    tiled = select(p0, rows)
+    pieces = torch.cat([select(p0 + i, 64) for i in range(0, rows, 64)])
+    torch.cuda.synchronize()
+    assert torch.equal(tiled, pieces)
+    # Every row past the budget: 512 blocks, then its open block (none when its own block is complete).
+    pos = torch.arange(p0, kv_len, device="cuda")
+    tail = torch.where((pos + 1) % BLOCK == 0, -1, pos // BLOCK).int()
+    assert (tiled[:, :BUDGET] >= 0).all() and torch.equal(tiled[:, BUDGET], tail)
 
 
 def _bf16_ulp(x: torch.Tensor) -> torch.Tensor:
@@ -183,7 +212,9 @@ def _rel(a, b):
 def test_sparse_attention_over_windows_of_one_row():
     """Several windows of one row with a K / V cache: forward per window, backward last window first."""
     g = torch.Generator().manual_seed(11)
-    T, windows = 512, 6  # positions 0 .. 3,071: the first windows are dense (identity selections), the rest sparse
+    # Positions 0 .. 3,071: the rows of the first windows have identity selections (the executor runs those windows
+    # with dense flash attention; here they run the sparse kernels too), the rest select 512 blocks.
+    T, windows = 512, 6
     L = T * windows
     scale = 1.0 / math.sqrt(D)
     q = torch.randn((L, H, D), generator=g).to(torch.bfloat16)
@@ -262,3 +293,45 @@ def test_sparse_attention_reads_one_window_from_qkv():
     assert _rel(dqkv[:, :H], qr.grad) < 2e-2
     assert _rel(dqkv[:, H:H + HKV], kr.grad) < 2e-2
     assert _rel(dqkv[:, H + HKV:], vr.grad) < 2e-2
+
+
+def test_sparse_attention_attends_exactly_the_selected_keys():
+    """Zero queries: every key a row sees weighs 1 / n, so lse = log n and out = the mean of the values it sees; a
+    dropped block moves lse by about 4 / n (2e-3 here), a swapped one moves out by |dV| / n. With dO of row r one-hot
+    at dimension r mod D, an element of dV sums at most 10 positive terms 1 / n_r (one per row that sees the key, per
+    query head): one missing or extra (row, key) pair moves it by a tenth or more. All far outside rounding."""
+    g = torch.Generator().manual_seed(19)
+    T = 2560
+    scale = 1.0 / math.sqrt(D)
+    qkv = torch.randn((T, H + 2 * HKV, D), generator=g).to(torch.bfloat16)
+    qkv[:, :H] = 0
+    d_out = torch.zeros((T, H, D), dtype=torch.bfloat16)
+    d_out[torch.arange(T), :, torch.arange(T) % D] = 1
+    selection = random_selection(0, T, g)
+    qkv_d, sel_d, do_d = qkv.cuda().contiguous(), selection.cuda().contiguous(), d_out.cuda().contiguous()
+    out = torch.empty((T, H, D), dtype=torch.bfloat16, device="cuda")
+    lse = torch.empty((H, T), dtype=torch.float32, device="cuda")
+    row = (H + 2 * HKV) * D
+    k_ptr = qkv_d.data_ptr() + H * D * 2
+    v_ptr = qkv_d.data_ptr() + (H + HKV) * D * 2
+    kern = kernels()
+    kern.forward(qkv_d.data_ptr(), k_ptr, v_ptr, row, sel_d.data_ptr(), T, 0, T, H, HKV, D, TOPK, BLOCK, scale,
+                 out.data_ptr(), lse.data_ptr(), stream())
+    dk = torch.zeros((T, HKV, D), dtype=torch.float32, device="cuda")
+    dv = torch.zeros((T, HKV, D), dtype=torch.float32, device="cuda")
+    dqkv = torch.empty_like(qkv_d)
+    kern.backward(qkv_d.data_ptr(), k_ptr, v_ptr, row, sel_d.data_ptr(), T, 0, T, H, HKV, D, TOPK, BLOCK, scale,
+                  out.data_ptr(), do_d.data_ptr(), lse.data_ptr(), dqkv.data_ptr(), dk.data_ptr(), dv.data_ptr(),
+                  stream())
+    torch.cuda.synchronize()
+    qr, kr, vr = (t.double().cuda().requires_grad_() for t in (qkv[:, :H], qkv[:, H:H + HKV], qkv[:, H + HKV:]))
+    out_ref, lse_ref = dense_reference(qr, kr, vr, selection, 0, scale)
+    (out_ref * d_out.double().cuda()).sum().backward()
+    sparse_rows = torch.arange(T, device="cuda") >= TOPK + BLOCK - 1
+    assert (lse.double() - lse_ref).abs().max().item() < 2e-5
+    assert lse_ref[:, sparse_rows].exp().round().min().item() >= TOPK  # the sparse rows see whole budgets
+    assert ((out.double() - out_ref).abs() <= out_ref.abs() / 128 + 2e-5).all()
+    dv_out = dqkv[:, H + HKV:].double()
+    assert ((dv_out - vr.grad).abs() <= vr.grad / 64 + 1e-7).all()
+    assert (vr.grad[TOPK:] > 0).float().mean().item() > 0.25  # late keys are seen by sparse rows
+    assert torch.equal(dqkv[:, H:H + HKV], torch.zeros_like(dqkv[:, H:H + HKV]))  # zero queries: dK = 0

@@ -29,6 +29,7 @@ Captured in config but NOT yet part of the training graph (deferred, in priority
 from __future__ import annotations
 
 import os
+import warnings
 
 from .. import nn
 from ..block_schema import ServeObject
@@ -205,6 +206,26 @@ _QWEN4_EXP_TEXT_CONFIG_MAPPING: dict[str, str] = {
 }
 
 
+def _qsa_unsupported(indexer: dict, indexer_kv_heads, query_heads: int, kv_heads: int, head_dim: int,
+                     rotary_dim: int) -> str | None:
+    """What the training kernels of QSA (kernels/qwen4_qsa.cu, kernels/triton/qwen4_qsa.py) do not cover, or None."""
+    pow2 = lambda n: n > 0 and n & (n - 1) == 0  # noqa: E731
+    if indexer_kv_heads not in (None, 1):
+        return f"{indexer_kv_heads} indexer key heads"
+    if indexer["head_dim"] != 128 or indexer["block"] != 4 or indexer["heads"] not in (4, 8):
+        return f"an indexer of {indexer['heads']} heads of {indexer['head_dim']} over blocks of {indexer['block']}"
+    if indexer["top_k"] % indexer["block"]:
+        return f"a budget of {indexer['top_k']} positions"
+    if float(indexer["rope_theta"]) != int(indexer["rope_theta"]):
+        return f"rope_theta {indexer['rope_theta']}"
+    if not (0 < rotary_dim <= 128 and rotary_dim % 2 == 0):
+        return f"a rotary dimension of {rotary_dim}"
+    if not (pow2(query_heads) and pow2(head_dim) and kv_heads > 0 and query_heads % kv_heads == 0
+            and pow2(query_heads // kv_heads) and query_heads // kv_heads >= 8):
+        return f"attention of {query_heads} query / {kv_heads} key-value heads of {head_dim}"
+    return None
+
+
 def _with_text_config_prefix(mapping: dict[str, str]) -> dict[str, str]:
     return {k: f"text_config.{v}" for k, v in mapping.items()}
 
@@ -221,7 +242,7 @@ class _Qwen4ExpBase(nn.Model):
     _ple_in_graph_: bool = False
     #: Whether full attention follows the QSA indexer's block selection (qsa_select + sparse flash_attention,
     #: ops/qwen4_qsa.cpp), as the served model does past top_k + block - 1 positions. Qwen4: yes. Flash-Next keeps
-    #: dense attention. SUROGATE_TRAIN_QSA=0 builds the dense graph (on / off comparisons).
+    #: dense attention. SUROGATE_TRAIN_QSA=0 builds the dense graph (on / off comparisons); see _qsa_indexer.
     _qsa_in_graph_: bool = False
 
     #: How a serving artifact stores this model. Per-layer objects live on the
@@ -466,20 +487,33 @@ class _Qwen4ExpBase(nn.Model):
         self.lm_head = LMHead(vocab_size, d_model)
 
     def _qsa_indexer(self) -> dict | None:
-        """The QSA indexer geometry for the attention blocks, or None for dense attention."""
-        if not type(self)._qsa_in_graph_ or os.environ.get("SUROGATE_TRAIN_QSA", "1") == "0":
+        """The QSA indexer geometry for the attention blocks, or None for dense attention.
+
+        SUROGATE_TRAIN_QSA: "0" = dense attention; "1" = sparse as served, an error where the trainer cannot follow
+        (an unsupported geometry here, an uncovered layout at run time); unset = sparse where the trainer can follow,
+        dense with a warning elsewhere."""
+        mode = os.environ.get("SUROGATE_TRAIN_QSA", "")
+        if not type(self)._qsa_in_graph_ or mode == "0":
             return None
         if not self.indexer_n_heads or not self.indexer_budget:
             return None
-        if self.indexer_kv_heads not in (None, 1):
-            raise ValueError(f"qwen4: one indexer key head expected, got {self.indexer_kv_heads}")
-        return dict(
+        geometry = dict(
             heads=self.indexer_n_heads,
             head_dim=self.indexer_head_dim,
             top_k=self.indexer_budget,
             block=self.indexer_compress_ratio,
             rope_theta=self.indexer_rope_theta,
         )
+        problem = _qsa_unsupported(geometry, self.indexer_kv_heads, self.num_query_heads, self.num_kv_heads, self.D,
+                                   self.rotary_dim)
+        if problem is None:
+            return geometry
+        if mode == "1":
+            raise ValueError(f"qwen4: QSA sparse attention has no training kernels for {problem}")
+        warnings.warn(f"qwen4: full attention trains dense (the served model attends sparsely past "
+                      f"{geometry['top_k'] + geometry['block'] - 1} positions): no QSA kernels for {problem}",
+                      stacklevel=2)
+        return None
 
     def forward(self, token_ids, position_ids, targets):
         G = ActivationScope.GLOBAL

@@ -59,5 +59,8 @@ void attention_forward(const Qwen4QsaKernels& kernels, const AttentionArgs& a, v
 void attention_backward(const Qwen4QsaKernels& kernels, const AttentionArgs& a, const void* out, const void* d_out,
                         const void* lse, void* dqkv, float* dk_accum, float* dv_accum, std::byte* workspace,
                         cudaStream_t stream);
+/// Stack bytes of the sparse backward at `rows` rows over a 262,144-position history (the workspace, and the FP32
+/// dK / dV of a window read from its own QKV), whatever the kernels' tile sizes.
+[[nodiscard]] long attention_backward_stack_bound(long rows, long hq, long hkv, long hs, int top_k, int block);
 
 }  // namespace dsl::qsa

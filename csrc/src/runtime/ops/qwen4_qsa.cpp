@@ -29,11 +29,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -60,7 +62,6 @@ struct Geometry {
     float theta = 0.0F;
     int height_pairs = 0, width_pairs = 0;
     float eps = 1e-6F;
-    [[nodiscard]] int dense_limit() const { return top_k + block - 1; }  // the selection is the identity up to here
 };
 
 Geometry geometry(const CompiledOp& op) {
@@ -76,11 +77,35 @@ Geometry geometry(const CompiledOp& op) {
     g.height_pairs = static_cast<int>(p[kMropeH]);
     g.width_pairs = static_cast<int>(p[kMropeW]);
     g.eps = op.attrs.eps;
+    return g;
+}
+
+/// The kernels' indexer geometry (the model builds the dense graph for any other, surogate/dsl/models/qwen4_exp.py).
+void validate(const Geometry& g) {
     if (g.head_dim != 128 || g.block != 4 || (g.heads != 4 && g.heads != 8) || g.top_k % g.block != 0) {
         throw std::runtime_error(fmt::format("qsa_select: unsupported indexer geometry (heads {}, head_dim {}, block {}, "
                                              "top_k {})", g.heads, g.head_dim, g.block, g.top_k));
     }
-    return g;
+}
+
+/// A window past the dense budget in a layout the sparse path does not cover. SUROGATE_TRAIN_QSA=1 asks for the
+/// served attention everywhere: an error. Otherwise the window attends densely (the trainer's attention without QSA),
+/// said once per layout per process.
+void dense_fallback(const char* layout, long limit) {
+    const char* env = std::getenv("SUROGATE_TRAIN_QSA");
+    if (env != nullptr && std::strcmp(env, "1") == 0) {
+        throw std::runtime_error(fmt::format("QSA: {} past {} positions have no sparse attention in training "
+                                             "(SUROGATE_TRAIN_QSA=1)", layout, limit));
+    }
+    static std::mutex mutex;
+    static std::set<std::string> said;
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (said.insert(layout).second) {
+        std::fprintf(stderr,
+                     "[surogate] QSA: %s past %ld positions attend densely; the served model attends sparsely there "
+                     "(SUROGATE_TRAIN_QSA=1 makes this an error)\n",
+                     layout, limit);
+    }
 }
 
 /// The serving engine's BF16 cuBLASLt projection (serve ops/linear/bf16/bf16_cublaslt.cpp): out [tokens, rows] =
@@ -318,13 +343,60 @@ void attention_backward(const Qwen4QsaKernels& kernels, const AttentionArgs& a, 
     emit_chunk_dkv(static_cast<nv_bfloat16*>(dqkv), dk_accum, dv_accum, a.p0, a.T, a.Hq, a.Hkv, a.Hs, stream);
 }
 
+long attention_backward_stack_bound(long rows, long hq, long hkv, long hs, int top_k, int block) {
+    constexpr long kHistory = 262144;  // as qsa_select's bound
+    const long width = top_k / block + 1;
+    const long words = qwen4_qsa_mask_words(static_cast<int>(kHistory));
+    const auto carved = [](long bytes) { return (bytes + 255) / 256 * 256; };
+    // mask, tile lists (at most a row's width per row), tile counts, row lists, key-tile offsets / counts (at most
+    // one tile per key), delta: carve_attention's buffers at their largest.
+    const long workspace = carved(rows * words * 4) + 2 * carved(rows * width * 4) + carved(rows * 4) +
+                           2 * carved((kHistory + 1) * 4) + carved(hq * rows * 4);
+    return align_stack_bytes(workspace) + 2 * align_stack_bytes(rows * hkv * hs * 4);
+}
+
 }  // namespace qsa
 
-bool CompiledExecutor::qsa_packed_window() const {
-    if (mCuSeqlensGpu != nullptr && mNumDocs > 1) return true;
-    // A chunk's document geometry is set for unpacked rows too (one segment from position 0); only several
-    // segments, or a document that started after position 0, make the window packed.
-    return sequence_chunk_active() && mChunkPack.kv_len > 0 && (mChunkPack.num_segs > 1 || mChunkPack.win_start > 0);
+CompiledExecutor::QsaRoute CompiledExecutor::qsa_route(int top_k, int block) {
+    QsaRoute r;
+    const long limit = static_cast<long>(top_k) + block - 1;  // the selection is the identity up to here
+    const bool chunk = sequence_chunk_active();
+    r.p0 = chunk ? static_cast<long>(mChunkIdx) * mT : 0;
+    r.kv_len = r.p0 + mT;
+    if (mExecutionRequest && mExecutionRequest->decoding()) {
+        long longest = 0;
+        for (int row = 0; row < mB; ++row)
+            longest = std::max<long>(longest, mExecutionRequest->decode_state(row)->length + mT);
+        if (longest > limit) dense_fallback("in-process decoding steps", limit);
+        return r;
+    }
+    // Packed documents: each is its own sequence, so dense attention is the served function while every document
+    // (a padding segment included) is within the budget. A chunk's document geometry is set for unpacked rows too
+    // (one segment from position 0); only several segments, or a document that started after position 0, pack it.
+    const bool packed = (mCuSeqlensGpu != nullptr && mNumDocs > 1) ||
+                        (chunk && mChunkPack.kv_len > 0 && (mChunkPack.num_segs > 1 || mChunkPack.win_start > 0));
+    if (packed) {
+        const long longest = chunk && mChunkPack.kv_len > 0 ? mChunkPack.max_k : mMaxDocSeqlen;
+        if (longest > limit) dense_fallback("packed documents (padding segments included)", limit);
+        return r;
+    }
+    const long total = chunk ? static_cast<long>(mChunkCount) * mT : mT;
+    if (total <= limit) return r;  // every window attends densely; no block key is ever read
+    if (mB != 1) {
+        dense_fallback("micro-batches of several rows", limit);
+        return r;
+    }
+    if (mT % block != 0) {
+        dense_fallback("windows whose length is not a multiple of the indexer block", limit);
+        return r;
+    }
+    if (mOptions.MoeRolloutParity) {
+        dense_fallback("rollout-parity forwards", limit);
+        return r;
+    }
+    r.fold = true;
+    r.sparse = r.kv_len > limit;
+    return r;
 }
 
 void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
@@ -347,39 +419,20 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
     }
     store_tensor(op.outputs[0], selected);
 
-    if (mExecutionRequest && mExecutionRequest->decoding()) {
-        long longest = 0;
-        for (int row = 0; row < B; ++row)
-            longest = std::max<long>(longest, mExecutionRequest->decode_state(row)->length + T);
-        if (longest > g.dense_limit()) {
-            throw std::runtime_error("qsa_select: in-process decoding past the dense budget is not supported "
-                                     "(SUROGATE_TRAIN_QSA=0 runs these layers dense)");
-        }
-        return;
+    const QsaRoute route = qsa_route(g.top_k, g.block);
+    if (!route.fold) return;  // dense attention: the selection is not read
+    validate(g);
+    if (x.DType != ETensorDType::BF16 || weight.DType != ETensorDType::BF16 || q_norm.DType != ETensorDType::BF16 ||
+        k_norm.DType != ETensorDType::BF16 ||
+        static_cast<long>(weight.nelem()) != static_cast<long>(g.heads + 1) * g.head_dim * C ||
+        static_cast<long>(q_norm.nelem()) != g.head_dim || static_cast<long>(k_norm.nelem()) != g.head_dim) {
+        throw std::runtime_error("qsa_select: x, index_qk and the norms must be BF16 with index_qk [(heads + 1) * 128, "
+                                 "C] and the norms [128]");
     }
+    if (C % 8 != 0) throw std::runtime_error("qsa_select: the hidden size must be a multiple of 8 (cuBLASLt rows)");
     const bool chunk = sequence_chunk_active();
-    // Packed documents: each is its own sequence; dense attention is the served function while every document is
-    // within the budget.
-    if (qsa_packed_window()) {
-        const long longest = chunk && mChunkPack.kv_len > 0 ? mChunkPack.max_k : mMaxDocSeqlen;
-        if (longest > g.dense_limit()) {
-            throw std::runtime_error(fmt::format("qsa_select: packed documents longer than {} positions are not "
-                                                 "supported (longest {})", g.dense_limit(), longest));
-        }
-        return;
-    }
-    const long total = chunk ? static_cast<long>(mChunkCount) * T : T;
-    if (total <= g.dense_limit()) return;  // every window attends densely; no block key is ever read
-    if (B != 1) {
-        throw std::runtime_error("qsa_select: rows longer than the dense budget need one row per micro-batch");
-    }
-    if (x.DType != ETensorDType::BF16 || weight.DType != ETensorDType::BF16 ||
-        static_cast<long>(weight.nelem()) != static_cast<long>(g.heads + 1) * g.head_dim * C) {
-        throw std::runtime_error("qsa_select: x and index_qk must be BF16 with index_qk [(heads + 1) * 128, C]");
-    }
-    if (T % g.block != 0) throw std::runtime_error("qsa_select: the window length must be a multiple of 4");
-    const long p0 = chunk ? static_cast<long>(mChunkIdx) * T : 0;
-    const long kv_len = p0 + T;
+    const long p0 = route.p0;
+    const long kv_len = route.kv_len;
     const Qwen4QsaRope rope = rope_of(pos_ids, g, B, T);
     const nv_bfloat16* w_query = weight.get<nv_bfloat16>();
     const nv_bfloat16* w_key = w_query + static_cast<long>(g.heads) * g.head_dim * C;
@@ -408,7 +461,7 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
                               stream);
     }
 
-    if (kv_len > g.dense_limit()) {
+    if (route.sparse) {
         Tensor raw_queries = mRunState.temp_alloc(ETensorDType::BF16, {T, g.heads * g.head_dim}, "qsa_raw_queries");
         engine_gemm().run(mRunState.CublasLtHandle, w_query, g.heads * g.head_dim, static_cast<int>(C), x.Data,
                           static_cast<int>(T), raw_queries.Data, stream);
@@ -438,38 +491,21 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
 
 namespace {
 
-struct QsaWindow {
-    bool sparse = false;
-    long p0 = 0, kv_len = 0;
-    int top_k = 0, block = 0;
-};
-
-QsaWindow qsa_window(const CompiledOp& op, bool chunk, int chunk_idx, long T, bool dense_only) {
+/// flash_attention's QSA marker: int_params = [top_k, block].
+std::pair<int, int> qsa_budget(const CompiledOp& op) {
     const auto& p = op.attrs.int_params;
     if (p.size() != 2) throw std::runtime_error("flash_attention: QSA int_params must be [top_k, block]");
-    QsaWindow w;
-    w.top_k = static_cast<int>(p[0]);
-    w.block = static_cast<int>(p[1]);
-    w.p0 = chunk ? static_cast<long>(chunk_idx) * T : 0;
-    w.kv_len = w.p0 + T;
-    w.sparse = !dense_only && w.kv_len > w.top_k + w.block - 1;
-    return w;
+    return {static_cast<int>(p[0]), static_cast<int>(p[1])};
 }
 
 }  // namespace
 
 bool CompiledExecutor::qsa_attention_forward(const CompiledOp& op, const Tensor& qkv, Tensor& out, Tensor& lse) {
     const bool chunk = sequence_chunk_active();
-    const bool decoding = mExecutionRequest && mExecutionRequest->decoding();
-    // qsa_select refused packed documents past the budget and decoding past it: those run dense here.
-    const QsaWindow w = qsa_window(op, chunk, mChunkIdx, mT, decoding || qsa_packed_window());
+    const auto [top_k, block] = qsa_budget(op);
+    const QsaRoute w = qsa_route(top_k, block);  // the route qsa_select took for this window
     if (!w.sparse) return false;
-    if (mB != 1 || qkv.DType != ETensorDType::BF16) {
-        throw std::runtime_error("flash_attention (QSA): sparse windows need one BF16 row per micro-batch");
-    }
-    if (mOptions.MoeRolloutParity) {
-        throw std::runtime_error("flash_attention (QSA): the rollout-parity attention has no sparse form");
-    }
+    if (qkv.DType != ETensorDType::BF16) throw std::runtime_error("flash_attention (QSA): sparse windows need BF16 QKV");
     int Hq = static_cast<int>(mConfig.NumQueryHeads);
     int Hkv = static_cast<int>(mConfig.NumKeyValHeads);
     int Hs = derive_head_size(qkv, Hq, Hkv, static_cast<int>(mConfig.head_size()));
@@ -500,8 +536,8 @@ bool CompiledExecutor::qsa_attention_forward(const CompiledOp& op, const Tensor&
     a.Hq = Hq;
     a.Hkv = Hkv;
     a.Hs = Hs;
-    a.top_k = w.top_k;
-    a.block = w.block;
+    a.top_k = top_k;
+    a.block = block;
     a.scale = op.attrs.softmax_scale != 0.0F ? op.attrs.softmax_scale : 1.0F / std::sqrt(static_cast<float>(Hs));
     if (static_cast<long>(selected.nelem()) != static_cast<long>(a.T) * (a.top_k / a.block + 1)) {
         throw std::runtime_error("flash_attention (QSA): the selection is not [B, T, top_k / block + 1]");
@@ -517,10 +553,11 @@ bool CompiledExecutor::qsa_attention_forward(const CompiledOp& op, const Tensor&
 bool CompiledExecutor::qsa_attention_backward(const CompiledOp& op, const Tensor& d_out, const Tensor& out,
                                               const Tensor& lse, const Tensor& qkv, Tensor& d_qkv) {
     const bool chunk = sequence_chunk_active();
-    const QsaWindow w = qsa_window(op, chunk, mChunkIdx, mT, qsa_packed_window());
+    const auto [top_k, block] = qsa_budget(op);
+    const QsaRoute w = qsa_route(top_k, block);
     if (!w.sparse) return false;
-    if (mB != 1 || d_out.DType != ETensorDType::BF16 || d_qkv.DType != ETensorDType::BF16) {
-        throw std::runtime_error("flash_attention (QSA): sparse windows need one BF16 row per micro-batch");
+    if (qkv.DType != ETensorDType::BF16 || d_out.DType != ETensorDType::BF16 || d_qkv.DType != ETensorDType::BF16) {
+        throw std::runtime_error("flash_attention (QSA): sparse windows need BF16 QKV and gradients");
     }
     if (op.inputs.size() < 5) throw std::runtime_error("flash_attention_backward (QSA): the selection input is missing");
     int Hq = static_cast<int>(mConfig.NumQueryHeads);
@@ -562,8 +599,8 @@ bool CompiledExecutor::qsa_attention_backward(const CompiledOp& op, const Tensor
     a.Hq = Hq;
     a.Hkv = Hkv;
     a.Hs = Hs;
-    a.top_k = w.top_k;
-    a.block = w.block;
+    a.top_k = top_k;
+    a.block = block;
     a.scale = op.attrs.softmax_scale != 0.0F ? op.attrs.softmax_scale : 1.0F / std::sqrt(static_cast<float>(Hs));
     if (static_cast<long>(selected.nelem()) != T * (a.top_k / a.block + 1)) {
         throw std::runtime_error("flash_attention_backward (QSA): the selection is not [B, T, top_k / block + 1]");
@@ -596,7 +633,7 @@ std::vector<Operation> qsa_select_backward(const BackwardRuleContext&) {
 // scratch (16 MiB at most) and the selection bitmask, sized for a 262,144-position history (1 MiB per 1,024 rows).
 long qsa_select_stack_bound(const CompiledOp& op, const BufferPlan& plan) {
     const auto& p = op.attrs.int_params;
-    if (p.size() != kCount) return 0;
+    if (p.size() != kCount || p[kBlock] <= 0) return 0;
     const long T = plan.B * plan.T;
     const long heads = p[kHeads], head_dim = p[kHeadDim];
     constexpr int kHistory = 262144;
@@ -605,6 +642,7 @@ long qsa_select_stack_bound(const CompiledOp& op, const BufferPlan& plan) {
     bytes += align_stack_bytes(
         static_cast<long>(qwen4_qsa_select_scratch_floats(static_cast<int>(T), kHistory)) * 4);
     bytes += align_stack_bytes(T * qwen4_qsa_mask_words(kHistory) * 4L);
+    bytes += align_stack_bytes(T * (p[kTopK] / p[kBlock] + 1) * 4);  // the selection, when its slot has no shape
     return bytes;
 }
 
