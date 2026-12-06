@@ -43,6 +43,7 @@
 #include "runtime/jit/gated_delta_rule_kernels.h"
 #include "runtime/jit/kimi_delta_rule_kernels.h"
 #include "runtime/jit/glm_dsa_kernels.h"
+#include "runtime/jit/qwen4_qsa_kernels.h"
 #include "runtime/jit/glm_matmul_kernels.h"
 
 namespace ep {
@@ -710,6 +711,24 @@ public:
     void dispatch_kv_fp4_round_trip(const CompiledOp& op);
     void dispatch_qwen4_ple(const CompiledOp& op);
     void dispatch_qwen4_ple_backward(const CompiledOp& op);
+    /// Qwen4 QSA (ops/qwen4_qsa.cpp): the indexer's block selection, and flash_attention's sparse route for windows
+    /// whose prefix exceeds the dense budget (flash_attention carries the selection as input 1 and the marker attr
+    /// int_params = [top_k, block]).
+    void dispatch_qsa_select(const CompiledOp& op);
+    /// The QSA route of the current window: `fold` = the indexer keeps this window's block keys (every window of a
+    /// chunked row that can attend sparsely, packed windows included, so a later sparse window never reads keys this
+    /// row did not compute); `sparse` = this window attends to the selected blocks. Layouts the sparse path does not
+    /// cover attend densely, with one warning per layout (SUROGATE_TRAIN_QSA=1 makes them an error).
+    struct QsaRoute {
+        bool fold = false;
+        bool sparse = false;
+        long p0 = 0;
+        long kv_len = 0;
+    };
+    [[nodiscard]] QsaRoute qsa_route(int top_k, int block);
+    bool qsa_attention_forward(const CompiledOp& op, const Tensor& qkv, Tensor& out, Tensor& lse);
+    bool qsa_attention_backward(const CompiledOp& op, const Tensor& d_out, const Tensor& out, const Tensor& lse,
+                                const Tensor& qkv, Tensor& d_qkv);
     void backward_moe_base_weights(const CompiledOp& op,
                                    const Tensor& dout,
                                    const Tensor& input,
@@ -869,6 +888,7 @@ private:
     KimiDeltaRuleKernels mKdaKernels;
     GlmMatmulKernels mGlmMatmulKernels;
     GlmDsaKernels mDsaKernels;
+    Qwen4QsaKernels mQsaKernels;
 
     // Log-prob extraction context (null in training mode)
     float* mLogprobsGpu = nullptr;
@@ -951,8 +971,17 @@ private:
         std::size_t window_elems = 0;  ///< T * Hkv * Hs: one window's rows
     };
     std::unordered_map<int, ChunkAttnState> mChunkAttn;  ///< by layer_idx
+    /// Chunked-sequence carry for a QSA layer (ops/qwen4_qsa.cpp): the indexer's block keys of the whole row, one per
+    /// block of 4 positions (BF16 [num_chunks * T / 4, head_dim]); window c writes its own blocks.
+    struct ChunkQsaState {
+        nv_bfloat16* keys = nullptr;
+        std::size_t elems = 0;          ///< whole row
+        std::size_t window_elems = 0;   ///< one window's blocks
+    };
+    std::unordered_map<int, ChunkQsaState> mChunkQsa;  ///< by layer_idx
+    ChunkQsaState& chunk_qsa_state(int layer_idx, int head_dim);
     /// save_sequence_chunk_state's host copies, by (slot, layer, part); part 0
-    /// K, 1 V, 2 GDN state slots, 3 conv tails.
+    /// K, 1 V, 2 GDN state slots, 3 conv tails, 4 / 5 PLE history / tails, 6 QSA block keys.
     struct ChunkSnapshot {
         void* host = nullptr;    ///< pinned
         std::size_t cap = 0;     ///< bytes allocated

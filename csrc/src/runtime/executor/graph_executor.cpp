@@ -92,7 +92,9 @@ inline bool is_capture_unsafe_op_type(CompiledOpType type) {
         case CompiledOpType::EpDispatch:
         case CompiledOpType::EpCombine:
         case CompiledOpType::EpDispatchBackward:
-        case CompiledOpType::EpCombineBackward: return true;
+        case CompiledOpType::EpCombineBackward:
+        // Qwen4 QSA: the route reads per-window host state; the indexer projection refuses capture.
+        case CompiledOpType::QsaSelect: return true;
         default: return false;
     }
 }

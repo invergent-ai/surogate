@@ -207,6 +207,7 @@ enum class CompiledOpType : std::uint8_t {
     KvFp4RoundTrip,
     Qwen4Ple,
     Qwen4PleBackward,
+    QsaSelect,
     // Sentinel
     Unknown
 };

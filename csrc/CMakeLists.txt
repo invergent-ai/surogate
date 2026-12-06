@@ -463,6 +463,7 @@ target_sources(surogate-common PRIVATE
     src/runtime/ops/mrope.cpp
     src/runtime/ops/kv_fp4_round_trip.cpp
     src/runtime/ops/qwen4_ple.cpp
+    src/runtime/ops/qwen4_qsa.cpp
     src/runtime/ops/mask_scatter.cpp
     src/runtime/ops/deepstack_inject.cpp
     src/runtime/ops/gelu.cpp
@@ -549,6 +550,7 @@ target_sources(surogate-common PRIVATE
     src/runtime/jit/gated_delta_rule_kernels.cpp
     src/runtime/jit/kimi_delta_rule_kernels.cpp
     src/runtime/jit/glm_dsa_kernels.cpp
+    src/runtime/jit/qwen4_qsa_kernels.cpp
     src/runtime/jit/glm_matmul_kernels.cpp
 
     # Recipe system
@@ -588,6 +590,7 @@ target_sources(surogate-common PRIVATE
     src/kernels/kv_fp4_round_trip.cu
     src/kernels/moe_nvfp4_act_quant.cu
     src/kernels/qwen4_ple.cu
+    src/kernels/qwen4_qsa.cu
     src/kernels/mrope.cu
     src/kernels/mask_scatter.cu
     src/kernels/rmsnorm.cu

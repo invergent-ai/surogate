@@ -794,11 +794,14 @@ void MultiGPUPyTrainer::step_chunked(const std::int32_t* inputs,
     for (int c = seq_chunks - 1; c >= 0; --c) {
         copy_chunk(c);
         const int micro_eff = mTrainMicroStep * seq_chunks + (seq_chunks - 1 - c);
-        run_work([c, seq_chunks, micro_eff, accum_eff](sThreadContext& ctx) {
-            ctx.Model->set_sequence_chunk(c, seq_chunks);
+        run_work([c, seq_chunks, micro_eff, accum_eff, this](sThreadContext& ctx) {
             Tensor in = ctx.Model->get_input_buffer();
             Tensor pos = ctx.Model->get_position_ids_buffer();
             Tensor tgt = ctx.Model->get_target_buffer();
+            // The same document geometry as the phase-A forward of this chunk.
+            const auto meta = chunk_pack_meta_from_positions(pos.get<std::int32_t>(), static_cast<int>(this->T),
+                                                            static_cast<long>(c) * this->T);
+            ctx.Model->set_sequence_chunk(c, seq_chunks, &meta);
             ctx.Model->forward(in, pos, *ctx.Communicator, micro_eff);
             ctx.Model->backward(in, tgt, *ctx.Communicator, accum_eff, micro_eff);
         });

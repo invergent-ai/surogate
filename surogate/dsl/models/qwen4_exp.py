@@ -18,15 +18,18 @@ Captured in config but NOT yet part of the training graph (deferred, in priority
     Needs an n-gram row-index input, a signed-sqrt gate primitive and a dilated causal
     conv; the ~320M-row table also needs offload-aware handling. All its hyperparameters
     are declared below so the serve-spec generator sees them.
-  * **QSA indexer**: inference-time sparse selection; training runs dense attention,
-    which is the exact semantics (identical below the 2048-token budget, and the
-    reference modelling code trains dense). Indexer projections are not declared.
+  * **QSA indexer**: Flash-Next trains dense attention (identical below the 2048-token
+    budget). Qwen4 (``qwen4_moe``) declares the frozen indexer and follows its block
+    selection past the budget, as served (``_qsa_in_graph_``; SUROGATE_TRAIN_QSA=0 = dense).
   * **MTP draft head**: dropped by every serving stack (no tensors in the GGUF export);
     no DSL precedent. Not declared.
   * **Vision tower**: text-only declaration, like the serve target.
 """
 
 from __future__ import annotations
+
+import os
+import warnings
 
 from .. import nn
 from ..block_schema import ServeObject
@@ -116,6 +119,10 @@ def _build_qwen4_exp_block_mappings(layer_prefix: str, model_prefix: str) -> dic
         "full_out_bias": f"{layer_prefix}.self_attn.o_proj.bias",
         "q_norm_weight": f"{layer_prefix}.self_attn.q_norm.weight",
         "k_norm_weight": f"{layer_prefix}.self_attn.k_norm.weight",
+        # QSA indexer (full-attention layers of Qwen4; frozen): query rows then key rows, zero-centred gains.
+        "self_attn_indexer_qk_weight": f"{layer_prefix}.self_attn.indexer.index_qk_proj.weight",
+        "self_attn_indexer_q_norm_weight": f"{layer_prefix}.self_attn.indexer.q_layernorm.weight",
+        "self_attn_indexer_k_norm_weight": f"{layer_prefix}.self_attn.indexer.k_layernorm.weight",
         # Linear-attention params (identical layout to Qwen3.5-MoE)
         "lin_in_proj_qkv_weight": f"{layer_prefix}.linear_attn.in_proj_qkv.weight",
         "lin_in_proj_z_weight": f"{layer_prefix}.linear_attn.in_proj_z.weight",
@@ -193,9 +200,30 @@ _QWEN4_EXP_TEXT_CONFIG_MAPPING: dict[str, str] = {
     "indexer_head_dim": "indexer_head_dim",
     "indexer_budget": "indexer_budget",
     "indexer_compress_ratio": "indexer_compress_ratio",
+    "indexer_rope_theta": "rope_parameters.rope_theta",
     "mtp_num_hidden_layers": "mtp_num_hidden_layers",
     "ple_eos_token_id": "eos_token_id",
 }
+
+
+def _qsa_unsupported(indexer: dict, indexer_kv_heads, query_heads: int, kv_heads: int, head_dim: int,
+                     rotary_dim: int) -> str | None:
+    """What the training kernels of QSA (kernels/qwen4_qsa.cu, kernels/triton/qwen4_qsa.py) do not cover, or None."""
+    pow2 = lambda n: n > 0 and n & (n - 1) == 0  # noqa: E731
+    if indexer_kv_heads not in (None, 1):
+        return f"{indexer_kv_heads} indexer key heads"
+    if indexer["head_dim"] != 128 or indexer["block"] != 4 or indexer["heads"] not in (4, 8):
+        return f"an indexer of {indexer['heads']} heads of {indexer['head_dim']} over blocks of {indexer['block']}"
+    if indexer["top_k"] % indexer["block"]:
+        return f"a budget of {indexer['top_k']} positions"
+    if float(indexer["rope_theta"]) != int(indexer["rope_theta"]):
+        return f"rope_theta {indexer['rope_theta']}"
+    if not (0 < rotary_dim <= 128 and rotary_dim % 2 == 0):
+        return f"a rotary dimension of {rotary_dim}"
+    if not (pow2(query_heads) and pow2(head_dim) and kv_heads > 0 and query_heads % kv_heads == 0
+            and pow2(query_heads // kv_heads) and query_heads // kv_heads >= 8):
+        return f"attention of {query_heads} query / {kv_heads} key-value heads of {head_dim}"
+    return None
 
 
 def _with_text_config_prefix(mapping: dict[str, str]) -> dict[str, str]:
@@ -212,6 +240,10 @@ class _Qwen4ExpBase(nn.Model):
     #: Whether the PLE n-gram layer is part of the training graph (Qwen4ExpPleLinearBlock on its layer). Qwen4: yes
     #: (FP8 table, ops/qwen4_ple.cpp). Flash-Next keeps the earlier declaration (no PLE in the graph).
     _ple_in_graph_: bool = False
+    #: Whether full attention follows the QSA indexer's block selection (qsa_select + sparse flash_attention,
+    #: ops/qwen4_qsa.cpp), as the served model does past top_k + block - 1 positions. Qwen4: yes. Flash-Next keeps
+    #: dense attention. SUROGATE_TRAIN_QSA=0 builds the dense graph (on / off comparisons); see _qsa_indexer.
+    _qsa_in_graph_: bool = False
 
     #: How a serving artifact stores this model. Per-layer objects live on the
     #: block schemas; these are the ones outside the stack, plus the group that
@@ -269,6 +301,7 @@ class _Qwen4ExpBase(nn.Model):
         ep_size: int,
         use_visual_inputs: bool | dict | None = False,
         ple_eos_token_id: int = 248044,
+        indexer_rope_theta: float = 10_000_000.0,
     ) -> None:
         if output_gate_type not in ("silu", "sigmoid"):
             raise ValueError(f"qwen4_exp output_gate_type must be 'silu' or 'sigmoid', got {output_gate_type!r}")
@@ -322,6 +355,7 @@ class _Qwen4ExpBase(nn.Model):
         self.indexer_head_dim = indexer_head_dim
         self.indexer_budget = indexer_budget
         self.indexer_compress_ratio = indexer_compress_ratio
+        self.indexer_rope_theta = indexer_rope_theta
         self.mtp_num_hidden_layers = mtp_num_hidden_layers
         self.use_visual_inputs = bool(use_visual_inputs)
         for _key, _value in capture_vision_geometry(use_visual_inputs).items():
@@ -436,6 +470,7 @@ class _Qwen4ExpBase(nn.Model):
                         mrope_section=mrope_section,
                         ep_size=ep_size,
                         kv_fp4_round_trip=type(self)._kv_fp4_round_trip_,
+                        qsa_indexer=self._qsa_indexer(),
                     ),
                 )
             )
@@ -450,6 +485,37 @@ class _Qwen4ExpBase(nn.Model):
         # The final mix before the LM head IS the output norm; it has no inject weights.
         self.output_hc = HyperConnection(d_model, hc_count, hc_lowrank, eps=eps, include_inject=False)
         self.lm_head = LMHead(vocab_size, d_model)
+
+    def _qsa_indexer(self) -> dict | None:
+        """The QSA indexer geometry for the attention blocks, or None for dense attention.
+
+        SUROGATE_TRAIN_QSA: "0" = dense attention; "1" = sparse as served, an error where the trainer cannot follow
+        (an unsupported geometry here, an uncovered layout at run time); unset = sparse where the trainer can follow,
+        dense with a warning elsewhere."""
+        mode = os.environ.get("SUROGATE_TRAIN_QSA", "")
+        if mode not in ("", "0", "1"):
+            raise ValueError(f"SUROGATE_TRAIN_QSA must be 0, 1 or unset, got {mode!r}")
+        if not type(self)._qsa_in_graph_ or mode == "0":
+            return None
+        if not self.indexer_n_heads or not self.indexer_budget:
+            return None
+        geometry = dict(
+            heads=self.indexer_n_heads,
+            head_dim=self.indexer_head_dim,
+            top_k=self.indexer_budget,
+            block=self.indexer_compress_ratio,
+            rope_theta=self.indexer_rope_theta,
+        )
+        problem = _qsa_unsupported(geometry, self.indexer_kv_heads, self.num_query_heads, self.num_kv_heads, self.D,
+                                   self.rotary_dim)
+        if problem is None:
+            return geometry
+        if mode == "1":
+            raise ValueError(f"qwen4: QSA sparse attention has no training kernels for {problem}")
+        warnings.warn(f"qwen4: full attention trains dense (the served model attends sparsely past "
+                      f"{geometry['top_k'] + geometry['block'] - 1} positions): no QSA kernels for {problem}",
+                      stacklevel=2)
+        return None
 
     def forward(self, token_ids, position_ids, targets):
         G = ActivationScope.GLOBAL
@@ -674,6 +740,7 @@ class Qwen4MoeCausalModel(Qwen4ExpCausalModel):
 
     _kv_fp4_round_trip_ = True
     _ple_in_graph_ = True
+    _qsa_in_graph_ = True
 
 
 @nn.hf_config(
@@ -685,8 +752,9 @@ class Qwen4MoeCausalModel(Qwen4ExpCausalModel):
 class Qwen4MoeConditionalModel(Qwen4ExpConditionalModel):
     """Qwen4-35B-A3B (`qwen4_moe`) text model for ``Qwen4MoeForConditionalGeneration``.
 
-    Text-only, like Flash-Next's declaration: the vision tower, the MTP block and the QSA
-    indexer tensors are present in the checkpoint and unused here."""
+    Text-only, like Flash-Next's declaration: the vision tower and the MTP block are present
+    in the checkpoint and unused here. The QSA indexer is frozen in the graph (qsa_select)."""
 
     _kv_fp4_round_trip_ = True
     _ple_in_graph_ = True
+    _qsa_in_graph_ = True

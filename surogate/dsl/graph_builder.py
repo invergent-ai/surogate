@@ -527,8 +527,14 @@ class GraphBuilder:
         sinks: str | GraphRef | None = None,
         out_name: str | None = None,
         lse_name: str | None = None,
+        qsa_mask: str | GraphRef | None = None,
+        qsa: tuple[int, int] | None = None,
     ) -> tuple[GraphRef, GraphRef]:
-        """FlashAttention. Returns (out, lse)."""
+        """FlashAttention. Returns (out, lse).
+
+        ``qsa_mask`` / ``qsa`` = (top_k, block): Qwen4 QSA sparse attention (csrc runtime/ops/qwen4_qsa.cpp). The mask
+        is ``qsa_select``'s block selection; windows whose prefix exceeds ``top_k + block - 1`` positions attend only to
+        the selected blocks, shorter ones run the dense kernels unchanged."""
         out = out_name if out_name else self._fresh_name("attn")
         lse = lse_name if lse_name else self._fresh_name("lse")
         attrs = {"causal": causal}
@@ -537,6 +543,13 @@ class GraphBuilder:
         if window_size is not None:
             attrs["window_size"] = window_size
         inputs = [self._resolve_input(qkv)]
+        if (qsa_mask is None) != (qsa is None):
+            raise ValueError("flash_attention: qsa_mask and qsa go together")
+        if qsa_mask is not None:
+            if sinks is not None or window_size is not None:
+                raise ValueError("flash_attention: QSA attention has no sinks or sliding window")
+            inputs.append(self._resolve_input(qsa_mask))
+            attrs["int_params"] = [int(v) for v in qsa]
         if sinks is not None:
             inputs.append(self._resolve_input(sinks))
         self._add_node(

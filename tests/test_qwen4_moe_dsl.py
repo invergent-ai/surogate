@@ -75,6 +75,12 @@ def _mini_text_config() -> dict:
     }
 
 
+def _qsa_text_config() -> dict:
+    """The mini model with the geometry the QSA training kernels cover (8 query heads per KV head, 128-wide
+    indexer heads); the plain mini model trains dense attention (test_qsa_needs_kernel_geometry)."""
+    return {**_mini_text_config(), "num_attention_heads": 16, "indexer_head_dim": 128}
+
+
 def _compile(arch: str, config: dict) -> dict:
     raw = compile_model_for_hf(arch, config)
     result = json.loads(raw) if isinstance(raw, str) else raw
@@ -131,7 +137,7 @@ class TestQwen4MoeMini:
         rt = [op for op in ops if op.get("kernel_type") == "kv_fp4_round_trip"]
         assert len(rt) == 1 and rt[0]["inputs"] == ["blocks[3].qkv_rope"]
         attn = [op for op in ops if op.get("kernel_type") == "flash_attention"]
-        assert len(attn) == 1 and attn[0]["inputs"] == rt[0]["outputs"]
+        assert len(attn) == 1 and attn[0]["inputs"][:1] == rt[0]["outputs"]
         flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}
         flash_ops = _module(_compile("Qwen4ExpForCausalLM", flash))["forward"]["operations"]
         assert not [op for op in flash_ops if op.get("kernel_type") == "kv_fp4_round_trip"]
@@ -158,6 +164,82 @@ class TestQwen4MoeMini:
         flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}
         flash_ops = _module(_compile("Qwen4ExpForCausalLM", flash))["forward"]["operations"]
         assert not [o for o in flash_ops if o.get("kernel_type") == "qwen4_ple"]
+
+    def test_qsa_selection_feeds_attention(self, monkeypatch):
+        """The frozen QSA indexer selects the blocks full attention reads past the budget (Qwen4 only)."""
+        monkeypatch.delenv("SUROGATE_TRAIN_QSA", raising=False)
+        cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_qsa_text_config()}
+        mod = _module(_compile("Qwen4MoeForCausalLM", cfg))
+        ops = mod["forward"]["operations"]
+        select = [op for op in ops if op.get("kernel_type") == "qsa_select"]
+        assert len(select) == 1
+        op = select[0]
+        assert op["inputs"] == [
+            "blocks[3].x_flat",
+            "blocks[3].self_attn_indexer_qk_weight",
+            "blocks[3].self_attn_indexer_q_norm_weight",
+            "blocks[3].self_attn_indexer_k_norm_weight",
+            "position_ids",
+        ]
+        # heads, head_dim, top_k, block, rotary_dim, rope_theta, mrope sections
+        assert op["attrs"]["int_params"] == [4, 128, 2048, 4, 4, 10000000, 1, 1, 0]
+        attn = [o for o in ops if o.get("kernel_type") == "flash_attention"]
+        assert len(attn) == 1 and attn[0]["inputs"][1:] == op["outputs"]
+        assert attn[0]["attrs"]["int_params"] == [2048, 4]
+        mapping = mod.get("hf_mapping") or {}
+        assert mapping["blocks[3].self_attn_indexer_qk_weight"] == "model.layers.3.self_attn.indexer.index_qk_proj.weight"
+        assert mapping["blocks[3].self_attn_indexer_k_norm_weight"] == "model.layers.3.self_attn.indexer.k_layernorm.weight"
+        flash = {"architectures": ["Qwen4ExpForCausalLM"], **_mini_text_config(), "model_type": "qwen4_exp_text"}
+        flash_ops = _module(_compile("Qwen4ExpForCausalLM", flash))["forward"]["operations"]
+        assert not [o for o in flash_ops if o.get("kernel_type") == "qsa_select"]
+
+    def test_qsa_off_is_the_dense_graph(self, monkeypatch):
+        """SUROGATE_TRAIN_QSA=0: the graph differs from the QSA graph only by the selection op, its parameters and
+        the attention's selection input -- the dense attention graph every short-row run trained with."""
+        cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_qsa_text_config()}
+        monkeypatch.delenv("SUROGATE_TRAIN_QSA", raising=False)
+        on = _module(_compile("Qwen4MoeForCausalLM", cfg))
+        monkeypatch.setenv("SUROGATE_TRAIN_QSA", "0")
+        off = _module(_compile("Qwen4MoeForCausalLM", cfg))
+
+        def strip(op: dict) -> dict:
+            op = {k: v for k, v in op.items() if k != "id"}
+            if op.get("kernel_type") == "flash_attention":
+                op["inputs"] = op["inputs"][:1]
+                op["attrs"] = {k: v for k, v in op["attrs"].items() if k != "int_params"}
+            return op
+
+        dense = [strip(o) for o in off["forward"]["operations"]]
+        sparse = [strip(o) for o in on["forward"]["operations"] if o.get("kernel_type") != "qsa_select"]
+        assert dense == sparse
+        assert not [o for o in off["forward"]["operations"] if "int_params" in o.get("attrs", {})
+                    and o.get("kernel_type") == "flash_attention"]
+        # The per-layer mapping lists only the parameters the graph declares.
+        assert not [k for k in (off.get("hf_mapping") or {}) if k.startswith("blocks[") and "indexer" in k]
+        assert [k for k in (on.get("hf_mapping") or {}) if k.startswith("blocks[") and "indexer" in k]
+
+    def test_qsa_needs_kernel_geometry(self, monkeypatch):
+        """A geometry the QSA training kernels do not cover trains dense attention, with a warning; under
+        SUROGATE_TRAIN_QSA=1 it is an error; other values of the switch are refused."""
+        cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_mini_text_config()}  # 2 query heads per KV head
+        monkeypatch.delenv("SUROGATE_TRAIN_QSA", raising=False)
+        with pytest.warns(UserWarning, match="trains dense"):
+            ops = _module(_compile("Qwen4MoeForCausalLM", cfg))["forward"]["operations"]
+        assert not [o for o in ops if o.get("kernel_type") == "qsa_select"]
+        monkeypatch.setenv("SUROGATE_TRAIN_QSA", "1")
+        with pytest.raises(Exception, match="no training kernels"):
+            raw = compile_model_for_hf("Qwen4MoeForCausalLM", cfg)
+            result = json.loads(raw) if isinstance(raw, str) else raw
+            assert result.get("success"), str(result.get("errors"))
+        monkeypatch.setenv("SUROGATE_TRAIN_QSA", "1")
+        ops = _module(_compile("Qwen4MoeForCausalLM", {"architectures": ["Qwen4MoeForCausalLM"],
+                                                       **_qsa_text_config()}))["forward"]["operations"]
+        assert [o for o in ops if o.get("kernel_type") == "qsa_select"]
+        monkeypatch.setenv("SUROGATE_TRAIN_QSA", "on")
+        with pytest.raises(Exception, match="must be 0, 1 or unset"):
+            raw = compile_model_for_hf("Qwen4MoeForCausalLM", cfg)
+            result = json.loads(raw) if isinstance(raw, str) else raw
+            assert result.get("success"), str(result.get("errors"))
 
     def test_causal_names(self):
         cfg = {"architectures": ["Qwen4MoeForCausalLM"], **_mini_text_config()}

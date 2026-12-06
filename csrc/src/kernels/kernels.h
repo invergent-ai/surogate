@@ -1070,6 +1070,54 @@ void qwen4_ple_backward(nv_bfloat16* d_residual, float* d_n, float* d_tail_out, 
 /// multiples of 16. Each value depends only on its own block.
 void kv_fp4_round_trip(nv_bfloat16* x, long rows, int row_channels, int region_start, int region_len,
                        cudaStream_t stream);
+
+/// Qwen4's QSA indexer selection (kernels/qwen4_qsa.cu): the serving engine's arithmetic (ops/qsa_indexer), operation
+/// for operation. Indexer width 128, blocks of 4 cells. RoPE positions of token t on axis a:
+/// positions[(axes == 3 ? a * axis_stride : 0) + t]; height_pairs / width_pairs are the interleaved MRoPE sections.
+struct Qwen4QsaRope {
+    const int* positions = nullptr;
+    long axis_stride = 0;
+    int axes = 1;
+    int rotary_dim = 0;
+    float theta = 0.0F;
+    int height_pairs = 0;
+    int width_pairs = 0;
+};
+/// Words of a block bitmask row over a `keys`-cell history (one bit per block of 4, LSB first).
+int qwen4_qsa_mask_words(int keys);
+/// Per row, the blocks a bitmask row selects, ascending, padded with -1 to `width` (a row never selects more than
+/// top_k / block + 1 blocks: the budget and the open tail).
+void qwen4_qsa_mask_to_lists(int* lists, int width, const std::uint32_t* mask, int mask_stride, int words, int rows,
+                             cudaStream_t stream);
+/// The inverse: words [0, words) of each mask row from its block list.
+void qwen4_qsa_lists_to_mask(std::uint32_t* mask, int mask_stride, int words, const int* lists, int width, int rows,
+                             cudaStream_t stream);
+/// gain[i] = float(zero_centred[i]) + 1 in FP32: the indexer norms as the engine's artifact stores them.
+void qwen4_qsa_unit_offset_gain(float* gain, const nv_bfloat16* zero_centred, int n, cudaStream_t stream);
+/// block_keys [tokens/4, 128] BF16 of the window's raw keys [tokens, 128] (tokens a multiple of 4, the window starting
+/// on a block boundary): mean of each block's 4 keys, RMSNorm with the folded FP32 gain, rope at the block's first
+/// position (rope.positions indexed by window token), BF16.
+void qwen4_qsa_fold_blocks(nv_bfloat16* block_keys, const nv_bfloat16* raw_keys, int tokens, const float* key_gain,
+                           float eps, const Qwen4QsaRope& rope, cudaStream_t stream);
+/// queries [tokens, heads, 128] = rope(bf16(rmsnorm(raw_queries) * folded FP32 gain)) per head.
+void qwen4_qsa_queries(nv_bfloat16* queries, const nv_bfloat16* raw_queries, int tokens, int heads,
+                       const float* query_gain, float eps, const Qwen4QsaRope& rope, cudaStream_t stream);
+/// FP32 scratch qwen4_qsa_select needs for `rows` queries over a `keys`-cell history.
+std::size_t qwen4_qsa_select_scratch_floats(int rows, int keys);
+/// Block bitmask of each query row (row r sits at position first_position + r; it sees cells 0 .. its position):
+/// words [0, qwen4_qsa_mask_words(keys)) of mask row r (row stride mask_stride) are written. block_keys [keys/4, 128]
+/// are every complete block's keys from position 0. budget_blocks = top_k / 4.
+void qwen4_qsa_select(std::uint32_t* mask, int mask_stride, const nv_bfloat16* queries, int heads,
+                      const nv_bfloat16* block_keys, int rows, int first_position, int keys, int budget_blocks,
+                      float* scratch, cudaStream_t stream);
+/// Per tile of tile_rows mask rows, the blocks any of its rows selected (ascending, at most list_stride) and their
+/// count (which may exceed list_stride only if the caller sized it wrong).
+void qwen4_qsa_tile_union(int* lists, int list_stride, int* counts, const std::uint32_t* mask, int mask_stride,
+                          int words, int rows, int tile_rows, cudaStream_t stream);
+/// Per key tile of tile_blocks blocks: the mask rows that selected any of its blocks, ascending, at
+/// row_lists[offsets[t] .. offsets[t] + counts[t]); offsets has key_tiles + 1 entries.
+void qwen4_qsa_key_tile_rows(int* row_lists, int* offsets, int* counts, const std::uint32_t* mask, int mask_stride,
+                             int rows, int key_tiles, int tile_blocks, cudaStream_t stream);
 /// W4A4 emulation for routed NVFP4 experts (the serving engine's TRT-LLM MoE runner quantizes the expert inputs to
 /// FP4 before its block-scaled GEMMs). `in` holds `rows` expert-sorted rows of K BF16 values (row r belongs to the
 /// expert e with expert_offsets[e] <= r < expert_offsets[e + 1]); each block of 16 is quantized as the runner does

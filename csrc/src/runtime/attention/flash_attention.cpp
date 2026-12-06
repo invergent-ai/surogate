@@ -33,6 +33,7 @@
 #include "runtime/executor/graph_executor_helpers.h"
 #include "runtime/executor/graph_executor_utils.h"
 #include "runtime/executor/op_registry.h"
+#include "runtime/ops/qwen4_qsa.h"
 #include "utilities/comm.h"
 #include "utilities/dtype.h"
 #include "utilities/stack.h"
@@ -280,6 +281,20 @@ CompiledExecutor::ChunkAttnState& CompiledExecutor::chunk_attn_state(int layer_i
     return st;
 }
 
+CompiledExecutor::ChunkQsaState& CompiledExecutor::chunk_qsa_state(int layer_idx, int head_dim) {
+    auto& st = mChunkQsa[layer_idx];
+    const std::size_t window = static_cast<std::size_t>(mT / 4) * head_dim;
+    const std::size_t need = static_cast<std::size_t>(mChunkCount) * window;
+    if (st.elems < need) {
+        cudaStream_t stream = mRunState.MainStream;
+        if (st.keys) CUDA_CHECK(cudaFreeAsync(st.keys, stream));
+        CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&st.keys), need * sizeof(nv_bfloat16), stream));
+        st.elems = need;
+    }
+    st.window_elems = window;
+    return st;
+}
+
 void CompiledExecutor::set_sequence_chunk(int idx, int count, const IModel::ChunkPackMeta* pack) {
     mChunkIdx = idx;
     mChunkCount = count;
@@ -396,6 +411,11 @@ void CompiledExecutor::save_sequence_chunk_state(int lo, int hi, int slot, int c
         parts.push_back(
             {chunk_snapshot_key(slot, layer, 2), st.states, static_cast<std::size_t>(chunks + 1) * st.elems * sizeof(float)});
     }
+    for (const auto& [layer, st] : mChunkQsa) {
+        if (layer < lo || layer > hi || !st.keys) continue;
+        parts.push_back({chunk_snapshot_key(slot, layer, 6), st.keys,
+                         static_cast<std::size_t>(chunks) * st.window_elems * sizeof(nv_bfloat16)});
+    }
     for (const auto& [layer, st] : mChunkPle) {
         if (layer < lo || layer > hi || !st.tails) continue;
         parts.push_back({chunk_snapshot_key(slot, layer, 4), st.ids,
@@ -477,6 +497,10 @@ bool CompiledExecutor::restore_sequence_chunk_state(int lo, int hi, int slot, in
     for (auto& [layer, st] : mChunkConv) {
         if (layer < lo || layer > hi || !st.tails) continue;
         add(layer, 3, st.tails, static_cast<std::size_t>(chunks + 1) * st.elems * get_dtype_size(st.dtype));
+    }
+    for (auto& [layer, st] : mChunkQsa) {
+        if (layer < lo || layer > hi || !st.keys) continue;
+        add(layer, 6, st.keys, static_cast<std::size_t>(chunks) * st.window_elems * sizeof(nv_bfloat16));
     }
     for (auto& [layer, st] : mChunkPle) {
         if (layer < lo || layer > hi || !st.tails) continue;
@@ -570,6 +594,9 @@ void CompiledExecutor::free_sequence_chunk_state() {
             if (st.tails) cudaFreeAsync(st.tails, mRunState.MainStream);
             if (st.d_tail) cudaFreeAsync(st.d_tail, mRunState.MainStream);
         }
+        for (auto& [layer, st] : mChunkQsa) {
+            if (st.keys) cudaFreeAsync(st.keys, mRunState.MainStream);
+        }
         for (auto& [layer, st] : mChunkPle) {
             if (st.ids) cudaFreeAsync(st.ids, mRunState.MainStream);
             if (st.tails) cudaFreeAsync(st.tails, mRunState.MainStream);
@@ -585,6 +612,7 @@ void CompiledExecutor::free_sequence_chunk_state() {
     mChunkGdn.clear();
     mChunkConv.clear();
     mChunkPle.clear();
+    mChunkQsa.clear();
     mChunkSnapshots.clear();
     mChunkSnapshotSaved.clear();
     mChunkSnapshotBytes = 0;
@@ -602,8 +630,11 @@ void CompiledExecutor::free_sequence_chunk_state() {
 
 void CompiledExecutor::dispatch_flash_attention(const CompiledOp& op) {
     Tensor& qkv = resolve_tensor(op.inputs[0]);
+    // A Qwen4 QSA layer carries its block selection as input 1 (ops/qwen4_qsa.cpp; attr int_params = [top_k,
+    // block]); its windows within the dense budget run below unchanged.
+    const bool qsa = !op.attrs.int_params.empty();
     Tensor* sinks = nullptr;
-    if (op.inputs.size() > 1 && !op.inputs[1].name.empty()) {
+    if (!qsa && op.inputs.size() > 1 && !op.inputs[1].name.empty()) {
         sinks = &resolve_tensor(op.inputs[1]);
     }
 
@@ -637,6 +668,11 @@ void CompiledExecutor::dispatch_flash_attention(const CompiledOp& op) {
                                                     ETensorDType::FP32,
                                                     lse_shape,
                                                     "flash_attention");
+    if (qsa && qsa_attention_forward(op, qkv, out, lse)) {
+        store_tensor(op.outputs[0], out);
+        store_tensor(op.outputs[1], lse);
+        return;
+    }
 
     const int layer_idx = op_layer_idx(op);
 
@@ -823,8 +859,9 @@ void CompiledExecutor::dispatch_flash_attention_backward(const CompiledOp& op) {
     Tensor& out = resolve_tensor(op.inputs[1]);
     Tensor& lse = resolve_tensor(op.inputs[2]);
     Tensor& qkv = resolve_tensor(op.inputs[3]);
+    const bool qsa = !op.attrs.int_params.empty();  // input 4 is then the QSA selection (ops/qwen4_qsa.cpp)
     Tensor* sinks = nullptr;
-    if (op.inputs.size() > 4 && !op.inputs[4].name.empty()) {
+    if (!qsa && op.inputs.size() > 4 && !op.inputs[4].name.empty()) {
         sinks = &resolve_tensor(op.inputs[4]);
     }
 
@@ -836,6 +873,10 @@ void CompiledExecutor::dispatch_flash_attention_backward(const CompiledOp& op) {
                                                       d_out.DType,
                                                       d_qkv_shape,
                                                       "flash_attention_backward");
+    if (qsa && qsa_attention_backward(op, d_out, out, lse, qkv, d_qkv)) {
+        store_tensor(op.outputs[0], d_qkv);
+        return;
+    }
     int Hq = static_cast<int>(mConfig.NumQueryHeads);
     int Hkv = static_cast<int>(mConfig.NumKeyValHeads);
     int Hs = derive_head_size(qkv, Hq, Hkv, static_cast<int>(mConfig.head_size()));
@@ -1109,11 +1150,13 @@ std::vector<Operation> flash_attention_backward(const BackwardRuleContext& ctx) 
     std::string lse = fwd.outputs.size() > 1 ? fwd.outputs[1] : out + "_lse";
     std::string qkv = fwd.inputs.empty() ? "qkv" : fwd.inputs[0];
 
-    AttrMap attrs = copy_attrs(fwd.attrs, {"causal", "softmax_scale", "window_size"});
+    AttrMap attrs = copy_attrs(fwd.attrs, {"causal", "softmax_scale", "window_size", "int_params"});
 
     std::vector<std::string> inputs = {ctx.d_output, saved_ref(out), saved_ref(lse), saved_ref(qkv)};
-    bool has_sinks = (fwd.inputs.size() > 1 && !fwd.inputs[1].empty());
-    if (has_sinks) {
+    // A QSA layer's input 1 is its block selection (no gradient), not sinks.
+    const bool qsa = fwd.attrs.find("int_params") != fwd.attrs.end();
+    bool has_sinks = (!qsa && fwd.inputs.size() > 1 && !fwd.inputs[1].empty());
+    if (has_sinks || qsa) {
         inputs.push_back(saved_ref(fwd.inputs[1]));
     }
 
@@ -1203,6 +1246,13 @@ long flash_attention_backward_stack_bound(const CompiledOp& op, const BufferPlan
     // unaccounted mem_eff temps in practice. See
     // design/capture-safe-runtime-plan.md for the open memory-budget
     // follow-up.
+    // QSA (Qwen4): sparse windows run their own backward instead (ops/qwen4_qsa.cpp).
+    if (op.attrs.int_params.size() == 2 && op.attrs.int_params[1] > 0) {
+        const long qsa = qsa::attention_backward_stack_bound(total_q, Hq, Hkv, Hs,
+                                                             static_cast<int>(op.attrs.int_params[0]),
+                                                             static_cast<int>(op.attrs.int_params[1]));
+        return std::max(flash_varlen_bytes, qsa);
+    }
     return flash_varlen_bytes;
 }
 
@@ -1244,7 +1294,7 @@ const int _flash_attention_shape_reg = [] {
             return std::make_optional(err);
         }
 
-        if (inputs.size() > 1) {
+        if (inputs.size() > 1 && attrs.find("int_params") == attrs.end()) {
             const auto& sinks = inputs[1];
             if (!sinks.empty() && sinks.size() != 1) {
                 ShapeValidationError err;

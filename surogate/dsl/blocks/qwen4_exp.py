@@ -12,9 +12,10 @@ A qwen3_5_moe core wrapped in hyper-connections:
 * the MoE is softmax top-k WITH renormalisation (``norm_topk_prob=True``, as Qwen3.5-MoE)
   plus a sigmoid-gated shared expert, identical layout.
 
-Deliberately NOT expressed here (v1 scope, tracked in the model docstring): the PLE
-n-gram memory of layer 1, the QSA indexer (training runs dense attention, which is the
-exact semantics — the indexer is an inference-time selection), and the MTP head.
+Deliberately NOT expressed here (v1 scope, tracked in the model docstring): the MTP head.
+Qwen4 (``qwen4_moe``) adds the PLE n-gram layer (Qwen4ExpPleLinearBlock) and, on the
+full-attention layers, the QSA indexer's block selection (``qsa_indexer``; dense attention
+is the served function only up to top_k + block - 1 positions).
 """
 
 from __future__ import annotations
@@ -107,8 +108,8 @@ _ATTENTION_SERVE_OBJECTS: tuple[ServeObject, ...] = (
     ServeObject("attention/key_norm", "bf16", ("HeadDim",), ("k_norm_weight",),
                 transform="unfold_unit_offset"),
     ServeObject("attention/output", "w8", ("C", "QuerySize"), ("full_out_weight",)),
-    # QSA indexer: served, but not yet part of the training graph, so these objects
-    # have no declared components. They are listed because the artifact carries them.
+    # QSA indexer: frozen in the training graph of Qwen4 (qsa_select); the converter folds the
+    # zero-centred gains to FP32 `1 + w` and splits index_qk_proj itself.
     ServeObject("attention/indexer/query", "bf16", ("IndexerQueryRows", "C")),
     ServeObject("attention/indexer/key", "bf16", ("IndexerDim", "C")),
     ServeObject("attention/indexer/query_norm", "bf16", ("IndexerDim",)),
@@ -243,6 +244,7 @@ class Qwen4ExpAttentionBlock(nn.Block, _Qwen4ExpMoEMixin):
         mrope_section: tuple[int, int, int] | list[int] = (11, 11, 10),
         ep_size: int = 1,
         kv_fp4_round_trip: bool = False,
+        qsa_indexer: dict | None = None,
     ):
         super().__init__()
         self.d_model = d_model
@@ -288,6 +290,7 @@ class Qwen4ExpAttentionBlock(nn.Block, _Qwen4ExpMoEMixin):
             partial_rotary_factor=partial_rotary_factor,
             mrope_section=mrope_section,
             kv_fp4_round_trip=kv_fp4_round_trip,
+            qsa_indexer=qsa_indexer,
         )
         self.hc_ffn = HyperConnection(d_model, hc_count, hc_lowrank, eps=eps)
         self.hc_ffn_combine = HyperConnectionCombine(d_model, hc_count)
