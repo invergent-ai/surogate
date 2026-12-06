@@ -342,15 +342,15 @@ def test_sparse_attention_attends_exactly_the_selected_keys():
     dv_out = dqkv[:, H + HKV:].double()
     assert ((dv_out - vr.grad).abs() <= vr.grad / 64 + 1e-7).all()
     assert (vr.grad[TOPK:] > 0).float().mean().item() > 0.25  # late keys are seen by sparse rows
-    # dQ = scale * sum_j P (dP - delta) k_j: its rounding is bounded by the sum of |terms|, delta read from the
-    # BF16 output counted at its rounding.
+    # dQ = scale * sum_j P (dP - delta) k_j: its rounding is bounded by the sum of |terms| (BF16 dS and output) plus
+    # delta's own rounding (read from the BF16 output, at most |delta| / 256), taken twice.
     allowed = visible_keys(selection, 0, T, T).cuda().double()
     p = allowed / allowed.sum(1, keepdim=True)
     kk, vv = (t.detach().repeat_interleave(H // HKV, dim=1) for t in (kr, vr))
     dp = torch.einsum("thd,khd->htk", d_out.double().cuda(), vv)
     delta = (p[None] * dp).sum(-1, keepdim=True)
-    terms = p[None] * ((dp - delta).abs() + delta.abs() / 128)
-    dq_terms = scale * torch.einsum("htk,khd->thd", terms, kk.abs())
+    dq_terms = scale * torch.einsum("htk,khd->thd", p[None] * (dp - delta).abs(), kk.abs())
+    dq_delta = scale * torch.einsum("htk,khd->thd", p[None] * delta.abs().expand_as(dp), kk.abs())
     dq_out = dqkv[:, :H].double()
-    assert ((dq_out - qr.grad).abs() <= dq_terms / 64 + 1e-7).all()
+    assert ((dq_out - qr.grad).abs() <= dq_terms / 64 + dq_delta / 128 + 1e-7).all()
     assert (qr.grad.abs() > 1e-5).float().mean().item() > 0.25  # dQ is not trivially zero

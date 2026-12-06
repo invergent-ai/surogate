@@ -385,6 +385,14 @@ CompiledExecutor::QsaRoute CompiledExecutor::qsa_route(int top_k, int block) {
         if (longest > limit) dense_fallback("in-process decoding steps", limit);
         return r;
     }
+    const long total = chunk ? static_cast<long>(mChunkCount) * mT : mT;
+    if (total <= limit) return r;  // every window attends densely; no block key is ever read
+    // Row-level layouts the sparse route does not cover.
+    const char* uncovered = total > kMaxHistory           ? "rows of more than 262,144 positions"
+                            : mB != 1                     ? "micro-batches of several rows"
+                            : mT % block != 0             ? "windows whose length is not a multiple of the indexer block"
+                            : mOptions.MoeRolloutParity   ? "rollout-parity forwards"
+                                                          : nullptr;
     // Packed documents: each is its own sequence, so dense attention is the served function while every document
     // (a padding segment included) is within the budget. A chunk's document geometry is set for unpacked rows too
     // (one segment from position 0); only several segments, or a document that started after position 0, pack it.
@@ -392,31 +400,14 @@ CompiledExecutor::QsaRoute CompiledExecutor::qsa_route(int top_k, int block) {
                         (chunk && mChunkPack.kv_len > 0 && (mChunkPack.num_segs > 1 || mChunkPack.win_start > 0));
     if (packed) {
         const long longest = chunk && mChunkPack.kv_len > 0 ? mChunkPack.max_k : mMaxDocSeqlen;
-        if (longest > limit) dense_fallback("packed documents (padding segments included)", limit);
+        if (longest > limit) dense_fallback(uncovered ? uncovered : "packed documents (padding segments included)", limit);
+        // A packed window of a row the route covers still keeps its block keys: then every window before a sparse
+        // one has folded its keys in this row, whatever the positions.
+        r.fold = chunk && uncovered == nullptr;
         return r;
     }
-    const long total = chunk ? static_cast<long>(mChunkCount) * mT : mT;
-    if (total <= limit) return r;  // every window attends densely; no block key is ever read
-    // Unpacked windows read the block keys of every earlier window of the row; positions that do not count from 0 at
-    // the row start (a continued document, a jump) may follow a window that was packed and kept no keys.
-    if (chunk && mChunkPack.kv_len > 0 && mChunkPack.first_pos >= 0 && mChunkPack.first_pos != r.p0) {
-        dense_fallback("rows whose positions do not count from 0 at the row start", limit);
-        return r;
-    }
-    if (total > kMaxHistory) {
-        dense_fallback("rows of more than 262,144 positions", limit);
-        return r;
-    }
-    if (mB != 1) {
-        dense_fallback("micro-batches of several rows", limit);
-        return r;
-    }
-    if (mT % block != 0) {
-        dense_fallback("windows whose length is not a multiple of the indexer block", limit);
-        return r;
-    }
-    if (mOptions.MoeRolloutParity) {
-        dense_fallback("rollout-parity forwards", limit);
+    if (uncovered != nullptr) {
+        dense_fallback(uncovered, limit);
         return r;
     }
     r.fold = true;

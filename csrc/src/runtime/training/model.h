@@ -83,9 +83,6 @@ public:
         int max_k = 0;
         std::vector<std::int32_t> cu_q;
         std::vector<std::int32_t> cu_k;
-        /// Position id of the window's first token (-1: not set). Qwen4's QSA route reads it: a window of an
-        /// unpacked row attends sparsely only while the positions count from 0 at the row start.
-        int first_pos = -1;
     };
 
     //! \brief Chunked-sequence training hooks (KV-checkpointed chunks).

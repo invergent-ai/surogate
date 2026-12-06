@@ -715,9 +715,10 @@ public:
     /// whose prefix exceeds the dense budget (flash_attention carries the selection as input 1 and the marker attr
     /// int_params = [top_k, block]).
     void dispatch_qsa_select(const CompiledOp& op);
-    /// The QSA route of the current window: `fold` = the row attends sparsely in some window, so the indexer keeps
-    /// this window's block keys; `sparse` = this window attends to the selected blocks. Layouts the sparse path does
-    /// not cover attend densely, with one warning per layout (SUROGATE_TRAIN_QSA=1 makes them an error).
+    /// The QSA route of the current window: `fold` = the indexer keeps this window's block keys (every window of a
+    /// chunked row that can attend sparsely, packed windows included, so a later sparse window never reads keys this
+    /// row did not compute); `sparse` = this window attends to the selected blocks. Layouts the sparse path does not
+    /// cover attend densely, with one warning per layout (SUROGATE_TRAIN_QSA=1 makes them an error).
     struct QsaRoute {
         bool fold = false;
         bool sparse = false;
