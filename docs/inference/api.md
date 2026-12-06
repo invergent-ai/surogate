@@ -103,7 +103,7 @@ Chat Completions and Completions streams send no final chunk and no `[DONE]`, Me
 send no `message_delta` or `message_stop`, and Responses streams end with `response.failed`.
 The request log still records the request as `request_done` with `finish_reason: "cancelled"`.
 A generation that the server cancels for any other reason is answered the same way, with `500`
-and error code `generation_cancelled`.
+and error code `generation_cancelled` (an `api_error` on Messages).
 
 ## Chat Completions
 

@@ -5812,5 +5812,5 @@ report it on every reply, so a client that reads its thinking-token count from t
 - **Tests.** `sinfer_openai_schema_test`: the three cancel errors and their body; a tokenize body with a character
   split over two tokens and a lone continuation byte. `sinfer_shutdown_http_test` (GPU, opt-in): shutdown during
   decode on all four endpoints, streaming and not, answers with the error and never with a normal ending; on a running
-  server a client that leaves mid-generation (streaming, or non-streaming after a read timeout) cancels its request at
-  once, and short requests afterwards finish normally.
+  server a client that leaves mid-generation (streaming, or non-streaming by closing its socket mid-decode) cancels
+  its request at once, and short requests afterwards finish normally.
