@@ -613,9 +613,40 @@ PyValue coerce(const std::string& value, const Json& schema, bool* identical = n
     return PyValue::string(value);
 }
 
-/// ArgumentReading::nullable_literals: `schema` admits null (a `null` type or enum member as coerce() reads them, or
-/// `"nullable": true`) and `value` is a null literal as vLLM's Rust parser spells one (is_null_literal: `null` or
-/// `none` in any case once trimmed).
+/// Whether `schema` names null as one of its values the way vLLM's Rust parser reads a schema
+/// (rust/src/parser/src/schema.rs, SchemaRoot::options_at): the first keyword present decides, in its order -- `const`
+/// (null itself), `enum` (a null member), `anyOf` (else `oneOf`; any branch), a one-schema `allOf`, `type` (`null`
+/// among its names). Where that parser finds no constraint or follows a reference (`$ref`, an `allOf` of several
+/// schemas, an unknown `type`, no `type`) this says no: those are not a stated null.
+bool names_null(const Json& schema, int depth = 0) {
+    if (!schema.is_object() || depth > 64 || schema.contains("$ref")) { return false; }
+    if (const auto value = schema.find("const"); value != schema.end()) { return value->is_null(); }
+    if (const auto members = schema.find("enum"); members != schema.end() && members->is_array()) {
+        return std::any_of(members->begin(), members->end(), [](const Json& member) { return member.is_null(); });
+    }
+    const auto any_of   = schema.find("anyOf");
+    const auto branches = any_of != schema.end() ? any_of : schema.find("oneOf");
+    if (branches != schema.end() && branches->is_array()) {
+        return std::any_of(branches->begin(), branches->end(),
+                           [&](const Json& branch) { return names_null(branch, depth + 1); });
+    }
+    if (const auto all_of = schema.find("allOf"); all_of != schema.end() && all_of->is_array()) {
+        return all_of->size() == 1 && names_null(all_of->front(), depth + 1);
+    }
+    const auto type = schema.find("type");
+    if (type == schema.end()) { return false; }
+    if (type->is_string()) { return normalized_type(type->get<std::string>()) == "null"; }
+    if (type->is_array()) {
+        return std::any_of(type->begin(), type->end(), [](const Json& name) {
+            return name.is_string() && normalized_type(name.get<std::string>()) == "null";
+        });
+    }
+    return false;
+}
+
+/// ArgumentReading::nullable_literals: `value` is a null literal as vLLM's Rust parser spells one (is_null_literal:
+/// `null` or `none` in any case once trimmed) and the parameter's `schema` admits null: `"nullable": true` on it, or
+/// null named as names_null() reads it. vLLM's qwen4 parser returns null for every such value.
 bool nullable_null_literal(const std::string& value, const Json& schema) {
     const std::string word = python_strip(value);
     if (!ascii_iequals(word, "null") && !ascii_iequals(word, "none")) { return false; }
@@ -623,10 +654,7 @@ bool nullable_null_literal(const std::string& value, const Json& schema) {
                                                         nullable->get<bool>()) {
         return true;
     }
-    std::set<std::string> declared;
-    schema_types(schema, declared);
-    return std::any_of(declared.begin(), declared.end(),
-                       [](const std::string& type) { return normalized_type(type) == "null"; });
+    return names_null(schema);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

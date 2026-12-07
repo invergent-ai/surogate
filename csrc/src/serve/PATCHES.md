@@ -5830,15 +5830,18 @@ report it on every reply, so a client that reads its thinking-token count from t
   `string`, and counts `"nullable": true` as admitting null. For Qwen4 artifacts
   (`PromptCapabilities::qwen4_tool_arguments`: the release's compatibility template and protocol tokens, whatever
   renders the prompt) the engine now takes the part of that rule that is unambiguous
-  (`vllm_args::ArgumentReading::nullable_literals`): a declared parameter whose schema admits null -- a `null` type,
-  union branch or enum member as the vLLM 0.31 reading finds them, or `"nullable": true` -- is null when its text is
+  (`vllm_args::ArgumentReading::nullable_literals`): a declared parameter whose schema admits null -- `"nullable":
+  true`, or null named as that parser reads a schema (a null `const` or `enum` member, which take precedence over
+  `type`; a null `type`; an `anyOf` / `oneOf` branch naming null; `$ref` not followed) -- is null when its text is
   such a literal. Everything else keeps vLLM 0.31's reading: a parameter typed only `string` (a value `NONE` stays
   text), other types without null, undeclared parameters, values inside an object or array, calls written as a JSON
   body, and calls the tool grammar wrote (`tool_choice` required / named, strict tools). Other model families are
   unchanged.
 - **Tests.** `sinfer_vllm_tool_arguments_test`: nullable string / integer / object, a type list, `anyOf` / `oneOf`
-  branches, a null enum member, `null` and `None` in several cases and with padding, with and without the reading;
-  string-only, `"nullable": false`, integer, undeclared and schema-less parameters, other values of nullable
-  parameters, and nested values unchanged; the vLLM 0.31 parity corpus unchanged. `sinfer_vllm_qwen3_parser_test`:
+  branches, a null enum member, a null `const`, `null` and `None` in several cases and with padding, with and without
+  the reading; string-only, `"nullable": false`, integer, undeclared and schema-less parameters, an enum without null
+  over a nullable type, a `$ref`, `nullable` only inside a branch, other values of nullable parameters and nested
+  values unchanged; the vLLM 0.31 parity corpus unchanged. `sinfer_family_frontend_test`: the capability for a
+  Qwen4-style release, also with the native renderer switched off, and not for another template. `sinfer_vllm_qwen3_parser_test`:
   the reading reaches the parser's `<parameter=...>` values and leaves reasoning, content and a JSON-body call as
   they were.

@@ -189,7 +189,9 @@ void test_qwen4_null_literals() {
         "oo":{"oneOf":[{"type":"string"},{"type":"Null"}]}, "en":{"enum":["x",null]},
         "s":{"type":"string"}, "i":{"type":"integer"}, "nf":{"type":"string","nullable":false},
         "no":{"type":"object","nullable":true,"properties":{"k":{"type":"string","nullable":true}}},
-        "na":{"type":"array","items":{"type":"string","nullable":true}}})");
+        "na":{"type":"array","items":{"type":"string","nullable":true}},
+        "te":{"type":["string","null"],"enum":["a","b"]}, "rf":{"$ref":"#/$defs/Optional"},
+        "ab":{"anyOf":[{"type":"string","nullable":true},{"type":"integer"}]}, "cn":{"const":null}})");
     const vllm_args::ArgumentReading qwen4{.nullable_literals = true};
     const auto read = [&](const std::string& body, const vllm_args::ArgumentReading& reading) {
         return vllm_args::qwen3_arguments_json(vllm_args::extract_qwen3_parameters(body), properties, reading);
@@ -197,12 +199,13 @@ void test_qwen4_null_literals() {
     const std::string nullable = "<parameter=ns>\nNone\n</parameter>\n<parameter=ni>\n NONE \n</parameter>\n"
                                  "<parameter=ts>\nnone\n</parameter>\n<parameter=ui>\nNone\n</parameter>\n"
                                  "<parameter=oo>\nNULL\n</parameter>\n<parameter=en>\nNone\n</parameter>\n"
-                                 "<parameter=no>\nNone\n</parameter>\n";
+                                 "<parameter=no>\nNone\n</parameter>\n<parameter=cn>\nNone\n</parameter>\n";
     check(read(nullable, qwen4) ==
-              R"({"ns": null, "ni": null, "ts": null, "ui": null, "oo": null, "en": null, "no": null})",
+              R"({"ns": null, "ni": null, "ts": null, "ui": null, "oo": null, "en": null, "no": null, "cn": null})",
           "qwen4: a null literal of a parameter that admits null is null: " + read(nullable, qwen4));
     check(read(nullable, {}) ==
-              R"({"ns": "None", "ni": " NONE ", "ts": "none", "ui": "None", "oo": null, "en": "None", "no": "None"})",
+              R"({"ns": "None", "ni": " NONE ", "ts": "none", "ui": "None", "oo": null, "en": "None", "no": "None", )"
+              R"("cn": "None"})",
           "vLLM 0.31: only `null` of a declared null type is null: " + read(nullable, {}));
     check(read("<parameter=ns>\nnull\n</parameter>\n<parameter=ni>\nnull\n</parameter>\n", qwen4) ==
               R"({"ns": null, "ni": null})",
@@ -210,11 +213,14 @@ void test_qwen4_null_literals() {
     const std::string others = "<parameter=s>\nNone\n</parameter>\n<parameter=i>\nNone\n</parameter>\n"
                                "<parameter=nf>\nNONE\n</parameter>\n<parameter=x>\nNone\n</parameter>\n"
                                "<parameter=ns>\nNone of them\n</parameter>\n<parameter=ni>\n7\n</parameter>\n"
-                               "<parameter=ts>\nabc\n</parameter>\n";
+                               "<parameter=ts>\nabc\n</parameter>\n<parameter=te>\nNone\n</parameter>\n"
+                               "<parameter=rf>\nNone\n</parameter>\n<parameter=ab>\nNone\n</parameter>\n";
     check(read(others, qwen4) == read(others, {}) &&
               read(others, qwen4) ==
-                  R"({"s": "None", "i": "None", "nf": "NONE", "x": "None", "ns": "None of them", "ni": 7, "ts": "abc"})",
-          "qwen4: parameters that do not admit null, undeclared ones and other values read as vLLM 0.31 does: " +
+                  R"({"s": "None", "i": "None", "nf": "NONE", "x": "None", "ns": "None of them", "ni": 7, "ts": "abc", )"
+                  R"("te": "None", "rf": "None", "ab": "None"})",
+          "qwen4: parameters that do not admit null (an enum without null over a nullable type, a reference, "
+          "nullable only inside a branch), undeclared ones and other values read as vLLM 0.31 does: " +
               read(others, qwen4));
     const std::string nested = "<parameter=no>\n{\"k\": \"None\"}\n</parameter>\n<parameter=na>\n[\"None\", null]\n"
                                "</parameter>\n";
