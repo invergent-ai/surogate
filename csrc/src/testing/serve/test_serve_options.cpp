@@ -83,6 +83,24 @@ int main() {
         catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "a negative answer reserve was accepted");
     }
+    {
+        // --thinking-guard-transition: unset by default (Qwen3's sentence), taken with a guard flag, refused when
+        // blank or without a guard to write it.
+        failures += check(!defaults.thinking_guard_transition.has_value(), "the guard transition should be unset");
+        const auto worded = parse({"sinfer-serve", "model.sinfer", "--thinking-loop-guard", "--thinking-guard-transition",
+                                   "I will take the next concrete step now."});
+        failures += check(worded.thinking_guard_transition == std::optional<std::string>("I will take the next concrete step now."),
+                          "--thinking-guard-transition was not parsed");
+        for (const auto& args : std::vector<std::vector<std::string>>{
+                 {"sinfer-serve", "model.sinfer", "--thinking-guard-transition", "Act now."},
+                 {"sinfer-serve", "model.sinfer", "--thinking-answer-reserve", "4096", "--thinking-guard-transition", " "},
+                 {"sinfer-serve", "model.sinfer", "--thinking-loop-guard", "--thinking-guard-transition", "Done.</think>"}}) {
+            bool refused = false;
+            try { (void)parse(args); }
+            catch (const std::invalid_argument&) { refused = true; }
+            failures += check(refused, "a guard transition without a guard, a blank one or one with a special token was accepted");
+        }
+    }
     for (const auto* tokens : {"280", "560", "1120"}) {
         const auto options = parse({"sinfer-serve", "model.sinfer", "--vision", "--gemma-image-tokens", tokens});
         failures += check(options.gemma_image_tokens == std::stoul(tokens), "image budget was not parsed");

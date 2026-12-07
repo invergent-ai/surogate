@@ -18,6 +18,7 @@
 #include "serve/tool_constraints.h"
 #include "serve/translate.h"
 #include "serve/thinking_retention.h"
+#include "serve/thinking_guard_close.h"
 #include "serve/parallel_decoding.h"
 #include "serve/decisions_schema.h"
 #include "serve/decisions_thinking.h"
@@ -672,27 +673,36 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
         inkling_vocabulary_ = ink::ParserVocabulary::from(tokens, named);
     }
     // --thinking-loop-guard / --thinking-answer-reserve: a thought the guard ends is closed the way Qwen3's thinking
-    // budget closes one (Qwen3 Technical Report, 2025, "thinking budget"), with the model's own close token and, for
-    // </think>, the blank line its answers start after. A model with no single close token is served without it.
+    // budget closes one (Qwen3 Technical Report, 2025, "thinking budget"): a transition sentence (Qwen3's, or
+    // --thinking-guard-transition), the model's own close token and, for </think>, the blank line its answers start
+    // after. A model with no single close token is served without it.
     if (options_.thinking_loop_guard || options_.thinking_answer_reserve != 0) {
         const std::string close_text = engine_->reasoning_close();
         const std::optional<sinfer::TokenId> close =
             close_text.empty() ? std::nullopt : engine_->token_id(close_text);
         if (close) {
-            thinking_guard_note_ = "\n\nConsidering the limited time by the user, I have to give the solution "
-                                   "based on the thinking directly now.\n";
-            thinking_guard_close_ = engine_->encode_fragment(thinking_guard_note_);
-            thinking_guard_close_.push_back(*close);
-            thinking_guard_close_thought_ = thinking_guard_close_.size();
-            if (close_text == "</think>") {
-                const std::vector<sinfer::TokenId> separator = engine_->encode_fragment("\n\n");
-                thinking_guard_close_.insert(thinking_guard_close_.end(), separator.begin(), separator.end());
-            } else if (inkling_vocabulary_ && close_text == "<|end_message|>") {
-                // Inkling-2 opens every block after a thought with <|message_model|>: in 24,609 real
-                // replies with a thinking block the model never ended right after it, and vLLM's own token counts
-                // match that header before every block (measured on recorded sessions).
-                thinking_guard_close_.push_back(inkling_vocabulary_->tokens.message_model);
+            if (options_.thinking_guard_transition) {
+                std::vector<std::string> spellings{close_text};
+                for (const auto& special : engine_->named_special_tokens()) { spellings.push_back(special.second); }
+                const std::vector<std::string_view> markers(spellings.begin(), spellings.end());
+                check_thinking_guard_transition(*options_.thinking_guard_transition, markers);
             }
+            // Inkling-2 opens every block after a thought with <|message_model|>: in 24,609 real
+            // replies with a thinking block the model never ended right after it, and vLLM's own token counts
+            // match that header before every block (measured on recorded sessions).
+            const std::optional<sinfer::TokenId> header =
+                inkling_vocabulary_ && close_text == "<|end_message|>"
+                    ? std::optional<sinfer::TokenId>(inkling_vocabulary_->tokens.message_model)
+                    : std::nullopt;
+            const ThinkingGuardClose guard_close = thinking_guard_close(
+                options_.thinking_guard_transition, close_text, *close, header,
+                [this](std::string_view text) { return engine_->encode_fragment(text); });
+            thinking_guard_note_          = guard_close.note;
+            thinking_guard_close_         = guard_close.tokens;
+            thinking_guard_close_thought_ = guard_close.reasoning_tokens;
+            // The close's tokens come out of the room the answer is left (--thinking-answer-reserve).
+            std::fprintf(stderr, "thinking-guard: a thought it ends closes with %zu tokens (%s transition)\n",
+                         thinking_guard_close_.size(), options_.thinking_guard_transition ? "the server's" : "Qwen3's");
         } else {
             std::fprintf(stderr, "thinking-guard: this model has no single reasoning close token; the guard is off\n");
         }

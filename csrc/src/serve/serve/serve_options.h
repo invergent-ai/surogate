@@ -172,6 +172,9 @@ struct ServeOptions {
     /// request answers in what is left of its budget. Both off by default.
     bool thinking_loop_guard            = false;
     std::uint32_t thinking_answer_reserve = 0;
+    /// --thinking-guard-transition TEXT: the sentence the guard writes before it closes a thought; unset is Qwen3's
+    /// thinking-budget sentence (serve/thinking_guard_close.h).
+    std::optional<std::string> thinking_guard_transition;
     int default_max_tokens = kDefaultMaxTokens;
     // --overlong-max-tokens reject|cap: what a max_tokens that does not fit the context next to the prompt gets.
     // reject (default) answers HTTP 400 as vLLM 0.31 does; cap is the earlier silent cap to the rest of the

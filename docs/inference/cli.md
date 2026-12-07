@@ -630,6 +630,7 @@ the model's chat template.
 | `--thinking-retention-ttl T` | `6h` | How long an entry is kept after its last use: seconds, or with an `s`, `m`, `h` or `d` suffix |
 | `--thinking-loop-guard` | off | Close a thought that goes round in circles and answer instead (see [Thinking guard](#thinking-guard)) |
 | `--thinking-answer-reserve N` | off | Close a thought that reaches the request's output budget less `min(N, budget/4)` tokens, so the answer keeps that room; `4096` is a good value |
+| `--thinking-guard-transition TEXT` | Qwen3's sentence | The sentence the guard writes before it closes a thought (needs one of the two guard flags; see [Thinking guard](#thinking-guard)) |
 
 Agent harnesses resend the whole conversation every turn, and many rebuild each assistant turn from
 its content and tool calls only (tau2's `to_litellm_messages` does), so a model that relies on its
@@ -666,8 +667,24 @@ When either fires, the engine closes the thought with Qwen3's thinking-budget se
 
 > Considering the limited time by the user, I have to give the solution based on the thinking directly now.
 
-It then adds the model's close marker (`</think>`) and the request answers in what is left of its budget, on the
-same response:
+`--thinking-guard-transition TEXT` writes TEXT instead. The sentence speaks for the model, and the model answers in
+its spirit: this one tends to bring a final answer, which suits a chat reply. An agent that should go on working
+can be given a sentence that leads to its next step, for example:
+
+```
+--thinking-guard-transition "I have thought enough about this; I will take the next concrete step now."
+```
+
+TEXT is written once, after a blank line, and followed by a newline. It must be UTF-8, not blank, at most 1,000
+bytes, and free of special-token spellings: anything with `<|` or `|>`, `<think>`, `</think>`, `<tool_call>`,
+`<tool_response>` and their closes, `<tts_`, and the model's named special tokens (transformers' `all_special_tokens`,
+checked at startup). A client that sends the reasoning back has it rendered with the chat template, which would read
+such a spelling as the token.
+It applies to every model the server loads. Its tokens come out of the room `--thinking-answer-reserve` leaves for
+the answer; the engine prints how many tokens a guarded thought closes with when it starts.
+
+The engine then adds the model's close marker (`</think>`) and the request answers in what is left of its budget,
+on the same response:
 
 - The sentence is streamed as reasoning, and the answer as content.
 - `usage` counts the whole reply.
