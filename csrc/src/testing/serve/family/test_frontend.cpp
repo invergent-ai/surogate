@@ -966,6 +966,54 @@ int test_json_after_reasoning() {
     return failures;
 }
 
+/// Qwen4's release: a template whose first line calls it a compatibility template, and the protocol tokens special.
+/// Its tool calls are read with Qwen4's null literals (PromptCapabilities::qwen4_tool_arguments) whatever renders the
+/// prompt; another template on the same vocabulary is not Qwen4.
+int test_qwen4_tool_arguments_capability() {
+    const std::string& base = official_tokenizer_dir();
+    nlohmann::json vocabulary = nlohmann::json::parse(read_file((base + "/tokenizer.json").c_str()));
+    for (auto& added : vocabulary["added_tokens"]) {
+        const std::string content = added.value("content", "");
+        if (content == "<think>" || content == "</think>" || content == "<tool_call>" || content == "</tool_call>") {
+            added["special"] = true;
+        }
+    }
+    constexpr std::string_view kCompatibility =
+        "{#- Qwen4 Jinja chat template for compatibility only. -#}\n"
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}"
+        "{%- if tools -%}<tool_call>\n<function=f>\n<parameter=p>\nv\n</parameter>\n</function>\n</tool_call>"
+        "{%- endif -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>\n{%- endif -%}";
+    const auto capabilities = [&](std::string_view jinja) {
+        FrontendResources artifact;
+        artifact.tokenizer_json  = vocabulary.dump();
+        nlohmann::json config    = nlohmann::json::parse(read_file((base + "/tokenizer_config.json").c_str()));
+        config["chat_template"]  = std::string(jinja);
+        artifact.tokenizer_config_json  = config.dump();
+        artifact.chat_template_jinja    = std::string(jinja);
+        artifact.generation_config_json = read_file((base + "/generation_config.json").c_str());
+        return FrontendFactory::create_component(artifact, false).prompt_capabilities();
+    };
+    const sinfer::PromptCapabilities qwen4 = capabilities(kCompatibility);
+    int failures = check(qwen4.qwen4_tool_arguments && qwen4.qwen4_native_chat && qwen4.qwen3_coder_tool_calls,
+                         "a Qwen4 release was not read as one");
+    const char* previous = std::getenv("SUROGATE_SERVE_QWEN4_NATIVE_CHAT");
+    const std::string kept = previous != nullptr ? previous : "";
+    ::setenv("SUROGATE_SERVE_QWEN4_NATIVE_CHAT", "0", 1);
+    const sinfer::PromptCapabilities templated = capabilities(kCompatibility);
+    if (previous != nullptr) {
+        ::setenv("SUROGATE_SERVE_QWEN4_NATIVE_CHAT", kept.c_str(), 1);
+    } else {
+        ::unsetenv("SUROGATE_SERVE_QWEN4_NATIVE_CHAT");
+    }
+    failures += check(templated.qwen4_tool_arguments && !templated.qwen4_native_chat,
+                      "rendering a Qwen4 release through its template changed how its calls are read");
+    const sinfer::PromptCapabilities other = capabilities(kCompatibility.substr(kCompatibility.find('\n') + 1));
+    failures += check(!other.qwen4_tool_arguments && !other.qwen4_native_chat,
+                      "a template that does not say it is Qwen4's was read as Qwen4's");
+    return failures;
+}
+
 int test_jinja_template_reasoning_effort() {
     // The artifact's own tokenizer, so the prompt below is the text the model would
     // be given, and its own Jinja rather than a hand-written reproduction.
@@ -2514,6 +2562,7 @@ int main(int argc, char** argv) {
     failures += test_rewrite_checkpoint_trace();
     failures += test_official_resource_guards();
     failures += test_jinja_template_reasoning_effort();
+    failures += test_qwen4_tool_arguments_capability();
     failures += test_jinja_thinking_retention();
     failures += test_closed_thinking_parts();
     failures += test_json_after_reasoning();
