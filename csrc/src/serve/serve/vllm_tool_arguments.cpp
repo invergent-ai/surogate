@@ -633,14 +633,16 @@ bool names_null(const Json& schema, int depth = 0) {
     if (const auto all_of = schema.find("allOf"); all_of != schema.end() && all_of->is_array()) {
         return all_of->size() == 1 && names_null(all_of->front(), depth + 1);
     }
+    // A type name is trimmed of white space as Rust trims it (U+001C..U+001F are not white space there).
+    const auto null_name = [](const Json& name) {
+        if (!name.is_string()) { return false; }
+        const std::string& text = name.get_ref<const std::string&>();
+        return text.find_first_of("\x1c\x1d\x1e\x1f") == std::string::npos && normalized_type(text) == "null";
+    };
     const auto type = schema.find("type");
     if (type == schema.end()) { return false; }
-    if (type->is_string()) { return normalized_type(type->get<std::string>()) == "null"; }
-    if (type->is_array()) {
-        return std::any_of(type->begin(), type->end(), [](const Json& name) {
-            return name.is_string() && normalized_type(name.get<std::string>()) == "null";
-        });
-    }
+    if (type->is_string()) { return null_name(*type); }
+    if (type->is_array()) { return std::any_of(type->begin(), type->end(), null_name); }
     return false;
 }
 

@@ -193,18 +193,20 @@ void test_qwen4_null_literals() {
         "te":{"type":["string","null"],"enum":["a","b"]}, "rf":{"$ref":"#/$defs/Optional"},
         "ab":{"anyOf":[{"type":"string","nullable":true},{"type":"integer"}]}, "cn":{"const":null},
         "nt":{"type":"string","nullable":"true"}, "se":{"enum":["None","Low"]}, "le":{"enum":["None","Low",null]},
-        "n2":{"type":"string","nullable":true}})");
+        "n2":{"type":"string","nullable":true}, "tc":{"type":["string","\u001cnull"]}})");
     const vllm_args::ArgumentReading qwen4{.nullable_literals = true};
     const auto read = [&](const std::string& body, const vllm_args::ArgumentReading& reading) {
         return vllm_args::qwen3_arguments_json(vllm_args::extract_qwen3_parameters(body), properties, reading);
     };
-    const std::string nullable = "<parameter=ns>\n\u00a0None\u00a0\n</parameter>\n<parameter=ni>\n NONE \n</parameter>\n"
-                                 "<parameter=ts>\nnone\n</parameter>\n<parameter=ui>\nNone\n</parameter>\n"
+    const std::string nullable = "<parameter=ns>\n\u00a0None\u00a0\n</parameter>\n"
+                                 "<parameter=ni>\n NONE \n</parameter>\n<parameter=ts>\nnone\n</parameter>\n"
+                                 "<parameter=ui>\nNone\n</parameter>\n"
                                  "<parameter=oo>\nNULL\n</parameter>\n<parameter=en>\nNone\n</parameter>\n"
                                  "<parameter=no>\nNone\n</parameter>\n<parameter=cn>\nNone\n</parameter>\n";
     check(read(nullable, qwen4) ==
               R"({"ns": null, "ni": null, "ts": null, "ui": null, "oo": null, "en": null, "no": null, "cn": null})",
           "qwen4: a null literal of a parameter that admits null is null: " + read(nullable, qwen4));
+    // The expected "ns" below is the value as written: a no-break space (U+00A0) on each side of None.
     check(read(nullable, {}) ==
               R"({"ns": " None ", "ni": " NONE ", "ts": "none", "ui": "None", "oo": null, "en": "None", "no": "None", )"
               R"("cn": "None"})",
@@ -218,12 +220,14 @@ void test_qwen4_null_literals() {
                                "<parameter=ts>\nabc\n</parameter>\n<parameter=te>\nNone\n</parameter>\n"
                                "<parameter=rf>\nNone\n</parameter>\n<parameter=ab>\nNone\n</parameter>\n"
                                "<parameter=nt>\nNone\n</parameter>\n<parameter=se>\nNone\n</parameter>\n"
-                               "<parameter=le>\nNone\n</parameter>\n<parameter=n2>\n\x1cNone\n</parameter>\n";
+                               "<parameter=le>\nNone\n</parameter>\n<parameter=n2>\n\x1cNone\n</parameter>\n"
+                               "<parameter=tc>\nNone\n</parameter>\n";
     check(read(others, qwen4) == read(others, {}) &&
               read(others, qwen4) ==
-                  R"({"s": "None", "i": "None", "nf": "NONE", "x": "None", "ns": "None of them", "ni": 7, "ts": "abc", )"
+                  R"({"s": "None", "i": "None", "nf": "NONE", "x": "None", "ns": "None of them", "ni": 7, )"
+                  R"("ts": "abc", )"
                   R"("te": "None", "rf": "None", "ab": "None", "nt": "None", "se": "None", "le": "None", )"
-                  R"("n2": "\u001cNone"})",
+                  R"("n2": "\u001cNone", "tc": "None"})",
           "qwen4: parameters that do not admit null (an enum without null over a nullable type, a reference, "
           "nullable only inside a branch, a non-boolean nullable), text the schema lists as a string, a control "
           "character Rust does not trim, undeclared parameters and other values read as vLLM 0.31 does: " +

@@ -5829,14 +5829,16 @@ report it on every reply, so a client that reads its thinking-token count from t
 - **Choice.** The references differ. vLLM's own Qwen4 parser (its Rust `qwen3_coder` parser,
   `rust/src/parser/src/tool/parameters.rs`) reads a null literal (`null` or `none` in any case, trimmed) as null for
   any parameter whose schema is not exactly `string`, and counts `"nullable": true` as admitting null. The detector
-  that ships with the release, and SGLang's, keep `None` as text where the schema also admits a string. The engine
-  follows vLLM, and only where the schema states null.
+  that ships with the release keeps `None` as text for every schema, and SGLang's where the schema also admits a
+  string. The engine follows vLLM, and only where the schema states null.
 - **Fix.** For Qwen4 artifacts (`PromptCapabilities::qwen4_tool_arguments`: the release's compatibility template and
   protocol tokens, whatever renders the prompt) a declared parameter whose schema admits null -- `"nullable": true`,
   or null named as vLLM's Rust parser reads a schema (a null `const` or `enum` member, which take precedence over
-  `type`; a null `type`; an `anyOf` / `oneOf` branch naming null; `$ref` not followed) -- is null when its text is
+  `type`; a null `type`; an `anyOf` / `oneOf` branch or a one-schema `allOf` naming null; `$ref` not followed) -- is
+  null when its text is
   such a literal (`vllm_args::ArgumentReading::nullable_literals`), unless the schema lists that text as a string
-  value (`enum: ["None", ...]`). Every value this turns into null, vLLM's Qwen4 parser returns as null. Everything
+  value (`enum: ["None", ...]`). Every value this turns into null, vLLM's Qwen4 parser returns as null for the same
+  property schema. Everything
   else keeps the vLLM 0.31 reading: a parameter typed only `string` (a value `NONE` stays text), other types without
   null, undeclared parameters, values inside an object or array, calls written as a JSON body, calls the tool
   grammar wrote (`tool_choice` required / named, strict tools: their arguments are checked against the schema, which
