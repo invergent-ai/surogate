@@ -5821,27 +5821,35 @@ report it on every reply, so a client that reads its thinking-token count from t
 
 - **Fault.** Qwen4 writes `None` (Python's spelling, sometimes `null`) as the text of a tool-call parameter it means
   to leave empty, e.g. `<parameter=template_id>\nNone\n</parameter>` for a parameter declared
-  `{"type": "string", "nullable": true}`. The `qwen3_coder` reading follows vLLM 0.31, which returns that text as the
-  string `"None"` unless the schema declares a `null` type and the text is `null`; OpenAPI's `"nullable": true` is
-  not read at all, so even `null` stayed a string there. Tools received `"None"` as an id, a date or a number and
-  rejected the call.
-- **Fix.** vLLM's own Qwen4 parser (its Rust `qwen3_coder` parser, `rust/src/parser/src/tool/parameters.rs`) reads
-  a null literal (`null` or `none` in any case, trimmed) as null for any parameter whose schema is not exactly
-  `string`, and counts `"nullable": true` as admitting null. For Qwen4 artifacts
-  (`PromptCapabilities::qwen4_tool_arguments`: the release's compatibility template and protocol tokens, whatever
-  renders the prompt) the engine now takes the part of that rule that is unambiguous
-  (`vllm_args::ArgumentReading::nullable_literals`): a declared parameter whose schema admits null -- `"nullable":
-  true`, or null named as that parser reads a schema (a null `const` or `enum` member, which take precedence over
+  `{"type": "string", "nullable": true}`. The `qwen3_coder` reading follows vLLM 0.31, which returns `None` as the
+  string `"None"` for every schema; `null` is null only where the schema declares a `null` type or where the type
+  falls back to JSON (a nullable integer, say), so for a string-typed parameter with OpenAPI's `"nullable": true`
+  (a keyword vLLM 0.31 does not read) `null` stayed a string as well. Tools received `"None"` as an id, a date or a
+  number and rejected the call.
+- **Choice.** The references differ. vLLM's own Qwen4 parser (its Rust `qwen3_coder` parser,
+  `rust/src/parser/src/tool/parameters.rs`) reads a null literal (`null` or `none` in any case, trimmed) as null for
+  any parameter whose schema is not exactly `string`, and counts `"nullable": true` as admitting null. The detector
+  that ships with the release, and SGLang's, keep `None` as text where the schema also admits a string. The engine
+  follows vLLM, and only where the schema states null.
+- **Fix.** For Qwen4 artifacts (`PromptCapabilities::qwen4_tool_arguments`: the release's compatibility template and
+  protocol tokens, whatever renders the prompt) a declared parameter whose schema admits null -- `"nullable": true`,
+  or null named as vLLM's Rust parser reads a schema (a null `const` or `enum` member, which take precedence over
   `type`; a null `type`; an `anyOf` / `oneOf` branch naming null; `$ref` not followed) -- is null when its text is
-  such a literal. Everything else keeps vLLM 0.31's reading: a parameter typed only `string` (a value `NONE` stays
-  text), other types without null, undeclared parameters, values inside an object or array, calls written as a JSON
-  body, and calls the tool grammar wrote (`tool_choice` required / named, strict tools). Other model families are
-  unchanged.
+  such a literal (`vllm_args::ArgumentReading::nullable_literals`), unless the schema lists that text as a string
+  value (`enum: ["None", ...]`). Every value this turns into null, vLLM's Qwen4 parser returns as null. Everything
+  else keeps the vLLM 0.31 reading: a parameter typed only `string` (a value `NONE` stays text), other types without
+  null, undeclared parameters, values inside an object or array, calls written as a JSON body, calls the tool
+  grammar wrote (`tool_choice` required / named, strict tools: their arguments are checked against the schema, which
+  knows no `nullable`), and the text-only reading used when the server runs without the `<think>` reasoning parser.
+  Other model families are unchanged. `SUROGATE_SERVE_TOOL_PARSE_TRACE` lines carry `nullable_literals`.
+- **Note.** A client that sends the call back renders `null` where the model wrote `None` (the release's encoder
+  writes a null argument as `null`), so the prefix cache misses from that call on, once.
 - **Tests.** `sinfer_vllm_tool_arguments_test`: nullable string / integer / object, a type list, `anyOf` / `oneOf`
-  branches, a null enum member, a null `const`, `null` and `None` in several cases and with padding, with and without
-  the reading; string-only, `"nullable": false`, integer, undeclared and schema-less parameters, an enum without null
-  over a nullable type, a `$ref`, `nullable` only inside a branch, other values of nullable parameters and nested
-  values unchanged; the vLLM 0.31 parity corpus unchanged. `sinfer_family_frontend_test`: the capability for a
-  Qwen4-style release, also with the native renderer switched off, and not for another template. `sinfer_vllm_qwen3_parser_test`:
-  the reading reaches the parser's `<parameter=...>` values and leaves reasoning, content and a JSON-body call as
-  they were.
+  branches, a null enum member, a null `const`, `null` and `None` in several cases and with ASCII and no-break-space
+  padding, with and without the reading; string-only, `"nullable": false` and `"nullable": "true"`, integer,
+  undeclared and schema-less parameters, an enum without null over a nullable type, an enum listing `"None"`, a
+  `$ref`, `nullable` only inside a branch, a U+001C before `None`, other values of nullable parameters and nested
+  values unchanged; the vLLM 0.31 parity corpus unchanged. `sinfer_vllm_qwen3_parser_test`: the reading reaches the
+  parser's `<parameter=...>` values and leaves reasoning, content and a JSON-body call as they were.
+  `sinfer_family_frontend_test`: the capability for a Qwen4-style release, also with the native renderer switched
+  off, and not for another template.

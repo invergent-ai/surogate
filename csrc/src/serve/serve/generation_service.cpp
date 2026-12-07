@@ -1269,6 +1269,7 @@ vllm_qwen3::Result GenerationService::vllm_qwen3_parse(const PreparedRequest& pr
         const nlohmann::json line = {
             {"ids", result.generated_token_ids}, {"text", input.text}, {"tools", tools}, {"tool_choice", choice},
             {"thinking", input.thinking}, {"parallel_tool_calls", prepared.parallel_tool_calls},
+            {"nullable_literals", input.arguments.nullable_literals}, // a Qwen4 reading, not vLLM 0.31's
             {"finish", static_cast<int>(result.finish_reason)},
             {"engine", {{"reasoning", parsed.reasoning ? nlohmann::json(*parsed.reasoning) : nlohmann::json(nullptr)},
                         {"content", parsed.content ? nlohmann::json(*parsed.content) : nlohmann::json(nullptr)},

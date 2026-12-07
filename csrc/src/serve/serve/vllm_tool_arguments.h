@@ -48,10 +48,11 @@ struct ArgumentReading {
     /// admits null -- OpenAPI's `"nullable": true`, or null named the way that parser reads a schema (a null `const`,
     /// a null `enum` member, a null `type`, an `anyOf` / `oneOf` branch that names null; `enum` and `const` take
     /// precedence over `type`) -- is null when its text is a null literal, `null` or Python's `None` in any case,
-    /// surrounding whitespace ignored. That parser returns null for every such value. vLLM 0.31 returns such text as
-    /// the string unless the schema declares `null` and the text is `null` itself; Qwen4 writes `None` for an
-    /// intended null. Parameters that do not admit null keep vLLM 0.31's reading (a string parameter whose value is
-    /// the text `None` stays that text), and so do values inside an object or array.
+    /// surrounding white space ignored -- unless the schema lists that text as a string value (`enum: ["None", ...]`).
+    /// That parser returns null for every such value. vLLM 0.31 returns `None` as text, and `null` as text too where
+    /// the schema declares no `null` and the type does not fall back to JSON (a string-typed nullable parameter);
+    /// Qwen4 writes `None` for an intended null. Parameters that do not admit null keep vLLM 0.31's reading (a string
+    /// parameter whose value is the text `None` stays that text), and so do values inside an object or array.
     bool nullable_literals = false;
 };
 

@@ -191,12 +191,14 @@ void test_qwen4_null_literals() {
         "no":{"type":"object","nullable":true,"properties":{"k":{"type":"string","nullable":true}}},
         "na":{"type":"array","items":{"type":"string","nullable":true}},
         "te":{"type":["string","null"],"enum":["a","b"]}, "rf":{"$ref":"#/$defs/Optional"},
-        "ab":{"anyOf":[{"type":"string","nullable":true},{"type":"integer"}]}, "cn":{"const":null}})");
+        "ab":{"anyOf":[{"type":"string","nullable":true},{"type":"integer"}]}, "cn":{"const":null},
+        "nt":{"type":"string","nullable":"true"}, "se":{"enum":["None","Low"]}, "le":{"enum":["None","Low",null]},
+        "n2":{"type":"string","nullable":true}})");
     const vllm_args::ArgumentReading qwen4{.nullable_literals = true};
     const auto read = [&](const std::string& body, const vllm_args::ArgumentReading& reading) {
         return vllm_args::qwen3_arguments_json(vllm_args::extract_qwen3_parameters(body), properties, reading);
     };
-    const std::string nullable = "<parameter=ns>\nNone\n</parameter>\n<parameter=ni>\n NONE \n</parameter>\n"
+    const std::string nullable = "<parameter=ns>\n\u00a0None\u00a0\n</parameter>\n<parameter=ni>\n NONE \n</parameter>\n"
                                  "<parameter=ts>\nnone\n</parameter>\n<parameter=ui>\nNone\n</parameter>\n"
                                  "<parameter=oo>\nNULL\n</parameter>\n<parameter=en>\nNone\n</parameter>\n"
                                  "<parameter=no>\nNone\n</parameter>\n<parameter=cn>\nNone\n</parameter>\n";
@@ -204,7 +206,7 @@ void test_qwen4_null_literals() {
               R"({"ns": null, "ni": null, "ts": null, "ui": null, "oo": null, "en": null, "no": null, "cn": null})",
           "qwen4: a null literal of a parameter that admits null is null: " + read(nullable, qwen4));
     check(read(nullable, {}) ==
-              R"({"ns": "None", "ni": " NONE ", "ts": "none", "ui": "None", "oo": null, "en": "None", "no": "None", )"
+              R"({"ns": " None ", "ni": " NONE ", "ts": "none", "ui": "None", "oo": null, "en": "None", "no": "None", )"
               R"("cn": "None"})",
           "vLLM 0.31: only `null` of a declared null type is null: " + read(nullable, {}));
     check(read("<parameter=ns>\nnull\n</parameter>\n<parameter=ni>\nnull\n</parameter>\n", qwen4) ==
@@ -214,13 +216,17 @@ void test_qwen4_null_literals() {
                                "<parameter=nf>\nNONE\n</parameter>\n<parameter=x>\nNone\n</parameter>\n"
                                "<parameter=ns>\nNone of them\n</parameter>\n<parameter=ni>\n7\n</parameter>\n"
                                "<parameter=ts>\nabc\n</parameter>\n<parameter=te>\nNone\n</parameter>\n"
-                               "<parameter=rf>\nNone\n</parameter>\n<parameter=ab>\nNone\n</parameter>\n";
+                               "<parameter=rf>\nNone\n</parameter>\n<parameter=ab>\nNone\n</parameter>\n"
+                               "<parameter=nt>\nNone\n</parameter>\n<parameter=se>\nNone\n</parameter>\n"
+                               "<parameter=le>\nNone\n</parameter>\n<parameter=n2>\n\x1cNone\n</parameter>\n";
     check(read(others, qwen4) == read(others, {}) &&
               read(others, qwen4) ==
                   R"({"s": "None", "i": "None", "nf": "NONE", "x": "None", "ns": "None of them", "ni": 7, "ts": "abc", )"
-                  R"("te": "None", "rf": "None", "ab": "None"})",
+                  R"("te": "None", "rf": "None", "ab": "None", "nt": "None", "se": "None", "le": "None", )"
+                  R"("n2": "\u001cNone"})",
           "qwen4: parameters that do not admit null (an enum without null over a nullable type, a reference, "
-          "nullable only inside a branch), undeclared ones and other values read as vLLM 0.31 does: " +
+          "nullable only inside a branch, a non-boolean nullable), text the schema lists as a string, a control "
+          "character Rust does not trim, undeclared parameters and other values read as vLLM 0.31 does: " +
               read(others, qwen4));
     const std::string nested = "<parameter=no>\n{\"k\": \"None\"}\n</parameter>\n<parameter=na>\n[\"None\", null]\n"
                                "</parameter>\n";

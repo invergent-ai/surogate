@@ -357,9 +357,9 @@ field (`xhigh`, `high`, `low`, or `none` for no thinking) or in `chat_template_k
 true, as in the encoder, and a request's `preserve_thinking: false` turns it off. Chat replies report the
 thought's token count in `usage.completion_tokens_details.reasoning_tokens` (without `</think>`), as vLLM does
 (see [Usage](api.md#usage-and-cached-tokens)). Tool calls are read with the `qwen3_coder` parser; a
-parameter whose schema admits null (a `null` type, union branch or enum member, or `"nullable": true`) is
-returned as null when the model writes `None` or `null` for it, as vLLM's Qwen4 parser reads it. For images,
-convert with `--vision` (the
+parameter whose schema admits null (`"nullable": true`, or a `null` type, union branch, enum member or const) is
+returned as null when the model writes `None` or `null` for it, as vLLM's Qwen4 parser returns it.
+For images, convert with `--vision` (the
 release's vision tower and processor configs are added; text weights are unchanged) and serve
 with `--vision`; images and video reach the model through `/v1/chat/completions` (the Anthropic and
 Responses endpoints refuse media for it). LoRA adapters on the routed and shared experts and on the attention and
