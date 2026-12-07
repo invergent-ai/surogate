@@ -42,9 +42,21 @@ using Parameters = std::vector<std::pair<std::string, std::string>>;
 /// repeated name keeps its first position with its last value.
 [[nodiscard]] Parameters extract_qwen3_parameters(std::string_view body);
 
+/// What a model's own tool parser reads beyond vLLM 0.31's qwen3_coder parser. Default: nothing beyond it.
+struct ArgumentReading {
+    /// Qwen4 (vLLM's `qwen4` tool parser, which is its Rust qwen3_coder parser): a declared parameter whose schema
+    /// admits null -- a `null` type or `null` enum member, read as above, or OpenAPI's `"nullable": true` -- is null
+    /// when its text is a null literal, `null` or Python's `None` in any case, surrounding whitespace ignored. vLLM 0.31
+    /// returns such text as the string unless the schema declares `null` and the text is `null` itself; Qwen4 writes
+    /// `None` for an intended null. Parameters that do not admit null keep vLLM 0.31's reading (a string parameter
+    /// whose value is the text `None` stays that text), and so do values inside an object or array.
+    bool nullable_literals = false;
+};
+
 /// The arguments JSON vLLM returns for `parameters` of a tool whose `properties` (the schema's `properties` object,
-/// or null) declare the parameter types.
-[[nodiscard]] std::string qwen3_arguments_json(const Parameters& parameters, const nlohmann::ordered_json& properties);
+/// or null) declare the parameter types, with `reading`'s additions.
+[[nodiscard]] std::string qwen3_arguments_json(const Parameters& parameters, const nlohmann::ordered_json& properties,
+                                               const ArgumentReading& reading = {});
 
 /// `json.dumps(json.loads(text), ensure_ascii=False)`; nullopt when Python's `json.loads` refuses `text` or the
 /// value holds a non-finite number.

@@ -29,6 +29,7 @@
 // reason plays no part: a call cut off by max_tokens is still a call, as in vLLM.
 
 #include "serve/request.h"
+#include "serve/vllm_tool_arguments.h"
 
 #include <cstdint>
 #include <optional>
@@ -51,6 +52,9 @@ struct Input {
     bool thinking = true;
     /// The request has tools and tool_choice "none".
     bool suppress_tool_calls = false;
+    /// What the served model's own parser reads beyond vLLM 0.31's in a `<parameter=...>` value (Qwen4: null
+    /// literals of a parameter that admits null); calls written as a JSON body keep vLLM 0.31's reading.
+    vllm_args::ArgumentReading arguments;
 };
 
 struct Call {

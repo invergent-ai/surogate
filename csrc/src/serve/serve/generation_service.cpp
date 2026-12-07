@@ -1220,6 +1220,10 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     } catch (const std::invalid_argument& exception) { throw_invalid_input(exception); }
 }
 
+vllm_args::ArgumentReading GenerationService::qwen3_argument_reading() const {
+    return {.nullable_literals = prompt_capabilities_.qwen4_tool_arguments};
+}
+
 bool GenerationService::vllm_qwen3_applies(const PreparedRequest& prepared) const {
     return qwen3_vocabulary_.has_value() && !prepared.tools.empty() && !prepared.constrained_tools;
 }
@@ -1241,6 +1245,7 @@ vllm_qwen3::Result GenerationService::vllm_qwen3_parse(const PreparedRequest& pr
     }
     input.thinking            = prepared.enable_thinking;
     input.suppress_tool_calls = prepared.tool_choice.mode == ToolChoiceMode::None;
+    input.arguments           = qwen3_argument_reading();
     vllm_qwen3::Result parsed = vllm_qwen3::parse(input, *qwen3_vocabulary_, prepared.tools);
     // SUROGATE_SERVE_TOOL_PARSE_TRACE=FILE: one JSON line per parsed generation -- the parser's input (token ids,
     // text, tools, tool_choice, thinking) and its result -- so the parse can be checked against vLLM's own parser
@@ -1412,7 +1417,8 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         // Feed only the visible text into the tool parser, as the stream does.
         const vllm_qwen3::Result parsed = prepared.has_reasoning_budget
             ? vllm_qwen3::parse({.text = outcome.text, .thinking = false,
-                                 .suppress_tool_calls = prepared.tool_choice.mode == ToolChoiceMode::None},
+                                 .suppress_tool_calls = prepared.tool_choice.mode == ToolChoiceMode::None,
+                                 .arguments = qwen3_argument_reading()},
                                 *qwen3_vocabulary_, prepared.tools)
             : vllm_qwen3_parse(prepared, result);
         std::vector<ToolCall> calls;

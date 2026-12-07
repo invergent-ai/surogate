@@ -613,6 +613,22 @@ PyValue coerce(const std::string& value, const Json& schema, bool* identical = n
     return PyValue::string(value);
 }
 
+/// ArgumentReading::nullable_literals: `schema` admits null (a `null` type or enum member as coerce() reads them, or
+/// `"nullable": true`) and `value` is a null literal as vLLM's Rust parser spells one (is_null_literal: `null` or
+/// `none` in any case once trimmed).
+bool nullable_null_literal(const std::string& value, const Json& schema) {
+    const std::string word = python_strip(value);
+    if (!ascii_iequals(word, "null") && !ascii_iequals(word, "none")) { return false; }
+    if (const auto nullable = schema.find("nullable"); nullable != schema.end() && nullable->is_boolean() &&
+                                                        nullable->get<bool>()) {
+        return true;
+    }
+    std::set<std::string> declared;
+    schema_types(schema, declared);
+    return std::any_of(declared.begin(), declared.end(),
+                       [](const std::string& type) { return normalized_type(type) == "null"; });
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // vllm/parser/engine/parser_engine.py: ParserEngine._coerce_value / _coerce_dict, for arguments that came as JSON.
 
@@ -966,12 +982,16 @@ Parameters extract_qwen3_parameters(std::string_view body) {
     return out;
 }
 
-std::string qwen3_arguments_json(const Parameters& parameters, const Json& properties) {
+std::string qwen3_arguments_json(const Parameters& parameters, const Json& properties, const ArgumentReading& reading) {
     PyValue arguments;
     arguments.kind = PyValue::Kind::Object;
     for (const auto& [name, raw] : parameters) {
         const auto property = properties.is_object() ? properties.find(name) : properties.end();
         if (properties.is_object() && property != properties.end() && property->is_object()) {
+            if (reading.nullable_literals && nullable_null_literal(raw, *property)) {
+                arguments.members.emplace_back(name, PyValue{});
+                continue;
+            }
             arguments.members.emplace_back(name, coerce(raw, *property));
         } else {
             arguments.members.emplace_back(name, PyValue::string(raw));
