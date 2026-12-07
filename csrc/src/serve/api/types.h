@@ -755,6 +755,10 @@ struct PromptCapabilities {
     /// any `<think>` / qwen3_coder checkpoint. Set when the artifact's template is that compatibility template and the
     /// vocabulary spells the protocol tokens; SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0 keeps the template path.
     bool qwen4_native_chat = false;
+    /// Qwen4 (the release's compatibility template and protocol tokens, whatever renders the prompt): tool-call
+    /// parameters are read with Qwen4's null literals (vllm_args::ArgumentReading::nullable_literals) -- `None` or
+    /// `null` for a parameter whose schema admits null is null, as vLLM's qwen4 tool parser returns it.
+    bool qwen4_tool_arguments = false;
     /// preserve_thinking when neither the request nor --preserve-thinking sets it: Qwen4's encoder keeps every
     /// completed turn's reasoning unless told not to (its preserve_thinking defaults to True).
     bool preserve_thinking_by_default = false;

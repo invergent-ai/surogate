@@ -239,7 +239,7 @@ public:
         return content_.empty() ? std::nullopt : std::optional(content_);
     }
 
-    Result result(const std::vector<ToolDefinition>& tools) {
+    Result result(const std::vector<ToolDefinition>& tools, const vllm_args::ArgumentReading& reading) {
         // _events_to_delta(finished=True)
         if (!deferred_.empty() && (!seen_tool_event_ || !tool_delta_)) { content_ += deferred_; }
         if (!content_.empty() && vllm_args::python_strip(content_).empty() && !slots_.empty()) { content_.clear(); }
@@ -259,7 +259,7 @@ public:
                 json_body = true;
             } else if (has_body) {
                 arguments = vllm_args::qwen3_arguments_json(vllm_args::extract_qwen3_parameters(slot.args),
-                                                            properties_of(*name, tools));
+                                                            properties_of(*name, tools), reading);
             } else {
                 arguments = "{}";
             }
@@ -461,7 +461,7 @@ Result parse(const Input& input, const Vocabulary& vocabulary, const std::vector
     }
     Pass second(State::Content, false, input.suppress_tool_calls, literals);
     second.run(content.value_or(""));
-    Result out    = second.result(tools);
+    Result out    = second.result(tools, input.arguments);
     out.reasoning = std::move(reasoning);
     return out;
 }

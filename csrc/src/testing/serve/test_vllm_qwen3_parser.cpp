@@ -169,6 +169,33 @@ int main() {
     }
     check(rows > 1000 && with_calls > 500, "corpus smaller than expected");
 
+    // Input::arguments (Qwen4's null literals) reaches the `<parameter=...>` values; a call written as a JSON body
+    // keeps vLLM 0.31's reading.
+    {
+        const std::vector<ToolDefinition> tools = tools_of(Json::parse(
+            R"([{"function":{"name":"save","parameters":{"type":"object","properties":{
+                "ref":{"type":"string","nullable":true},"code":{"type":"string"}}}}}])"));
+        vllm_qwen3::Input input;
+        input.text     = "done</think>\n\n<tool_call>\n<function=save>\n<parameter=ref>\nNone\n</parameter>\n"
+                         "<parameter=code>\nNone\n</parameter>\n</function>\n</tool_call>";
+        const vllm_qwen3::Result plain = vllm_qwen3::parse(input, vocabulary, tools);
+        input.arguments.nullable_literals = true;
+        const vllm_qwen3::Result qwen4 = vllm_qwen3::parse(input, vocabulary, tools);
+        check(plain.calls.size() == 1 && plain.calls[0].arguments == R"({"ref": "None", "code": "None"})",
+              "vLLM 0.31 reading of None: " + (plain.calls.empty() ? std::string("no call") : plain.calls[0].arguments));
+        check(qwen4.calls.size() == 1 && qwen4.calls[0].arguments == R"({"ref": null, "code": "None"})" &&
+                  qwen4.reasoning == plain.reasoning && qwen4.content == plain.content,
+              "Qwen4 reading of None: " + (qwen4.calls.empty() ? std::string("no call") : qwen4.calls[0].arguments));
+        input.text = "done</think>\n\n<tool_call>\n<function=>\n{\"name\": \"save\", \"arguments\": {\"ref\": \"None\"}}\n"
+                     "</function>\n</tool_call>";
+        const vllm_qwen3::Result json_qwen4 = vllm_qwen3::parse(input, vocabulary, tools);
+        input.arguments.nullable_literals = false;
+        const vllm_qwen3::Result json_plain = vllm_qwen3::parse(input, vocabulary, tools);
+        check(json_qwen4.calls.size() == 1 && json_plain.calls.size() == 1 &&
+                  json_qwen4.calls[0].name == "save" && json_qwen4.calls[0].arguments == json_plain.calls[0].arguments,
+              "a JSON-body call is read the same with and without the reading");
+    }
+
     // utf8_replace is Python's errors="replace".
     check(vllm_qwen3::utf8_replace("a\xE2\x82") == "a\xEF\xBF\xBD", "truncated sequence");
     check(vllm_qwen3::utf8_replace("\xE0\x80x") == "\xEF\xBF\xBD\xEF\xBF\xBDx", "overlong E0 80");

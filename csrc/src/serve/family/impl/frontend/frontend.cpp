@@ -428,12 +428,8 @@ std::optional<fi::inkling::SpecialTokens> inkling_tokens(const fi::Tokenizer& to
 }
 
 /// Qwen4's chat protocol: the release ships its encoder in Python (encoding_qwen4.py) and a Jinja template "for
-/// compatibility only", whose first line says so; the protocol tokens are single special tokens. Such an artifact is
-/// rendered natively (PromptCapabilities::qwen4_native_chat) unless SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0.
-bool qwen4_native_protocol(std::string_view chat_template_jinja, const fi::Tokenizer& tokenizer) {
-    if (const char* env = std::getenv("SUROGATE_SERVE_QWEN4_NATIVE_CHAT"); env != nullptr && std::string_view(env) == "0") {
-        return false;
-    }
+/// compatibility only", whose first line says so; the protocol tokens are single special tokens.
+bool qwen4_protocol(std::string_view chat_template_jinja, const fi::Tokenizer& tokenizer) {
     if (chat_template_jinja.substr(0, 512).find("Qwen4 Jinja chat template for compatibility only") ==
         std::string_view::npos) {
         return false;
@@ -444,6 +440,15 @@ bool qwen4_native_protocol(std::string_view chat_template_jinja, const fi::Token
         if (!id || !tokenizer.is_special_token(*id)) { return false; }
     }
     return true;
+}
+
+/// A Qwen4 artifact (qwen4_protocol) is rendered natively (PromptCapabilities::qwen4_native_chat) unless
+/// SUROGATE_SERVE_QWEN4_NATIVE_CHAT=0.
+bool qwen4_native_protocol(std::string_view chat_template_jinja, const fi::Tokenizer& tokenizer) {
+    if (const char* env = std::getenv("SUROGATE_SERVE_QWEN4_NATIVE_CHAT"); env != nullptr && std::string_view(env) == "0") {
+        return false;
+    }
+    return qwen4_protocol(chat_template_jinja, tokenizer);
 }
 
 /// The reasoning markers a checkpoint states, or the `<think>` pair when it states none.
@@ -1259,6 +1264,8 @@ public:
             chat_template.rendered_by_tokenizer() && spells_qwen3_coder_tool_calls(*tokenizer) &&
             chat_template.jinja_source().find("<function=") != std::string_view::npos &&
             chat_template.jinja_source().find("<parameter=") != std::string_view::npos;
+        // The checkpoint's own template (not an override) says what the model writes in its calls.
+        capabilities.qwen4_tool_arguments = qwen4_protocol(resources.chat_template_jinja, *tokenizer);
         // Qwen4: the checkpoint's encoder, not its compatibility template, renders the prompt (qwen4_render.h). What
         // a request may ask is what the encoder takes: efforts xhigh / high / low (and "off" = thinking disabled),
         // default high; preserve_thinking defaults to True there.

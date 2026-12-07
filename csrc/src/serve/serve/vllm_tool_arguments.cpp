@@ -613,6 +613,79 @@ PyValue coerce(const std::string& value, const Json& schema, bool* identical = n
     return PyValue::string(value);
 }
 
+/// Whether `schema` names null as one of its values the way vLLM's Rust parser reads a schema
+/// (rust/src/parser/src/schema.rs, SchemaRoot::options_at): the first keyword present decides, in its order -- `const`
+/// (null itself), `enum` (a null member), `anyOf` (else `oneOf`; any branch), a one-schema `allOf`, `type` (`null`
+/// among its names). Where that parser finds no constraint or follows a reference (`$ref`, an `allOf` of several
+/// schemas, an unknown `type`, no `type`) this says no: those are not a stated null.
+bool names_null(const Json& schema, int depth = 0) {
+    if (!schema.is_object() || depth > 64 || schema.contains("$ref")) { return false; }
+    if (const auto value = schema.find("const"); value != schema.end()) { return value->is_null(); }
+    if (const auto members = schema.find("enum"); members != schema.end() && members->is_array()) {
+        return std::any_of(members->begin(), members->end(), [](const Json& member) { return member.is_null(); });
+    }
+    const auto any_of   = schema.find("anyOf");
+    const auto branches = any_of != schema.end() ? any_of : schema.find("oneOf");
+    if (branches != schema.end() && branches->is_array()) {
+        return std::any_of(branches->begin(), branches->end(),
+                           [&](const Json& branch) { return names_null(branch, depth + 1); });
+    }
+    if (const auto all_of = schema.find("allOf"); all_of != schema.end() && all_of->is_array()) {
+        return all_of->size() == 1 && names_null(all_of->front(), depth + 1);
+    }
+    // A type name is trimmed of white space as Rust trims it (U+001C..U+001F are not white space there).
+    const auto null_name = [](const Json& name) {
+        if (!name.is_string()) { return false; }
+        const std::string& text = name.get_ref<const std::string&>();
+        return text.find_first_of("\x1c\x1d\x1e\x1f") == std::string::npos && normalized_type(text) == "null";
+    };
+    const auto type = schema.find("type");
+    if (type == schema.end()) { return false; }
+    if (type->is_string()) { return null_name(*type); }
+    if (type->is_array()) { return std::any_of(type->begin(), type->end(), null_name); }
+    return false;
+}
+
+/// Whether `schema` lists `text` itself as a string value: a string `const` or `enum` member equal to it, here or in
+/// an `anyOf` / `oneOf` / `allOf` branch. Such text is that value, not a null.
+bool lists_string(const Json& schema, const std::string& text, int depth = 0) {
+    if (!schema.is_object() || depth > 64) { return false; }
+    if (const auto value = schema.find("const"); value != schema.end() && value->is_string() &&
+                                                 value->get_ref<const std::string&>() == text) {
+        return true;
+    }
+    if (const auto members = schema.find("enum"); members != schema.end() && members->is_array()) {
+        for (const Json& member : *members) {
+            if (member.is_string() && member.get_ref<const std::string&>() == text) { return true; }
+        }
+    }
+    for (const char* key : {"anyOf", "oneOf", "allOf"}) {
+        if (const auto branches = schema.find(key); branches != schema.end() && branches->is_array()) {
+            for (const Json& branch : *branches) {
+                if (lists_string(branch, text, depth + 1)) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+/// ArgumentReading::nullable_literals: `value` is a null literal as vLLM's Rust parser spells one (is_null_literal:
+/// `null` or `none` in any case once trimmed of Unicode white space) and the parameter's `schema` admits null:
+/// `"nullable": true` on it, or null named as names_null() reads it. vLLM's qwen4 parser returns null for every such
+/// value. Narrower than that parser where the text is listed as a string value of the schema (`enum: ["None", ...]`)
+/// or carries U+001C..U+001F, which Python strips and Rust does not.
+bool nullable_null_literal(const std::string& value, const Json& schema) {
+    if (value.find_first_of("\x1c\x1d\x1e\x1f") != std::string::npos) { return false; }
+    const std::string word = python_strip(value);
+    if (!ascii_iequals(word, "null") && !ascii_iequals(word, "none")) { return false; }
+    if (lists_string(schema, value) || lists_string(schema, word)) { return false; }
+    if (const auto nullable = schema.find("nullable"); nullable != schema.end() && nullable->is_boolean() &&
+                                                        nullable->get<bool>()) {
+        return true;
+    }
+    return names_null(schema);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // vllm/parser/engine/parser_engine.py: ParserEngine._coerce_value / _coerce_dict, for arguments that came as JSON.
 
@@ -966,12 +1039,16 @@ Parameters extract_qwen3_parameters(std::string_view body) {
     return out;
 }
 
-std::string qwen3_arguments_json(const Parameters& parameters, const Json& properties) {
+std::string qwen3_arguments_json(const Parameters& parameters, const Json& properties, const ArgumentReading& reading) {
     PyValue arguments;
     arguments.kind = PyValue::Kind::Object;
     for (const auto& [name, raw] : parameters) {
         const auto property = properties.is_object() ? properties.find(name) : properties.end();
         if (properties.is_object() && property != properties.end() && property->is_object()) {
+            if (reading.nullable_literals && nullable_null_literal(raw, *property)) {
+                arguments.members.emplace_back(name, PyValue{});
+                continue;
+            }
             arguments.members.emplace_back(name, coerce(raw, *property));
         } else {
             arguments.members.emplace_back(name, PyValue::string(raw));
