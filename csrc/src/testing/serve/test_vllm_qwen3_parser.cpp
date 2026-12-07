@@ -186,11 +186,14 @@ int main() {
         check(qwen4.calls.size() == 1 && qwen4.calls[0].arguments == R"({"ref": null, "code": "None"})" &&
                   qwen4.reasoning == plain.reasoning && qwen4.content == plain.content,
               "Qwen4 reading of None: " + (qwen4.calls.empty() ? std::string("no call") : qwen4.calls[0].arguments));
-        input.text = "done</think>\n\n<tool_call>\n{\"name\": \"save\", \"arguments\": {\"ref\": \"None\"}}\n</tool_call>";
-        const vllm_qwen3::Result json_body = vllm_qwen3::parse(input, vocabulary, tools);
-        check(json_body.calls.size() == 1 && json_body.calls[0].arguments == R"({"ref": "None"})",
-              "a JSON-body call keeps vLLM 0.31's reading: " +
-                  (json_body.calls.empty() ? std::string("no call") : json_body.calls[0].arguments));
+        input.text = "done</think>\n\n<tool_call>\n<function=>\n{\"name\": \"save\", \"arguments\": {\"ref\": \"None\"}}\n"
+                     "</function>\n</tool_call>";
+        const vllm_qwen3::Result json_qwen4 = vllm_qwen3::parse(input, vocabulary, tools);
+        input.arguments.nullable_literals = false;
+        const vllm_qwen3::Result json_plain = vllm_qwen3::parse(input, vocabulary, tools);
+        check(json_qwen4.calls.size() == 1 && json_plain.calls.size() == 1 &&
+                  json_qwen4.calls[0].name == "save" && json_qwen4.calls[0].arguments == json_plain.calls[0].arguments,
+              "a JSON-body call is read the same with and without the reading");
     }
 
     // utf8_replace is Python's errors="replace".

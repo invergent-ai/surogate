@@ -971,11 +971,18 @@ int test_json_after_reasoning() {
 /// prompt; another template on the same vocabulary is not Qwen4.
 int test_qwen4_tool_arguments_capability() {
     const std::string& base = official_tokenizer_dir();
+    const auto protocol = [](const nlohmann::json& added) {
+        const std::string content = added.value("content", "");
+        return content == "<think>" || content == "</think>" || content == "<tool_call>" || content == "</tool_call>";
+    };
     nlohmann::json vocabulary = nlohmann::json::parse(read_file((base + "/tokenizer.json").c_str()));
     for (auto& added : vocabulary["added_tokens"]) {
-        const std::string content = added.value("content", "");
-        if (content == "<think>" || content == "</think>" || content == "<tool_call>" || content == "</tool_call>") {
-            added["special"] = true;
+        if (protocol(added)) { added["special"] = true; }
+    }
+    nlohmann::json base_config = nlohmann::json::parse(read_file((base + "/tokenizer_config.json").c_str()));
+    if (base_config.contains("added_tokens_decoder")) {
+        for (auto& [id, added] : base_config["added_tokens_decoder"].items()) {
+            if (protocol(added)) { added["special"] = true; }
         }
     }
     constexpr std::string_view kCompatibility =
@@ -987,7 +994,7 @@ int test_qwen4_tool_arguments_capability() {
     const auto capabilities = [&](std::string_view jinja) {
         FrontendResources artifact;
         artifact.tokenizer_json  = vocabulary.dump();
-        nlohmann::json config    = nlohmann::json::parse(read_file((base + "/tokenizer_config.json").c_str()));
+        nlohmann::json config    = base_config;
         config["chat_template"]  = std::string(jinja);
         artifact.tokenizer_config_json  = config.dump();
         artifact.chat_template_jinja    = std::string(jinja);
