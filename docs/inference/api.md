@@ -253,7 +253,7 @@ turns itself, per API key and model.
 A server started with `--thinking-loop-guard` or `--thinking-answer-reserve N` ([CLI](cli.md#thinking-guard))
 closes a thought that loops, or that would leave no room for the answer, instead of returning an empty answer.
 - The reasoning then ends with the sentence "Considering the limited time by the user, I have to give the
-  solution based on the thinking directly now."
+  solution based on the thinking directly now.", or with the server's `--thinking-guard-transition`.
 - The answer follows in the same response, and `usage` and `finish_reason` describe the whole reply.
 - Nothing changes for a request whose thought ends by itself.
 

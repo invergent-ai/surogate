@@ -4,6 +4,7 @@
 #include "product/speculative_options.h"
 #include "serve/decisions_schema.h"
 #include "serve/thinking_retention.h"
+#include "serve/thinking_guard_close.h"
 
 #include <nlohmann/json.hpp>
 
@@ -239,7 +240,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--capture-routing] "
            "[--lm-head-draft|--full-head-draft] [--thinking|--no-thinking] [--preserve-thinking] "
            "[--thinking-retention off|loop|all] [--thinking-retention-mb N] [--thinking-retention-ttl T] "
-           "[--thinking-loop-guard] [--thinking-answer-reserve N] [--cors] "
+           "[--thinking-loop-guard] [--thinking-answer-reserve N] [--thinking-guard-transition TEXT] [--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy] [--decision-temperature T] "
            "[--decision-attempts N] [--reply-temperature F] [--reply-top-p F] [--reply-top-k N] [--reply-min-p F]\n"
@@ -319,6 +320,9 @@ std::string serve_usage_text(const char* argv0) {
            "         tokens repeat 32-token runs it has written twice before), and --thinking-answer-reserve N one\n"
            "         that reaches the request's output budget less min(N, budget/4) tokens; the request then\n"
            "         answers in what is left of its budget, so a runaway thought does not end in an empty answer.\n"
+           "         The thought ends with Qwen3's thinking-budget sentence, or with --thinking-guard-transition TEXT\n"
+           "         (UTF-8, not blank, at most 1,000 bytes, no special-token spellings; every model of the server) instead,\n"
+           "         then the close marker; its tokens come out of the room left for the answer.\n"
            "         Off by default. Not applied to requests for logprobs, token ids or routed experts, to the\n"
            "         tool grammar (tool_choice required or named, strict tools) or to parallel decoding.\n"
            "       sampler defaults come from the loaded model and resolved thinking mode; "
@@ -884,6 +888,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--thinking-answer-reserve") {
             options.thinking_answer_reserve = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--thinking-answer-reserve"), "thinking-answer-reserve"));
+        } else if (arg == "--thinking-guard-transition") {
+            options.thinking_guard_transition = require_value("--thinking-guard-transition");
+            check_thinking_guard_transition(*options.thinking_guard_transition, kThinkingGuardKnownMarkers);
         } else if (arg == "--cors") {
             options.enable_cors = true;
         } else if (arg == "--temperature") {
@@ -1164,6 +1171,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (options.default_max_tokens <= 0) {
             throw std::invalid_argument("--default-max-tokens must be positive");
         }
+    }
+    if (options.thinking_guard_transition && !options.thinking_loop_guard && options.thinking_answer_reserve == 0) {
+        throw std::invalid_argument("--thinking-guard-transition needs --thinking-loop-guard or --thinking-answer-reserve");
     }
     return options;
 }

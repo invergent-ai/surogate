@@ -691,6 +691,10 @@ target_compile_options(sinfer_replica_router_test PRIVATE -UNDEBUG)
 sinfer_add_test(sinfer_thinking_retention_test
   SOURCES test_thinking_retention.cpp
   LIBRARIES sinfer_serve)
+# --thinking-guard-transition: what the guard writes when it ends a thought (thinking_guard_close.h). No model or GPU.
+sinfer_add_test(sinfer_thinking_guard_close_test
+  SOURCES test_thinking_guard_close.cpp
+  LIBRARIES sinfer_serve)
 sinfer_add_test(sinfer_host_offload_test
   SOURCES test_host_offload.cpp
   LIBRARIES sinfer_engine CUDA::cudart)
