@@ -5814,3 +5814,31 @@ report it on every reply, so a client that reads its thinking-token count from t
   decode on all four endpoints, streaming and not, answers with the error and never with a normal ending; on a running
   server a client that leaves mid-generation (streaming, or non-streaming by closing its socket mid-decode) cancels
   its request at once, and short requests afterwards finish normally.
+
+## 162
+
+**Qwen4: `None` / `null` tool arguments are null where the schema admits null (2026-12-07).**
+
+- **Fault.** Qwen4 writes `None` (Python's spelling, sometimes `null`) as the text of a tool-call parameter it means
+  to leave empty, e.g. `<parameter=template_id>\nNone\n</parameter>` for a parameter declared
+  `{"type": "string", "nullable": true}`. The `qwen3_coder` reading follows vLLM 0.31, which returns that text as the
+  string `"None"` unless the schema declares a `null` type and the text is `null`; OpenAPI's `"nullable": true` is
+  not read at all, so even `null` stayed a string there. Tools received `"None"` as an id, a date or a number and
+  rejected the call.
+- **Fix.** vLLM's own Qwen4 parser (its Rust `qwen3_coder` parser, `rust/src/parser/src/tool/parameters.rs`) reads
+  a null literal (`null` or `none` in any case, trimmed) as null for any parameter whose schema is not exactly
+  `string`, and counts `"nullable": true` as admitting null. For Qwen4 artifacts
+  (`PromptCapabilities::qwen4_tool_arguments`: the release's compatibility template and protocol tokens, whatever
+  renders the prompt) the engine now takes the part of that rule that is unambiguous
+  (`vllm_args::ArgumentReading::nullable_literals`): a declared parameter whose schema admits null -- a `null` type,
+  union branch or enum member as the vLLM 0.31 reading finds them, or `"nullable": true` -- is null when its text is
+  such a literal. Everything else keeps vLLM 0.31's reading: a parameter typed only `string` (a value `NONE` stays
+  text), other types without null, undeclared parameters, values inside an object or array, calls written as a JSON
+  body, and calls the tool grammar wrote (`tool_choice` required / named, strict tools). Other model families are
+  unchanged.
+- **Tests.** `sinfer_vllm_tool_arguments_test`: nullable string / integer / object, a type list, `anyOf` / `oneOf`
+  branches, a null enum member, `null` and `None` in several cases and with padding, with and without the reading;
+  string-only, `"nullable": false`, integer, undeclared and schema-less parameters, other values of nullable
+  parameters, and nested values unchanged; the vLLM 0.31 parity corpus unchanged. `sinfer_vllm_qwen3_parser_test`:
+  the reading reaches the parser's `<parameter=...>` values and leaves reasoning, content and a JSON-body call as
+  they were.
