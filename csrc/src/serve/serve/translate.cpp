@@ -201,7 +201,15 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
                               "switch to disable it",
                               request.enable_thinking_param, "thinking_toggle_not_supported");
     }
-    if (!request.reasoning_effort) { return result; }
+    if (!request.reasoning_effort) {
+        // --reasoning-effort: a thinking request that names no effort gets the server's (checked against the
+        // template at startup); one that does not think gets none, as the template would give it.
+        if (result.enable_thinking && server.reasoning_effort &&
+            capabilities.reasoning_effort.supports(*server.reasoning_effort)) {
+            result.reasoning_effort = server.reasoning_effort;
+        }
+        return result;
+    }
 
     const RequestedReasoningEffort requested = *request.reasoning_effort;
     const bool enables_thinking              = requested != RequestedReasoningEffort::None;

@@ -239,7 +239,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--model name=path[,key=value...]] [--model-priority high|normal|low] "
            "[--enable-lora] [--lora-modules name=path,...] [--max-loras N] [--max-lora-rank N] [--max-expert-lora-rank N] "
            "[--capture-routing] "
-           "[--lm-head-draft|--full-head-draft] [--thinking|--no-thinking] [--preserve-thinking] "
+           "[--lm-head-draft|--full-head-draft] [--thinking|--no-thinking] "
+           "[--reasoning-effort minimal|low|medium|high|xhigh|max] [--preserve-thinking] "
            "[--thinking-retention off|loop|all] [--thinking-retention-mb N] [--thinking-retention-ttl T] "
            "[--thinking-loop-guard] [--thinking-answer-reserve N] [--thinking-guard-transition TEXT] "
            "[--system-prompt-append PATH] [--cors] "
@@ -310,6 +311,10 @@ std::string serve_usage_text(const char* argv0) {
            "       --thinking and --no-thinking set the default thinking mode where the template\n"
            "         has a switch; without either, the template's own default holds (Qwen thinks,\n"
            "         Gemma 4 answers directly). Requests override it.\n"
+           "       --reasoning-effort E sets the effort of a thinking request that names none (reasoning_effort\n"
+           "         or chat_template_kwargs.reasoning_effort), where the template has efforts; without it, the\n"
+           "         template's own default holds (Qwen4: high). Requests override it; one that turns thinking off\n"
+           "         gets none. The loaded template must accept E. Not with --no-thinking.\n"
            "       --preserve-thinking retains closed-turn assistant reasoning in later prompts\n"
            "       --thinking-retention loop|all keeps the reasoning of each chat completion in RAM and puts it\n"
            "         back into a later request of the conversation whose assistant turn comes without it (agent\n"
@@ -875,6 +880,17 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.enable_thinking = true;
         } else if (arg == "--no-thinking") {
             options.enable_thinking = false;
+        } else if (arg == "--reasoning-effort") {
+            const std::string value = require_value("--reasoning-effort");
+            const auto known = std::find_if(sinfer::kReasoningEfforts.begin(), sinfer::kReasoningEfforts.end(),
+                                            [&](sinfer::ReasoningEffort effort) {
+                                                return sinfer::reasoning_effort_name(effort) == value;
+                                            });
+            if (known == sinfer::kReasoningEfforts.end()) {
+                throw std::invalid_argument("--reasoning-effort must be one of minimal, low, medium, high, xhigh or "
+                                            "max, got '" + value + "'");
+            }
+            options.reasoning_effort = *known;
         } else if (arg == "--preserve-thinking") {
             options.preserve_thinking = true;
         } else if (arg == "--thinking-retention") {
@@ -1181,6 +1197,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (options.default_max_tokens <= 0) {
             throw std::invalid_argument("--default-max-tokens must be positive");
         }
+    }
+    if (options.reasoning_effort && options.enable_thinking == false) {
+        throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
     }
     if (options.thinking_guard_transition && !options.thinking_loop_guard && options.thinking_answer_reserve == 0) {
         throw std::invalid_argument("--thinking-guard-transition needs --thinking-loop-guard or --thinking-answer-reserve");

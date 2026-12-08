@@ -122,7 +122,7 @@ _VALUE_OPTIONS = {
         --decision-temperature --decision-attempts --gpu-memory-limit-mib --openrouter-models-file
         --kv-admission --kv-admission-headroom --kv-admission-watermark --lora-swap --moe-route
         --overlong-max-tokens --prefix-cache-host-gb --thinking-answer-reserve --thinking-guard-transition
-        --system-prompt-append
+        --system-prompt-append --reasoning-effort
         --thinking-retention --thinking-retention-mb --thinking-retention-ttl
     """.split()),
     "generate": _COMMON_VALUES | frozenset("""

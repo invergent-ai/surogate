@@ -161,6 +161,11 @@ struct ServeOptions {
     // Default thinking mode for the generation prompt: --thinking or --no-thinking, else what
     // the chat template does when nothing asks (PromptCapabilities::thinking_by_default).
     std::optional<bool> enable_thinking;
+    /// --reasoning-effort E: the effort a thinking request gets when it names none (no reasoning_effort, no
+    /// chat_template_kwargs.reasoning_effort), in the template's vocabulary. Unset: the template's own default.
+    /// Requests override it; a request that turns thinking off is not given one. Checked against the loaded
+    /// template at startup (GenerationService).
+    std::optional<sinfer::ReasoningEffort> reasoning_effort;
     bool preserve_thinking = false;
     /// --thinking-retention, --thinking-retention-mb (the store's byte cap) and --thinking-retention-ttl (how long an
     /// entry is kept without being used).

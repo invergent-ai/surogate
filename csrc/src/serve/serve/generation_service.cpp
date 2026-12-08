@@ -645,6 +645,13 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
         }
     }
     prompt_capabilities_ = engine_->prompt_capabilities();
+    // --reasoning-effort is a default for every thinking request: a template that cannot take it would drop it for
+    // all of them, so the server does not start.
+    if (options_.reasoning_effort && !prompt_capabilities_.reasoning_effort.supports(*options_.reasoning_effort)) {
+        throw std::invalid_argument("--reasoning-effort " +
+                                    std::string(sinfer::reasoning_effort_name(*options_.reasoning_effort)) +
+                                    " is not supported by the loaded chat template");
+    }
     // Gemma 4 writes its calls in its own notation, which the default Qwen parser never finds: an
     // agent got every call back as prose. A vocabulary that spells Gemma 4's markers takes the
     // gemma4 parser unless --tool-call-parser named one.
