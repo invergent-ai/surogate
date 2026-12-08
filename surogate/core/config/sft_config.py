@@ -243,7 +243,7 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
             Maximum gradient norm (for gradient clipping).
         per_device_train_batch_size (Optional[int], defaults to 2):
             Batch size per device during training.
-        weight_decay (Optional[float], defaults to 0.1):
+        weight_decay (Optional[float], defaults to 0):
             The weight decay to apply (if not zero) to all layers except all bias and LayerNorm weights in [`AdamW`]
             optimizer.
         max_steps (Optional[int], defaults to -1):
@@ -276,14 +276,14 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
 
         lora (Optional[bool], defaults to True):
             Whether to use LoRA adapters for training.
-        lora_rank (Optional[int], defaults to 8):
+        lora_rank (Optional[int], defaults to 16):
             Rank for LoRA adapters.
         lora_alpha (Optional[int], defaults to 32):
             Alpha value for LoRA adapters.
-        lora_dropout (Optional[float], defaults to 0.05):
+        lora_dropout (Optional[float], defaults to 0):
             Dropout rate for LoRA adapters.
-        lora_dype(Optional[Literal['bf16','fp32']], defaults to 'fp32):
-            Dropout rate for LoRA adapters.
+        lora_dtype (Optional[Literal['bf16','fp32']], defaults to 'fp32'):
+            Dtype of the LoRA adapter weights.
         lora_target_modules (Optional[str], default to 'all'):
             List of comma-separated module names to apply LoRA adapters to.
         train_router (Optional[bool], defaults to False):

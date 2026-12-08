@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Helvetica, Arial, sans-serif">
+<title>A training example split into tokens: the prompt is read as context and not graded; every answer token is graded on how likely the model found it</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ffaf10"/></marker></defs>
+<rect width="960" height="420" rx="14" fill="#0f0f11"/>
+<text x="32" y="44" fill="#fafafa" font-size="19" font-weight="600">What one training example teaches</text>
+<text x="32" y="68" fill="#8b8b94" font-size="14">At each answer token the model is asked: what comes next? Probabilities are illustrative.</text>
+<rect x="32" y="236" width="115" height="44" rx="8" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)"/>
+<text x="89" y="264" fill="#8b8b94" font-size="15" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">Translate</text>
+<rect x="154.8" y="236" width="50" height="44" rx="8" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)"/>
+<text x="180" y="264" fill="#8b8b94" font-size="15" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">to</text>
+<rect x="213.20000000000002" y="236" width="96" height="44" rx="8" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)"/>
+<text x="261" y="264" fill="#8b8b94" font-size="15" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">French:</text>
+<rect x="317.6" y="236" width="69" height="44" rx="8" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)"/>
+<text x="352" y="264" fill="#8b8b94" font-size="15" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">Good</text>
+<rect x="394.40000000000003" y="236" width="96" height="44" rx="8" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)"/>
+<text x="443" y="264" fill="#8b8b94" font-size="15" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">morning</text>
+<rect x="526.8" y="236" width="70" height="44" rx="8" fill="#ffaf10" fill-opacity="0.14" stroke="#ffaf10"/>
+<text x="562" y="264" fill="#fafafa" font-size="15" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">Bon</text>
+<rect x="548" y="136" width="28" height="80" rx="4" fill="#2a2a2e"/>
+<rect x="548" y="202" width="28" height="14" rx="4" fill="#ffaf10"/>
+<text x="562" y="128" fill="#ffcf70" font-size="13" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">0.18</text>
+<rect x="604.4" y="236" width="79" height="44" rx="8" fill="#ffaf10" fill-opacity="0.14" stroke="#ffaf10"/>
+<text x="644" y="264" fill="#fafafa" font-size="15" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">jour</text>
+<rect x="630" y="136" width="28" height="80" rx="4" fill="#2a2a2e"/>
+<rect x="630" y="179" width="28" height="37" rx="4" fill="#ffaf10"/>
+<text x="644" y="128" fill="#ffcf70" font-size="13" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">0.46</text>
+<rect x="691.1999999999999" y="236" width="88" height="44" rx="8" fill="#ffaf10" fill-opacity="0.14" stroke="#ffaf10"/>
+<text x="735" y="264" fill="#fafafa" font-size="15" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">&lt;end&gt;</text>
+<rect x="721" y="136" width="28" height="80" rx="4" fill="#2a2a2e"/>
+<rect x="721" y="159" width="28" height="57" rx="4" fill="#ffaf10"/>
+<text x="735" y="128" fill="#ffcf70" font-size="13" text-anchor="middle" font-family="JetBrains Mono, ui-monospace, monospace">0.71</text>
+<text x="526.8" y="104" fill="#c9c9cf" font-size="13">how likely the model found the right token</text>
+<path d="M32 298H491" stroke="rgba(255,255,255,0.25)"/><path d="M526.8 298H779" stroke="#ffaf10" stroke-width="2"/>
+<text x="32" y="322" fill="#8b8b94" font-size="12" letter-spacing="1.2" font-family="JetBrains Mono, ui-monospace, monospace">PROMPT · CONTEXT, NOT GRADED</text>
+<text x="526.8" y="322" fill="#ffcf70" font-size="12" letter-spacing="1.2" font-family="JetBrains Mono, ui-monospace, monospace">ANSWER · EVERY TOKEN GRADED</text>
+<text x="32" y="376" fill="#c9c9cf" font-size="14">The loss is how surprised the model was by each right token. Training raises those bars, one small step at a time.</text>
+</svg>

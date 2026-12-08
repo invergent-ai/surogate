@@ -102,7 +102,7 @@ order preserved, and refuses a question named twice or a criteria key sent twice
 - A score answer's `score` is the expected level index, `sum(i * p_i)`, and its `confidence`
   measures concentration around the modal level (TypeSafe's `score_confidence`, clamped at
   zero). `legend` maps each index to the level as sent.
-- `usage.input_tokens` counts what was actually prefilled: the shared prefix once plus every
+- `usage.input_tokens` counts what was prefilled: the shared prefix once plus every
   question's suffix. `output_tokens` is the number of questions. `cost` is always 0. A request
   with [thinking](#thinking) on adds its thoughts to both and reports `usage.reasoning_tokens`;
   one with [option-order averaging](#option-order-averaging) on adds its mirrored readings'
@@ -144,7 +144,7 @@ kernels, a different GEMM arrangement whose op-level rounding, amplified through
 can move a near-even decision (measured: one 41-token suffix moved a probability from 0.56 to
 0.44). The benchmark prefilled whole prompts, so the endpoint pins its readouts to that route.
 The shared prefix gives tokens back until every suffix is at least 47 tokens. When the prefix
-itself would then be too short (the mixed case above, or a very short state), nothing is
+itself would then be too short (the mixed case above, or a short state), nothing is
 shared: each question runs as the whole prompt a plain request would, with the prefix cache
 off. A one-question request and a request with images always run that way (the
 runtime keeps saved GPU prefix states for text prompts only); with
@@ -154,7 +154,7 @@ engine chunks a whole prompt longer than its prefill chunk (2,048 tokens by defa
 terms (tail chunks of 10, 30, 47 and 200 tokens and a 4,116-token prompt showed no divergence
 from the whole-prompt readout). Second, with a LoRA adapter bound the wide route is never
 taken, so the floor guarantees nothing for adapter-routed requests. `input_tokens` counts what
-was actually prefilled.
+was prefilled.
 
 The floor is per question, but the engine packs several prompts into one prefill round under a
 shared token window, and where it cuts a prompt depends on the other prompts in the round. A
@@ -442,7 +442,7 @@ Refit when the model, the adapter or the quantization changes. The chosen option
 at every `T`, so accuracy doesn't move. The stated probabilities do, and so does a score
 question's expected level.
 
-## Decision adapters (System 1.5)
+## Decision adapters (system 1.5)
 
 An Inkling-2 server can also serve decision adapters: decision models with their own answer heads, such as
 [eltokh7/inkling-2-mini-decision](https://huggingface.co/eltokh7/inkling-2-mini-decision). Such a model is the base

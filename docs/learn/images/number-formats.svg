@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Helvetica, Arial, sans-serif">
+<title>Bit layouts: BF16 has 1 sign, 8 exponent and 7 mantissa bits; FP8 E4M3 has 1, 4 and 3; FP8 E5M2 has 1, 5 and 2; FP4 E2M1 has 1, 2 and 1; NF4 is a 4-bit index into 16 fixed values</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ffaf10"/></marker></defs>
+<rect width="960" height="420" rx="14" fill="#0f0f11"/>
+<text x="32" y="44" fill="#fafafa" font-size="19" font-weight="600">Number formats: fewer bits, smaller and faster</text>
+<text x="32" y="68" fill="#8b8b94" font-size="14">Each box is one bit: sign, then exponent (range), then mantissa (precision).</text>
+<text x="32" y="118" fill="#fafafa" font-size="14" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">BF16</text>
+<rect x="170" y="100" width="19" height="26" rx="3" fill="#ef4444" fill-opacity="0.3" stroke="#ef4444"/>
+<rect x="192" y="100" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="214" y="100" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="236" y="100" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="258" y="100" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="280" y="100" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="302" y="100" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="324" y="100" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="346" y="100" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="368" y="100" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<rect x="390" y="100" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<rect x="412" y="100" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<rect x="434" y="100" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<rect x="456" y="100" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<rect x="478" y="100" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<rect x="500" y="100" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<text x="560" y="112" fill="#ffcf70" font-size="13" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">2 bytes</text>
+<text x="560" y="130" fill="#8b8b94" font-size="12.5">every supported GPU</text>
+<text x="32" y="174" fill="#fafafa" font-size="14" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">FP8 E4M3</text>
+<rect x="170" y="156" width="19" height="26" rx="3" fill="#ef4444" fill-opacity="0.3" stroke="#ef4444"/>
+<rect x="192" y="156" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="214" y="156" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="236" y="156" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="258" y="156" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="280" y="156" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<rect x="302" y="156" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<rect x="324" y="156" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<text x="560" y="168" fill="#ffcf70" font-size="13" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">1 byte</text>
+<text x="560" y="186" fill="#8b8b94" font-size="12.5">SM89+ · forward pass</text>
+<text x="32" y="230" fill="#fafafa" font-size="14" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">FP8 E5M2</text>
+<rect x="170" y="212" width="19" height="26" rx="3" fill="#ef4444" fill-opacity="0.3" stroke="#ef4444"/>
+<rect x="192" y="212" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="214" y="212" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="236" y="212" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="258" y="212" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="280" y="212" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="302" y="212" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<rect x="324" y="212" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<text x="560" y="224" fill="#ffcf70" font-size="13" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">1 byte</text>
+<text x="560" y="242" fill="#8b8b94" font-size="12.5">SM89+ · gradients</text>
+<text x="32" y="286" fill="#fafafa" font-size="14" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">FP4 E2M1</text>
+<rect x="170" y="268" width="19" height="26" rx="3" fill="#ef4444" fill-opacity="0.3" stroke="#ef4444"/>
+<rect x="192" y="268" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="214" y="268" width="19" height="26" rx="3" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<rect x="236" y="268" width="19" height="26" rx="3" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<text x="560" y="280" fill="#ffcf70" font-size="13" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">½ byte + scales</text>
+<text x="560" y="298" fill="#8b8b94" font-size="12.5">Blackwell</text>
+<text x="32" y="342" fill="#fafafa" font-size="14" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">NF4</text>
+<rect x="170" y="324" width="19" height="26" rx="3" fill="#93c5fd" fill-opacity="0.3" stroke="#93c5fd"/>
+<rect x="192" y="324" width="19" height="26" rx="3" fill="#93c5fd" fill-opacity="0.3" stroke="#93c5fd"/>
+<rect x="214" y="324" width="19" height="26" rx="3" fill="#93c5fd" fill-opacity="0.3" stroke="#93c5fd"/>
+<rect x="236" y="324" width="19" height="26" rx="3" fill="#93c5fd" fill-opacity="0.3" stroke="#93c5fd"/>
+<text x="268" y="342" fill="#8b8b94" font-size="12.5">an index into 16 fixed values</text>
+<text x="560" y="336" fill="#ffcf70" font-size="13" font-weight="600" font-family="JetBrains Mono, ui-monospace, monospace">½ byte + scales</text>
+<text x="560" y="354" fill="#8b8b94" font-size="12.5">every supported GPU · storage only</text>
+<rect x="170" y="386" width="12" height="12" rx="2" fill="#ef4444" fill-opacity="0.3" stroke="#ef4444"/>
+<text x="190" y="397" fill="#c9c9cf" font-size="12.5">sign</text>
+<rect x="340" y="386" width="12" height="12" rx="2" fill="#ffaf10" fill-opacity="0.3" stroke="#ffaf10"/>
+<text x="360" y="397" fill="#c9c9cf" font-size="12.5">exponent: range</text>
+<rect x="510" y="386" width="12" height="12" rx="2" fill="#10b981" fill-opacity="0.3" stroke="#10b981"/>
+<text x="530" y="397" fill="#c9c9cf" font-size="12.5">mantissa: precision</text>
+</svg>

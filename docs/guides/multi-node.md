@@ -12,7 +12,7 @@ In multi-node training:
 
 ## Setup
 
-### 1. Start the Ray Cluster
+### 1. Start the Ray cluster
 
 On your head node (the main machine), start Ray:
 
@@ -30,7 +30,7 @@ ray start --address='<head-node-ip>:6379'
 
 Replace `<head-node-ip>` with the IP address the head node printed.
 
-### 2. Configure Your Training
+### 2. Configure your training
 
 Add a `distributed` section to your training config:
 
@@ -57,7 +57,7 @@ The options (also in the [config reference](../reference/config.md#multi-node-di
 - `gpus_per_node`: GPUs per node (leave at 0 to use `gpus` from the main config)
 - `worker_output_dir`: optional directory for worker-local data (defaults to `/tmp/surogate-{run_name}`)
 
-### 3. Run Training
+### 3. Run training
 
 Start training from the head node:
 
@@ -72,23 +72,23 @@ Surogate detects the `distributed` section ([`surogate sft`](../reference/cli.md
 4. All nodes synchronize before initializing NCCL.
 5. Training runs, with gradients synchronized across nodes.
 
-## How It Works
+## How it works
 
-### Data Sharding
+### Data sharding
 
 Each node processes a different part of your dataset:
 - Training data is split automatically: node 0 gets samples 0, N, 2N, ...; node 1 gets samples 1, N+1, 2N+1, ...
 - Each node tokenizes only its shard, which saves memory and runs in parallel.
 - Validation data is replicated on all nodes, so metrics are consistent.
 
-### Model Synchronization
+### Model synchronization
 
 - All nodes start with identical model weights.
 - During training, each node computes gradients on its local data.
 - NCCL synchronizes gradients across nodes after each training step.
 - Every node applies the same optimizer update, so the weights stay in sync.
 
-### Network Communication
+### Network communication
 
 Surogate configures NCCL for you:
 - It uses InfiniBand/RoCE when available, for maximum bandwidth.
@@ -114,7 +114,7 @@ Step 1/1000 | Loss: 2.2891 | Norm: 1.18 | LR: 2.00e-05 | 2.31s | 226926 tok/s
 
 The logged metrics are averaged across all nodes.
 
-## Checkpointing and Export
+## Checkpointing and export
 
 - Only node 0 saves checkpoints and exports the final model.
 - All nodes take part in checkpoint synchronization (NCCL barriers).
@@ -123,21 +123,21 @@ The logged metrics are averaged across all nodes.
 
 ## Troubleshooting
 
-### Connection Issues
+### Connection issues
 
 If nodes can't communicate:
 1. Check that firewall rules allow traffic on the required ports.
 2. Check that all nodes can reach each other: `ping <node-ip>`.
 3. Read the NCCL logs in `/tmp/nccl_debug_node_*.log` (if debug is enabled).
 
-### Performance Tips
+### Performance tips
 
 - Use InfiniBand or other high-bandwidth networking.
 - Give all nodes identical GPU configurations.
 - Put `worker_output_dir` on a shared filesystem (NFS, Lustre) so tokenized data is cached across runs.
 - Increase `gradient_accumulation_steps` to communicate less often.
 
-### Ray Cluster Management
+### Ray cluster management
 
 View cluster status:
 ```bash
@@ -149,7 +149,7 @@ Stop all Ray processes:
 ray stop
 ```
 
-## Example: Training Llama 3.1 8B on 2 Nodes
+## Example: training Llama 3.1 8B on 2 nodes
 
 ```yaml
 # config.yaml

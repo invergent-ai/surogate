@@ -2,7 +2,7 @@
 
 With several GPUs you can train faster and fit larger models and datasets. Surogate splits the work across GPUs with data parallelism and tuned communication patterns.
 
-## Training Models That Don't Fit on a Single GPU
+## Training models that don't fit on a single GPU
 
 Surogate's ZeRO implementation (stages 1-3), together with [CPU offloading](offloading.md), lets you train models that need more memory than one GPU has. There are limits, though.
 
@@ -21,7 +21,7 @@ Combine ZeRO with CPU offloading (`offload_optimizer`, `offload_master`, `offloa
 
 **Note:** For models whose base weights alone exceed single-GPU memory, use [Dispatch Pipeline Parallelism (dispatch-PP)](dispatch-pp.md). It is a model-parallel mode that streams the base weights from pinned CPU memory per stage and passes activations between GPUs through host memory, so it works on PCIe-only boxes without NVLink/P2P. (Classic tensor parallelism, which splits weights across GPUs during computation, needs a fast GPU-to-GPU interconnect.)
 
-## Multi-Threading vs Multiprocessing
+## Multi-Threading vs multiprocessing
 
 On a single node there are two ways to drive several GPUs:
 
@@ -31,17 +31,17 @@ On a single node there are two ways to drive several GPUs:
 
 Surogate supports both, but it is tuned for the multi-threaded setup and its direct communication.
 
-## Data Parallelism with ZeRO-1
+## Data parallelism with ZeRO-1
 
 On multiple GPUs, Surogate shards optimizer states (ZeRO-1) by default. This beats traditional Distributed Data Parallel (DDP) with replicated optimizer states in every case: it uses less memory and doesn't add communication.
 
 The model is replicated on each GPU and the input data is split across them. Each GPU processes its share of the data, computes gradients, and then synchronizes gradients with the other GPUs before the parameters are updated.
 
-## Kernel Fusion and Communication Optimization
+## Kernel fusion and communication optimization
 
 To save memory bandwidth and run faster, Surogate fuses kernels aggressively.
 
-### Fused Operations
+### Fused operations
 
 To avoid needless round trips to device memory, Surogate fuses every run of successive operations that contains neither a global reduction nor a matrix multiplication. The main fusions:
 
@@ -52,18 +52,18 @@ To avoid needless round trips to device memory, Surogate fuses every run of succ
 
 Together these cut memory traffic and raise training throughput, most of all in [FP8](precision-and-recipes.md#fp8-hybrid).
 
-## LM-Head and Embeddings: Replication Strategy
+## LM-Head and embeddings: replication strategy
 
 Language models have a large vocabulary, so the LM-head (language modeling head) costs far more compute and communication than a regular transformer block. Surogate handles this imbalance with a dedicated strategy.
 
-### Replication Instead of Sharding
+### Replication instead of sharding
 
 Surogate replicates the LM-head and token embeddings on each GPU instead of sharding them across workers. This has two advantages:
 
 - **Less frequent synchronization**: LM-head gradients only need to be synchronized at the last gradient accumulation step, not at every step.
 - **Better communication overlap**: the LM-head sits in its own buffer, apart from the double-buffered transformer blocks, so its gradient communication can overlap with computation in the backward pass.
 
-### Communication Overlap Strategies
+### Communication overlap strategies
 
 During the last backward pass:
 
@@ -72,11 +72,11 @@ During the last backward pass:
 
 The more you chunk gradient accumulation, the less this helps, because gradient communication can only start in the last chunk.
 
-### Token Embeddings Limitation
+### Token embeddings limitation
 
 For token embeddings, the next operation after the backward pass is the global norm reduction of the gradients. There is no computation to overlap with that communication, so its latency can't be hidden.
 
-## Configuration Parameters
+## Configuration parameters
 
 ### `gpus`
 
@@ -156,7 +156,7 @@ Example:
 shard_gradients: true
 ```
 
-## Advanced Options
+## Advanced options
 
 For finer control over multi-GPU communication and memory (all listed in the [config reference](../reference/config.md#multi-gpu-training-zero-options)):
 

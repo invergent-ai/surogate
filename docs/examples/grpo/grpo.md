@@ -17,4 +17,4 @@ The [reverse-text SFT recipe](../../../examples/sft/reverse-text-qwen3.yaml) is 
 separate demonstration of split prompt/completion columns and automatic adapter
 merging; you don't need it for this GRPO task.
 
-Next: [RL Training (GRPO)](../../guides/rl-training.md) explains the three-part architecture and each launch mode.
+Next: [GRPO training](../../guides/rl-training.md) explains the three-part architecture and each launch mode.

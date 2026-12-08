@@ -5,7 +5,13 @@ prefer a *chosen* response over a *rejected* one for the same prompt. It learns 
 directly, with no reward model and no rollouts. You supply a static dataset of `{prompt, chosen,
 rejected}` triples and run a single command.
 
-## 1) Prepare preference data
+New to preference training? [Preference training, from zero](../learn/preference-training.md) explains what DPO learns from each pair.
+
+## Run it
+
+<!-- steps -->
+
+### Prepare preference data
 
 A `type: preference` dataset has three required fields per row. `prompt` can be a
 string or a chat `messages` list, and `chosen`/`rejected` are the two competing assistant
@@ -26,7 +32,7 @@ The loss covers only the response tokens. Minimal pairs, where `chosen` and
 `rejected` differ by as little as a single word, give the cleanest signal: the model
 learns the preferred token instead of incidental differences in style or length.
 
-## 2) Write a config
+### Write a config
 
 ```yaml
 # dpo.yaml
@@ -38,7 +44,7 @@ lora_rank: 16
 lora_alpha: 32
 lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
 
-recipe: fp8-hybrid
+recipe: fp8_hybrid
 optimizer: adamw_8bit
 learning_rate: 5.0e-7
 lr_scheduler_type: constant
@@ -69,7 +75,7 @@ the same micro-batch as the policy. This keeps FP8 activation scaling aligned wi
 the policy forward. `reference_free: true` skips that extra reference forward. The
 `loss:` keys are listed under [DPO Settings](../reference/config.md#dpo-settings).
 
-## 3) Run
+### Run
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 surogate dpo dpo.yaml
@@ -78,7 +84,7 @@ CUDA_VISIBLE_DEVICES=0 surogate dpo dpo.yaml
 For multiple GPUs, set `gpus: N`. Surogate shards distinct pairs across the GPUs
 (data-parallel) and averages the gradients. The [`dpo` command](../reference/cli.md#dpo) lists its options.
 
-## 4) What to expect
+### Check the first steps
 
 ```
 step=0 dpo_loss=0.6931 acc=0.000 margin=0.0000 ...
@@ -92,7 +98,7 @@ step=1 dpo_loss=0.6871 acc=1.000 margin=0.0121 ...
 - As training proceeds, `dpo_loss` decreases, `margin` goes positive, and `acc`
   (fraction of pairs with `margin > 0`) rises toward 1.0.
 
-## 5) Outputs
+### Find the outputs
 
 - `output_dir/step_{:08}/adapter_model.safetensors`: LoRA checkpoints at `save_steps`;
   older checkpoints are removed according to `save_total_limit`.

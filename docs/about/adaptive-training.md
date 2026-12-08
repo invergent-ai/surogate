@@ -4,7 +4,7 @@ Surogate watches your training run as it happens and tells you what to fix when 
 
 Most of the system is **always on** and needs no configuration. Three optional features each take a single flag to enable.
 
-## Quick Start
+## Quick start
 
 To enable the full adaptive system, add these flags to your training YAML:
 
@@ -17,17 +17,17 @@ epoch_adjustment: true     # Scale epochs to Chinchilla-optimal token budget
 
 Everything else (phase detection, plateau detection, gradient tracking, MoE monitoring and the cross-component advisor) runs automatically. The flags are also listed under [Training Diagnostics & Automation](../reference/config.md#training-diagnostics--automation) in the config reference.
 
-## Training Advisor
+## Training advisor
 
 The **TrainingAdvisor** sits at the center of the adaptive system. It combines signals from all the other components, so it can make recommendations that no single component could make on its own.
 
 For example, LossGuard detects a loss spike and cuts the LR. If MoEMonitor shows routing collapse at the same time, though, the right fix is `router_aux_loss_coef`, and lowering the LR will not help. The TrainingAdvisor catches this case.
 
-### Advisory Rules
+### Advisory rules
 
 The advisor runs 6 cross-signal checks on every training step:
 
-#### Rule 1: Plateau with High LR
+#### Rule 1: plateau with high LR
 
 **Detects:** loss has plateaued and gradients are flat, but the LR is still high.
 
@@ -39,7 +39,7 @@ while LR=2.00e-04 is still high. Consider reducing learning rate or adjusting sc
 
 **What to do:** reduce `learning_rate` or switch to a schedule that decays faster.
 
-#### Rule 2: Divergence from MoE Routing Collapse
+#### Rule 2: divergence from MoE routing collapse
 
 **Detects:** training is diverging with rising gradients AND MoE routing is unhealthy.
 
@@ -52,7 +52,7 @@ utilization=40%). Fix routing first — increase router_aux_loss_coef rather tha
 
 **What to do:** increase `router_aux_loss_coef` (for example 0.01 → 0.05). Do NOT reduce the LR first.
 
-#### Rule 3: Gradient Vanishing
+#### Rule 3: gradient vanishing
 
 **Detects:** training looks like it is converging, but gradients are shrinking and loss improvement is stalling.
 
@@ -65,7 +65,7 @@ Consider increasing learning rate or reducing weight decay.
 
 **What to do:** try raising `learning_rate` slightly, or reduce `weight_decay`.
 
-#### Rule 4: Loss Spike Correlated with MoE Issues
+#### Rule 4: loss spike correlated with MoE issues
 
 **Detects:** LossGuard triggered recently AND MoE expert utilization dropped.
 
@@ -78,7 +78,7 @@ Routing instability is likely the root cause — increase router_aux_loss_coef b
 
 **What to do:** increase `router_aux_loss_coef` before you change the LR.
 
-#### Rule 5: LR Reductions Not Helping
+#### Rule 5: LR reductions not helping
 
 **Detects:** LossGuard has applied 2+ permanent LR reductions, but training still isn't converging.
 
@@ -91,7 +91,7 @@ check data quality, batch size, or model architecture.
 
 **What to do:** the LR is probably not the problem. Check your dataset for quality issues, try a different batch size, or reconsider the model architecture.
 
-#### Rule 6: Warmup Too Short
+#### Rule 6: warmup too short
 
 **Detects:** loss is still dropping steeply when warmup ends (checked once).
 
@@ -107,7 +107,7 @@ as warmup ends at step 200. Consider increasing warmup_steps from 200 to ~300.
 
 Each advisor rule has a per-category cooldown (default: 200 steps) to keep the logs readable. A rule fires at most once per cooldown period.
 
-## Training Phases
+## Training phases
 
 The **PhaseDetector** puts your run into one of five phases by comparing the older and newer halves of a rolling loss window:
 
@@ -134,7 +134,7 @@ The current phase is also sent to wandb/Aim as the `phase` field of `StepMetrics
 - Improvement < -1% (loss increasing) → DIVERGING
 - Coefficient of variation > 15% → UNSTABLE
 
-## Plateau Detection
+## Plateau detection
 
 The **PlateauDetector** watches for loss that has stopped improving and logs a warning when the stall persists:
 
@@ -146,7 +146,7 @@ Consider adjusting learning rate or stopping early.
 
 To avoid noise, it uses patience (3 consecutive checks) and a cooldown (200 steps between warnings). It only warns; it takes no action.
 
-## Gradient Tracking
+## Gradient tracking
 
 The **GradientTracker** keeps a short rolling window (default: 20 steps) of gradient norms and computes:
 
@@ -168,13 +168,13 @@ Consider reducing learning rate.
 
 Because the threshold uses the relative trend (trend / mean), it does not depend on scale: it works the same whether your gradient norms are 0.01 or 100.
 
-## Loss Guard (Auto LR Reduction)
+## Loss guard (auto LR reduction)
 
 **Config:** `auto_lr_reduction: true`
 
 The **LossGuard** detects loss spikes and gradient explosions and lowers the learning rate for you, in two stages:
 
-### Detection Criteria
+### Detection criteria
 
 | Anomaly            | Trigger                                              |
 | ------------------ | ---------------------------------------------------- |
@@ -182,7 +182,7 @@ The **LossGuard** detects loss spikes and gradient explosions and lowers the lea
 | Gradient explosion | Gradient norm > 10× rolling mean OR > 100 (absolute) |
 | Non-finite values  | `inf` or `nan` in loss or gradient norm              |
 
-### Escalation Policy
+### Escalation policy
 
 ```
 Normal → Temporary Override → Temporary Override → Permanent Reduction
@@ -204,7 +204,7 @@ Auto LR reduction: gradient explosion at step 2400 (loss=3.2100, grad_norm=145.2
 LR: 2.00e-04 -> 1.00e-04 (permanent) [reduction 1/5]
 ```
 
-### How the Temporary Override Works
+### How the temporary override works
 
 A temporary override blends back into the schedule smoothly:
 
@@ -217,11 +217,11 @@ LR ─────────┐
 
 A brief anomaly therefore does not cost you a permanent LR cut.
 
-## MoE Routing Health
+## MoE routing health
 
 The **MoEMonitor** tracks MoE routing metrics over a rolling window and warns when routing degrades. It is always on, and does nothing for dense (non-MoE) models.
 
-### Warning Types
+### Warning types
 
 | Warning           | Trigger                    | Log Prefix                       |
 | ----------------- | -------------------------- | -------------------------------- |
@@ -231,7 +231,7 @@ The **MoEMonitor** tracks MoE routing metrics over a rolling window and warns wh
 | Expert collapse   | `expert_utilization` < 50% | `[MoE] Expert collapse risk`     |
 | Aux-loss spike    | `aux_loss` > mean + 3σ     | `[MoE] Aux-loss spike`           |
 
-### Routing Diagnostics
+### Routing diagnostics
 
 The monitor exposes a structured health report through `get_routing_diagnostics()`, which the TrainingAdvisor combines with its other signals:
 
@@ -245,7 +245,7 @@ The monitor exposes a structured health report through `get_routing_diagnostics(
 
 For more details on MoE metrics and tuning, see [Mixture-of-Experts Models](../guides/moe.md).
 
-## Least-Loaded Expert Parallelism (LLEP)
+## Least-Loaded expert parallelism (LLEP)
 
 Well-trained MoE models naturally route tokens unevenly: some experts specialise in particular domains and receive far more tokens than others. That is good for model quality, but standard Expert Parallelism (EP) assumes a balanced load. When routing is skewed, the GPU hosting the busiest experts becomes a bottleneck. Latency spikes, memory use grows, and in extreme cases the overloaded GPU runs out of memory.
 
@@ -253,7 +253,7 @@ Well-trained MoE models naturally route tokens unevenly: some experts specialise
 
 LLEP turns on automatically when `ep_size > 1` and routing imbalance crosses a configurable threshold.
 
-### How LLEP Works
+### How LLEP works
 
 At each MoE layer, LLEP looks at the per-GPU token load across the EP group:
 
@@ -286,13 +286,13 @@ ep_load_balance_threshold: 1.3   # activate LLEP when max/mean > 1.3 (default)
 
 | Value | Behaviour |
 | --- | --- |
-| `1.0` | Always active — LPT scheduling runs every layer regardless of balance |
-| `1.3` | Default — activates only when meaningful imbalance is present |
-| `2.0+` | Conservative — only triggers under severe imbalance |
+| `1.0` | Always active: LPT scheduling runs every layer regardless of balance |
+| `1.3` | Default. Activates only when meaningful imbalance is present |
+| `2.0+` | Conservative: only triggers under severe imbalance |
 
 For post-training and fine-tuning on domain-specific data, where experts specialise most, use `1.0` or `1.3`. For pre-training, where routing is more uniform, `1.3` is a safe default.
 
-### Performance Characteristics
+### Performance characteristics
 
 LLEP is most effective when:
 
@@ -300,11 +300,11 @@ LLEP is most effective when:
 - **Batch size is large**: larger batches fill per-GPU capacity, so spreading the load evenly pays off more. With smaller batches, the communication overhead may outweigh the benefit.
 - **Model hidden size is large**: larger GEMMs are more compute-efficient, so the cost of weight transfers is easier to amortise.
 
-With perfectly balanced routing, LLEP adds very little overhead: below the threshold it falls back to standard EP automatically.
+With perfectly balanced routing, LLEP adds little overhead: below the threshold it falls back to standard EP automatically.
 
 **Sticky plans and prefetch.** LLEP recomputes the expert placement every `ep_plan_refresh_interval` forward dispatches per layer (default 16), not every step. Any placement gives exact results for any batch (routing counts only affect how well balanced it is). Between refreshes, LLEP therefore skips the per-layer imbalance all-reduce and the LPT computation entirely, and prefetches the next layer's foreign expert weights while the current layer computes, in both forward and backward. In practice, the hot experts stay the same across adjacent steps, so using a slightly stale plan costs almost nothing, and the next refresh corrects any drift. Under `cpu_training`, foreign expert weights are fetched directly from the shared pinned host masters, and expert LoRA gradients are sent back to their owner ranks. Training stays mathematically exact.
 
-### Relationship to MoEMonitor Warnings
+### Relationship to MoEMonitor warnings
 
 The MoEMonitor and LLEP do different jobs. MoEMonitor detects *training-level* routing problems (collapse, instability), while LLEP handles *system-level* load imbalance in the background.
 
@@ -312,14 +312,14 @@ If you see MoEMonitor warnings while using EP, read them with LLEP in mind:
 
 | Warning | With LLEP active | Recommended action |
 | --- | --- | --- |
-| `[MoE] Routing imbalance` | Normal — LLEP is redistributing work | No action needed; monitor if imbalance grows |
-| `[MoE] Severe routing imbalance` | LLEP may be saturated; very extreme skew | Lower `ep_load_balance_threshold` to `1.0`, check `router_aux_loss_coef` |
+| `[MoE] Routing imbalance` | Normal: LLEP is redistributing work | No action needed; monitor if imbalance grows |
+| `[MoE] Severe routing imbalance` | LLEP may be saturated; extreme skew | Lower `ep_load_balance_threshold` to `1.0`, check `router_aux_loss_coef` |
 | `[MoE] Expert collapse risk` | Routing collapse, not a load problem | Increase `router_aux_loss_coef`; LLEP cannot fix collapse |
 | `[Advisor] MoE routing collapse driving divergence` | Training instability | Fix `router_aux_loss_coef` first; LLEP is a throughput tool, not a stability fix |
 
 LLEP is built to tolerate and exploit natural expert specialisation. It cannot fix genuine router collapse; use `router_aux_loss_coef` and `router_z_loss_coef` for that.
 
-### LLEP with QLoRA and Expert Offloading
+### LLEP with QLoRA and expert offloading
 
 LLEP works with all QLoRA variants (see the [QLoRA guide](../guides/qlora.md)). With `qlora_offload_experts: true`, each GPU offloads only its local expert shard to CPU, and spilled experts are fetched on demand during LLEP redistribution:
 
@@ -338,7 +338,7 @@ qlora_offload_experts: true
 See [Expert Parallelism](../guides/moe.md#expert-parallelism-ep) for the full EP configuration reference.
 
 
-## Early Stopping
+## Early stopping
 
 **Config:** `early_stop: true`
 
@@ -351,7 +351,7 @@ The **EarlyStopping** module checks four independent criteria and stops training
 | Sustained divergence | Every step      | DIVERGING phase for 200+ consecutive steps      |
 | Sustained plateau    | Every step      | PLATEAU phase for 500+ consecutive steps        |
 
-### Convergence Score
+### Convergence score
 
 The convergence score combines two signals:
 
@@ -360,7 +360,7 @@ The convergence score combines two signals:
 
 A score > 0.85 means the model has largely stopped learning. If that holds for 5 consecutive evals, training stops.
 
-### Compute Efficiency
+### Compute efficiency
 
 This check uses the Chinchilla `6N` approximation (FLOPs/token = 6 × model parameters) to estimate loss reduction per FLOP. Once that drops below 50% of the peak efficiency seen during the run, more compute is unlikely to help.
 
@@ -371,7 +371,7 @@ Early stopping at step 15000: compute efficiency collapsed
 (current 1.23e-15 < 50% of peak 4.56e-15)
 ```
 
-## Recommended Corrective Actions
+## Recommended corrective actions
 
 | Log Message                                         | Meaning                           | Recommended Action                                      |
 | --------------------------------------------------- | --------------------------------- | ------------------------------------------------------- |
@@ -383,7 +383,7 @@ Early stopping at step 15000: compute efficiency collapsed
 | `Auto LR override: loss spike`                      | Transient anomaly                 | Usually self-resolves with the temporary override       |
 | `Auto LR reduction: ... (permanent)`                | Repeated anomalies                | Training may need fundamental changes                   |
 | `[MoE] Expert collapse risk`                        | Most tokens to few experts        | Increase `router_aux_loss_coef`, enable `train_router`  |
-| `[MoE] Severe routing imbalance`                    | Very uneven expert load           | Increase `router_aux_loss_coef`                         |
+| `[MoE] Severe routing imbalance`                    | Highly uneven expert load         | Increase `router_aux_loss_coef`                         |
 | `[MoE] Aux-loss spike`                              | Router destabilising              | Increase `router_z_loss_coef`                           |
 | `[Advisor] Plateau with flat gradients`             | LR too high for plateau           | Reduce `learning_rate`                                  |
 | `[Advisor] MoE routing collapse driving divergence` | Routing is the root cause         | Fix `router_aux_loss_coef` before LR                    |
@@ -396,7 +396,7 @@ Early stopping at step 15000: compute efficiency collapsed
 | `Early stopping at step N: sustained divergence`    | Unrecoverable failure             | Fix hyperparameters and restart                         |
 | `Early stopping at step N: sustained plateau`       | Permanently stalled               | Training has stalled, stop and evaluate                 |
 
-## Chinchilla Token Budget (only for Pre-Training)
+## Chinchilla token budget (only for Pre-Training)
 
 **Config:** `epoch_adjustment: true`
 
@@ -420,9 +420,9 @@ Epoch adjustment: 3 -> 5 epochs (Chinchilla budget 12.0B tokens, dataset 2.4B to
 
 This only happens when `max_steps` is not set explicitly.
 
-## Configuration Reference
+## Configuration reference
 
-### Config Flags
+### Config flags
 
 | Option              | Type | Default | Description                                         |
 | ------------------- | ---- | ------- | --------------------------------------------------- |
@@ -431,7 +431,7 @@ This only happens when `max_steps` is not set explicitly.
 | `epoch_adjustment`  | bool | `false` | Adjust epochs to Chinchilla-optimal token budget    |
 
 
-## See Also
+## See also
 
 - [Training Metrics & Monitoring](../guides/metrics.md): every metric logged during training
 - [Debugging Training Issues](../guides/debugging.md): what to do when the advisor's fixes are not enough

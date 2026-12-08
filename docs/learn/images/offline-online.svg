@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 330" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Helvetica, Arial, sans-serif">
+  <title>DPO learns offline from a fixed file of answer pairs; GRPO learns online from answers the model writes during training</title>
+  <defs>
+    <marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" fill="#ffaf10"/></marker>
+  </defs>
+  <rect width="960" height="330" rx="14" fill="#0f0f11"/>
+  <!-- offline -->
+  <g transform="translate(32 32)">
+    <text fill="#ffaf10" font-size="13" font-weight="600" letter-spacing="1.2" y="12">OFFLINE · DPO</text>
+    <text fill="#fafafa" font-size="16" font-weight="600" y="34">Learns from answers someone already wrote</text>
+    <rect y="58" width="150" height="150" rx="10" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)"/>
+    <text x="16" y="82" fill="#8b8b94" font-size="12" letter-spacing="1">pairs.jsonl</text>
+    <g font-size="12" font-family="JetBrains Mono, ui-monospace, monospace">
+      <rect x="16" y="96" width="56" height="20" rx="4" fill="rgba(16,185,129,0.18)"/><text x="44" y="110" fill="#10b981" text-anchor="middle">chosen</text>
+      <rect x="78" y="96" width="56" height="20" rx="4" fill="rgba(239,68,68,0.15)"/><text x="106" y="110" fill="#ef4444" text-anchor="middle">rejected</text>
+      <rect x="16" y="124" width="56" height="20" rx="4" fill="rgba(16,185,129,0.18)"/><text x="44" y="138" fill="#10b981" text-anchor="middle">chosen</text>
+      <rect x="78" y="124" width="56" height="20" rx="4" fill="rgba(239,68,68,0.15)"/><text x="106" y="138" fill="#ef4444" text-anchor="middle">rejected</text>
+      <rect x="16" y="152" width="56" height="20" rx="4" fill="rgba(16,185,129,0.18)"/><text x="44" y="166" fill="#10b981" text-anchor="middle">chosen</text>
+      <rect x="78" y="152" width="56" height="20" rx="4" fill="rgba(239,68,68,0.15)"/><text x="106" y="166" fill="#ef4444" text-anchor="middle">rejected</text>
+    </g>
+    <text x="16" y="194" fill="#8b8b94" font-size="12">fixed before training</text>
+    <path d="M154 133h58" stroke="#ffaf10" stroke-width="1.5" marker-end="url(#o)"/>
+    <rect x="216" y="58" width="196" height="150" rx="10" fill="#1b1b1e" stroke="#ffaf10" stroke-opacity="0.6"/>
+    <text x="232" y="84" fill="#fafafa" font-size="14.5" font-weight="600">The model</text>
+    <text x="232" y="110" fill="#10b981" font-size="13">↑ the chosen answer</text>
+    <text x="232" y="130" fill="#ef4444" font-size="13">↓ the rejected one</text>
+    <text x="232" y="158" fill="#c9c9cf" font-size="12.5">measured against a frozen</text>
+    <text x="232" y="174" fill="#c9c9cf" font-size="12.5">copy of where it started</text>
+    <text x="232" y="194" fill="#8b8b94" font-size="12">(the reference; dpo_beta)</text>
+    <text y="244" fill="#c9c9cf" font-size="13.5">One pass over the file. The model never writes anything.</text>
+    <text y="264" fill="#c9c9cf" font-size="13.5">It can only lean toward answers that are already in it.</text>
+  </g>
+  <line x1="476" y1="40" x2="476" y2="296" stroke="rgba(255,255,255,0.08)"/>
+  <!-- online -->
+  <g transform="translate(508 32)">
+    <text fill="#ffaf10" font-size="13" font-weight="600" letter-spacing="1.2" y="12">ONLINE · GRPO (RL)</text>
+    <text fill="#fafafa" font-size="16" font-weight="600" y="34">Learns from answers it writes as it trains</text>
+    <rect x="0" y="58" width="180" height="62" rx="10" fill="#1b1b1e" stroke="#ffaf10" stroke-opacity="0.6"/>
+    <text x="90" y="86" fill="#fafafa" font-size="14.5" font-weight="600" text-anchor="middle">The model</text>
+    <text x="90" y="105" fill="#8b8b94" font-size="12" text-anchor="middle">writes 8 answers</text>
+    <rect x="240" y="58" width="180" height="62" rx="10" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)"/>
+    <text x="330" y="86" fill="#fafafa" font-size="14.5" font-weight="600" text-anchor="middle">Your reward</text>
+    <text x="330" y="105" fill="#8b8b94" font-size="12" text-anchor="middle">scores each one</text>
+    <rect x="120" y="148" width="180" height="62" rx="10" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)"/>
+    <text x="210" y="176" fill="#fafafa" font-size="14.5" font-weight="600" text-anchor="middle">Update</text>
+    <text x="210" y="195" fill="#8b8b94" font-size="12" text-anchor="middle">toward the better ones</text>
+    <g stroke="#ffaf10" stroke-width="1.5" fill="none" marker-end="url(#o)">
+      <path d="M184 89h50"/><path d="M380 124 L 302 168"/><path d="M120 179 C 60 179, 60 130, 80 124"/>
+    </g>
+    <text y="244" fill="#c9c9cf" font-size="13.5">Every step uses fresh answers from the current model.</text>
+    <text y="264" fill="#c9c9cf" font-size="13.5">It can find answers nobody wrote down.</text>
+  </g>
+</svg>

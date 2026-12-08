@@ -82,7 +82,7 @@ extensions, so test their adapter before advertising those capabilities through 
 | `GET` | `/health` | Process health; also answers while a model sleeps. `503` once an inference engine has stopped (see below) |
 | `GET` | `/kv_stats` | Cache memory use and active or waiting requests per model |
 | `GET` | `/metrics` | Prometheus counters and gauges for throughput, requests, KV, weights, and sleep state |
-| `POST` | `/v1/embeddings` | Embeddings — served by `surogate serve --embed`, a separate process |
+| `POST` | `/v1/embeddings` | Embeddings, served by `surogate serve --embed`, a separate process |
 
 On a server with several models, add `?model=NAME` to sleep, wake, sleep-state, and adapter
 management requests to select the model.
@@ -105,7 +105,7 @@ The request log still records the request as `request_done` with `finish_reason:
 A generation that the server cancels for any other reason is answered the same way, with `500`
 and error code `generation_cancelled` (an `api_error` on Messages).
 
-## Chat Completions
+## Chat completions
 
 ### Supported request fields
 
@@ -419,7 +419,7 @@ Multi-token choices, including choices that share prefixes, are supported.
 Fields are evaluated independently. Use ordinary structured output when one field should depend
 on another. This mode accepts a flat object with 1–64 required properties, each a boolean or an
 enum of up to 256 distinct scalar values. Set `additionalProperties: false`. Nested objects,
-arrays, optional fields, references, and other schema constraints return HTTP `400`. Very long
+arrays, optional fields, references, and other schema constraints return HTTP `400`. Long
 choices or large combined schemas can exceed the request limit; shorten them or split the request.
 
 Classification always chooses the highest-probability value. `temperature` follows the normal
@@ -684,7 +684,7 @@ curl http://127.0.0.1:8080/v1/responses \
   -d '{"model":"qwen3.6-27b","input":"Suggest three easy vegetarian dinners.","store":false}'
 ```
 
-## Anthropic Messages
+## Anthropic messages
 
 `POST /v1/messages` and `POST /v1/messages/count_tokens` support Anthropic-style requests,
 including streaming and a top-level `system` prompt. Point your Anthropic client at

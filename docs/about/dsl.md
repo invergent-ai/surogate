@@ -2,7 +2,7 @@
 title: "DSL Language"
 ---
 
-## Table of Contents
+## Table of contents
 
 1. [Introduction](#1-introduction)
 2. [Python Decorator Syntax](#2-python-decorator-syntax)
@@ -26,7 +26,7 @@ title: "DSL Language"
 
 The Module DSL lets you define neural network architectures in Python, with decorators and explicit computation graphs. It compiles to a JSON IR that Surogate's C++/CUDA execution engine runs. For where it sits in the engine, see [How Surogate Works](how-it-works.md).
 
-### 1.2 Design Goals
+### 1.2 Design goals
 
 1. **Python-native**: Uses standard Python class syntax with decorators and type annotations
 2. **Explicit computation**: Forward graphs are explicitly defined using a graph builder API (backward graphs are not compiled yet; see Section 11)
@@ -53,9 +53,9 @@ The Module DSL lets you define neural network architectures in Python, with deco
 
 ---
 
-## 2. Python Decorator Syntax
+## 2. Python decorator syntax
 
-### 2.1 Core Decorators
+### 2.1 Core decorators
 
 The DSL uses Python class decorators to define neural network components:
 
@@ -68,7 +68,7 @@ from surogate.dsl import module, block, model, primitive, param, forward, backwa
 @primitive    # Define a CUDA kernel wrapper
 ```
 
-### 2.2 Parameter Decorators
+### 2.2 Parameter decorators
 
 ```python
 from surogate.dsl import param, Param, tied_to, save
@@ -83,7 +83,7 @@ Param(Tensor["C", "D"])          # Class attribute style for parameters
 - `@save(...)` can be placed either above or below `@forward` (both orders work).
 - The compiled `forward.save` list is the union of decorator directives and any explicit `g.save(...)` calls in the `graph()` context (Section 8.14).
 
-### 2.3 HuggingFace Decorators
+### 2.3 HuggingFace decorators
 
 ```python
 from surogate.dsl import hf_config, hf_mapping, hf_export
@@ -94,7 +94,7 @@ from surogate.dsl import hf_config, hf_mapping, hf_export
 @hf_export(...)  # Export mapping
 ```
 
-### 2.4 Module Structure Decorators
+### 2.4 Module structure decorators
 
 ```python
 from surogate.dsl import abstract, extends
@@ -105,9 +105,9 @@ from surogate.dsl import abstract, extends
 
 ---
 
-## 3. Type System
+## 3. Type system
 
-### 3.1 Tensor Type Annotations
+### 3.1 Tensor type annotations
 
 Tensor shapes are annotated using the `Tensor` subscript syntax:
 
@@ -128,7 +128,7 @@ Tensor["B", "T", "fp8_e4m3"]             # FP8 E4M3 tensor
 **Note**: Annotations typically use string dimensions (e.g., `"B"`, `"T"`, `"C"`) because Python evaluates type hints at class definition time before `self` is available.
 The implementation also accepts `Dim`, `DimExpr`, and integer dimensions inside `Tensor[...]`, but method annotations generally cannot reference `self` (e.g., `Tensor[self.C]` will not work).
 
-### 3.2 Supported Dtypes
+### 3.2 Supported dtypes
 
 | Dtype      | Description                    |
 | ---------- | ------------------------------ |
@@ -141,7 +141,7 @@ The implementation also accepts `Dim`, `DimExpr`, and integer dimensions inside 
 | `int8`     | 8-bit integer                  |
 | `int32`    | 32-bit integer                 |
 
-### 3.3 Array Type Annotations
+### 3.3 Array type annotations
 
 For repeated elements (e.g., stacked layers):
 
@@ -152,7 +152,7 @@ Array["n_layers", "DenseTransformerBlock"]  # Symbolic size
 Array[8, "ExpertMLP"]                       # Concrete size
 ```
 
-### 3.4 Dimension System
+### 3.4 Dimension system
 
 The DSL provides first-class `Dim` and `DimExpr` objects for dimension arithmetic:
 
@@ -176,7 +176,7 @@ x_flat = g.view(x, shape=[B * T, self.C])
 - Annotations typically use strings: `Tensor["B", "T", "C"]` (string expressions like `"D // 2"` are allowed and preserved in the IR).
 - Graph operations can use `Dim` / `DimExpr` objects: `g.view(x, shape=[B * T, self.C])`.
 
-### 3.5 Optional Types
+### 3.5 Optional types
 
 ```python
 # Optional parameter (may be None)
@@ -188,9 +188,9 @@ bias = Param(Tensor["O"], when="use_bias")
 
 ---
 
-## 4. Module Definitions
+## 4. Module definitions
 
-### 4.1 Basic Module Structure
+### 4.1 Basic module structure
 
 ```python
 from surogate.dsl import module, param, Param, forward, save, Tensor
@@ -228,7 +228,7 @@ class Linear:
             return y
 ```
 
-### 4.2 Parameter Declaration Styles
+### 4.2 Parameter declaration styles
 
 **Class attribute style (recommended):**
 
@@ -259,7 +259,7 @@ class MyModule:
         ...
 ```
 
-### 4.3 Param Class Options
+### 4.3 Param class options
 
 ```python
 Param(
@@ -272,7 +272,7 @@ Param(
 
 **Note**: tied parameters (`ParamKind.TIED`) are currently only expressible via the method-style `@param` + `@tied_to(...)` decorators, not via the class-attribute `Param(...)` helper.
 
-### 4.4 Abstract Modules
+### 4.4 Abstract modules
 
 ```python
 from surogate.dsl import abstract, module
@@ -291,7 +291,7 @@ class BaseAttention:
     # No forward implementation - must be provided by subclass
 ```
 
-### 4.5 Module Inheritance
+### 4.5 Module inheritance
 
 ```python
 from surogate.dsl import extends, module
@@ -314,11 +314,11 @@ class LlamaAttention:
 
 ---
 
-## 5. Block Definitions
+## 5. Block definitions
 
 Blocks are modules that represent transformer layers and declare their activation slots.
 
-### 5.1 Block Structure
+### 5.1 Block structure
 
 ```python
 from surogate.dsl import block, forward, Param, Activation, Gradient, Tensor
@@ -402,11 +402,11 @@ class DenseTransformerBlock:
 
 ---
 
-## 6. Model Definitions
+## 6. Model definitions
 
 Models are top-level architectures with HuggingFace integration.
 
-### 6.1 Model Structure
+### 6.1 Model structure
 
 ```python
 from surogate.dsl import model, forward, hf_config, Param, Activation, Gradient
@@ -516,11 +516,11 @@ class Qwen3Model:
 
 ---
 
-## 7. Primitive Definitions
+## 7. Primitive definitions
 
 Primitives wrap CUDA kernels in type-safe signatures.
 
-### 7.1 Basic Primitive
+### 7.1 Basic primitive
 
 ```python
 from surogate.dsl import primitive, save, Tensor
@@ -551,7 +551,7 @@ def matmul_backward(
 
 **Status**: `@primitive.backward` registers backward signature metadata, but `compile_model` currently serializes only forward graphs. Backward graphs are not emitted into the JSON IR in v0.1.0.
 
-### 7.2 Primitive Categories
+### 7.2 Primitive categories
 
 The DSL provides registered `@primitive` operations:
 
@@ -574,11 +574,11 @@ The DSL provides registered `@primitive` operations:
 
 ---
 
-## 8. Graph Builder API
+## 8. Graph builder API
 
 The `graph()` context manager gives you a fluent API for building computation graphs.
 
-### 8.1 Basic Usage
+### 8.1 Basic usage
 
 ```python
 from surogate.dsl import forward, graph, Tensor, B, T
@@ -605,7 +605,7 @@ with graph() as g:
     g.output(c)                # Register output
 ```
 
-### 8.3 Matrix Operations
+### 8.3 Matrix operations
 
 ```python
 # Matrix multiply
@@ -666,7 +666,7 @@ qkv_out, q_rstd, k_rstd = g.qkv_qk_norm_rope(
 )
 ```
 
-### 8.7 Tensor Manipulation
+### 8.7 Tensor manipulation
 
 ```python
 # Reshape
@@ -692,7 +692,7 @@ y = g.copy(x)
 y = g.contiguous(x)
 ```
 
-### 8.8 Elementwise Operations
+### 8.8 Elementwise operations
 
 ```python
 c = g.add(a, b)          # Element-wise add
@@ -701,7 +701,7 @@ y = g.scale(x, factor=0.5)  # Scale by constant
 y = g.bias_add(x, bias)  # Add bias
 ```
 
-### 8.9 Embedding and Loss
+### 8.9 Embedding and loss
 
 ```python
 # Embedding lookup
@@ -721,7 +721,7 @@ f = g.fill(shape=["B", "T", "C"], value=0.5, dtype="bf16")
 
 > **Note:** The `@primitive` decorator provides `fill_normal()` for random initialization, but GraphBuilder exposes `fill()` for constant-value tensors.
 
-### 8.11 MoE Operations
+### 8.11 MoE operations
 
 ```python
 # Router
@@ -740,7 +740,7 @@ down = g.moe_grouped_gemm_down(activated, "experts_down", scatter_indices)
 output = g.moe_unpermute(down, weights, indices, top_k=8)
 ```
 
-### 8.12 Module Calls
+### 8.12 Module calls
 
 ```python
 # Call a submodule or custom operation
@@ -756,7 +756,7 @@ xN, residualN = g.call(
 y = g.custom("my_kernel", x, w, num_outputs=1, attr1=value1)
 ```
 
-### 8.13 Output Naming
+### 8.13 Output naming
 
 Most operations accept an `out_name` parameter to explicitly name outputs:
 
@@ -770,7 +770,7 @@ res_out, y, rstd = g.fused_residual_rmsnorm(
 )
 ```
 
-### 8.14 Memory Directives and Saved Tensor Access
+### 8.14 Memory directives and saved tensor access
 
 The `GraphBuilder` supports explicit save lists (in addition to the `@save` decorator):
 
@@ -787,9 +787,9 @@ These lists are serialized into the JSON IR as `forward.save`. Recompute behavio
 
 ---
 
-## 9. HuggingFace Integration
+## 9. HuggingFace integration
 
-### 9.1 Config Mapping
+### 9.1 Config mapping
 
 The `@hf_config` decorator maps HuggingFace config fields to DSL constructor parameters:
 
@@ -814,7 +814,7 @@ class Qwen3Model:
     ...
 ```
 
-### 9.2 Weight Mapping
+### 9.2 Weight mapping
 
 Direct mapping to HF checkpoint paths:
 
@@ -826,7 +826,7 @@ Direct mapping to HF checkpoint paths:
 )
 ```
 
-### 9.3 Indexed Mapping for Blocks
+### 9.3 Indexed mapping for blocks
 
 For block arrays with layer indices:
 
@@ -838,7 +838,7 @@ For block arrays with layer indices:
 )
 ```
 
-### 9.4 Weight Transformations
+### 9.4 Weight transformations
 
 **Fuse multiple tensors:**
 
@@ -907,11 +907,11 @@ experts_gate_up = stack_experts(
 
 ---
 
-## 10. Activation Slots
+## 10. Activation slots
 
 Activation slots declare the tensor buffers for the forward and backward passes up front, so the C++ runtime needs no hardcoded tensor-to-slot mappings.
 
-### 10.1 Activation Class
+### 10.1 Activation class
 
 ```python
 from surogate.dsl import Activation, Tensor
@@ -931,7 +931,7 @@ Activation(
 
 **Note (dtype defaults)**: `Activation(...)` and `Gradient(...)` default to the dtype in their `Tensor[...]` annotation (which defaults to `bf16`). They do not currently default to a runtime-selected “activation dtype” when `dtype` is omitted.
 
-### 10.2 Gradient Class
+### 10.2 Gradient class
 
 ```python
 from surogate.dsl import Gradient, Tensor
@@ -948,7 +948,7 @@ Gradient(
 )
 ```
 
-### 10.3 Activation Scopes
+### 10.3 Activation scopes
 
 | Scope             | Description                                          |
 | ----------------- | ---------------------------------------------------- |
@@ -957,7 +957,7 @@ Gradient(
 | `gradient`        | Per-layer gradient (in SimplifiedLayerGradients)     |
 | `global_gradient` | Global gradient (in NonBlockGradientBuffers)         |
 
-### 10.4 Memory Hints
+### 10.4 Memory hints
 
 | Hint         | Description                            |
 | ------------ | -------------------------------------- |
@@ -969,7 +969,7 @@ Gradient(
 
 **Note**: `memory_hint` is derived automatically from `save`, `share_policy`, and `shares_with`. `temporary` is reserved for future use.
 
-### 10.5 Share Policies
+### 10.5 Share policies
 
 `share_policy` is the single source of truth for both cross-layer buffer sharing and recompute behavior. The C++ runtime derives `recompute_in_backward` and `recompute_policy` from it:
 
@@ -1013,9 +1013,9 @@ class TransformerBlock:
 
 ---
 
-## 11. Compilation Pipeline
+## 11. Compilation pipeline
 
-### 11.1 Pipeline Overview
+### 11.1 Pipeline overview
 
 ```
 Python Classes (decorated)
@@ -1033,7 +1033,7 @@ C++ Runtime Execution
 - Only forward graphs are compiled and serialized. `@backward` graphs and `@primitive.backward` metadata are collected/registered but not compiled into the JSON IR yet.
 - Shape/dtype annotations are serialized as metadata; the compiler does not perform full static shape checking.
 
-### 11.2 Specification Types
+### 11.2 Specification types
 
 | Spec Type              | Purpose                                    |
 | ---------------------- | ------------------------------------------ |
@@ -1110,7 +1110,7 @@ spec = registry.get_any("SomeComponent")
 
 The compiler emits structured diagnostics using error codes (`E…`) and warning codes (`W…`).
 
-### 12.1 How Diagnostics Are Reported
+### 12.1 How diagnostics are reported
 
 - `compile_model(...)` / `compile_model_for_hf(...)` return JSON with:
   - `success: true|false`
@@ -1118,7 +1118,7 @@ The compiler emits structured diagnostics using error codes (`E…`) and warning
   - `warnings: [{code, message, location?}]` (when present)
 - Set `raise_on_error=True` to raise a `DSLError` instead of returning a JSON error payload.
 
-### 12.2 Currently Emitted Codes (Python Compiler)
+### 12.2 Currently emitted codes (Python compiler)
 
 | Code | Meaning                    | Typical trigger                                                                            |
 | ---- | -------------------------- | ------------------------------------------------------------------------------------------ |
@@ -1135,7 +1135,7 @@ The compiler emits structured diagnostics using error codes (`E…`) and warning
 | W001 | User definition shadows primitive | Model/block/module name collides with a registered primitive name  |
 | W004 | Unused saved tensor               | `@save(...)` lists a tensor name not present in the compiled graph |
 
-### 12.3 Reserved Codes
+### 12.3 Reserved codes
 
 Additional codes (`E004–E007`, `E009`, `E011`, `E014–E027`, `W002`, `W003`, `W005`) are defined in `surogate/dsl/errors.py` but are not yet emitted by the Python compiler in v0.1.0.
 
@@ -1143,7 +1143,7 @@ Additional codes (`E004–E007`, `E009`, `E011`, `E014–E027`, `W002`, `W003`, 
 
 ## 13. Examples
 
-### 13.1 Simple Linear Module
+### 13.1 Simple linear module
 
 ```python
 from surogate.dsl import module, forward, save, Param, Tensor, graph, Dim, B, T
@@ -1175,7 +1175,7 @@ class Linear:
             return y
 ```
 
-### 13.2 RMSNorm Module
+### 13.2 RMSNorm module
 
 ```python
 from surogate.dsl import module, forward, Param, Tensor, graph
@@ -1197,7 +1197,7 @@ class RMSNorm:
             return y
 ```
 
-### 13.3 SwiGLU MLP Module
+### 13.3 SwiGLU MLP module
 
 ```python
 from surogate.dsl import module, forward, save, Param, Tensor, graph, Dim, B, T
@@ -1230,13 +1230,13 @@ class SwiGLUMLP:
             return out
 ```
 
-### 13.4 Complete Model Example
+### 13.4 Complete model example
 
 See [Section 6](#6-model-definitions) for a full Qwen3Model example.
 
 ---
 
-## Appendix A: File Structure
+## Appendix A: file structure
 
 ```
 surogate/dsl/

@@ -2,13 +2,24 @@
 
 Surogate Engine trains and serves language models on your own NVIDIA GPUs. It is written in C++ and CUDA, so one tool takes you from a first fine-tune on a single card to a model answering many people at once, in BF16, FP8, NVFP4 or GGUF.
 
-You describe a run in one YAML file and start it with one command, such as `surogate sft config.yaml`. The same engine then serves the result behind an OpenAI-compatible API.
+You describe a run in one YAML file and start it with one command, such as `surogate sft config.yaml`. The same engine then serves the result behind OpenAI- and Anthropic-compatible APIs.
+
+## Learn it from zero
+
+New to training models? Each of these explains one method from nothing, with drawings, small quizzes, and a first run at the end.
+
+<!-- cards -->
+- [Fine-tuning, from zero](learn/fine-tuning.md): teach a model from examples, and what LoRA trains.
+- [Preference training, from zero](learn/preference-training.md): teach it which of two answers is better, with DPO.
+- [Reinforcement learning, from zero](learn/reinforcement-learning.md): let it learn from a score, by trial and error.
+- [GPUs, from zero](learn/gpus.md): what fits on which card, and why fewer bits train faster.
 
 ## Start here
 
 | You want to | Start with |
 |---|---|
-| Install it and check your GPU | [Installation](getting-started/installation.md), then [Compatibility](appendix/compatibility.md) |
+| Install it and check your GPU | [Installation](getting-started/installation.md), then [GPUs, from zero](learn/gpus.md) |
+| Pick a model to start from | [Models](getting-started/models.md) |
 | Pick the right kind of training | [Training modes](getting-started/training-modes.md): SFT, pretraining, DPO, GRPO and distillation side by side |
 | Teach a model new behaviour from examples | [Quickstart: SFT](getting-started/quickstart-sft.md) |
 | Teach a model to prefer better answers | [Quickstart: DPO](getting-started/quickstart-dpo.md) |
@@ -48,13 +59,21 @@ For other models and methods, the [examples library](examples/index.md) has read
 
 The full list, in reading order.
 
+### Learn from zero
+
+- [Fine-tuning, from zero](learn/fine-tuning.md)
+- [Preference training, from zero](learn/preference-training.md)
+- [Reinforcement learning, from zero](learn/reinforcement-learning.md)
+- [GPUs, from zero](learn/gpus.md)
+
 ### Getting started
 
 - [Installation](getting-started/installation.md)
 - [Training Modes](getting-started/training-modes.md)
+- [Models](getting-started/models.md)
 - [Quickstart: Supervised Fine-Tuning (SFT)](getting-started/quickstart-sft.md)
 - [Quickstart: Pretraining (PT)](getting-started/quickstart-pretraining.md)
-- [Quickstart: RL Training (GRPO)](getting-started/quickstart-grpo.md)
+- [Quickstart: GRPO](getting-started/quickstart-grpo.md)
 - [Quickstart: Preference Fine-Tuning (DPO)](getting-started/quickstart-dpo.md)
 
 ### User guides
@@ -74,7 +93,7 @@ The full list, in reading order.
 - [Mixture-of-Experts (MoE) Models](guides/moe.md)
 - [Fine-tuning MiniCPM5 and Spark-X2.5](guides/minicpm5-spark.md)
 - [Knowledge Distillation](guides/distillation.md)
-- [RL Training (GRPO)](guides/rl-training.md)
+- [GRPO training](guides/rl-training.md)
 - [RL Environments](guides/rl-environments.md)
 - [Single-GPU GRPO](guides/rl-colocate.md)
 - [Training Metrics & Monitoring](guides/metrics.md)
@@ -89,7 +108,7 @@ The full list, in reading order.
 
 ### Examples
 
-- [Examples Library](examples/index.md)
+- [Examples](examples/index.md)
 - [Qwen 3 Pre-training (PT)](examples/pt/qwen3.md)
 - [Qwen 3 LoRA Fine-Tuning (SFT)](examples/sft/qwen3-lora.md)
 - [Qwen 3 QLoRA Fine-Tuning](examples/sft/qwen3-qlora.md)
@@ -100,6 +119,7 @@ The full list, in reading order.
   - [Phone Actions](examples/kits/phone.md)
   - [Policy Guard](examples/kits/guard.md)
   - [Countdown](examples/kits/countdown.md)
+  - [MCP Agent](examples/kits/mcp.md)
   - [Pocket Researcher](examples/kits/research.md)
 
 ### Technical reference
@@ -111,7 +131,7 @@ The full list, in reading order.
 
 ### About
 
-- [How Surogate Works](about/how-it-works.md)
+- [How Surogate trains](about/how-it-works.md)
 - [Python DSL](about/dsl.md)
 - [Automatic Differentiation](about/automatic-differentiation.md)
 - [Adaptive Training](about/adaptive-training.md)

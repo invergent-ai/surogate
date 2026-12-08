@@ -60,7 +60,7 @@ with room for the model (0.8B, or 2B for mcp and research), its LoRA and 128 rol
 - **More steps are not always better.** phone peaked at step 20 (85.3%) and scored
   83.8% at step 40. guard scored higher at step 40, but the part of its answer that
   earned no reward had degraded, so it ships at step 20. Keep the best checkpoint, and
-  read its answers, not only the score.
+  read its answers as well as the score.
 - **Score the answer, not the format.** mcp's first scorer paid only for an answer in
   `<answer>` tags, so the base model scored 0% while it was finding most answers in plain
   sentences. Training then mostly taught the tag. Read the base model's answers before

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Helvetica, Arial, sans-serif">
+<title>A family tree of RL methods for language models: REINFORCE, PPO, then RLHF and DPO from preferences, and GRPO, GSPO and CISPO, which Surogate trains with</title>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8b8b94"/></marker></defs>
+<rect width="960" height="420" rx="14" fill="#0f0f11"/>
+<text x="32" y="44" fill="#fafafa" font-size="19" font-weight="600">One family, different answers to the same three questions</text>
+<text x="32" y="68" fill="#8b8b94" font-size="14">How RL for language models got from 1992 to today. Left to right is time, not to scale.</text>
+<text x="32" y="108.0" fill="#8b8b94" font-size="12" letter-spacing="1.2" font-family="JetBrains Mono, ui-monospace, monospace">ONLINE · THE MODEL WRITES ITS OWN ANSWERS</text>
+<text x="32" y="296" fill="#8b8b94" font-size="12" letter-spacing="1.2" font-family="JetBrains Mono, ui-monospace, monospace">FROM</text>
+<text x="32" y="314" fill="#8b8b94" font-size="12" letter-spacing="1.2" font-family="JetBrains Mono, ui-monospace, monospace">PREFERENCES</text>
+<path d="M194.0 168L213.0 168" stroke="#8b8b94" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M382.0 168L573.0 168" stroke="#8b8b94" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M300 214.0C300 300 320 300 343.0 300" stroke="#8b8b94" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M512.0 300L531.0 300" stroke="#8b8b94" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<path d="M742.0 168L761.0 168" stroke="#8b8b94" stroke-width="1.5" fill="none" marker-end="url(#a)"/>
+<rect x="30.0" y="122.0" width="164" height="92" rx="10" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+<text x="44.0" y="144.0" fill="#8b8b94" font-size="12" font-family="JetBrains Mono, ui-monospace, monospace">1992</text>
+<text x="44.0" y="165.0" fill="#fafafa" font-size="15.5" font-weight="600">REINFORCE</text>
+<text x="44.0" y="185.0" fill="#c9c9cf" font-size="12.5">push up what scored</text>
+<text x="44.0" y="201.0" fill="#c9c9cf" font-size="12.5">well, down the rest</text>
+<rect x="218.0" y="122.0" width="164" height="92" rx="10" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+<text x="232.0" y="144.0" fill="#8b8b94" font-size="12" font-family="JetBrains Mono, ui-monospace, monospace">2017</text>
+<text x="232.0" y="165.0" fill="#fafafa" font-size="15.5" font-weight="600">PPO</text>
+<text x="232.0" y="185.0" fill="#c9c9cf" font-size="12.5">a critic sets the bar;</text>
+<text x="232.0" y="201.0" fill="#c9c9cf" font-size="12.5">clip every step</text>
+<rect x="348.0" y="254.0" width="164" height="92" rx="10" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+<text x="362.0" y="276.0" fill="#8b8b94" font-size="12" font-family="JetBrains Mono, ui-monospace, monospace">2022</text>
+<text x="362.0" y="297.0" fill="#fafafa" font-size="15.5" font-weight="600">RLHF</text>
+<text x="362.0" y="317.0" fill="#c9c9cf" font-size="12.5">PPO against a reward</text>
+<text x="362.0" y="333.0" fill="#c9c9cf" font-size="12.5">model of preferences</text>
+<rect x="536.0" y="254.0" width="164" height="92" rx="10" fill="#1b1b1e" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>
+<text x="550.0" y="276.0" fill="#8b8b94" font-size="12" font-family="JetBrains Mono, ui-monospace, monospace">2023</text>
+<text x="550.0" y="297.0" fill="#fafafa" font-size="15.5" font-weight="600">DPO</text>
+<text x="550.0" y="317.0" fill="#c9c9cf" font-size="12.5">skip the loop: learn</text>
+<text x="550.0" y="333.0" fill="#c9c9cf" font-size="12.5">straight from pairs</text>
+<rect x="578.0" y="122.0" width="164" height="92" rx="10" fill="#1b1b1e" stroke="#ffaf10" stroke-width="1.5"/>
+<text x="592.0" y="144.0" fill="#8b8b94" font-size="12" font-family="JetBrains Mono, ui-monospace, monospace">2024</text>
+<text x="592.0" y="165.0" fill="#fafafa" font-size="15.5" font-weight="600">GRPO</text>
+<text x="592.0" y="185.0" fill="#c9c9cf" font-size="12.5">the group's average</text>
+<text x="592.0" y="201.0" fill="#c9c9cf" font-size="12.5">sets the bar; no critic</text>
+<text x="578.0" y="110.0" fill="#ffaf10" font-size="11.5" font-weight="600" letter-spacing="1" font-family="JetBrains Mono, ui-monospace, monospace">WHAT SUROGATE TRAINS</text>
+<rect x="766.0" y="122.0" width="164" height="92" rx="10" fill="#1b1b1e" stroke="#ffaf10" stroke-width="1"/>
+<text x="780.0" y="144.0" fill="#8b8b94" font-size="12" font-family="JetBrains Mono, ui-monospace, monospace">2025</text>
+<text x="780.0" y="165.0" fill="#fafafa" font-size="15.5" font-weight="600">GSPO · CISPO</text>
+<text x="780.0" y="185.0" fill="#c9c9cf" font-size="12.5">steadier updates,</text>
+<text x="780.0" y="201.0" fill="#c9c9cf" font-size="12.5">the same GRPO loop</text>
+<text x="766.0" y="110.0" fill="#ffaf10" font-size="11.5" font-weight="600" letter-spacing="1" font-family="JetBrains Mono, ui-monospace, monospace">ALSO IN SUROGATE</text>
+<line x1="32" x2="928" y1="372" y2="372" stroke="rgba(255,255,255,0.1)"/>
+<text x="32" y="398" fill="#8b8b94" font-size="13.5">Each answers: where do the answers come from, what is the bar to beat, and what stops one update going too far?</text>
+</svg>

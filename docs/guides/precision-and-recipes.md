@@ -13,7 +13,7 @@ For QLoRA details, see [QLoRA](qlora.md).
 
 ---
 
-## Precision Recipes
+## Precision recipes
 
 Surogate ships 3 precision recipes (set with `recipe`, see [Mixed precision & recipe options](../reference/config.md#mixed-precision--recipe-options)), one for each of the 3 most common numerical formats in training:
 
@@ -32,7 +32,7 @@ Use this recipe when:
 - You need a baseline for comparing quantized training
 - You are training a smaller model, where FP8/FP4 would save little
 
-#### Forward/Backward Format
+#### Forward/backward format
 
 | Pass     | Data Type | Scaling |
 | -------- | --------- | ------- |
@@ -62,7 +62,7 @@ Use this recipe when:
 - You accept a small drop in numerical accuracy for large memory and speed gains
 - You are training a large model
 
-#### Forward/Backward Format
+#### Forward/backward format
 
 | Pass     | Data Type | Max Value | Scaling            |
 | -------- | --------- | --------- | ------------------ |
@@ -73,22 +73,22 @@ Use this recipe when:
 
 | Parameter                 | Default | Description                                                    |
 | ------------------------- | ------- | -------------------------------------------------------------- |
-| `fp8_amax_history`        | 1024    | Length of amax history window for delayed scaling              |
+| `fp8_amax_history`        | 16      | Length of amax history window for delayed scaling              |
 | `fp8_weight_cache`        | auto    | Cache FP8 copies of frozen weights (LoRA base) so they are quantized once per run, not at every matmul; `auto` when they fit in free memory, `on` / `off` to force |
 | `skip_quant_first_layers` | 0       | Number of first layers to skip quantization (keep in bfloat16) |
 | `skip_quant_last_layers`  | 0       | Number of last layers to skip quantization (keep in bfloat16)  |
 
-#### Stability Tips
+#### Stability tips
 
 The layer-skip options are listed under [Layer quantization skip options](../reference/config.md#layer-quantization-skip-options).
 
-- Use `skip_quant_first_layers: 1` to keep the embedding layer in BF16
+- Use `skip_quant_first_layers: 1` to keep the first decoder layer in BF16 (embeddings always stay BF16)
 - Use `skip_quant_last_layers: 2` if training is unstable (keeps the lm_head layers in BF16)
 
 #### Example
 
 ```yaml
-recipe: fp8-hybrid
+recipe: fp8_hybrid
 skip_quant_first_layers: 1
 skip_quant_last_layers: 2
 ```
@@ -105,7 +105,7 @@ Use this recipe when:
 
 - You are training on Blackwell GPUs with FP4 support (SM100+)
 
-#### Forward/Backward Format
+#### Forward/backward format
 
 | Tensor      | Data Type | Scale Format    | Block Size |
 | ----------- | --------- | --------------- | ---------- |
@@ -118,18 +118,17 @@ Use this recipe when:
 | Parameter                    | Default | Description                                                       |
 | ---------------------------- | ------- | ----------------------------------------------------------------- |
 | `fp4_backend`                | cutlass | Matmul backend: `cutlass` (default) or `cudnn`                    |
-| `no_fp4_stochastic_rounding` | false   | Disable stochastic rounding for gradients                         |
 | `skip_quant_first_layers`    | 0       | Skip quantization for first N layers (keep in BF16 for stability) |
 | `skip_quant_last_layers`     | 0       | Skip quantization for last N layers (keep in BF16 for stability)  |
 
-#### Backend Selection
+#### Backend selection
 
 - cutlass (default) uses CUTLASS with the Sm1xxBlkScaledConfig interleaved scale layout. It can fuse alpha into the epilogue to write BF16 output directly.
 - cudnn uses cuDNN with the F8_128x4 scale swizzling layout.
 
 Both backends implement the same quantization strategy (`fp4_backend` in [FP4/NVFP4 recipe options](../reference/config.md#fp4nvfp4-recipe-options)). Benchmark your workload and pick the faster one.
 
-#### Weight Caching (SM100+)
+#### Weight caching (SM100+)
 
 On Blackwell GPUs (SM100+), FP4 weight caching is on by default, so weights are not re-quantized on every forward pass.
 
@@ -145,9 +144,9 @@ Requirements:
 - ZeRO-3/FSDP weight streaming disabled (weights must be static on device)
 - Best suited for [LoRA/QLoRA](qlora.md) fine-tuning where base weights are frozen
 
-#### Stability Tips
+#### Stability tips
 
-- Use `skip_quant_first_layers: 1` to keep the embedding layer in BF16
+- Use `skip_quant_first_layers: 1` to keep the first decoder layer in BF16 (embeddings always stay BF16)
 - Use `skip_quant_last_layers: 4` if training is unstable (keeps the lm_head layers in BF16)
 - Keep Random Hadamard Transforms and stochastic rounding on (they are on by default)
 
@@ -161,31 +160,31 @@ skip_quant_last_layers: 4
 
 ---
 
-## Mixed-Precision Training
+## Mixed-Precision training
 
 Mixed-precision training combines several numerical formats to save memory and time without losing model accuracy.
 
-These parameters set the precision of each part of training (all of them are in the [config reference](../reference/config.md#mixed-precision--recipe-options)):
+These parameters set the precision of each part of training. `gradient_dtype`, `master_dtype` and `lora_dtype` are config keys (see the [config reference](../reference/config.md#mixed-precision--recipe-options)); `matmul_dtype` and `model_dtype` are internal, set from the recipe, and can't be changed in YAML:
 
 | Parameter          | Options          | Description                                                                                                                                                         |
 | ------------------ | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **matmul_dtype**   | fp32, bf16, e4m3 | Data type for matrix multiplications. Defaults to model_dtype. e5m2/fp16/e2m1 not supported for forward pass. FP8 requires SM89+ (Ada/Hopper)                       |
-| **gradient_dtype** | fp32, bf16, e5m2 | Data type for activation gradients and backward matmuls. Defaults to matmul_dtype. fp16/e4m3/e2m1 not supported. fp8-hybrid recipe forces e5m2                      |
+| **gradient_dtype** | fp32, bf16, e5m2 | Data type for activation gradients and backward matmuls. Defaults to matmul_dtype. fp16/e4m3/e2m1 not supported. fp8_hybrid recipe forces e5m2                      |
 | **master_dtype**   | fp32, bf16       | Master weight dtype for optimizer updates. Defaults to model_dtype. Only fp32 and bf16 are supported                                                                |
 | **model_dtype**    | fp32, bf16       | Data type for non-matmul weights (RMSNorm, embeddings) and activations. Defaults to bf16. Other dtype params fall back to this. Only fp32/bf16 supported by kernels |
 | **lora_dtype**     | fp32, bf16       | LoRA adapter master weights dtype for optimizer/export. Defaults to fp32. Work weights converted to model_dtype for compute. Only fp32↔bf16 conversion supported    |
 
-### Matmul Dtype and Gradient Dtype
+### Matmul dtype and gradient dtype
 
-**Note on recipe behavior:** `matmul_dtype` and `gradient_dtype` only take effect with the default `bf16` recipe. The `fp8-hybrid` and `nvfp4` recipes override them:
+**Note on recipe behavior:** `matmul_dtype` and `gradient_dtype` only take effect with the default `bf16` recipe. The `fp8_hybrid` and `nvfp4` recipes override them:
 
 | Recipe       | Forward matmul | Backward matmul |
 | ------------ | -------------- | --------------- |
 | `bf16`       | matmul_dtype   | gradient_dtype  |
-| `fp8-hybrid` | e4m3 (forced)  | e5m2 (forced)   |
+| `fp8_hybrid` | e4m3 (forced)  | e5m2 (forced)   |
 | `nvfp4`      | e2m1 (forced)  | e2m1 (forced)   |
 
-### Supported Matmul Dispatches
+### Supported matmul dispatches
 
 Matrix multiplications support these dtype combinations:
 
@@ -198,7 +197,7 @@ Matrix multiplications support these dtype combinations:
 | e4m3             | e4m3             | bf16       | FP8 forward pass (BF16 output)                  |
 | e4m3             | e5m2             | bf16       | FP8 backward pass (weight × gradient)           |
 
-### Master Weights Dtype
+### Master Weights dtype
 
 `master_dtype` sets the precision of the master weights, the authoritative copy of the model weights. They are used for:
 
@@ -213,11 +212,11 @@ When `master_dtype` differs from `model_dtype` or `matmul_dtype`, the two copies
 - The optimizer updates the master weights
 - Work weights are converted from the master weights before each forward pass
 
-### Model Dtype
+### Model dtype
 
 `model_dtype` is the base dtype. It sets the precision of non-matmul parameters and of activations.
 
-### LoRA Dtype
+### LoRA dtype
 
 `lora_dtype` sets the precision of the LoRA adapter master weights and of the
 adapter's gradients. The forward and backward use work copies of the masters in `model_dtype` (BF16 by

@@ -10,7 +10,7 @@ surogate vf-init <env_name>
 
 This creates a new, empty environment in `./environments/<env_name>`.
 
-## Table of Contents
+## Table of contents
 - [RL Environments](#rl-environments)
   - [Table of Contents](#table-of-contents)
   - [Your First Environment](#your-first-environment)
@@ -43,7 +43,7 @@ This creates a new, empty environment in `./environments/<env_name>`.
   - [Environment Groups](#environment-groups)
   - [Integrations and Experimental Environments](#integrations-and-experimental-environments)
 
-## Your First Environment
+## Your first environment
 
 The simplest single-turn environment needs only a dataset of tasks and a reward function that scores responses:
 
@@ -97,7 +97,7 @@ dataset = Dataset.from_list([
 The environment parses them into a `dict` when it runs rollouts.
 
 
-### Building the Prompt
+### Building the prompt
 
 The examples above use `prompt` directly, as a list of messages ready to send to the model. You can instead provide a `question` column holding a string, and the environment wraps it in a user message:
 
@@ -127,7 +127,7 @@ Together, these build the full prompt:
 
 If your dataset already has a `prompt` column, `question` is ignored. A `system_prompt`, if you give one, is still prepended to any prompt that doesn't already start with a system message.
 
-### Evaluation Datasets
+### Evaluation datasets
 
 You can give an environment a separate `eval_dataset` for evaluation, apart from the training dataset:
 
@@ -141,7 +141,7 @@ return vf.SingleTurnEnv(
 
 `surogate vf-eval` uses the evaluation dataset by default (see [Evaluating a RULER-trained model](rl-training.md#evaluating-a-ruler-trained-model) for a full command). Without an `eval_dataset`, evaluation falls back to the training dataset.
 
-### Lazy Loading with DatasetBuilder
+### Lazy loading with DatasetBuilder
 
 For large datasets, or when you run several environment replicas, you can defer loading with a `DatasetBuilder`, a callable that returns a `Dataset` when called:
 
@@ -176,7 +176,7 @@ A plain `Dataset` passed directly (the default pattern) is loaded eagerly when t
 
 Each environment has a `Rubric` that handles scoring. The rubric holds the reward functions, combines their outputs into a final reward, and tracks metrics so you can see what is happening.
 
-### Reward Functions
+### Reward functions
 
 A reward function evaluates a rollout and returns a float, usually between 0.0 and 1.0. It asks for rollout data by naming it as an argument:
 
@@ -195,7 +195,7 @@ The basic arguments, when present, are:
 
 The same naming pattern works for the extra objects a rubric provides in more advanced setups.
 
-### Multiple Reward Functions
+### Multiple reward functions
 
 A rubric can combine several reward functions, each with its own weight:
 
@@ -235,7 +235,7 @@ rubric.add_metric(response_length)  # shorthand for weight=0
 
 All reward functions (weighted or not) appear in the rollout metrics.
 
-### Execution Order and State
+### Execution order and state
 
 Reward functions run in the order you add them to the rubric. Since `state` is mutable and shared by all of them, an earlier function can store a value for a later one to use:
 
@@ -257,7 +257,7 @@ rubric = vf.Rubric(
 
 This saves recomputing a value that several reward functions need.
 
-### Group-Based Reward Functions
+### Group-Based reward functions
 
 During evaluation and RL training, rollouts from the same input example form a group. In evaluation, groups give you per-example aggregate statistics such as pass@k. In RL training, each rollout's advantage is computed relative to the other rollouts in its group. A dataset with 100 example rows and 4 rollouts per example gives 100 groups of 4 rollouts each.
 
@@ -274,7 +274,7 @@ async def diversity_bonus(completions) -> list[float]:
 rubric = vf.Rubric(funcs=[correct_answer, diversity_bonus])
 ```
 
-### Shared Objects
+### Shared objects
 
 Reward functions can also ask for static objects that live in the rubric. These are stored in the rubric's `class_objects` dictionary, and you can add more after creating it with `add_class_object()`:
 
@@ -341,7 +341,7 @@ async def quality_score(completion, judge_client, judge_model, judge_prompt, par
     return score
 ```
 
-### Rubric Groups
+### Rubric groups
 
 To use several rubrics in one environment, combine them into a `RubricGroup`. The group behaves as a single rubric and collects the rewards and metrics of all its members, which is handy for mixing rubrics of different types.
 
@@ -363,7 +363,7 @@ rubric = vf.RubricGroup([math_rubric, judge_rubric])
 
 All rubrics in a group run in parallel. The final reward is the sum of their rewards, and their metrics are collected together.
 
-### Metrics and Monitor Rubrics
+### Metrics and monitor rubrics
 
 In simple cases you add metrics straight to a rubric with `add_metric()`, as shown above. A monitor rubric goes one step further: it packages metrics into a separate rubric that you combine with `add_rubric()`. This lets each environment type in a class hierarchy add its own metrics automatically.
 
@@ -395,7 +395,7 @@ env.add_rubric(MyMonitorRubric())
 
 The environment wraps rubrics in a `RubricGroup` when needed, so monitor rubrics stack up the class hierarchy. `PythonEnv`, for example, inherits metrics from both `SandboxEnv` and `ToolEnv`.
 
-## Tool Environments
+## Tool environments
 
 Every environment type Verifiers currently supports is built on `MultiTurnEnv`, which implements the core single-agent rollout loop. Even `SingleTurnEnv` is a `MultiTurnEnv` with `max_turns=1` and a placeholder `env_response` method. `ToolEnv` adds tool calling on top.
 
@@ -445,7 +445,7 @@ vf_env = vf.ToolEnv(
 
 During a rollout, the model can call tools, get the results and keep reasoning until it gives a response with no tool calls (or hits `max_turns`). Each turn is a model response followed by the environment running the tools. Monitor rubrics count tool calls automatically (see above).
 
-### MCP Tool Environments
+### MCP tool environments
 
 If your tools are MCP (Model Context Protocol) servers, use `MCPEnv`. It extends `ToolEnv`, connects to the MCP servers and exposes their tools to the model:
 
@@ -465,7 +465,7 @@ vf_env = vf.MCPEnv(
 )
 ```
 
-### Stateful Tool Environments
+### Stateful tool environments
 
 `ToolEnv` and `MCPEnv` are meant for stateless, read-only tools, where no session state has to survive between calls in a rollout. For tools that need per-rollout state (a sandbox container, a database connection or a session ID, for example), use `StatefulToolEnv`.
 
@@ -511,11 +511,11 @@ env = vf.SandboxEnv(
 
 Stateful environments often manage resources with methods decorated with `@vf.cleanup` (called after each rollout) or `@vf.teardown` (called once when the environment shuts down). Together with `@vf.stop` for custom stop conditions (boolean functions checked after each turn), these decorators give you control over the rollout lifecycle in custom `MultiTurnEnv` subclasses.
 
-## Custom Multi-Turn Environments
+## Custom Multi-Turn environments
 
 For interactions other than tool calling, such as games, simulations or your own protocols, subclass `MultiTurnEnv` directly. That gives you full control over the rollout loop.
 
-### The Rollout Loop
+### The rollout loop
 
 Each rollout follows this structure:
 
@@ -559,7 +559,7 @@ For more control in complex environments, you can also override these methods:
 - `render_completion(state)`: change how the final completion is assembled
 - `add_trajectory_step(state, step)`: set intermediate rewards, advantages or extra metadata per turn
 
-### Stop Conditions
+### Stop conditions
 
 A rollout continues until a stop condition is met. Stop conditions are checked after each model response, and you define your own with the `@vf.stop` decorator:
 
@@ -592,7 +592,7 @@ async def answer_detected(self, state: vf.State) -> bool:
     return await self.validator_client.check_for_answer(state)
 ```
 
-### Error Handling
+### Error handling
 
 Verifiers defines a hierarchy of error types under `vf.Error`:
 
@@ -615,7 +615,7 @@ vf_env = vf.ToolEnv(
 
 Errors not listed in `stop_errors` are caught and returned as tool response messages, which gives the model a chance to recover.
 
-### State Initialization
+### State initialization
 
 Override `setup_state` to initialize per-rollout state:
 
@@ -627,7 +627,7 @@ class MyGameEnv(vf.MultiTurnEnv):
         return await super().setup_state(state)
 ```
 
-### Cleanup and Teardown
+### Cleanup and teardown
 
 For resource management, use `@vf.cleanup` (per-rollout) and `@vf.teardown` (at environment shutdown):
 
@@ -644,7 +644,7 @@ class MyGameEnv(vf.MultiTurnEnv):
 
 > **Important:** Cleanup methods should be idempotent (safe to call more than once) and should handle their own errors. Then they behave correctly when a rollout is cancelled or interrupted, and cleanup still finishes when resources are in an unexpected state.
 
-### Signaling Early Termination
+### Signaling early termination
 
 To end a rollout from inside `env_response` (when the game ends, for example), set `state["final_env_response"]`:
 
@@ -658,7 +658,7 @@ async def env_response(self, messages: vf.Messages, state: vf.State) -> vf.Messa
 ```
 This skips the normal model response loop and ends the rollout at once. Use it when the environment's response itself marks the end (a game is won, an answer is submitted) or is needed to compute the reward (final feedback or tool results).
 
-## Developing Environments
+## Developing environments
 
 Environments are packaged as installable Python projects. `surogate vf-init` creates a new environment project:
 
@@ -719,7 +719,7 @@ The main `pyproject.toml` sections:
 - `[tool.hatch.build]`: the files to include in the package. Always list `pyproject.toml` next to your environment file, so the environment metadata is available once it is installed. Add any other source files here.
 - `[tool.verifiers.eval]`: default parameters for `surogate vf-eval` when you don't pass flags.
 
-### Managing Dependencies
+### Managing dependencies
 
 Declare every package your environment needs in the `dependencies` array, always including `verifiers` with a minimum version. Libraries listed here are installed automatically along with the environment:
 
@@ -731,7 +731,7 @@ dependencies = [
 ]
 ```
 
-### Required API Keys
+### Required API keys
 
 If your environment needs external API keys (for a judge model or another service, for example), check them early in `load_environment()` with `vf.ensure_keys()`:
 
@@ -752,7 +752,7 @@ If keys are missing, it raises `MissingKeyError` with a message that lists them 
 
 List the required variables in your README, under a "Required Environment Variables" section.
 
-## Environment Groups
+## Environment groups
 
 `EnvGroup` combines several environments into one, so you can evaluate and train on different tasks from a single entry point. Each sub-environment keeps its own dataset, rubric and rollout logic, and the group handles routing and collects the metrics:
 
@@ -769,7 +769,7 @@ combined = vf.EnvGroup(
 
 The group concatenates the sub-environment datasets and sets each row's `info["env_id"]` to the name of its sub-environment. That tag sends each rollout to the right environment for generation and scoring, and it is carried through to the `info` of each `RolloutOutput`. Metrics from all environments are tracked together.
 
-## Integrations and Experimental Environments
+## Integrations and experimental environments
 
 Besides the core environment types, Verifiers integrates with several third-party environment libraries, and has a few newer, experimental environment classes (less stable and more likely to change).
 
@@ -788,4 +788,4 @@ Experimental environment classes:
 - `HarborEnv` loads Harbor-format agent benchmark tasks.
 - `RLMEnv` implements [Recursive Language Models](https://alexzhang13.github.io/blog/2025/rlm/), which handle unbounded context by decomposing it in a REPL and making recursive sub-LLM calls.
 
-Next: [RL Training (GRPO)](rl-training.md) shows how to train a model on your environment, and the [GRPO kits](../examples/kits/index.md) are complete environments with configs you can copy.
+Next: [GRPO training](rl-training.md) shows how to train a model on your environment, and the [GRPO kits](../examples/kits/index.md) are complete environments with configs you can copy.

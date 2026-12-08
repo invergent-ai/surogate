@@ -2,7 +2,13 @@
 
 In a few minutes you will fine-tune a small model with LoRA from a ready-made YAML config. Supervised fine-tuning (SFT) teaches a pretrained model from example conversations or instructions. Once the first run works, the hyperparameter advice below helps you tune your own.
 
-## 1) Pick an example config
+New to fine-tuning? [Fine-tuning, from zero](../learn/fine-tuning.md) explains what happens in a run, and what LoRA is.
+
+## Run it
+
+<!-- steps -->
+
+### Pick an example config
 
 You'll find example configs in `examples/sft/`.
 
@@ -11,7 +17,7 @@ For MiniCPM5 and Spark-X2.5 checkpoints, see the [fine-tuning guide](../guides/m
 A good first choice:
 - `examples/sft/qwen3/qwen3-lora-bf16.yaml`
 
-## 2) Run
+### Run
 
 ```bash
 surogate sft examples/sft/qwen3/qwen3-lora-bf16.yaml
@@ -23,13 +29,13 @@ The [`sft` command](../reference/cli.md#sft) takes the config path and a few opt
 uv run surogate sft examples/sft/qwen3/qwen3-lora-bf16.yaml
 ```
 
-## 3) Outputs
+### Find the outputs
 
 Checkpoints, logs and other artifacts are written under the config's `output_dir`. Every key used in this page is described in the [Configuration Reference](../reference/config.md).
 
-## 4) Recommended Hyperparameters
+## Recommended hyperparameters
 
-### Dense Models (Standard Fine-Tuning)
+### Dense models (standard Fine-Tuning)
 
 **Learning Rate:**
 - **LoRA**: `1e-4` to `5e-4` (typically `2e-4`)
@@ -47,7 +53,7 @@ Checkpoints, logs and other artifacts are written under the config's `output_dir
   - `r=8`: Fast, memory-efficient, good for simple adaptations
   - `r=16`: Balanced (recommended default)
   - `r=32`: Higher capacity for complex tasks
-- **Alpha**: Match rank (e.g., `lora_alpha=16` for `lora_rank=16`)
+- **Alpha**: Equal to the rank or twice it (`16` or `32` for `lora_rank: 16`; the repository's example configs use twice the rank)
 - **Target modules**: All linear layers by default (Q, K, V, O, gate, up, down)
 
 **Regularization:**
@@ -56,16 +62,16 @@ Checkpoints, logs and other artifacts are written under the config's `output_dir
 
 **Precision Options:**
 - **BF16 LoRA** (default): Best accuracy
-- **FP8 QLoRA**: 2x faster, minimal accuracy loss (Hopper+)
+- **FP8 QLoRA**: 2x faster, minimal accuracy loss (SM89+ (Ada, Hopper, Blackwell))
 - **FP4 QLoRA**: 4x faster, slight accuracy tradeoff (Blackwell+)
-- **BnB QLoRA**: Memory-efficient, works on all GPUs
+- **BnB QLoRA**: Memory-efficient, works on every supported GPU
 
 **Example Dense Model Config:**
 ```yaml
 model: Qwen/Qwen3-0.6B
 output_dir: ./output
 
-# Batch configuration (512K tokens global batch)
+# Batch configuration (2 × 4 × 8 GPUs × 2048 ≈ 128K tokens global batch)
 per_device_train_batch_size: 2
 gradient_accumulation_steps: 8
 sequence_len: 2048
@@ -92,11 +98,11 @@ recipe: bf16
 zero_level: 2
 ```
 
-## 5) Fine-Tuning Mixture-of-Experts (MoE) Models
+## Fine-tuning mixture-of-experts (MoE) models
 
 MoE models need different hyperparameters from dense models, especially upcycled MoE models (converted from dense checkpoints). The [MoE guide](../guides/moe.md) covers MoE training in depth.
 
-### Recommended Settings for MoE
+### Recommended settings for MoE
 
 **Key Differences from Dense Models:**
 
@@ -118,7 +124,7 @@ MoE models need different hyperparameters from dense models, especially upcycled
 
 **LoRA Configuration:**
 - **Rank**: `16` or `32` (same as dense models)
-- **Alpha**: Match rank
+- **Alpha**: Equal to the rank or twice it
 - **Target modules**: Apply to expert layers for maximum adaptation
 
 **Regularization:**
@@ -128,7 +134,7 @@ MoE models need different hyperparameters from dense models, especially upcycled
 
 **Monitoring MoE Training:**
 - **Gradient norms**: Should stay below `0.4` during training
-  - If norms exceed `0.5`: reduce learning rate or increase `router_aux_loss_coef` in the model's `config.json` file
+  - If norms exceed `0.5`: reduce learning rate or increase `router_aux_loss_coef` in your training config
   - If norms spike above `0.8`: training is likely diverging
 - **Router collapse symptoms**:
   - Sudden loss increases after initial decrease
@@ -138,10 +144,9 @@ MoE models need different hyperparameters from dense models, especially upcycled
 **Example MoE Config:**
 ```yaml
 model: path/to/moe_model
-model_type: qwen3_moe
 output_dir: ./output
 
-# Batch configuration (256K tokens global batch)
+# Batch configuration (1 × 4 × 8 GPUs × 2048 ≈ 64K tokens global batch)
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 8
 sequence_len: 2048
@@ -168,7 +173,7 @@ recipe: bf16
 zero_level: 2
 ```
 
-### Upcycled MoE Models
+### Upcycled MoE models
 
 If you upcycled a dense model to MoE with `scripts/upcycle_moe.py`, take extra care in the first phase of training.
 
@@ -202,7 +207,6 @@ Based on the [upcycling paper](https://arxiv.org/abs/2410.07524):
 **Upcycled MoE Example Config:**
 ```yaml
 model: path/to/upcycled_moe_model
-model_type: qwen3_moe
 output_dir: ./output
 
 # Very conservative settings for upcycled models
@@ -221,13 +225,13 @@ sequence_len: 2048
 ```
 
 
-## 6) Serve what you trained
+## Serve what you trained
 
 A LoRA run produces an adapter, but the engine serves whole models, so merge the adapter into the base first. To serve the
 merged checkpoint quantized, produce a GGUF from it and point the server at that file ([`merge`](../reference/cli.md#merge) and [`quantize`](../reference/cli.md#quantize) list their options):
 
 ```bash
-surogate merge --base-model Qwen/Qwen3.5-0.8B --checkpoint-dir output/step_00000050 --output merged
+surogate merge --base-model Qwen/Qwen3-0.6B --checkpoint-dir output/step_00000050 --output merged
 surogate quantize --model merged --output merged-Q4_K_M.gguf --type q4_k_m
 surogate serve merged-Q4_K_M.gguf --port 8080
 ```
