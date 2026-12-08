@@ -740,6 +740,38 @@ IModel::ChunkPackMeta chunk_pack_meta_from_positions(const std::int32_t* pr, int
 
 }  // namespace
 
+void MultiGPUPyTrainer::set_chunk_replay_offset(sThreadContext& ctx, long chunk_start, int batch) {
+    auto* rs = dynamic_cast<dsl::DslRunState*>(&ctx.Model->get_run_state());
+    if (!rs || !rs->routing_replay().active) return;
+    if (batch != 1) {
+        throw std::runtime_error(
+            "routing replay with chunked-sequence training needs batch_size 1 (rows are sliced per chunk)");
+    }
+    rs->set_routing_replay_token_offset(chunk_start);
+}
+
+bool MultiGPUPyTrainer::routing_replay_active() const {
+    for (const auto& ctx : mContexts) {
+        if (!ctx.Model) continue;
+        const auto* rs = dynamic_cast<const dsl::DslRunState*>(&ctx.Model->get_run_state());
+        if (rs && rs->routing_replay().active) return true;
+    }
+    return false;
+}
+
+void MultiGPUPyTrainer::check_routing_replay(const char* where, bool supported) const {
+    if (!routing_replay_active()) return;
+    if (!supported) {
+        throw std::runtime_error(fmt::format("{}: routing replay is not supported on this path; clear it "
+                                             "(clear_routing_replay) or use step / step_grpo_native",
+                                             where));
+    }
+    if (B != 1 && std::max(1, mOptions.SequenceChunks) > 1) {
+        throw std::runtime_error(fmt::format(
+            "{}: routing replay with chunked-sequence training needs batch_size 1 (rows are sliced per chunk)", where));
+    }
+}
+
 void MultiGPUPyTrainer::step_chunked(const std::int32_t* inputs,
                                      const std::int32_t* targets,
                                      const std::int32_t* position_ids,
@@ -748,6 +780,7 @@ void MultiGPUPyTrainer::step_chunked(const std::int32_t* inputs,
         throw std::runtime_error(
             fmt::format("step_chunked: micro_step {} >= grad_accumulation {}", mTrainMicroStep, mGradAccumulation));
     }
+    check_routing_replay("step", /*supported=*/true);
     const int ep_size = std::max(1, mOptions.EPSize);
     const long T_full = static_cast<long>(T) * seq_chunks;
     const int accum_eff = mGradAccumulation * seq_chunks;
@@ -780,6 +813,7 @@ void MultiGPUPyTrainer::step_chunked(const std::int32_t* inputs,
             const auto meta = chunk_pack_meta_from_positions(pos.get<std::int32_t>(),
                                                             static_cast<int>(this->T), base_pos_a);
             ctx.Model->set_sequence_chunk(c, seq_chunks, &meta);
+            set_chunk_replay_offset(ctx, base_pos_a, this->B);
             ctx.Model->forward_no_save(in, pos, *ctx.Communicator, micro_eff);
         });
     }
@@ -802,11 +836,15 @@ void MultiGPUPyTrainer::step_chunked(const std::int32_t* inputs,
             const auto meta = chunk_pack_meta_from_positions(pos.get<std::int32_t>(), static_cast<int>(this->T),
                                                             static_cast<long>(c) * this->T);
             ctx.Model->set_sequence_chunk(c, seq_chunks, &meta);
+            set_chunk_replay_offset(ctx, static_cast<long>(c) * this->T, this->B);
             ctx.Model->forward(in, pos, *ctx.Communicator, micro_eff);
             ctx.Model->backward(in, tgt, *ctx.Communicator, accum_eff, micro_eff);
         });
     }
-    run_work([](sThreadContext& ctx) { ctx.Model->set_sequence_chunk(-1, 0); });
+    run_work([](sThreadContext& ctx) {
+        ctx.Model->set_sequence_chunk(-1, 0);
+        set_chunk_replay_offset(ctx, 0, 1);
+    });
     ++mTrainMicroStep;
 }
 
@@ -986,6 +1024,7 @@ float MultiGPUPyTrainer::validate_chunked(const std::int32_t* inputs,
                                           const std::int32_t* targets,
                                           const std::int32_t* position_ids,
                                           int seq_chunks) {
+    check_routing_replay("validate", /*supported=*/true);
     // Forward-only chunk sweep: each chunk's eval fills the attention KV and
     // GDN state carries exactly like the training sweep, computes its own
     // token-mean loss, and the chunk losses combine weighted by their global
@@ -1039,6 +1078,7 @@ float MultiGPUPyTrainer::validate_chunked(const std::int32_t* inputs,
             m.num_segs = static_cast<int>(m.cu_q.size()) - 1;
             m.kv_len = t0 + static_cast<int>(T) - m.win_start;
             ctx.Model->set_sequence_chunk(c, seq_chunks, &m);
+            set_chunk_replay_offset(ctx, base_pos, this->B);
             const float l = ctx.Model->validate(in, pos, tgt, *ctx.Communicator, micro_idx);
             if (ctx.Communicator->rank() == 0) {
                 loss_c = l;
@@ -1050,7 +1090,10 @@ float MultiGPUPyTrainer::validate_chunked(const std::int32_t* inputs,
             total_valid += valid_c;
         }
     }
-    run_work([](sThreadContext& ctx) { ctx.Model->set_sequence_chunk(-1, 0); });
+    run_work([](sThreadContext& ctx) {
+        ctx.Model->set_sequence_chunk(-1, 0);
+        set_chunk_replay_offset(ctx, 0, 1);
+    });
     ++mEvalStep;
     return total_valid > 0 ? static_cast<float>(weighted / total_valid) : 0.0f;
 }
@@ -1101,6 +1144,8 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                                                               const std::int32_t* position_ids,
                                                               const optimizers::OptimizerConfig& config,
                                                               int step) {
+    // One call runs every micro-step (and every chunk) while replay rows cover one micro-step.
+    check_routing_replay("train_step_graphed", /*supported=*/false);
     const int local_gpus = static_cast<int>(mContexts.size());
     const int micro_steps = mGradAccumulation;
     // Chunked-sequence training: step arrays and pinned staging carry the
@@ -3084,6 +3129,8 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
     // Chunked sequences: each row is C windows of the graph's T tokens, run through every stage in
     // order (unit u = m * C + c), the chunk state carried on the stage's GPU between windows.
     const int C = std::max(1, mOptions.SequenceChunks);
+    // Several micro-batches (and chunks) per call while replay rows cover one micro-batch.
+    check_routing_replay("dispatch_pp_forward_logprobs_multigpu", /*supported=*/false);
     if (C > 1 && B != 1) {
         throw std::runtime_error("dispatch_pp_forward_logprobs_multigpu: sequence_chunks > 1 needs batch size 1");
     }
@@ -3323,6 +3370,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
     const int M = std::max(1, num_microbatches);
     // Chunked sequences (see dispatch_pp_forward_logprobs_multigpu): units u = m * C + c.
     const int C = std::max(1, mOptions.SequenceChunks);
+    // Several micro-batches (and chunks) per call while replay rows cover one micro-batch.
+    check_routing_replay("dispatch_pp_train_step_multigpu", /*supported=*/false);
     if (C > 1 && B != 1) {
         throw std::runtime_error("dispatch_pp_train_step_multigpu: sequence_chunks > 1 needs batch size 1");
     }
@@ -4718,6 +4767,7 @@ void MultiGPUPyTrainer::step_grpo_native_chunked(const std::int32_t* inputs,
         throw std::runtime_error(fmt::format(
             "step_grpo_native_chunked: micro_step {} >= grad_accumulation {}", mTrainMicroStep, mGradAccumulation));
     }
+    check_routing_replay("step_grpo_native", /*supported=*/true);
     // A chunk's packed-document window is read off position resets (chunk_pack_meta_from_positions), which
     // assumes one plane counting up by one; MRoPE planes do not, so chunking them would misplace documents.
     if (position_planes > 1) {
@@ -4727,19 +4777,7 @@ void MultiGPUPyTrainer::step_grpo_native_chunked(const std::int32_t* inputs,
     }
     const int ep_size = std::max(1, mOptions.EPSize);
     const long T_full = static_cast<long>(T) * seq_chunks;
-    // Rollout Routing Replay: the replay rows cover the full [B, T_full] step sequence while each chunk forward
-    // (Phase A sweep, Phase B re-forward and its backward recompute) runs [B, T] tokens. With B == 1 a chunk's rows
-    // are the contiguous slice from its first token; B > 1 interleaves rows across batch entries, which a slice
-    // cannot express, so it is refused while replay is active.
-    auto set_replay_offset = [](sThreadContext& ctx, long chunk_start, int batch) {
-        auto* rs = dynamic_cast<dsl::DslRunState*>(&ctx.Model->get_run_state());
-        if (!rs || !rs->routing_replay().active) return;
-        if (batch != 1) {
-            throw std::runtime_error(
-                "routing replay with chunked-sequence GRPO needs batch_size 1 (rows are sliced per chunk)");
-        }
-        rs->set_routing_replay_token_offset(chunk_start);
-    };
+    // Rollout Routing Replay: every chunk forward reads its own slice of the step's rows (set_chunk_replay_offset).
     const int accum_eff = mGradAccumulation * seq_chunks;
 
     // Skip all-padding tail chunks: with single-sample bins the real tokens
@@ -4844,13 +4882,13 @@ void MultiGPUPyTrainer::step_grpo_native_chunked(const std::int32_t* inputs,
         copy_chunk(c);
         const int micro_eff = mTrainMicroStep * seq_chunks + c;
         const long base_pos_a = static_cast<long>(c) * T;
-        run_work([c, seq_chunks, micro_eff, base_pos_a, set_replay_offset, this](sThreadContext& ctx) {
+        run_work([c, seq_chunks, micro_eff, base_pos_a, this](sThreadContext& ctx) {
             Tensor in = ctx.Model->get_input_buffer();
             Tensor pos = ctx.Model->get_position_ids_buffer();
             const auto meta = chunk_pack_meta_from_positions(pos.get<std::int32_t>(),
                                                             static_cast<int>(this->T), base_pos_a);
             ctx.Model->set_sequence_chunk(c, seq_chunks, &meta);
-            set_replay_offset(ctx, base_pos_a, this->B);
+            set_chunk_replay_offset(ctx, base_pos_a, this->B);
             ctx.Model->forward_no_save(in, pos, *ctx.Communicator, micro_eff);
         });
     }
@@ -4869,7 +4907,6 @@ void MultiGPUPyTrainer::step_grpo_native_chunked(const std::int32_t* inputs,
                   micro_eff,
                   accum_eff,
                   window_start,
-                  set_replay_offset,
                   sample_count,
                   loss_config,
                   has_temps,
@@ -4884,7 +4921,7 @@ void MultiGPUPyTrainer::step_grpo_native_chunked(const std::int32_t* inputs,
             const auto meta = chunk_pack_meta_from_positions(pos.get<std::int32_t>(),
                                                             static_cast<int>(in.Sizes[1]), window_start);
             ctx.Model->set_sequence_chunk(c, seq_chunks, &meta);
-            set_replay_offset(ctx, window_start, static_cast<int>(in.Sizes[0]));
+            set_chunk_replay_offset(ctx, window_start, static_cast<int>(in.Sizes[0]));
             dsl_model->step_grpo_native_window(in,
                                                pos,
                                                tgt,
@@ -4898,9 +4935,9 @@ void MultiGPUPyTrainer::step_grpo_native_chunked(const std::int32_t* inputs,
                                                has_teacher);
         });
     }
-    run_work([set_replay_offset](sThreadContext& ctx) {
+    run_work([](sThreadContext& ctx) {
         ctx.Model->set_sequence_chunk(-1, 0);
-        set_replay_offset(ctx, 0, 1);
+        set_chunk_replay_offset(ctx, 0, 1);
     });
     ++mTrainMicroStep;
 }

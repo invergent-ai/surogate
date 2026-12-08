@@ -13,6 +13,9 @@ the 35B-A3B's, so the recurrent state carries across chunks).
    own chunk mean, so `sequence_chunks: N` weighed the router aux/z losses N times as much as the unchunked
    step (here, 8 chunks and a large z coefficient: relative L2 3.7-5.6 against the unchunked gradient before
    the fix, 0.02-0.06 after).
+3. Under Rollout Routing Replay the chunked step replays each token's own row: the replay rows cover the whole
+   sequence and every chunk forward (and its backward re-forward) reads its slice. Before, the chunked SFT step left
+   the token offset at 0, so every chunk replayed the first chunk's rows.
 """
 
 from __future__ import annotations
@@ -147,9 +150,9 @@ def _trainer(sg, model_dir, *, chunks, accum=1, seq_len=None, aux=0.0, z=0.0):
     return tr
 
 
-def _run(setup, *, chunks=1, independent=1, aux=0.0, z=0.0):
+def _run(setup, *, chunks=1, independent=1, aux=0.0, z=0.0, rows=None):
     """One step's loss and raw LoRA gradients. independent=N: the sequence as N separate sequences (global
-    positions kept, no carry of any kind), accumulated over N micro-steps."""
+    positions kept, no carry of any kind), accumulated over N micro-steps. rows: routing replay rows for the step."""
     import torch
 
     sg, model_dir, live, x, y = setup
@@ -157,6 +160,8 @@ def _run(setup, *, chunks=1, independent=1, aux=0.0, z=0.0):
     tr = _trainer(sg, model_dir, chunks=chunks, accum=independent, seq_len=t if independent > 1 else None,
                   aux=aux, z=z)
     tr.import_adapter(str(live))
+    if rows is not None:
+        tr.set_routing_replay(rows)
     if independent > 1:
         pos = np.arange(SEQ, dtype=np.int32).reshape(1, SEQ)
         for c in range(independent):
@@ -164,6 +169,9 @@ def _run(setup, *, chunks=1, independent=1, aux=0.0, z=0.0):
             tr.step(np.ascontiguousarray(x[:, sl]), np.ascontiguousarray(y[:, sl]), np.ascontiguousarray(pos[:, sl]))
     else:
         tr.step(x, y)
+    if rows is not None:
+        assert tr.routing_replay_diagnostics() == [(0, 0)]  # every MoE forward found rows of the right shape
+        tr.clear_routing_replay()
     grads = {k: torch.from_dlpack(v).double().cpu().numpy().copy() for k, v in tr.get_lora_gradients(0).items()}
     flush = sg.OptimizerConfig(optimizer="adamw_8bit", learning_rate=0.0, weight_decay=0.0, grad_clip=0.0)
     loss = float(tr.update_with_config(flush, 1)["loss"])
@@ -219,3 +227,49 @@ def test_router_z_loss_weight_does_not_grow_with_the_chunk_count(setup):
     assert max(effect.values()) > 0.3, effect  # the z-loss gradient is not lost in bf16 noise here
     for group, err in chunked.items():
         assert err < 0.12, (group, chunked)
+
+
+@pytest.mark.gpu
+def test_chunked_step_replays_each_tokens_own_routing(setup):
+    # Forced experts: a fixed, distinct pair per token and layer (seeded), unlike the router's own picks. Replay rows
+    # are indexed by block, so num_layers is num_hidden_layers (every layer of this fixture is MoE).
+    rng = np.random.default_rng(7)
+    rows = np.ascontiguousarray(np.argsort(rng.random((1, len(LAYERS), SEQ, E)), axis=3)[..., :TOP_K].astype(np.int16))
+    _, own = _run(setup, chunks=1)
+    _, replayed = _run(setup, chunks=1, rows=rows)
+    _, chunked = _run(setup, chunks=4, rows=rows)
+    effect = _rel_by_group(replayed, own)
+    err = _rel_by_group(chunked, replayed)
+    print(json.dumps({"replay_effect_relL2": effect, "chunked_replay_vs_unchunked_replay_relL2": err}))
+    assert effect["experts"] > 0.5, effect  # the forced routing is another routing
+    for group, e in err.items():
+        assert e < 0.12, (group, err)
+        assert e < 0.25 * effect[group], (group, err, effect)
+
+
+@pytest.mark.gpu
+def test_chunked_validate_replays_each_tokens_own_routing(setup):
+    # Each quarter of the sequence replays its own expert pair (chunk c of 4: experts 2c and 2c + 1). Reading the
+    # first chunk's rows everywhere would be the routing `stale` (experts 0 and 1 for every token), so the chunked
+    # validation loss must match the unchunked one far more closely than the two routings' losses match each other.
+    sg, model_dir, live, x, y = setup
+    t = SEQ // 4
+    rows = np.empty((1, len(LAYERS), SEQ, TOP_K), dtype=np.int16)
+    for c in range(4):
+        rows[:, :, c * t:(c + 1) * t] = np.array([2 * c, 2 * c + 1], dtype=np.int16)
+    stale = np.ascontiguousarray(np.concatenate([rows[:, :, :t]] * 4, axis=2))
+
+    def loss(chunks, replay):
+        tr = _trainer(sg, model_dir, chunks=chunks)
+        tr.import_adapter(str(live))
+        tr.set_routing_replay(replay)
+        value = float(tr.validate(x, y))
+        del tr
+        return value
+
+    replayed, other, chunked = loss(1, rows), loss(1, stale), loss(4, rows)
+    print(json.dumps({"validate_loss": {"replayed": replayed, "first_chunk_rows_everywhere": other,
+                                        "replayed_chunked": chunked}}))
+    effect = abs(replayed - other)
+    assert effect > 1e-4 * abs(replayed), (replayed, other)
+    assert abs(chunked - replayed) < 0.1 * effect, (chunked, replayed, other)
