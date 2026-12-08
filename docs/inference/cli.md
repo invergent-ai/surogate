@@ -617,7 +617,10 @@ Granite think, Gemma 4 answers directly). `--thinking` or `--no-thinking` sets t
 for every request on a model whose template has the toggle.
 `--preserve-thinking` keeps earlier assistant reasoning in later prompts. These settings are
 independent and can be overridden per request. Supported reasoning-effort values depend on
-the model's chat template.
+the model's chat template; `--reasoning-effort E` sets the effort a thinking request gets when it
+names none (Qwen4's template otherwise uses `high`). A request's own `reasoning_effort` or
+`chat_template_kwargs.reasoning_effort` wins, and a request that turns thinking off gets none. The
+server refuses to start when the template does not accept `E`, or with `--no-thinking`.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -631,6 +634,7 @@ the model's chat template.
 | `--thinking-loop-guard` | off | Close a thought that goes round in circles and answer instead (see [Thinking guard](#thinking-guard)) |
 | `--thinking-answer-reserve N` | off | Close a thought that reaches the request's output budget less `min(N, budget/4)` tokens, so the answer keeps that room; `4096` is a good value |
 | `--thinking-guard-transition TEXT` | Qwen3's sentence | The sentence the guard writes before it closes a thought (needs one of the two guard flags; see [Thinking guard](#thinking-guard)) |
+| `--reasoning-effort E` | template's | Effort of a thinking request that names none: `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, as the template accepts |
 | `--system-prompt-append PATH` | off | Add the file's text to the system prompt of every chat request (see [System prompt append](#system-prompt-append)) |
 
 Agent harnesses resend the whole conversation every turn, and many rebuild each assistant turn from

@@ -511,6 +511,48 @@ int main() {
         failures += check(resolve_prompt_semantics(plain, off, opt_in).enable_thinking,
                           "a request's enable_thinking did not win over --no-thinking");
     }
+    {
+        // --reasoning-effort: the effort of a thinking request that names none; a request's own effort wins, a
+        // request that turns thinking off gets none, and the template's default holds without the flag.
+        sinfer::PromptCapabilities qwen4 = prompt_capabilities;
+        qwen4.thinking_by_default        = true;
+        qwen4.reasoning_effort = sinfer::ReasoningEffortCapabilities{
+            .low = true, .high = true, .xhigh = true, .default_effort = sinfer::ReasoningEffort::High};
+        failures += check(!defaults.reasoning_effort, "the server should not fix a reasoning effort");
+        const auto xhigh = parse({"sinfer-serve", "model.sinfer", "--reasoning-effort", "xhigh"});
+        failures += check(xhigh.reasoning_effort == sinfer::ReasoningEffort::XHigh, "--reasoning-effort was not parsed");
+        GenerationRequest plain;
+        plain.max_tokens = 1;
+        failures += check(!resolve_prompt_semantics(plain, defaults, qwen4).reasoning_effort,
+                          "without --reasoning-effort a request was given an effort");
+        failures += check(resolve_prompt_semantics(plain, xhigh, qwen4).reasoning_effort == sinfer::ReasoningEffort::XHigh,
+                          "--reasoning-effort did not reach a request that names no effort");
+        GenerationRequest asked = plain;
+        asked.reasoning_effort  = RequestedReasoningEffort::Low;
+        failures += check(resolve_prompt_semantics(asked, xhigh, qwen4).reasoning_effort == sinfer::ReasoningEffort::Low,
+                          "a request's reasoning_effort did not win over --reasoning-effort");
+        GenerationRequest off = plain;
+        off.enable_thinking   = false;
+        const auto off_semantics = resolve_prompt_semantics(off, xhigh, qwen4);
+        failures += check(!off_semantics.enable_thinking && !off_semantics.reasoning_effort,
+                          "a request that turns thinking off was given --reasoning-effort");
+        GenerationRequest none = plain;
+        none.reasoning_effort  = RequestedReasoningEffort::None;
+        failures += check(!resolve_prompt_semantics(none, xhigh, qwen4).reasoning_effort,
+                          "reasoning_effort none was given --reasoning-effort");
+        bool rejected = false;
+        try {
+            (void)parse({"sinfer-serve", "model.sinfer", "--reasoning-effort", "huge"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--reasoning-effort accepted an unknown effort");
+        rejected = false;
+        try {
+            (void)parse({"sinfer-serve", "model.sinfer", "--reasoning-effort", "xhigh", "--no-thinking"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--reasoning-effort was accepted with --no-thinking");
+        failures += check(serve_usage_text("sinfer-serve").find("--reasoning-effort") != std::string::npos,
+                          "serve help omits --reasoning-effort");
+    }
     request.preserve_thinking = false;
     failures +=
         check(!resolve_prompt_semantics(request, configured, prompt_capabilities).preserve_thinking,
