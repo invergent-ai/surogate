@@ -2,11 +2,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 
 namespace sinfer::serve {
 namespace {
@@ -22,20 +24,33 @@ constexpr std::string_view kWhitespace = " \t\n\r\v\f";
 } // namespace
 
 std::string load_system_prompt_append(const std::string& path) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error)) {
+        throw std::invalid_argument("--system-prompt-append: " + path + " is not a readable file");
+    }
+    const auto size = std::filesystem::file_size(path, error);
+    if (error) { throw std::invalid_argument("--system-prompt-append: cannot read " + path); }
+    if (size > kSystemPromptAppendMaxBytes) {
+        throw std::invalid_argument("--system-prompt-append: " + path + " is larger than " +
+                                    std::to_string(kSystemPromptAppendMaxBytes) + " bytes");
+    }
     std::ifstream file(path, std::ios::binary);
     if (!file) { throw std::invalid_argument("--system-prompt-append: cannot read " + path); }
     std::ostringstream content;
     content << file.rdbuf();
     if (file.bad()) { throw std::invalid_argument("--system-prompt-append: cannot read " + path); }
     const std::string raw = content.str();
+    if (raw.size() > kSystemPromptAppendMaxBytes) {
+        throw std::invalid_argument("--system-prompt-append: " + path + " is larger than " +
+                                    std::to_string(kSystemPromptAppendMaxBytes) + " bytes");
+    }
+    if (raw.starts_with("\xEF\xBB\xBF")) {
+        throw std::invalid_argument("--system-prompt-append: " + path + " starts with a byte order mark");
+    }
     const std::size_t first = raw.find_first_not_of(kWhitespace);
     if (first == std::string::npos) { throw std::invalid_argument("--system-prompt-append: " + path + " is blank"); }
     const std::size_t last = raw.find_last_not_of(kWhitespace);
     std::string text = raw.substr(first, last - first + 1);
-    if (text.size() > kSystemPromptAppendMaxBytes) {
-        throw std::invalid_argument("--system-prompt-append: " + path + " is longer than " +
-                                    std::to_string(kSystemPromptAppendMaxBytes) + " bytes");
-    }
     try {
         (void)nlohmann::json(text).dump(); // the strict handler throws on ill-formed UTF-8
     } catch (const nlohmann::json::type_error&) {
@@ -44,26 +59,23 @@ std::string load_system_prompt_append(const std::string& path) {
     return text;
 }
 
-void append_system_prompt(std::vector<ChatMessage>& messages, std::string_view text) {
-    for (ChatMessage& message : messages) {
+bool append_system_prompt(std::vector<ChatTurn>& messages, std::string_view text) {
+    for (ChatTurn& message : messages) {
         if (!is_system_role(message.role)) { continue; }
-        for (auto part = message.parts.rbegin(); part != message.parts.rend(); ++part) {
-            if (part->kind == MessagePartKind::Text) {
+        for (auto part = message.content.rbegin(); part != message.content.rend(); ++part) {
+            if (part->kind == ContentKind::Text) {
                 part->text += separated(text);
-                return;
+                return false;
             }
         }
-        MessagePart part;
-        part.text = separated(text);
-        message.parts.push_back(std::move(part));
-        return;
+        message.content.push_back(ContentPart{ContentKind::Text, separated(text), "text"});
+        return false;
     }
-    ChatMessage system;
+    ChatTurn system;
     system.role = ChatRole::System;
-    MessagePart part;
-    part.text = std::string(text);
-    system.parts.push_back(std::move(part));
+    system.content.push_back(ContentPart{ContentKind::Text, std::string(text), "text"});
     messages.insert(messages.begin(), std::move(system));
+    return true;
 }
 
 std::string append_system_prompt_to_body(const std::string& body, std::string_view text) {
@@ -105,13 +117,17 @@ std::string append_system_prompt_to_body(const std::string& body, std::string_vi
     return json.dump();
 }
 
-void apply_system_prompt_append(PromptInput& input, std::string_view text) {
-    if (input.options.raw_chat_request) {
-        input.options.raw_chat_request =
-            std::make_shared<const std::string>(append_system_prompt_to_body(*input.options.raw_chat_request, text));
-        if (input.messages.empty()) { return; }
+GenerationRequest with_system_prompt_append(const GenerationRequest& request, std::string_view text) {
+    GenerationRequest result = request;
+    if (result.raw_chat_body) {
+        result.raw_chat_body =
+            std::make_shared<const std::string>(append_system_prompt_to_body(*result.raw_chat_body, text));
+        if (result.messages.empty()) { return result; }
     }
-    append_system_prompt(input.messages, text);
+    if (append_system_prompt(result.messages, text)) {
+        for (auto& turn : result.thinking_retention.restored) { ++turn.message; }
+    }
+    return result;
 }
 
 } // namespace sinfer::serve

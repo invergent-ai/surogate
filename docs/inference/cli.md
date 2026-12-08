@@ -712,11 +712,13 @@ that point, and a hard problem may still be answered wrongly.
 #### System prompt append
 
 `--system-prompt-append PATH` adds an operator text, such as the model's identity, to every chat request the server
-renders, so clients need not send it. The text is the file's, with leading and trailing whitespace removed (UTF-8, not
-blank, at most 64 KiB). A request with a system or developer message gets a blank line and the text appended to the
-first such message's content. When that content is a list of parts, the text goes into its last text part. A request
-with neither message gets a system message holding the text, placed first. The result is the prompt a client gets by
-making the same change itself, token for token.
+renders, so clients need not send it. The file is UTF-8 without a byte order mark, at most 64 KiB; the text is its
+content with leading and trailing ASCII whitespace removed, and must not be blank. A request with a system or developer
+message gets a blank line and the text appended to the first such message's content. When that content is a list of
+parts, the text goes into its last text part. A request with neither message gets a system message holding the text,
+placed first. The prompt is rendered from a copy of the request carrying that change, so it is the prompt a client gets
+by making the same change itself, token for token. One value differs for a model that renders from the request body
+(Qwen4, Inkling-2): an integer outside the 64-bit range elsewhere in the body is read back as a float.
 
 ```bash
 --system-prompt-append /etc/surogate/identity.txt
@@ -724,7 +726,8 @@ making the same change itself, token for token.
 
 It applies to every model of the server and to every chat route: `/v1/chat/completions` (and its `/tokens` route),
 `/tokenize`, the Responses API (where `instructions` are a developer message) and the Messages API (where `system` is
-a system message), with their token-count routes. These are served exactly as without it:
+a system message), with their token-count routes, and the classification prompts of parallel decoding. These are
+served exactly as without it:
 - prompts sent as token ids;
 - `/v1/completions` raw-text prompts;
 - the decision routes, which write their own system prompts.

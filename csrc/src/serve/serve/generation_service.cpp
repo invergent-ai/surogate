@@ -919,14 +919,18 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
         const auto acquisition_started = Clock::now();
         // Explicit tokens and raw text do not need structured message preparation.
         std::optional<sinfer::PromptInput> input;
+        // --system-prompt-append: the prompt is rendered from a copy of the request carrying the operator text.
+        std::optional<GenerationRequest> appended;
         if (request.prompt_token_ids.empty() && !request.raw_prompt.has_value()) {
+            if (options_.system_prompt_append) {
+                appended = with_system_prompt_append(request, *options_.system_prompt_append);
+            }
             std::size_t remaining_media_bytes =
                 std::min(options_.max_request_bytes, sinfer::kMaximumPromptMediaBytes);
-            input = to_prompt_input(request, semantics, [&](const ContentPart& part) {
+            input = to_prompt_input(appended ? *appended : request, semantics, [&](const ContentPart& part) {
                 return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
                                      remaining_media_bytes);
             });
-            if (options_.system_prompt_append) { apply_system_prompt_append(*input, *options_.system_prompt_append); }
         }
         prepared.acquisition_seconds =
             std::chrono::duration<double>(Clock::now() - acquisition_started).count();
@@ -950,7 +954,8 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
             } else if (request.raw_prompt.has_value()) {
                 prompt = engine_->prepare_text(*request.raw_prompt);
             } else {
-                prompt = render_with_retention(std::move(*input), request, preserve_as_sent, control, prepared);
+                prompt = render_with_retention(std::move(*input), appended ? *appended : request, preserve_as_sent,
+                                               control, prepared);
             }
         } catch (const sinfer::RequestError& error) {
             // A prompt longer than the context is refused by the engine as soon as it is measured; vLLM words
@@ -1207,11 +1212,14 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     try {
         std::size_t remaining_media_bytes =
             std::min(options_.max_request_bytes, sinfer::kMaximumPromptMediaBytes);
+        std::optional<GenerationRequest> appended; // --system-prompt-append, as in prepare
+        if (options_.system_prompt_append) {
+            appended = with_system_prompt_append(request, *options_.system_prompt_append);
+        }
         sinfer::PromptInput input =
-            to_prompt_input(request, semantics, [&](const ContentPart& part) {
+            to_prompt_input(appended ? *appended : request, semantics, [&](const ContentPart& part) {
                 return acquire_media(part, deadline, is_cancelled, remaining_media_bytes);
             });
-        if (options_.system_prompt_append) { apply_system_prompt_append(input, *options_.system_prompt_append); }
         check_preparation_control(deadline, is_cancelled);
         const PreparationControl control{
             .deadline     = deadline,
@@ -2420,10 +2428,13 @@ std::vector<sinfer::TokenId> GenerationService::tokenize(const GenerationRequest
             const auto semantics = resolve_prompt_semantics(request, options_, prompt_capabilities_);
             std::size_t remaining_media_bytes =
                 std::min(options_.max_request_bytes, sinfer::kMaximumPromptMediaBytes);
-            auto input = to_prompt_input(request, semantics, [&](const ContentPart& part) {
+            std::optional<GenerationRequest> appended; // --system-prompt-append, as in prepare
+            if (options_.system_prompt_append) {
+                appended = with_system_prompt_append(request, *options_.system_prompt_append);
+            }
+            auto input = to_prompt_input(appended ? *appended : request, semantics, [&](const ContentPart& part) {
                 return acquire_media(part, lifetime->deadline, is_cancelled, remaining_media_bytes);
             });
-            if (options_.system_prompt_append) { apply_system_prompt_append(input, *options_.system_prompt_append); }
             ids = engine_->prepare(std::move(input), PreparationControl{
                 .deadline = lifetime->deadline, .cancellation = CancellationView(is_cancelled),
                 .prefix_cache_scope = request.prefix_cache_scope}).token_ids();

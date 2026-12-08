@@ -5896,15 +5896,21 @@ report it on every reply, so a client that reads its thinking-token count from t
 
 **`--system-prompt-append PATH`: an operator text in every chat request's system prompt (2026-12-08).**
 
-- **What.** Off by default. The file is read once at startup (leading and trailing ASCII whitespace removed; UTF-8,
-  not blank, at most 64 KiB). A chat request with a system or developer message gets `"\n\n" + text` appended to the
-  first such message's content (a part list: its last text part, or a new one); a request with neither gets a system
-  message holding the text, first. The rendered prompt equals the one a client gets by making the same change itself.
-- **Where.** `GenerationService` applies it right after `to_prompt_input` in `prepare`, `count_prompt_tokens` and
-  `tokenize` (`serve/system_prompt_append.h`): every chat route (chat completions and `/tokens`, `/tokenize`,
-  Responses, Messages and their token counts) and every model, on the parsed messages and on the chat-completions
-  body a native renderer reads (re-serialized, key order and values kept; an integer outside 64 bits becomes a
-  float). Token-id prompts, `/v1/completions` raw text and the decision routes' prompts are not changed.
-- **Tests.** `sinfer_system_prompt_append_test` (no model or GPU): file loading and refusals, parsed messages, bodies
-  (string, part list, null content, developer, multi-turn with tool calls left alone, unusable bodies unchanged),
-  prompt inputs with and without a body; the serve option.
+- **What.** Off by default. The file (a regular UTF-8 file without a byte order mark, at most 64 KiB) is read once at
+  startup; its text has leading and trailing ASCII whitespace removed and must not be blank. A chat request with a
+  system or developer message gets `"\n\n" + text` appended to the first such message's content (a part list: its
+  last text part, or a new one); a request with neither gets a system message holding the text, first.
+- **Where.** `GenerationService` renders the prompt from a copy of the request carrying the change
+  (`with_system_prompt_append`, `serve/system_prompt_append.h`) in `prepare`, `count_prompt_tokens` and `tokenize`:
+  every chat route (chat completions and `/tokens`, `/tokenize`, Responses, Messages and their token counts, parallel
+  decoding's classification prompt) and every model. The copy's messages go through `to_prompt_input` as a client's
+  would (same text-part joining), its chat-completions body (read by native renderers) gets the same change
+  (re-serialized: values and key order kept, an integer outside 64 bits becomes a float), and a system message
+  inserted first moves the `--thinking-retention` restored-turn indices with their messages. Token-id prompts,
+  `/v1/completions` raw text and the decision routes' prompts are not changed; the request itself (logs, routing,
+  retention keys) stays as sent.
+- **Tests.** `sinfer_system_prompt_append_test` (no model or GPU): file loading and refusals (blank, not UTF-8, byte
+  order mark, too large, missing, a directory); messages (insert, first system / developer, last text part, no text
+  part); the prompt input of the changed request against a request the client changed itself, under both text-part
+  joining rules (empty last text part included) and with tool calls and reasoning; restored-turn indices; bodies
+  (string, part list, null content, developer, multi-turn, unusable bodies unchanged, other values kept); the option.
