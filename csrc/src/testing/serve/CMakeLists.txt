@@ -701,6 +701,11 @@ sinfer_add_test(sinfer_thinking_retention_test
 sinfer_add_test(sinfer_thinking_guard_close_test
   SOURCES test_thinking_guard_close.cpp
   LIBRARIES sinfer_serve)
+# --system-prompt-append: the file's text added to parsed messages and to a chat-completions body
+# (system_prompt_append.h). No model or GPU.
+sinfer_add_test(sinfer_system_prompt_append_test
+  SOURCES test_system_prompt_append.cpp
+  LIBRARIES sinfer_serve)
 sinfer_add_test(sinfer_host_offload_test
   SOURCES test_host_offload.cpp
   LIBRARIES sinfer_engine CUDA::cudart)

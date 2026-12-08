@@ -68,7 +68,16 @@ struct ChatRequest {
 /// image count (--limit-mm-per-prompt): 0 = vision off (every image part refused with vLLM's text at limit 0, "At most
 /// 0 image(s) may be provided in one prompt."); otherwise image_url / input_image parts are accepted up to the limit and
 /// their sources collected in ChatRequest::image_urls.
-[[nodiscard]] ChatRequest parse_chat_request(std::string_view body_json, std::uint64_t image_limit = 0);
+[[nodiscard]] ChatRequest parse_chat_request(std::string_view body_json, std::uint64_t image_limit = 0,
+                                             std::string_view system_prompt_append = {});
+
+/// The server's --system-prompt-append (serve/system_prompt_append.h) on a chat-completions body's `messages` as
+/// json.loads gives them: the first entry whose role is "system" or "developer" gets "\n\n" + `text` appended to its
+/// content (a string; a list of parts: its last text part -- a string, or a mapping typed "text", "input_text" or
+/// untyped with a string "text" -- or a new {"type": "text"} part when it has none; null or absent: the content
+/// becomes "\n\n" + `text`); without such an entry, {"role": "system", "content": text} goes first. Throws
+/// RequestError when that content is of another type. `messages` other than a list is left as it is.
+void append_system_prompt(PyValue& messages, std::string_view text);
 
 /// vLLM's per-prompt image refusal, word for word (multimodal/processing/context.py validate_num_items; Inkling's
 /// supported limit is unbounded, so no "--limit-mm-per-prompt" hint follows).

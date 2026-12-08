@@ -402,7 +402,58 @@ SpecialTokens SpecialTokens::resolve(const std::function<std::optional<int>(std:
     return t;
 }
 
-ChatRequest parse_chat_request(std::string_view body_json, std::uint64_t image_limit) {
+void append_system_prompt(PyValue& messages, std::string_view text) {
+    if (!messages.is_array()) { return; }
+    const std::string separated = "\n\n" + std::string(text);
+    for (PyValue& message : messages.items) {
+        if (!message.is_object()) { continue; }
+        const PyValue* role = message.find("role");
+        if (role == nullptr || !role->is_string() || (role->text != "system" && role->text != "developer")) {
+            continue;
+        }
+        PyValue* content = message.find("content");
+        if (content == nullptr || content->is_null()) {
+            message.set("content", PyValue::from_string(separated));
+        } else if (content->is_string()) {
+            content->text += separated;
+        } else if (content->is_array()) {
+            // The last part a renderer reads as text: a string, or a mapping typed "text", "input_text" or untyped
+            // with a string "text" (Inkling-2 reads all of these; Qwen4's encoder reads strings and "text" parts and
+            // refuses the others whatever their text).
+            for (auto part = content->items.rbegin(); part != content->items.rend(); ++part) {
+                if (part->is_string()) {
+                    part->text += separated;
+                    return;
+                }
+                if (!part->is_object()) { continue; }
+                const PyValue* type = part->find("type");
+                PyValue* part_text  = part->find("text");
+                const bool text_type =
+                    type == nullptr || type->is_null() ||
+                    (type->is_string() && (type->text == "text" || type->text == "input_text"));
+                if (text_type && part_text != nullptr && part_text->is_string()) {
+                    part_text->text += separated;
+                    return;
+                }
+            }
+            PyValue part = PyValue::object();
+            part.set("type", PyValue::from_string("text"));
+            part.set("text", PyValue::from_string(separated));
+            content->items.push_back(std::move(part));
+        } else {
+            throw RequestError("messages: the first system or developer message's content must be a string, a list "
+                               "of parts or null to take the server's system prompt text");
+        }
+        return;
+    }
+    PyValue system = PyValue::object();
+    system.set("role", PyValue::from_string("system"));
+    system.set("content", PyValue::from_string(std::string(text)));
+    messages.items.insert(messages.items.begin(), std::move(system));
+}
+
+ChatRequest parse_chat_request(std::string_view body_json, std::uint64_t image_limit,
+                               std::string_view system_prompt_append) {
     ChatRequest r;
     ImageScan images{.limit = image_limit, .urls = &r.image_urls};
     PyValue body = py_json_loads(body_json);
@@ -432,6 +483,7 @@ ChatRequest parse_chat_request(std::string_view body_json, std::uint64_t image_l
         }
         check_content_shape(m, images);
     }
+    if (!system_prompt_append.empty()) { append_system_prompt(r.messages, system_prompt_append); }
 
     // tools (check_tool_usage: [] means none) and their model dump
     const PyValue* tools = body.find("tools");

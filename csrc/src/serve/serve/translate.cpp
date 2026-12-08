@@ -1,8 +1,12 @@
 #include "serve/translate.h"
 
+#include "serve/system_prompt_append.h"
+
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -230,10 +234,11 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
 
 sinfer::PromptInput to_prompt_input(const GenerationRequest& request,
                                     const ResolvedPromptSemantics& semantics,
-                                    const MediaAcquirer& acquire_media) {
+                                    const MediaAcquirer& acquire_media,
+                                    std::string_view system_prompt_append) {
     sinfer::PromptInput input;
-    input.messages.reserve(request.messages.size());
-    for (const ChatTurn& turn : request.messages) {
+    input.messages.reserve(request.messages.size() + 1);
+    const auto translate_turn = [&](const ChatTurn& turn) {
         sinfer::ChatMessage message;
         message.role              = turn.role;
         message.reasoning_content = turn.reasoning_content;
@@ -278,6 +283,22 @@ sinfer::PromptInput to_prompt_input(const GenerationRequest& request,
             throw ApiException(std::move(error));
         }
         input.messages.push_back(std::move(message));
+    };
+    // --system-prompt-append: the turn that takes the text is translated from a changed copy (or a new system turn
+    // goes first), so its parts are joined exactly as a client's own change would be; every other turn is read in
+    // place.
+    std::optional<std::size_t> target;
+    std::optional<ChatTurn> changed;
+    if (!system_prompt_append.empty() && system_prompt_append_changes_messages(request)) {
+        target = first_system_turn(request.messages);
+        if (target) {
+            changed = with_system_prompt_appended(request.messages[*target], system_prompt_append);
+        } else {
+            translate_turn(system_prompt_turn(system_prompt_append));
+        }
+    }
+    for (std::size_t index = 0; index < request.messages.size(); ++index) {
+        translate_turn(target && index == *target ? *changed : request.messages[index]);
     }
 
     input.options.add_generation_prompt = request.add_generation_prompt.value_or(true);
@@ -287,6 +308,7 @@ sinfer::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.add_vision_id         = false;
     input.options.tool_jsons            = effective_tool_jsons(request);
     input.options.raw_chat_request      = request.raw_chat_body;
+    input.options.system_prompt_append  = std::string(system_prompt_append);
     if (request.raw_chat_body && !request.raw_chat_images.empty()) {
         if (!acquire_media) { throw std::logic_error("media acquisition callback is not configured"); }
         input.raw_chat_media.reserve(request.raw_chat_images.size());

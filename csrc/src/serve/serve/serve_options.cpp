@@ -5,6 +5,7 @@
 #include "serve/decisions_schema.h"
 #include "serve/thinking_retention.h"
 #include "serve/thinking_guard_close.h"
+#include "serve/system_prompt_append.h"
 
 #include <nlohmann/json.hpp>
 
@@ -240,7 +241,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--capture-routing] "
            "[--lm-head-draft|--full-head-draft] [--thinking|--no-thinking] [--preserve-thinking] "
            "[--thinking-retention off|loop|all] [--thinking-retention-mb N] [--thinking-retention-ttl T] "
-           "[--thinking-loop-guard] [--thinking-answer-reserve N] [--thinking-guard-transition TEXT] [--cors] "
+           "[--thinking-loop-guard] [--thinking-answer-reserve N] [--thinking-guard-transition TEXT] "
+           "[--system-prompt-append PATH] [--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy] [--decision-temperature T] "
            "[--decision-attempts N] [--reply-temperature F] [--reply-top-p F] [--reply-top-k N] [--reply-min-p F]\n"
@@ -325,6 +327,12 @@ std::string serve_usage_text(const char* argv0) {
            "         then the close marker; its tokens come out of the room left for the answer.\n"
            "         Off by default. Not applied to requests for logprobs, token ids or routed experts, to the\n"
            "         tool grammar (tool_choice required or named, strict tools) or to parallel decoding.\n"
+           "       --system-prompt-append PATH adds the file's text (a regular UTF-8 file of at most 64 KiB, no\n"
+           "         byte order mark; leading and trailing ASCII whitespace removed; not blank) to every chat\n"
+           "         request's system prompt, on every chat route and model:\n"
+           "         appended after a blank line to the first system or developer message, or as a system message\n"
+           "         of its own when there is none. Prompts sent as token ids or raw text are not changed. Off by\n"
+           "         default.\n"
            "       sampler defaults come from the loaded model and resolved thinking mode; "
            "server flags and request fields override individual values.\n"
            "       --reasoning-parser selects how a reasoning span is recognised (default qwen3);\n"
@@ -891,6 +899,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--thinking-guard-transition") {
             options.thinking_guard_transition = require_value("--thinking-guard-transition");
             check_thinking_guard_transition(*options.thinking_guard_transition, kThinkingGuardKnownMarkers);
+        } else if (arg == "--system-prompt-append") {
+            options.system_prompt_append = load_system_prompt_append(require_value("--system-prompt-append"));
         } else if (arg == "--cors") {
             options.enable_cors = true;
         } else if (arg == "--temperature") {

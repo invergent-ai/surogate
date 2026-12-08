@@ -1,0 +1,51 @@
+#pragma once
+
+// --system-prompt-append PATH: an operator text added to the system prompt of every chat request the server
+// renders. A request with a system or developer message gets "\n\n" + the text appended to the first such
+// message's content; a request with neither gets a system message holding the text, first. The text is the file's
+// with leading and trailing ASCII whitespace removed. to_prompt_input (translate.h) applies it while it builds the
+// prompt input (chat completions and their token / tokenize routes, Responses, Anthropic Messages and their token
+// counts): the turn that takes the text is translated from a changed copy, so its parts are joined as a client's own
+// change would be. A renderer that reads the chat-completions body itself (Qwen4, Inkling-2) gets the text in
+// PromptOptions and makes the same change on the body's messages as it parses them (inkling_render.h
+// append_system_prompt). Neither the request nor its body is changed or copied. A request whose prompt is token ids
+// or raw text (/v1/completions) is not changed, nor are the decision routes' own prompts.
+
+#include "serve/request.h"
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace sinfer::serve {
+
+inline constexpr std::size_t kSystemPromptAppendMaxBytes = 64 * 1024;
+
+/// The text of --system-prompt-append: the file at `path` (a regular file of at most kSystemPromptAppendMaxBytes,
+/// UTF-8 without a byte order mark), leading and trailing ASCII whitespace removed. Throws std::invalid_argument
+/// otherwise, or when the text is blank.
+[[nodiscard]] std::string load_system_prompt_append(const std::string& path);
+
+/// The first system or developer turn of `messages`: the one that takes the text.
+[[nodiscard]] std::optional<std::size_t> first_system_turn(const std::vector<ChatTurn>& messages);
+
+/// Whether the text goes into the request's messages: not when they are left empty next to a chat-completions body
+/// (the renderer reads the body, which gets the text instead).
+[[nodiscard]] bool system_prompt_append_changes_messages(const GenerationRequest& request);
+
+/// Whether the text comes as a system turn inserted first (every later turn's index moves up by one).
+[[nodiscard]] bool system_prompt_append_inserts(const GenerationRequest& request);
+
+/// A copy of `turn` with "\n\n" + `text` appended to its last text part (a new text part when it has none).
+[[nodiscard]] ChatTurn with_system_prompt_appended(const ChatTurn& turn, std::string_view text);
+
+/// A system turn holding `text` alone.
+[[nodiscard]] ChatTurn system_prompt_turn(std::string_view text);
+
+/// What --thinking-retention's restored-turn indices (into request.messages) add to point into the prompt input built
+/// with `text` (to_prompt_input): 1 when a system turn is inserted first, else 0.
+[[nodiscard]] std::size_t restored_turn_shift(const GenerationRequest& request, std::string_view text);
+
+} // namespace sinfer::serve
