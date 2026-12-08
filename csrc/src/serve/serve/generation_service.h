@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sinfer::serve {
@@ -387,6 +388,10 @@ private:
                                                       const sinfer::GenerationResult& result) const;
     /// What the served model's parser reads beyond vLLM 0.31's in its parameter values (Qwen4: null literals).
     [[nodiscard]] vllm_args::ArgumentReading qwen3_argument_reading() const;
+    /// --system-prompt-append's text, empty when it is off (to_prompt_input's last argument).
+    [[nodiscard]] std::string_view system_prompt_append() const noexcept {
+        return options_.system_prompt_append ? std::string_view(*options_.system_prompt_append) : std::string_view{};
+    }
     /// Render a chat request's prompt. With reasoning restored into it (--thinking-retention) the prompt must leave
     /// the request's output budget free: restored turns are taken back, oldest first, until it does, and with every
     /// one taken back it is the request as sent. `preserve_as_sent` is the request's own preserve_thinking, which

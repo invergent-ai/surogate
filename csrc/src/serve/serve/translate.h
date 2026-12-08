@@ -7,6 +7,7 @@
 #include "serve/serve_options.h"
 
 #include <functional>
+#include <string_view>
 
 namespace sinfer::serve {
 
@@ -28,9 +29,12 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& req,
                                                  const ServeOptions& server,
                                                  const sinfer::PromptCapabilities& capabilities);
 
+/// `system_prompt_append` (--system-prompt-append, system_prompt_append.h): when not empty, the prompt input is the
+/// one of the request with that text added to its system prompt. Only the turn that takes the text is copied.
 sinfer::PromptInput to_prompt_input(const GenerationRequest& req,
                                     const ResolvedPromptSemantics& semantics,
-                                    const MediaAcquirer& acquire_media);
+                                    const MediaAcquirer& acquire_media,
+                                    std::string_view system_prompt_append = {});
 
 // Build public request options (output budget, thinking, stop policy, sampler). The
 // sampler is resolved from the request's SamplingParams over the server defaults;

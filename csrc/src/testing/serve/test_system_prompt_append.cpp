@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -42,23 +43,50 @@ ChatTurn turn(ChatRole role, std::vector<std::string> texts) {
     return result;
 }
 
-// A prompt input as text: role, then every part (kind and text), one message per line.
-std::string flat(const sinfer::PromptInput& input) {
-    std::string out;
+// A prompt input's messages as JSON: every field the renderer reads.
+Json flat(const sinfer::PromptInput& input) {
+    Json out = Json::array();
     for (const auto& message : input.messages) {
-        out += std::to_string(static_cast<int>(message.role)) + ":";
+        Json parts = Json::array();
         for (const auto& part : message.parts) {
-            out += "[" + std::to_string(static_cast<int>(part.kind)) + "]" + part.text + "|";
+            parts.push_back(Json{{"kind", static_cast<int>(part.kind)}, {"text", part.text}});
         }
-        out += message.reasoning_content + "\n";
+        Json calls = Json::array();
+        for (const auto& call : message.tool_calls) {
+            calls.push_back(Json{{"id", call.id}, {"name", call.name}, {"arguments", call.arguments_json}});
+        }
+        out.push_back(Json{{"role", static_cast<int>(message.role)}, {"parts", parts},
+                           {"reasoning", message.reasoning_content}, {"has_reasoning", message.has_reasoning_content},
+                           {"tool_call_id", message.tool_call_id}, {"tool_calls", calls}});
     }
     return out;
 }
 
-sinfer::PromptInput prompt_input(const GenerationRequest& request, bool concatenate) {
+sinfer::PromptInput prompt_input(const GenerationRequest& request, bool concatenate, std::string_view append = {}) {
     ResolvedPromptSemantics semantics;
     semantics.concatenate_text_parts = concatenate;
-    return to_prompt_input(request, semantics, MediaAcquirer{});
+    return to_prompt_input(request, semantics, MediaAcquirer{}, append);
+}
+
+// What a client does to its own request (written out here, independently of the server's helpers): the first system
+// or developer message's last text part gets "\n\n" + text, else a system message holding the text goes first.
+GenerationRequest client_change(GenerationRequest request) {
+    for (ChatTurn& message : request.messages) {
+        if (message.role != ChatRole::System && message.role != ChatRole::Developer) { continue; }
+        for (auto part = message.content.rbegin(); part != message.content.rend(); ++part) {
+            if (part->kind == ContentKind::Text) {
+                part->text = part->text + "\n\n" + kText;
+                return request;
+            }
+        }
+        message.content.push_back(ContentPart{ContentKind::Text, "\n\n" + kText, "text"});
+        return request;
+    }
+    ChatTurn system;
+    system.role = ChatRole::System;
+    system.content.push_back(ContentPart{ContentKind::Text, kText, "text"});
+    request.messages.insert(request.messages.begin(), system);
+    return request;
 }
 
 std::string write_file(const std::filesystem::path& dir, const std::string& name, const std::string& content) {
@@ -74,7 +102,8 @@ void loading(const std::filesystem::path& dir) {
     expect(load_system_prompt_append(write_file(dir, "b.txt", "Ești un model.\n")) == "Ești un model.", "UTF-8 text");
     for (const auto& [name, content] : std::vector<std::pair<std::string, std::string>>{
              {"blank.txt", " \n\t\n"}, {"empty.txt", ""}, {"latin1.txt", "Ce\xbat\xe3"},
-             {"bom.txt", "\xEF\xBB\xBFHello"}, {"long.txt", std::string(kSystemPromptAppendMaxBytes + 1, 'x')},
+             {"bom.txt", "\xEF\xBB\xBFHello"}, {"bom_inner.txt", " \n\xEF\xBB\xBFHello"},
+             {"long.txt", std::string(kSystemPromptAppendMaxBytes + 1, 'x')},
              {"long_padded.txt", "x" + std::string(kSystemPromptAppendMaxBytes, ' ')}}) {
         bool refused = false;
         try { (void)load_system_prompt_append(write_file(dir, name, content)); }
@@ -101,109 +130,105 @@ void loading(const std::filesystem::path& dir) {
     expect(set.system_prompt_append == std::optional<std::string>(kText), "--system-prompt-append was not read");
 }
 
-void messages() {
-    // No system message: one is inserted first, holding the text alone.
-    std::vector<ChatTurn> plain = {turn(ChatRole::User, {"Hi"})};
-    expect(append_system_prompt(plain, kText), "an insertion is reported");
-    expect(plain.size() == 2 && plain[0].role == ChatRole::System && plain[0].content.size() == 1 &&
-               plain[0].content[0].text == kText && plain[1].content[0].text == "Hi",
-           "a system message is inserted first");
+void helpers() {
+    // The target turn: the first system or developer turn, wherever it is.
+    expect(!first_system_turn({turn(ChatRole::User, {"Hi"})}), "no system turn");
+    expect(first_system_turn({turn(ChatRole::User, {"Hi"}), turn(ChatRole::Developer, {"D"}),
+                              turn(ChatRole::System, {"S"})}) == std::optional<std::size_t>(1),
+           "the first system or developer turn");
 
-    // The first system message gets "\n\n" + text on its last text part; a later one is left alone.
-    std::vector<ChatTurn> two = {turn(ChatRole::User, {"Hi"}), turn(ChatRole::System, {"Be brief.", "Be kind."}),
-                                 turn(ChatRole::System, {"Second."})};
-    expect(!append_system_prompt(two, kText), "an append is not an insertion");
-    expect(two.size() == 3 && two[1].content[0].text == "Be brief." &&
-               two[1].content[1].text == "Be kind.\n\n" + kText && two[2].content[0].text == "Second.",
-           "the first system message's last text part gets the text");
+    // Its changed copy: the last text part gets the text; a turn without text gets a text part.
+    const ChatTurn two = with_system_prompt_appended(turn(ChatRole::System, {"Be brief.", "Be kind."}), kText);
+    expect(two.content.size() == 2 && two.content[0].text == "Be brief." &&
+               two.content[1].text == "Be kind.\n\n" + kText,
+           "the last text part gets the text");
+    const ChatTurn none = with_system_prompt_appended(turn(ChatRole::System, {}), kText);
+    expect(none.content.size() == 1 && none.content[0].kind == ContentKind::Text &&
+               none.content[0].text == "\n\n" + kText,
+           "a turn without text gets a text part");
+    const ChatTurn inserted = system_prompt_turn(kText);
+    expect(inserted.role == ChatRole::System && inserted.content.size() == 1 && inserted.content[0].text == kText,
+           "the inserted system turn holds the text alone");
 
-    // A developer message counts as a system message.
-    std::vector<ChatTurn> developer = {turn(ChatRole::Developer, {"Use tools."}), turn(ChatRole::User, {"Hi"})};
-    (void)append_system_prompt(developer, kText);
-    expect(developer.size() == 2 && developer[0].content[0].text == "Use tools.\n\n" + kText,
-           "a developer message gets the text");
-
-    // A system message with no text part gets one.
-    std::vector<ChatTurn> empty = {turn(ChatRole::System, {})};
-    (void)append_system_prompt(empty, kText);
-    expect(empty.size() == 1 && empty[0].content.size() == 1 && empty[0].content[0].kind == ContentKind::Text &&
-               empty[0].content[0].text == "\n\n" + kText,
-           "a system message without text gets a text part");
+    // Insertion: only when the messages have no system or developer turn and are not left empty next to a body.
+    GenerationRequest request;
+    request.messages = {turn(ChatRole::User, {"Hi"})};
+    expect(system_prompt_append_inserts(request), "a request without a system turn gets one inserted");
+    request.messages.insert(request.messages.begin(), turn(ChatRole::Developer, {"D"}));
+    expect(!system_prompt_append_inserts(request), "a request with a developer turn gets no insertion");
+    GenerationRequest body_only;
+    body_only.raw_chat_body = std::make_shared<const std::string>(R"({"messages":[]})");
+    expect(!system_prompt_append_changes_messages(body_only) && !system_prompt_append_inserts(body_only),
+           "empty messages next to a body are left alone");
 }
 
 void same_as_client() {
-    // The prompt input of the changed request equals the one of a request the client changed itself, under both
-    // text-part joining rules; the case that matters is an empty last text part (the joining adds a newline before
-    // the client's non-empty part, which an append to the already joined parts would miss).
-    const auto client = [](GenerationRequest request) {
-        for (ChatTurn& message : request.messages) {
-            if (message.role != ChatRole::System && message.role != ChatRole::Developer) { continue; }
-            for (auto part = message.content.rbegin(); part != message.content.rend(); ++part) {
-                if (part->kind == ContentKind::Text) {
-                    part->text += "\n\n" + kText;
-                    return request;
-                }
-            }
-        }
-        request.messages.insert(request.messages.begin(), turn(ChatRole::System, {kText}));
-        return request;
-    };
+    // The prompt input built with the text equals the one built from the request the client changed itself, under
+    // both text-part joining rules. The case that matters is an empty last text part: the joining puts a newline
+    // before the client's non-empty part, which an append to the already joined parts would miss.
     std::vector<std::vector<ChatTurn>> cases = {
         {turn(ChatRole::User, {"Hi"})},
         {turn(ChatRole::System, {"A"}), turn(ChatRole::User, {"Hi"})},
         {turn(ChatRole::System, {"A", ""}), turn(ChatRole::User, {"Hi"})},
         {turn(ChatRole::System, {"A", "B"}), turn(ChatRole::User, {"Hi"})},
         {turn(ChatRole::System, {"", ""}), turn(ChatRole::User, {"Hi"})},
+        {turn(ChatRole::System, {}), turn(ChatRole::User, {"Hi"})},
         {turn(ChatRole::Developer, {"A", ""}), turn(ChatRole::User, {"Hi"}), turn(ChatRole::System, {"Later"})},
+        {turn(ChatRole::User, {"Hi"}), turn(ChatRole::System, {"Mid"}), turn(ChatRole::User, {"And?"})},
     };
     ChatTurn assistant = turn(ChatRole::Assistant, {""});
     assistant.reasoning_content = "think";
+    assistant.has_reasoning_content = true;
     assistant.tool_calls.push_back(ToolCall{"c1", "f", "{}"});
     ChatTurn tool = turn(ChatRole::Tool, {"ok"});
     tool.tool_call_id = "c1";
     cases.push_back({turn(ChatRole::User, {"Hi"}), assistant, tool, turn(ChatRole::User, {"And?"})});
+    cases.push_back({turn(ChatRole::System, {"S"}), turn(ChatRole::User, {"Hi"}), assistant, tool});
     for (std::size_t i = 0; i < cases.size(); ++i) {
         for (const bool concatenate : {false, true}) {
             GenerationRequest request;
             request.messages = cases[i];
-            expect(flat(prompt_input(with_system_prompt_append(request, kText), concatenate)) ==
-                       flat(prompt_input(client(request), concatenate)),
-                   "case " + std::to_string(i) + (concatenate ? " (concatenated parts)" : " (joined parts)") +
-                       ": the prompt input differs from the client's");
+            const Json server = flat(prompt_input(request, concatenate, kText));
+            const Json client = flat(prompt_input(client_change(request), concatenate));
+            expect(server == client, "case " + std::to_string(i) + (concatenate ? " (concatenated parts)" : "") +
+                                         ": " + server.dump() + " != " + client.dump());
         }
     }
 }
 
 void requests() {
-    // Restored-reasoning indices (--thinking-retention) follow their messages when a system message is inserted.
+    // Restored-reasoning indices (--thinking-retention) point into the request's messages; with a system turn
+    // inserted, the prompt input's turn is one further (what render_with_retention adds).
     GenerationRequest request;
-    request.messages = {turn(ChatRole::User, {"Hi"}), turn(ChatRole::Assistant, {"Hello"}),
-                        turn(ChatRole::User, {"?"})};
+    ChatTurn answer = turn(ChatRole::Assistant, {"Hello"});
+    answer.reasoning_content = "restored";
+    request.messages = {turn(ChatRole::User, {"Hi"}), answer, turn(ChatRole::User, {"?"})};
     request.thinking_retention.restored.push_back({.message = 1, .had_reasoning_field = false, .completed_turn = true});
-    const GenerationRequest inserted = with_system_prompt_append(request, kText);
-    expect(inserted.messages.size() == 4 && inserted.thinking_retention.restored.at(0).message == 2 &&
-               inserted.messages.at(2).role == ChatRole::Assistant,
-           "a restored index moves with its message");
-    expect(request.messages.size() == 3 && request.thinking_retention.restored.at(0).message == 1,
-           "the request itself is left as it was");
-    request.messages.insert(request.messages.begin(), turn(ChatRole::System, {"S"}));
-    request.thinking_retention.restored[0].message = 2;
-    expect(with_system_prompt_append(request, kText).thinking_retention.restored.at(0).message == 2,
-           "an append moves no index");
+    const sinfer::PromptInput input = prompt_input(request, false, kText);
+    const std::size_t shift = system_prompt_append_inserts(request) ? 1 : 0;
+    expect(shift == 1 && input.messages.size() == 4 &&
+               input.messages.at(request.thinking_retention.restored[0].message + shift).reasoning_content ==
+                   "restored",
+           "a restored index plus the insertion lands on its turn");
+    expect(request.messages.size() == 3, "the request itself is left as it was");
 
-    // A body and messages: both get it. Empty messages next to a body (the renderer reads the body) stay empty.
+    // A body and messages: both get it, the request's own body is unchanged. Empty messages next to a body (the
+    // renderer reads the body) stay empty.
     const Json body = {{"model", "m"}, {"messages", Json::array({Json{{"role", "user"}, {"content", "Hi"}}})}};
     GenerationRequest with_body;
     with_body.messages = {turn(ChatRole::User, {"Hi"})};
     with_body.raw_chat_body = std::make_shared<const std::string>(body.dump());
-    const GenerationRequest both = with_system_prompt_append(with_body, kText);
-    expect(Json::parse(*both.raw_chat_body)["messages"][0]["content"] == kText && both.messages.size() == 2 &&
-               both.messages[0].content[0].text == kText && *with_body.raw_chat_body == body.dump(),
+    const sinfer::PromptInput both = prompt_input(with_body, false, kText);
+    expect(Json::parse(*both.options.raw_chat_request)["messages"][0]["content"] == kText &&
+               both.messages.size() == 2 && both.messages[0].parts[0].text == kText &&
+               *with_body.raw_chat_body == body.dump(),
            "a request gets it in its body and its messages");
     with_body.messages.clear();
-    const GenerationRequest lenient = with_system_prompt_append(with_body, kText);
-    expect(lenient.messages.empty() && Json::parse(*lenient.raw_chat_body)["messages"].size() == 2,
+    const sinfer::PromptInput lenient = prompt_input(with_body, false, kText);
+    expect(lenient.messages.empty() && Json::parse(*lenient.options.raw_chat_request)["messages"].size() == 2,
            "empty messages next to a body stay empty");
+    expect(prompt_input(with_body, false).options.raw_chat_request == with_body.raw_chat_body,
+           "without the text the body is the request's own");
 }
 
 void bodies() {
@@ -271,7 +296,7 @@ int main() {
         std::filesystem::temp_directory_path() / ("sinfer_system_prompt_append_" + std::to_string(::getpid()));
     std::filesystem::create_directories(dir);
     loading(dir);
-    messages();
+    helpers();
     same_as_client();
     requests();
     bodies();

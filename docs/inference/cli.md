@@ -712,12 +712,12 @@ that point, and a hard problem may still be answered wrongly.
 #### System prompt append
 
 `--system-prompt-append PATH` adds an operator text, such as the model's identity, to every chat request the server
-renders, so clients need not send it. The file is UTF-8 without a byte order mark, at most 64 KiB; the text is its
-content with leading and trailing ASCII whitespace removed, and must not be blank. A request with a system or developer
-message gets a blank line and the text appended to the first such message's content. When that content is a list of
-parts, the text goes into its last text part. A request with neither message gets a system message holding the text,
-placed first. The prompt is rendered from a copy of the request carrying that change, so it is the prompt a client gets
-by making the same change itself, token for token. One value differs for a model that renders from the request body
+renders, so clients need not send it. The file must be a regular file (not a pipe or `/dev/stdin`) of at most 64 KiB,
+UTF-8 without a byte order mark; the text is its content with leading and trailing ASCII whitespace removed, and must
+not be blank. A request with a system or developer message gets a blank line and the text appended to the first such
+message's content, wherever that message is in the conversation. When that content is a list of parts, the text goes
+into its last text part. A request with neither message gets a system message holding the text, placed first. The
+prompt is built as for a request a client changed the same way, so it is that request's prompt, token for token. One value differs for a model that renders from the request body
 (Qwen4, Inkling-2): an integer outside the 64-bit range elsewhere in the body is read back as a float.
 
 ```bash

@@ -5896,21 +5896,23 @@ report it on every reply, so a client that reads its thinking-token count from t
 
 **`--system-prompt-append PATH`: an operator text in every chat request's system prompt (2026-12-08).**
 
-- **What.** Off by default. The file (a regular UTF-8 file without a byte order mark, at most 64 KiB) is read once at
-  startup; its text has leading and trailing ASCII whitespace removed and must not be blank. A chat request with a
-  system or developer message gets `"\n\n" + text` appended to the first such message's content (a part list: its
-  last text part, or a new one); a request with neither gets a system message holding the text, first.
-- **Where.** `GenerationService` renders the prompt from a copy of the request carrying the change
-  (`with_system_prompt_append`, `serve/system_prompt_append.h`) in `prepare`, `count_prompt_tokens` and `tokenize`:
-  every chat route (chat completions and `/tokens`, `/tokenize`, Responses, Messages and their token counts, parallel
-  decoding's classification prompt) and every model. The copy's messages go through `to_prompt_input` as a client's
-  would (same text-part joining), its chat-completions body (read by native renderers) gets the same change
-  (re-serialized: values and key order kept, an integer outside 64 bits becomes a float), and a system message
-  inserted first moves the `--thinking-retention` restored-turn indices with their messages. Token-id prompts,
-  `/v1/completions` raw text and the decision routes' prompts are not changed; the request itself (logs, routing,
-  retention keys) stays as sent.
+- **What.** Off by default. The file (a regular UTF-8 file of at most 64 KiB, without a byte order mark) is read
+  once at startup; its text has leading and trailing ASCII whitespace removed and must not be blank. A chat request
+  with a system or developer message gets `"\n\n" + text` appended to the first such message's content (a part list:
+  its last text part, or a new one); a request with neither gets a system message holding the text, first.
+- **Where.** `to_prompt_input` takes the text (empty = off) and `GenerationService` passes it in `prepare`,
+  `count_prompt_tokens` and `tokenize`: every chat route (chat completions and `/tokens`, `/tokenize`, Responses,
+  Messages and their token counts, parallel decoding's classification prompt) and every model. The turn that takes
+  the text is translated from a changed copy of that turn only (or a new system turn goes first), so its parts are
+  joined as a client's own change would be; the chat-completions body a native renderer reads gets the same change
+  (re-serialized: values and key order kept, an integer outside 64 bits becomes a float). With a system turn
+  inserted, `render_with_retention` adds one to the `--thinking-retention` restored-turn indices. The request itself
+  (logs, routing, retention keys) is not changed or copied. Token-id prompts, `/v1/completions` raw text and the
+  decision routes' prompts are not changed.
 - **Tests.** `sinfer_system_prompt_append_test` (no model or GPU): file loading and refusals (blank, not UTF-8, byte
-  order mark, too large, missing, a directory); messages (insert, first system / developer, last text part, no text
-  part); the prompt input of the changed request against a request the client changed itself, under both text-part
-  joining rules (empty last text part included) and with tool calls and reasoning; restored-turn indices; bodies
-  (string, part list, null content, developer, multi-turn, unusable bodies unchanged, other values kept); the option.
+  order mark also after leading whitespace, too large, missing, a directory); the helpers (target turn, changed
+  copy, insertion rule); the prompt input with the text against the prompt input of a request the client changed
+  itself, compared on every message field, under both text-part joining rules (empty last text part, a system turn
+  without text, a later or mid-conversation system turn, tool calls and reasoning); restored-turn index plus the
+  insertion; bodies (string, part list, null content, developer, multi-turn, unusable bodies unchanged, other values
+  kept); the option.
