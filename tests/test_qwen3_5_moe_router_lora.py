@@ -27,7 +27,6 @@ GPU, no checkpoint needed (a 4-layer, 8-expert random fixture: 3 GatedDeltaNet l
 from __future__ import annotations
 
 import json
-import os
 import re
 from pathlib import Path
 
@@ -92,13 +91,21 @@ def fixture_dir(tmp_path_factory):
     return out
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _rope_table_size():
+    """The trainers here size their RoPE tables for SEQ positions; restored after this module."""
+    env = pytest.MonkeyPatch()
+    env.setenv("SUROGATE_ROPE_MAX_SEQ", str(SEQ))
+    yield
+    env.undo()
+
+
 def _trainer(model_dir, lora=True, init_only=False):
     from surogate import _surogate as sg
     from surogate.dsl.ir_builder import build_dsl_ir_for_model
     from surogate.kernels.jit_compile import compile_jit_kernels
     from surogate.utils.hf import get_model_weights_path
 
-    os.environ.setdefault("SUROGATE_ROPE_MAX_SEQ", str(SEQ))
     opts = sg.RuntimeOptions(recipe="bf16", use_cuda_graphs=False, offload_master=False, offload_grads=False,
                              offload_optimizer=False, offload_residual=False, shard_gradients=True)
     opts.recompute = "true"

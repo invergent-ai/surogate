@@ -18,7 +18,6 @@ the 35B-A3B's, so the recurrent state carries across chunks).
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import numpy as np
@@ -99,8 +98,10 @@ def setup(tmp_path_factory):
     sg = pytest.importorskip("surogate._surogate", reason="needs the built extension")
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device")
-    # The chunk graphs size their RoPE tables from the chunk; positions reach the full sequence.
-    os.environ["SUROGATE_ROPE_MAX_SEQ"] = str(SEQ)
+    # The chunk graphs size their RoPE tables from the chunk; positions reach the full sequence. Restored after
+    # this module, so later tests keep their own table sizes.
+    env = pytest.MonkeyPatch()
+    env.setenv("SUROGATE_ROPE_MAX_SEQ", str(SEQ))
     root = tmp_path_factory.mktemp("seq_chunks")
     model_dir = _fixture(root)
     rng = np.random.default_rng(11)
@@ -118,7 +119,8 @@ def setup(tmp_path_factory):
     live = {k: (torch.randn(v.shape, generator=g) * (0.05 if "lora_A" in k else 0.02)).to(v.dtype)
             for k, v in sorted(init.items())}
     save_file(live, str(root / "live.safetensors"))
-    return sg, model_dir, root / "live.safetensors", x, y
+    yield sg, model_dir, root / "live.safetensors", x, y
+    env.undo()
 
 
 def _trainer(sg, model_dir, *, chunks, accum=1, seq_len=None, aux=0.0, z=0.0):
