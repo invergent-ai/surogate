@@ -7,6 +7,7 @@
 #include "api/ops/inkling_mix.h"
 #include "api/ops/inkling_attention.h"
 #include "ops/inkling_mix/inkling_pack12.h"
+#include "core/debug_dump.h"
 #include "core/device.h"
 
 #include <cuda_runtime.h>
@@ -663,6 +664,25 @@ void Variant::dspark_propose(const ModelView& model, const family::DSparkRuntime
         g.drafts += static_cast<std::int64_t>(b0) * p.draft_stride;
         if (g.sampling != nullptr) { g.sampling += b0; }
         detail::dspark_propose(*im.weights, *im.dspark, dspark_kv(rt), g, *rt.work, rt.stream);
+    }
+    // SUROGATE_SERVE_DSPARK_DRAFT_DUMP=1 (debug only): every draft id of every eager proposal round, one line per
+    // lane on stderr (debug_dump::draft_line); a captured round prints only its round number. Unset, it costs
+    // one branch per round.
+    static const bool draft_dump = debug_dump::env_value("SUROGATE_SERVE_DSPARK_DRAFT_DUMP") != nullptr;
+    if (draft_dump) {
+        static std::uint64_t round = 0;
+        if (debug_dump::stream_capturing(rt.stream)) {
+            std::fprintf(stderr, "dspark-drafts: CAPTURED round=%llu\n", static_cast<unsigned long long>(round++));
+            return;
+        }
+        const std::size_t n = static_cast<std::size_t>(args.batch) * static_cast<std::size_t>(p.draft_stride);
+        const auto host     = debug_dump::read_device<std::int32_t>(args.drafts.data, n, rt.stream);
+        for (std::int32_t b = 0; b < args.batch; ++b) {
+            const std::span<const std::int32_t> ids(host.data() + static_cast<std::size_t>(b) * p.draft_stride,
+                                                    std::min<std::size_t>(args.k, p.draft_stride));
+            std::fprintf(stderr, "%s\n", debug_dump::draft_line(round, b, ids).c_str());
+        }
+        ++round;
     }
 }
 

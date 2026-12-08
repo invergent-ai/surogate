@@ -5855,3 +5855,27 @@ report it on every reply, so a client that reads its thinking-token count from t
   parser's `<parameter=...>` values and leaves reasoning, content and a JSON-body call as they were.
   `sinfer_family_frontend_test`: the capability for a Qwen4-style release, also with the native renderer switched
   off, and not for another template.
+
+## 163
+
+**Opt-in debug dumps: the head's input, the QSA indexer's inputs and selections, DSpark draft ids (2026-12-08).**
+
+- **What.** Three environment-gated dumps for measurement work, all off unless their variable is set:
+  - `SUROGATE_SERVE_HIDDEN_DUMP=<path>`: after every eager prefill chunk, one record appended to the file with the
+    normalized final hidden state of every prompt column (what the lm_head multiplies) and the chunk's token ids
+    (`debug_dump::append_hidden_record`: int32 {magic, rows, columns, dtype}, int32 ids, column-major states). Same
+    conditions as `SUROGATE_SERVE_NLL_DUMP` (eager prefill: `SUROGATE_SERVE_PREFILL_GRAPH=0`,
+    `SUROGATE_SERVE_NO_MIXED_GRAPH=1`).
+  - `SUROGATE_SERVE_QSA_DUMP=<dir>`: for every eager one-sequence prompt chunk of `SUROGATE_SERVE_QSA_DUMP_WIDTH`
+    columns (default 2,048), each full-attention layer with a QSA indexer writes its raw indexer keys, cache
+    positions and rope positions (`L<layer>_p<first>_{keys,pos,rope}.bin`, a `_meta.txt` with the shapes); for the
+    chunks whose first position is listed in `SUROGATE_SERVE_QSA_DUMP_FULL` (comma-separated) also the indexer
+    input, the normalized and roped indexer queries and the block mask (`_{h,q,mask}.bin`).
+  - `SUROGATE_SERVE_DSPARK_DRAFT_DUMP=1` (Inkling-2 DSpark): every draft id of every eager proposal round, one
+    `dspark-drafts: round=R b=B k=K ids=...` line per lane on stderr; a captured round prints its round number only.
+- **Cost.** Each call site reads its variable once into a function-local static: unset, a dump is one branch. Set,
+  it reads device memory back with a stream synchronisation, so it is for measurement only; nothing is read inside a
+  CUDA graph capture.
+- **Tests.** `sinfer_debug_dump_test` (`core/debug_dump.h`): an empty variable counts as unset; the position list
+  parser; hidden records appended and read back field by field; dump files replaced; the draft line format; the
+  capture check outside and inside a capture and the device read-back (GPU; exit 77 without one).
