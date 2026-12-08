@@ -90,8 +90,8 @@ inline std::vector<std::byte> read_device_rows(const void* device, std::size_t r
 }
 
 /// The bytes of `t` read back packed (element order of its shape, fastest dim first) on `stream`: a contiguous
-/// tensor, or a 2-D view sliced along dim 0 (contiguous elements, rows at least a row apart). Empty for any other
-/// layout (a permuted, broadcast or 3-D strided view).
+/// tensor, or a 2-D view sliced along dim 0 (contiguous elements, rows at least a row apart). std::nullopt for any
+/// other layout (a permuted, broadcast or 3-D strided view).
 inline std::optional<std::vector<std::byte>> read_tensor_packed(const Tensor& t, cudaStream_t stream) {
     if (t.data == nullptr) { return std::nullopt; }
     if (t.is_contiguous()) { return read_device<std::byte>(t.data, t.bytes(), stream); }

@@ -1947,7 +1947,8 @@ inline void debug_hidden_dump(const Tensor& hidden_all, const Tensor& ids, std::
     const Tensor hidden = hidden_all.slice(1, 0, columns);
     if (!hidden.is_contiguous()) {
         static std::atomic<bool> warned_layout{false};
-        debug_dump::warn_once(warned_layout, "SUROGATE_SERVE_HIDDEN_DUMP", path, "non-contiguous hidden states, skipped for");
+        debug_dump::warn_once(warned_layout, "SUROGATE_SERVE_HIDDEN_DUMP", path,
+                              "unsupported tensor layout, record skipped:");
         return;
     }
     const auto host_ids    = debug_dump::read_device<std::int32_t>(ids.data, static_cast<std::size_t>(columns), stream);
@@ -2309,17 +2310,17 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepst
 }
 
 // `SUROGATE_SERVE_QSA_DUMP=<dir>` (debug only; eager prefill: SUROGATE_SERVE_PREFILL_GRAPH=0,
-// SUROGATE_SERVE_NO_MIXED_GRAPH=1): for every eager prompt segment of SUROGATE_SERVE_QSA_DUMP_WIDTH columns
-// (default 2048; a one-sequence chunk, or one sequence's segment of a mixed round), each full-attention layer
-// with a QSA indexer writes its raw indexer keys, the cache positions and the rope positions; in a sparse
-// round (keys past the indexer budget), for the segments whose first position is listed in
-// SUROGATE_SERVE_QSA_DUMP_FULL (comma-separated), also the indexer input, the normalized and roped indexer
-// queries and the block mask. Files L<ordinal>_p<first position>_<kind>.bin (raw bytes, packed; ordinal = the
-// layer's index among the full-attention layers) and L<ordinal>_p<first>_meta.txt (one line of shapes per
-// segment). Segments with the same layer and first position (another sequence, a later request) append to
-// the same files. Decode and verify rounds are never dumped. Nothing is written when the engine's maximum
-// context is below the indexer budget (the indexer never runs there). Engines in separate processes need
-// separate directories. Unset, it costs one branch per layer and segment.
+// SUROGATE_SERVE_NO_MIXED_GRAPH=1): for every eager prompt segment of SUROGATE_SERVE_QSA_DUMP_WIDTH columns (default
+// 2048; a one-sequence chunk, or one sequence's segment of a mixed round), each full-attention layer with a QSA indexer
+// writes its raw indexer keys, the cache positions and the rope positions; in a sparse round (keys past the indexer
+// budget), for the segments whose first position is listed in SUROGATE_SERVE_QSA_DUMP_FULL (comma-separated), also the
+// indexer input, the normalized and roped indexer queries and the block mask. Files L<ordinal>_p<first>_<kind>.bin
+// (first = the segment's first position; raw bytes, packed; ordinal = the layer's index among the full-attention
+// layers) and L<ordinal>_p<first>_meta.txt (one line of shapes per segment, ending with the files written). Segments
+// with the same layer and first position (another sequence, a later request) append to the same files. Decode and
+// verify rounds are never dumped. Nothing is written when the engine's maximum context is below the indexer budget (the
+// indexer never runs there). Engines in separate processes need separate directories. Unset, it costs one branch per
+// layer and segment.
 namespace qsa_dump {
 inline const char* dir() {
     static const char* value = debug_dump::env_value("SUROGATE_SERVE_QSA_DUMP");
@@ -2344,18 +2345,43 @@ inline void report(bool ok, const std::string& file) {
     static std::atomic<bool> warned{false};
     if (!ok) { debug_dump::warn_once(warned, "SUROGATE_SERVE_QSA_DUMP", file); }
 }
-// Appends a tensor's bytes, packed (debug_dump::read_tensor_packed: contiguous, or a 2-D view sliced along dim 0,
-// e.g. one segment's three rope axes). Other layouts are skipped with a warning.
-inline void write(long ordinal, std::int64_t first, std::string_view kind, const Tensor& t, cudaStream_t stream) {
-    const std::string file = path(ordinal, first, kind, ".bin");
-    const auto host = debug_dump::read_tensor_packed(t, stream);
-    if (!host) {
-        static std::atomic<bool> warned_layout{false};
-        debug_dump::warn_once(warned_layout, "SUROGATE_SERVE_QSA_DUMP", file, "unsupported tensor layout, skipped");
-        return;
+// One segment's dump. Every buffer is read back first (debug_dump::read_tensor_packed: contiguous, or a 2-D view
+// sliced along dim 0, e.g. one segment's three rope axes); the files are appended together under the file lock only
+// when every read succeeded, so record i of each file is the same segment's. The meta line comes last and lists the
+// files that were written.
+struct Segment {
+    long ordinal = -1;
+    std::int64_t first = -1;
+    std::string meta;
+    std::vector<std::pair<std::string, std::vector<std::byte>>> files;
+    bool readable = true;
+
+    void add(std::string_view kind, const Tensor& t, cudaStream_t stream) {
+        if (!readable) { return; }
+        auto host = debug_dump::read_tensor_packed(t, stream);
+        if (!host) {
+            readable = false;
+            static std::atomic<bool> warned_layout{false};
+            debug_dump::warn_once(warned_layout, "SUROGATE_SERVE_QSA_DUMP", path(ordinal, first, kind, ".bin"),
+                                  "unsupported tensor layout, segment skipped:");
+            return;
+        }
+        files.emplace_back(std::string(kind), std::move(*host));
     }
-    report(debug_dump::append_file(file, *host), file);
-}
+    void write() const {
+        if (!readable) { return; }
+        const std::lock_guard<std::recursive_mutex> lock(debug_dump::file_mutex());
+        std::string written;
+        for (const auto& [kind, bytes] : files) {
+            const std::string file = path(ordinal, first, kind, ".bin");
+            const bool ok = debug_dump::append_file(file, bytes);
+            report(ok, file);
+            if (ok) { written += (written.empty() ? "" : ",") + kind; }
+        }
+        const std::string file = path(ordinal, first, "meta", ".txt");
+        report(debug_dump::append_line(file, meta + " files " + (written.empty() ? std::string("-") : written)), file);
+    }
+};
 } // namespace qsa_dump
 
 // QSA sparse selection for one full-attention layer. Model-agnostic: driven entirely by the
@@ -2438,11 +2464,10 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
             cache_positions.numel() == tokens ? cache_positions.view({tokens}) : cache_positions;
         ops::qsa_indexer_append(raw_keys, column_positions, table_rows, columns_per_row,
                                 indexer.key_norm, geometry, cache, s, indexer_positions);
-        // SUROGATE_SERVE_QSA_DUMP (debug only, eager prompt segments of the dump width). One segment's files are
-        // written under one lock, so engines on several threads keep record i of every file the same segment's.
+        // SUROGATE_SERVE_QSA_DUMP (debug only, eager prompt segments of the dump width; qsa_dump::Segment).
         bool dump = prompt_segment && qsa_dump::dir() != nullptr && tokens == qsa_dump::width() &&
                     columns_per_row == tokens;
-        std::unique_lock<std::recursive_mutex> dump_lock;
+        std::optional<qsa_dump::Segment> segment;
         long dump_layer = -1;
         if (dump) {
             for (std::size_t i = 0; i < full_.size(); ++i) {
@@ -2450,22 +2475,26 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
             }
             dump = dump_layer >= 0 && !debug_dump::stream_capturing(s);
         }
-        std::int32_t dump_first = -1;
         if (dump) {
-            dump_lock = std::unique_lock<std::recursive_mutex>(debug_dump::file_mutex());
+            segment.emplace();
+            segment->ordinal = dump_layer;
             const Tensor first_column = column_positions.ne[0] > 0 ? column_positions.slice(0, 0, 1) : column_positions;
-            dump_first = debug_dump::read_device<std::int32_t>(first_column.data, 1, s)[0];
-            qsa_dump::write(dump_layer, dump_first, "keys", raw_keys, s);
-            qsa_dump::write(dump_layer, dump_first, "pos", column_positions, s);
-            qsa_dump::write(dump_layer, dump_first, "rope", indexer_positions, s);
-            const std::string meta = qsa_dump::path(dump_layer, dump_first, "meta", ".txt");
+            segment->first = debug_dump::read_device<std::int32_t>(first_column.data, 1, s)[0];
+            segment->add("keys", raw_keys, s);
+            segment->add("pos", column_positions, s);
+            segment->add("rope", indexer_positions, s);
             char line[256];
             std::snprintf(line, sizeof(line),
                           "tokens %d keys %d words %d sparse %d rope_ne0 %d rope_ne1 %d hidden %d head_dim %d heads %d",
                           tokens, keys, words, sparse ? 1 : 0, static_cast<int>(indexer_positions.ne[0]),
                           static_cast<int>(indexer_positions.ne[1]), static_cast<int>(hidden.ne[0]),
                           static_cast<int>(geometry.head_dim), static_cast<int>(geometry.heads));
-            qsa_dump::report(debug_dump::append_line(meta, line), meta);
+            segment->meta = line;
+            // A dense round, or a segment not listed for the selection: written now.
+            if (!sparse || !qsa_dump::full(segment->first)) {
+                segment->write();
+                segment.reset();
+            }
         }
         if (!sparse) { return ops::GqaBlockMask{}; }
 
@@ -2505,10 +2534,11 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
 
         ops::qsa_indexer_select(heads_norm, column_positions, table_rows, columns_per_row, geometry,
                                 cache, keys, work_, mask, s);
-        if (dump && qsa_dump::full(dump_first)) {
-            qsa_dump::write(dump_layer, dump_first, "h", hidden, s);
-            qsa_dump::write(dump_layer, dump_first, "q", heads_norm, s);
-            qsa_dump::write(dump_layer, dump_first, "mask", mask, s);
+        if (segment) {
+            segment->add("h", hidden, s);
+            segment->add("q", heads_norm, s);
+            segment->add("mask", mask, s);
+            segment->write();
         }
         if (!tile_lists) {
             return ops::GqaBlockMask{.words  = static_cast<const std::uint32_t*>(mask.data),

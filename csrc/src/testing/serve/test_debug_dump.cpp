@@ -1,7 +1,7 @@
-// The opt-in debug dumps' helpers (core/debug_dump.h): environment gating, the position list and width parsers,
-// the hidden-state record and file writers, the draft-id line, the capture check and the device read-backs
-// (contiguous and strided, and the packed read of Tensor views). `--host-only` runs the host part alone (exit 0); without that flag the device
-// part needs a GPU, and without one the test exits 77 (skipped).
+// The opt-in debug dumps' helpers (core/debug_dump.h): environment gating, the position list and width parsers, the
+// hidden-state record and file writers, the draft-id line, the capture check and the device read-backs (contiguous and
+// strided, and the packed read of Tensor views). `--host-only` runs the host part alone (exit 0); without that flag the
+// device part needs a GPU, and without one the test exits 77 (skipped).
 
 #include "core/debug_dump.h"
 
