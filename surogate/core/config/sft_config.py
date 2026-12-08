@@ -287,8 +287,8 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
         lora_target_modules (Optional[str], default to 'all'):
             List of comma-separated module names to apply LoRA adapters to.
         train_router (Optional[bool], defaults to False):
-            Train the MoE router gate weights during LoRA fine-tuning.
-            When enabled, the router weights are unfrozen and included in the adapter.
+            Train a router LoRA (rank `lora_rank`) on the MoE router gate (`mlp.gate`) during LoRA
+            fine-tuning; the router weight itself stays frozen.
         router_aux_loss_coef (Optional[float], defaults to None):
             MoE auxiliary (load balancing) loss coefficient. None uses the model config default.
         router_z_loss_coef (Optional[float], defaults to None):

@@ -374,6 +374,10 @@ void DslModel::allocate_lora_run_state(NCCLCommunicator& comm, int B, int T) {
                                                                       : mModelConfig.IntermediateSize);
         max_features = std::max(max_features, shared_D);
     }
+    // A router LoRA's delta is [BT, num_experts]: the slice scratch holds it (apply_lora_slices_forward_fp32).
+    if (mLoRAConfig->train_router && mModelConfig.moe_config.has_value()) {
+        max_features = std::max(max_features, mModelConfig.moe_config->num_experts);
+    }
     const ETensorDType work_dtype = mModelConfig.DType;
 
     mLoRARunState->intermediate =

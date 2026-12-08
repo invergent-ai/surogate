@@ -533,18 +533,19 @@ datasets:
 
 ## Verifying Router Training
 
-To confirm the router is training when you set `train_router: true`:
+`train_router: true` trains a router LoRA of rank `lora_rank` on each MoE router (`mlp.gate`); the full router
+weight stays frozen. To confirm the router LoRA is training:
 
-1. Check the adapter checkpoint. The exported adapter should contain router weights:
+1. Check the adapter checkpoint. The exported adapter should contain the router LoRA:
    ```python
    from safetensors.torch import load_file
    weights = load_file("output/adapter_model.safetensors")
-   router_keys = [k for k in weights.keys() if "mlp.gate" in k]
-   print(f"Router weights in adapter: {len(router_keys)}")
-   # Should show one per layer (e.g., 28 for 28-layer model)
+   router_keys = [k for k in weights.keys() if ".mlp.gate.lora_" in k]
+   print(f"Router LoRA tensors in adapter: {len(router_keys)}")
+   # Should show two per MoE layer (lora_A and lora_B; e.g., 56 for a 28-layer model)
    ```
 
-2. Watch the gradient norms. Router gradients add to the total gradient norm during training, so you should see non-zero gradients being clipped.
+2. Watch the gradient norms. The router LoRA gradients add to the total gradient norm during training.
 
 3. Compare before and after. Load the merged model and compare its router weights to the original's. They should differ if the router was trained.
 
