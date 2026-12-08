@@ -2668,7 +2668,8 @@ void ProgramImplCore::prepare_graphs() {
         schedule::MtpBatchContext mtp_state{
             execution_core(),  decoder->text_kv, *decoder->mtp_cache(), *io.mtp_decode,
             *mtp_host_ingress, *mtp_host_egress, tail_hidden_store, chain_one};
-        mtp_state.execution.constraints = speculative_constraints.get();
+        // mtp_graphs and the narrow bodies are captured without the draft-mask round, mtp_constrained_graphs with it.
+        mtp_state.execution.constraints = nullptr;
         const GraphExecutionProfile code_warm = planned_profiles.front();
         // The narrow round's family, when a width limit can reach it. Its ingress shape is
         // the round's own: nothing drafted, one valid column, rope positions at stride one.
@@ -2737,6 +2738,25 @@ void ProgramImplCore::prepare_graphs() {
                         mtp_gqa_envelopes(planned.max, draft_window, capacity), profile.definition);
                 }
             }
+            // The same bodies with the draft-mask round, replayed only by a round with a constrained row.
+            mtp_state.execution.constraints = speculative_constraints.get();
+            DecodeGraphFamily& constrained = mtp_constrained_graphs.of(base_round);
+            constrained.profiles.reserve(planned_profiles.size() * batch_capacity);
+            for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
+                for (const GraphExecutionProfile planned : planned_profiles) {
+                    constrained.profiles.emplace_back();
+                    DecodeGraphProfile& profile    = constrained.profiles.back();
+                    profile.batch_size             = batch_size;
+                    profile.min_execution_frontier = planned.min;
+                    profile.max_execution_frontier = planned.max;
+                    profile.topology_class =
+                        planned.topology_class * batch_capacity + (batch_size - 1U);
+                    schedule::capture_mtp_decode_batch(
+                        mtp_state, static_cast<std::int32_t>(batch_size), draft_window,
+                        mtp_gqa_envelopes(planned.max, draft_window, capacity), profile.definition);
+                }
+            }
+            mtp_state.execution.constraints = nullptr;
             if (!narrow_reachable) { continue; }
             warm_narrow();
             DecodeGraphFamily& narrow_graphs = mtp_narrow_graphs.of(base_round);
@@ -2895,6 +2915,9 @@ void ProgramImplCore::prepare_graphs() {
         for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
             instantiate_graph_family(mtp_graphs.of(kRoundFlavors[flavor]),
                                      flavor == 0 ? "MTP" : "MTP base", device,
+                                     prepare_representative);
+            instantiate_graph_family(mtp_constrained_graphs.of(kRoundFlavors[flavor]),
+                                     flavor == 0 ? "MTP constrained" : "MTP constrained base", device,
                                      prepare_representative);
             DecodeGraphFamily& narrow_graphs = mtp_narrow_graphs.of(kRoundFlavors[flavor]);
             if (!narrow_graphs.profiles.empty()) {
@@ -5006,7 +5029,15 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
         DecodeGraphExecutable* executable = nullptr;
         schedule::MtpGqaEnvelopes envelopes =
             mtp_gqa_envelopes(maximum_frontier, draft_window, capacity);
-        DecodeGraphFamily& family = (narrow ? mtp_narrow_graphs : mtp_graphs).of(base_round);
+        // The draft-mask round (a device-to-host copy of the drafts, a host function that fills the constrained
+        // rows' masks, the masks' upload) stalls the stream for a host round trip, and only a row with a token
+        // constraint (a JSON schema, a required tool call, a thinking budget) reads its masks: only a round with
+        // such a row runs it, from mtp_constrained_graphs. A narrow round stages no row.
+        const bool constrained_round = !narrow && std::any_of(lanes.begin(), lanes.end(), [&](std::uint32_t lane) {
+            return requests[lane].constraint != nullptr;
+        });
+        DecodeGraphFamily& family =
+            (narrow ? mtp_narrow_graphs : constrained_round ? mtp_constrained_graphs : mtp_graphs).of(base_round);
         // A round carrying prompts runs eagerly: the prompts' chunks are not in any graph.
         if (use_cuda_graph && !family.profiles.empty() && prefill_lanes.empty()) {
             DecodeGraphProfile& profile =
@@ -5073,7 +5104,7 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
                                                  *mtp_host_egress,
                                                  tail_hidden_store,
                                                  chain_one};
-        schedule_state.execution.constraints = speculative_constraints.get();
+        schedule_state.execution.constraints = constrained_round ? speculative_constraints.get() : nullptr;
         if (!prefill_lanes.empty()) {
             // The verify forward is the mixed round: each staged prompt's chunk beside the
             // lanes' draft columns, the head aligned over the prompts' segments there and
