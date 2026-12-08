@@ -6,7 +6,7 @@ This page gets Surogate onto your machine. Most people should use the install sc
 
 - Linux x86_64
 - Linux aarch64 on a DGX Spark (GB10)
-- NVIDIA GPU
+- NVIDIA GPU, SM89+ (Ada, Hopper, Blackwell) or newer. Ampere (SM80–87) and older are not supported. [GPUs, from zero](../learn/gpus.md) explains what fits on which card.
 
 ## GPU / CUDA
 
@@ -18,7 +18,7 @@ Multi-GPU training also needs NCCL (see [Multi-GPU Training](../guides/multi-gpu
 
 The published wheels and the install script use Python 3.12 by default.
 
-## Option A: Install via script (recommended)
+## Option A: install via script (recommended)
 
 ```bash
 curl -LsSf https://surogate.ai/install.sh | sh
@@ -36,7 +36,7 @@ Then activate the environment:
 source .venv/bin/activate
 ```
 
-## Option B: Build from source (developers)
+## Option B: build from source (developers)
 
 You need:
 
@@ -88,5 +88,5 @@ surogate pt --help
 
 - [Training Modes](training-modes.md): pick the right workflow for your goal
 - [Quickstart: SFT](quickstart-sft.md): run your first fine-tune
-- [CLI reference](../reference/cli.md): every `surogate` command
+- [CLI reference](../reference/cli.md): the training and model commands; serving is in [Serving models](../inference/serving-models.md)
 - [Back to docs index](../index.md)

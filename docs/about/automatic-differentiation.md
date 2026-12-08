@@ -8,7 +8,7 @@ Surogate's [DSL](dsl.md) includes an ahead-of-time (AOT) automatic differentiati
 
 The autodiff system operates on the DSL's intermediate representation (IR) graphs. Given a forward computation graph, it produces a corresponding backward graph that computes gradients with respect to all differentiable inputs and parameters.
 
-### Graph-Based vs. Tape-Based Autodiff
+### Graph-Based vs. Tape-Based autodiff
 
 Tape-based autograd engines (PyTorch, TinyGrad, JAX eager mode) record operations as they execute and build the backward pass on the fly. Surogate's autodiff instead works ahead of time on static computation graphs, which brings several performance advantages:
 
@@ -66,7 +66,7 @@ The cost is flexibility: dynamic control flow and data-dependent shapes need exp
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-## Core Components
+## Core components
 
 ### BackwardRuleRegistry
 
@@ -122,15 +122,15 @@ struct DeriveBackwardOptions {
 };
 ```
 
-## Derivation Algorithm
+## Derivation algorithm
 
 The `derive_backward_graph()` function implements reverse-mode automatic differentiation through a five-step process:
 
-### Step 1: Build Producer Map
+### Step 1: build producer map
 
 The algorithm first constructs a mapping from each tensor name to the index of the operation that produces it. This allows efficient backward traversal through the computation graph. Graph inputs and parameters are marked with a special sentinel value indicating they are produced externally.
 
-### Step 2: Propagate `needs_grad`
+### Step 2: propagate `needs_grad`
 
 Starting from the loss tensor (or all output tensors if no loss is specified), the algorithm performs a backward traversal to determine which tensors require gradients. Using a work queue, it visits each tensor that needs a gradient and marks all inputs to the operation that produced it as also needing gradients. This continues recursively until all reachable tensors are marked.
 
@@ -138,7 +138,7 @@ Tensors are skipped during propagation if they are:
 - Non-differentiable (integer dtypes, index arrays)
 - Listed in the stop-gradients set (for freezing parameters)
 
-### Step 3: Process Operations in Reverse
+### Step 3: process operations in reverse
 
 The algorithm processes the forward operations in reverse topological order (from loss to inputs). For each operation whose outputs require gradients:
 
@@ -149,20 +149,20 @@ The algorithm processes the forward operations in reverse topological order (fro
 
 Operations whose outputs don't need gradients are skipped entirely (dead code elimination).
 
-### Step 4: Gradient Accumulation
+### Step 4: gradient accumulation
 
 When a tensor is used as input to multiple operations (fan-out), it receives gradient contributions from each consumer. The algorithm tracks which tensors already have gradients and automatically inserts addition operations to accumulate the contributions.
 
 For example, if tensor `x` is used by both `matmul` and `add`, the algorithm generates `d_x_from_matmul` and `d_x_from_add`, then creates `d_x_accum = d_x_from_matmul + d_x_from_add` to combine them. The gradient map is updated to point to the accumulated gradient.
 
-### Step 5: Compute Required Saves
+### Step 5: compute required saves
 
 After the backward graph is constructed, the algorithm scans all backward operations to identify tensors referenced with the `saved.` prefix. These are forward activations that must be preserved for use during the backward pass. The list of required saves is extracted by removing the prefix and collecting unique tensor names
 
 
-## Backward Rules
+## Backward rules
 
-### Rule Structure
+### Rule structure
 
 Each backward rule is a function that generates backward operations:
 
@@ -170,7 +170,7 @@ Each backward rule is a function that generates backward operations:
 using BackwardRule = std::function<std::vector<Operation>(const BackwardRuleContext&)>;
 ```
 
-### Example: Matrix Multiplication
+### Example: matrix multiplication
 
 ```cpp
 // Forward: C = A @ B
@@ -221,11 +221,11 @@ std::vector<Operation> rmsnorm_backward(const BackwardRuleContext& ctx) {
 }
 ```
 
-## Registered Operations
+## Registered operations
 
 The following operations have built-in backward rules:
 
-### Core Operations
+### Core operations
 
 | Operation     | Backward Rule                    | Saved Tensors                        |
 | ------------- | -------------------------------- | ------------------------------------ |
@@ -260,7 +260,7 @@ The following operations have built-in backward rules:
 | `attention`        | Attention backward               | q, k, v, out, lse       |
 | `softmax`          | dx = y * (dy - sum(dy * y))      | y                       |
 
-### Tensor Operations
+### Tensor operations
 
 | Operation           | Backward Rule          | Saved Tensors          |
 | ------------------- | ---------------------- | ---------------------- |
@@ -268,14 +268,14 @@ The following operations have built-in backward rules:
 | `zeros`             | No gradient (constant) | None                   |
 | `identity` / `copy` | dx = dy                | None                   |
 
-### Loss Functions
+### Loss functions
 
 | Operation            | Backward Rule                       | Saved Tensors   |
 | -------------------- | ----------------------------------- | --------------- |
 | `cross_entropy`      | d_logits = softmax - one_hot        | logits          |
 | `fused_lm_head_loss` | Combined LM head + CE loss backward | xF_flat, weight |
 
-### MoE Operations
+### MoE operations
 
 | Operation                  | Backward Rule                            | Saved Tensors                                |
 | -------------------------- | ---------------------------------------- | -------------------------------------------- |
@@ -287,21 +287,21 @@ The following operations have built-in backward rules:
 | `moe_grouped_gemm_down`    | Grouped GEMM backward                    | inp, weights, scatter_indices                |
 | `moe_unpermute`            | d_expert_out, d_routing_weights          | expert_out, routing_weights, scatter_indices |
 
-## Non-Differentiable Tensors
+## Non-Differentiable tensors
 
 The system automatically detects non-differentiable tensors:
 
-### By Data Type
+### By data type
 
 - `INT32`, `INT8`, `BYTE` tensors are non-differentiable
 
-### By Name Pattern
+### By name pattern
 
 - `rope_freqs` - RoPE frequency tensors
 - `scatter_indices`, `routing_indices`, `gather_indices` - MoE index tensors
 - `expert_offsets` - Expert offset arrays
 
-### By Stop Gradient List
+### By stop gradient list
 
 ```cpp
 DeriveBackwardOptions options;
@@ -309,7 +309,7 @@ options.stop_gradients = {"base_weight", "frozen_param"};  // Freeze these
 auto backward = derive_backward_graph(forward, options);
 ```
 
-## Saved Tensor Convention
+## Saved tensor convention
 
 Tensors that must be preserved from forward for backward use the `saved.` prefix:
 
@@ -326,7 +326,7 @@ ops.push_back(make_operation(
 
 The `compute_required_saves()` function scans the backward graph to determine which tensors need saving.
 
-## Usage Example
+## Usage example
 
 ```cpp
 #include "dsl/autodiff.h"
@@ -349,7 +349,7 @@ dsl::Graph backward = dsl::derive_backward_graph(forward, options);
 // backward.outputs contains parameter gradients
 ```
 
-## Adding Custom Backward Rules
+## Adding custom backward rules
 
 To add a backward rule for a new operation:
 
@@ -384,7 +384,7 @@ void register_custom_rules() {
 } // namespace dsl
 ```
 
-## Integration with Training
+## Integration with training
 
 The autodiff system integrates with Surogate's training pipeline:
 

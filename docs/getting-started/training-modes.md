@@ -1,12 +1,13 @@
 # Training Modes
 
-Surogate gives you five ways to adapt a model. This page explains each one so you can pick the right starting point:
+Surogate gives you six ways to train a model. This page explains each one so you can pick the right starting point:
 
-1) **Pretraining / Continued Pretraining (PT)**
+1) **Pretraining (PT)**, and continued pretraining with SFT
 2) **Full Fine-Tuning**
 3) **LoRA / QLoRA (Adapter Fine-Tuning)**
-4) **RL Fine-Tuning (GRPO)**
+4) **Reinforcement learning (GRPO)**
 5) **Preference Fine-Tuning (DPO)**
+6) **Knowledge distillation**
 
 They differ in which parameters get updated, how much data you need, and how much compute and VRAM you will spend. If you already know your goal, the table below points you to a mode.
 
@@ -27,10 +28,10 @@ They differ in which parameters get updated, how much data you need, and how muc
 
 ---
 
-## 1) Pretraining / Continued Pretraining (PT)
+## 1) Pretraining (PT)
 
 ### How it works
-**Pretraining** updates all (or nearly all) model weights by predicting the next token on large amounts of raw text.
+**Pretraining** trains every weight of a model by predicting the next token on large amounts of raw text. `surogate pt` always starts from random weights.
 
 - **What updates?** Base model weights (full model training)
 - **Typical data:** Raw text corpora (`type: text` datasets)
@@ -44,7 +45,7 @@ surogate pt path/to/config.yaml
 
 ### When to use it
 - You are training a new base model.
-- You want domain adaptation through continued pretraining (for example on legal, medical or finance corpora).
+- For domain adaptation of an existing model (for example on legal, medical or finance corpora), continue its pretraining instead: `surogate sft` with `lora: false` and `loss_scale: all` on `type: text` data.
 - You care about general capabilities and learning a broad distribution.
 
 ### Tradeoffs
@@ -117,12 +118,12 @@ Surogate supports three QLoRA formats:
 
 ---
 
-## 4) RL Fine-Tuning (GRPO)
+## 4) Reinforcement learning (GRPO)
 
 ### How it works
-**GRPO** (Group Relative Policy Optimization) is a reinforcement learning method. The model generates rollouts, a reward function scores them, and the policy is updated to favor the higher-reward responses.
+Surogate's reinforcement learning runs **GRPO** (Group Relative Policy Optimization), with three loss variants (`ipo`, `cispo`, `gspo`). [Reinforcement learning, from zero](../learn/reinforcement-learning.md) explains RL in general. The model generates rollouts, a reward function scores them, and the policy is updated to favor the higher-reward responses.
 
-- **What updates?** LoRA adapter parameters (base model is frozen)
+- **What updates?** LoRA adapters by default; full fine-tuning works too (`lora: false`)
 - **Typical data:** Prompts + reward environments (math, code, custom verifiers)
 - **Typical run shape:** Iterative rollout → reward → gradient loop
 
@@ -142,7 +143,7 @@ surogate grpo-colocate --train train.yaml --infer infer.yaml --orch orch.yaml
 
 ### When to use it
 - You want better reasoning, math or coding than SFT gets you.
-- You have a reward signal (a verifier, unit tests, reference answers), not only demonstration data.
+- You have a reward signal (a verifier, unit tests, reference answers) as well as, or instead of, demonstration data.
 - You want to optimize for the quality of outcomes instead of imitating a fixed dataset.
 
 ### Tradeoffs
@@ -196,12 +197,28 @@ datasets:
 
 ---
 
+## 6) Knowledge distillation
+
+### How it works
+A small *student* model learns to imitate a larger *teacher* from the same family. The teacher runs once over your data, its top-K next-token probabilities are stored on disk, and the student trains on the SFT path with cross-entropy plus a KL term toward the teacher.
+
+- **What updates?** The student, with LoRA or full fine-tuning
+- **Typical data:** The same data you would fine-tune on
+- **Hard requirement:** teacher and student share a tokenizer
+
+### When to use it
+- You want a smaller, cheaper model that keeps most of a bigger one's quality.
+
+The [Knowledge Distillation guide](../guides/distillation.md) has the setup and the cross-tokenizer option.
+
+---
+
 ## Practical recommendations
 
 - Start with **LoRA (bf16 recipe)** unless you have a good reason not to.
 - Use **QLoRA** when you can't fit the base model + activations comfortably.
 - Use **Full fine-tuning** when you want maximum quality and have budget.
-- Use **(Continued) pretraining** for domain adaptation on large raw text.
+- Use **continued pretraining** for domain adaptation on large raw text: `surogate sft` with `lora: false` and `loss_scale: all` (`surogate pt` always starts from random weights).
 - Use **GRPO** when you have a reward signal and want to go beyond imitation learning.
 - Use **DPO** when you have chosen-vs-rejected preference pairs and want offline preference steering without a reward model.
 

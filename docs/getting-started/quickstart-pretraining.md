@@ -1,15 +1,19 @@
 # Quickstart: Pretraining (PT)
 
-This quickstart runs a pretraining job from a YAML config. Pretraining (PT) teaches a model by next-token prediction on raw text; use it to train a base model from scratch or to continue training one on your own domain. See [Training Modes](training-modes.md) if you are not sure PT is the right mode.
+This quickstart runs a pretraining job from a YAML config. Pretraining (PT) teaches a model by next-token prediction on raw text; `surogate pt` trains a base model from scratch: it always starts from random weights. To continue training an existing model on your own domain text, use `surogate sft` with `lora: false` and `loss_scale: all`, as [`examples/pt/qwen3-continue.yaml`](../../examples/pt/qwen3-continue.yaml) does. See [Training Modes](training-modes.md) if you are not sure PT is the right mode.
 
-## 1) Pick an example config
+## Run it
+
+<!-- steps -->
+
+### Pick an example config
 
 You'll find example configs in `examples/pt/`.
 
 Start with:
 - `examples/pt/qwen3.yaml`
 
-## 2) Run
+### Run
 
 ```bash
 surogate pt examples/pt/qwen3.yaml
@@ -21,13 +25,13 @@ The [`pt` command](../reference/cli.md#pt) takes the config path as its only req
 uv run surogate pt examples/pt/qwen3.yaml
 ```
 
-## 3) Outputs
+### Find the outputs
 
 Checkpoints and logs are written under the config's `output_dir`.
 
-## 4) Recommended Hyperparameters
+## Recommended hyperparameters
 
-### Learning Rate
+### Learning rate
 
 For pretraining from scratch, use a learning rate schedule with warmup and cosine decay:
 
@@ -38,7 +42,7 @@ For pretraining from scratch, use a learning rate schedule with warmup and cosin
 - **Warmup steps**: 2000-5000 steps (or 1-5% of total steps)
 - **Min learning rate**: `1e-5` (10% of peak LR)
 
-### Batch Size
+### Batch size
 
 Pretraining is more stable with a large global batch:
 
@@ -52,28 +56,28 @@ Work out the per-device batch size from this formula:
 global_batch_size = per_device_train_batch_size × gradient_accumulation_steps × num_gpus × sequence_len
 ```
 
-### Sequence Length
+### Sequence length
 
 - **Standard**: 2048 or 4096 tokens
 - **Long context**: 8192+ tokens (may require position interpolation)
 
-### Weight Decay
+### Weight decay
 
 - **Recommended**: `0.1`
 - Applies to all parameters except biases and layer norms
 
-### Gradient Clipping
+### Gradient clipping
 
 - **Recommended**: `1.0`
 - Keeps outlier gradients from destabilizing training
 
 ### Precision
 
-- **BF16** (default): Best accuracy, good speed on Ampere+
-- **FP8-Hybrid**: Faster on Hopper+ (H100, H200), slight accuracy tradeoff
+- **BF16** (default): Best accuracy, the default on every supported GPU (SM89+)
+- **FP8-Hybrid**: Faster on SM89+ (Ada, Hopper, Blackwell), slight accuracy tradeoff
 - **NVFP4**: Maximum speed on Blackwell+ (B200, B300), experimental
 
-### ZeRO Configuration
+### ZeRO configuration
 
 - **1-2 GPUs**: ZeRO disabled or ZeRO-1
 - **4-8 GPUs**: ZeRO-2 (shard optimizer + gradients)
@@ -81,13 +85,18 @@ global_batch_size = per_device_train_batch_size × gradient_accumulation_steps �
 
 The [Multi-GPU Training guide](../guides/multi-gpu.md) explains each ZeRO level.
 
-### Example Configuration
+### Example configuration
 
 ```yaml
-model: Qwen/Qwen3-0.6B
+model: Qwen/Qwen3-0.6B   # pt uses the architecture only: weights start random
 output_dir: ./output
+lora: false               # pretraining trains every weight
 
-# Batch configuration (4M tokens global batch)
+datasets:
+  - path: ./corpus.jsonl  # one {"text": ...} per line
+    type: text
+
+# Batch configuration (4 × 16 × 8 GPUs × 2048 ≈ 1M tokens global batch)
 per_device_train_batch_size: 4
 gradient_accumulation_steps: 16
 sequence_len: 2048
@@ -97,7 +106,7 @@ gpus: 8
 learning_rate: 3e-4
 lr_scheduler_type: cosine
 warmup_steps: 2000
-min_lr_ratio: 0.1
+final_lr_fraction: 0.1
 
 # Regularization
 weight_decay: 0.1

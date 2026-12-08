@@ -1,8 +1,14 @@
-# Quickstart: RL Training (GRPO)
+# Quickstart: GRPO
 
 This quickstart runs a GRPO reinforcement learning example. GRPO improves a model from a reward signal: the model generates answers, a reward function scores them, and the trainer updates the model toward the better ones. A single command runs the three components involved: Surogate's inference server, an orchestrator (rollouts and rewards) and a Surogate trainer (policy-gradient updates).
 
-## 1) Pick example configs
+New to RL? [Reinforcement learning, from zero](../learn/reinforcement-learning.md) explains it from the start, and the [RL kits](../examples/kits/index.md) are complete runs with measured results.
+
+## Run it
+
+<!-- steps -->
+
+### Pick example configs
 
 You'll find example configs in `examples/grpo/`. GRPO uses three config files:
 
@@ -10,40 +16,44 @@ You'll find example configs in `examples/grpo/`. GRPO uses three config files:
 - **`infer.yaml`**: inference server settings
 - **`orch.yaml`**: orchestrator settings (environment, batch size, sampling)
 
-The keys for each file are listed under [GRPO (RL) Settings](../reference/config.md#grpo-rl-settings).
+The trainer and inference keys are listed under [GRPO (RL) Settings](../reference/config.md#grpo-rl-settings); the orchestrator's keys are in the [GRPO training guide](../guides/rl-training.md).
 
-## 2) Run
+### Run
 
 GRPO has two single-command modes. Pick the one that matches your GPUs:
 
-### Split-GPU mode — `surogate grpo` (recommended for ≥2 GPUs)
-
-The inference server and the trainer run on separate GPUs and communicate through the filesystem. You assign GPU ids to each side:
+**Split-GPU mode, `surogate grpo`**, recommended for two or more GPUs. The inference server and the trainer run on separate GPUs and communicate through the filesystem. You assign GPU ids to each side:
 
 ```bash
-surogate grpo --train examples/grpo/train.yaml --infer examples/grpo/infer.yaml --orch examples/grpo/orch.yaml \
-    --infer-gpus 0 --trainer-gpus 1
+surogate grpo \
+  --train examples/grpo/train.yaml \
+  --infer examples/grpo/infer.yaml \
+  --orch  examples/grpo/orch.yaml \
+  --infer-gpus 0 --trainer-gpus 1
 ```
 
 Surogate derives the trainer's GPU count from `--trainer-gpus`, so the YAML `gpus` field becomes optional. For MoE models, `ep_size` is also set to the trainer GPU count automatically. All flags are in the [CLI reference](../reference/cli.md#grpo).
 
-### Co-locate mode — `surogate grpo-colocate` (single-GPU or shared-GPU setups)
-
-Serving and training take turns on one GPU and share a single resident copy of the base weights:
+**Co-locate mode, `surogate grpo-colocate`**, for one GPU or a shared GPU. Serving and training take turns on one GPU and share a single resident copy of the base weights:
 
 ```bash
-surogate grpo-colocate --train examples/grpo/train.yaml --infer examples/grpo/infer.yaml --orch examples/grpo/orch.yaml
+surogate grpo-colocate \
+  --train examples/grpo/train.yaml \
+  --infer examples/grpo/infer.yaml \
+  --orch  examples/grpo/orch.yaml
 ```
 
 This mode takes no GPU-assignment flags. See [Single-GPU GRPO](../guides/rl-colocate.md) for its current limits.
 
 If you use `uv`, prefix any of the above with `uv run`.
 
-## 3) Outputs
+### Find the outputs
 
 Checkpoints, LoRA adapters and logs are written under the trainer's `output_dir`.
 
-### Resuming an interrupted run
+<!-- /steps -->
+
+## Resuming an interrupted run
 
 The trainer resumes from its latest checkpoint automatically:
 `resume_from_checkpoint` defaults to `true`, and the trainer looks in `checkpoint_dir`.
@@ -63,7 +73,7 @@ step `S`, is therefore unblocked instead of falling out of sync.
 
 Set `resume_from_checkpoint: false` in `train.yaml` to force a fresh run.
 
-## 4) Example Configuration
+## Example configuration
 
 Here is a minimal setup using the **reverse-text** environment. With co-locate (`grpo-colocate`) it runs on a single GPU; with split mode (`grpo`) it runs on two GPUs, one for the server and one for the trainer:
 
@@ -79,12 +89,12 @@ sequence_len: 2048
 max_steps: 40
 logging_steps: 1
 
-learning_rate: 2e-4
+learning_rate: 1e-4
 lr_scheduler_type: constant
 max_grad_norm: 1.0
 weight_decay: 0.01
 
-recipe: fp8-hybrid
+recipe: fp8_hybrid
 
 lora: true
 lora_rank: 16
@@ -122,38 +132,39 @@ env:
 
 batch_size: 128
 rollouts_per_example: 16
-seq_len: 2048
+sequence_len: 2048
 max_steps: 40
 
 sampling:
   max_tokens: 128
 ```
 
-## 5) Recommended Hyperparameters
+## Recommended hyperparameters
 
-### Learning Rate
+### Learning rate
 
 RL training usually needs lower learning rates than SFT:
 
-- **Recommended range**: `5e-7` to `5e-5` (start with `5e-6`)
+- **LoRA**: around `1e-4` (the example uses `1e-4`)
+- **Full fine-tuning**: `5e-7` to `5e-5` (start with `5e-6`)
 - **Schedule**: `constant` or `cosine` (constant is common for RL)
 - **Warmup**: 0 steps is fine for RL; use a few steps if training is unstable
 
-### Batch Size
+### Batch size
 
 - **`batch_size`** (in `orch.yaml`): number of rollouts per training step. `128`-`512` is typical.
 - **`rollouts_per_example`**: samples per prompt. Use `8`-`16` for a varied reward signal.
 - **`per_device_train_batch_size`**: usually `1` (packed sequences fill the batch).
 
-### GRPO Loss
+### GRPO loss
 
-- **`ratio_type`**: `"token"` (per-token ratios, recommended) or `"sequence"` (per-sequence)
-- **`kl_tau`**: KL penalty coefficient. Start with `0.0` and raise it if the policy drifts too fast.
+- **`variant`**: `ipo` (default), `cispo` or `gspo`. The [RL training guide](../guides/rl-training.md) compares them.
+- **`kl_tau`**: KL penalty coefficient, default `1e-3` (`ipo` only). It keeps the trainer close to the policy that wrote the rollouts; there is no frozen reference model.
 - **`adv_tau`**: advantage scaling. The default `1.0` works well.
 
 See [GRPO loss](../reference/config.md#grpo-loss-loss-block-in-trainyaml) for every loss key.
 
-### Masking Thresholds
+### Masking thresholds
 
 A mask drops tokens where the trainer and the rollout engine disagree too much:
 
@@ -161,7 +172,7 @@ A mask drops tokens where the trainer and the rollout engine disagree too much:
 - **`ratio_clip`** (default `7.389`, which is e²): caps each kept token's importance ratio, so one rare token can't dominate the batch
 - If `is_masked` in the logs goes above 50%, lower the learning rate or raise `kl_tau`
 
-### QeRL Noise
+### QeRL noise
 
 QeRL adds controlled noise to the inference weights to encourage exploration ([QeRL noise scheduler keys](../reference/config.md#qerl-noise-scheduler-noise_scheduler-block)):
 
@@ -174,11 +185,11 @@ QeRL adds controlled noise to the inference weights to encourage exploration ([Q
 
 Every precision option from SFT is available (see [Precision & recipes](../guides/precision-and-recipes.md)):
 
-- **FP8-Hybrid** (`recipe: fp8-hybrid`): Recommended for Hopper+ GPUs
+- **FP8-Hybrid** (`recipe: fp8_hybrid`): Recommended on SM89+ (Ada, Hopper, Blackwell)
 - **BF16** (`recipe: bf16`): Maximum accuracy
 - **QLoRA**: Add `qlora_fp8: true`, `qlora_bnb: true`, or `qlora_fp4: true` for quantized base weights
 
-### Serving Memory
+### Serving memory
 
 Two `infer.yaml` keys decide whether a large policy plus LoRA fits in memory:
 
@@ -191,7 +202,7 @@ Two `infer.yaml` keys decide whether a large policy plus LoRA fits in memory:
 
 Both are unset by default, so the engine's own defaults apply.
 
-## 6) Advanced: Three-Process Mode
+## Advanced: three-process mode
 
 For multi-node setups, or whenever you want each component in its own process, run three commands separately:
 

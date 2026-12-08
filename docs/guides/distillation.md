@@ -92,7 +92,7 @@ The `distillation:` block:
 | `ce_weight` | float | `1 - kd_weight` | train | Weight of the CE term. Must be ≥ 0. When `kd_weight > 1` the default would be negative, so `ce_weight` must then be set explicitly. |
 | `teacher_batch_size` | int | `4` | capture | Local backend only: windows of `sequence_len` tokens per teacher forward pass during capture. Must be ≥ 1. Raise it until the teacher fills its GPU. |
 | `kd_dir` | str | `null` | both | Sidecar directory override (default: alongside the token shards). The trainer validates the sidecars there and bridges them to the native DataLoader with `<shard>.kd` symlinks automatically. |
-| `teacher_api_base` | str | `null` | capture | OpenAI-compatible base URL of a served teacher (e.g. `http://localhost:8000/v1`). When set, capture queries the API instead of loading `teacher_model` locally — see [Remote teacher](#remote-teacher-vllm-api). |
+| `teacher_api_base` | str | `null` | capture | OpenAI-compatible base URL of a served teacher (e.g. `http://localhost:8000/v1`). When set, capture queries the API instead of loading `teacher_model` locally (see [Remote teacher](#remote-teacher-vllm-api)). |
 | `teacher_api_key_var` | str | `"VLLM_API_KEY"` | capture | Name of the environment variable holding the API key. Empty/unset resolves to `EMPTY` (accepted by local vLLM servers). |
 | `teacher_api_concurrency` | int | `8` | capture | Concurrent in-flight capture requests in API mode. Must be ≥ 1. |
 | `teacher_api_timeout` | int | `1200` | capture | Per-request timeout in seconds in API mode. Must be ≥ 1. |

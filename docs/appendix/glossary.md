@@ -12,10 +12,11 @@ New to some of the vocabulary? This page defines the terms the docs use, grouped
 | **GRPO** | Group Relative Policy Optimization: reinforcement learning that samples a group of answers per prompt, scores each with a reward, and pushes the model towards the answers that beat their group's average. | [RL training](../guides/rl-training.md) |
 | **Kit** | A ready-made GRPO task: an environment, a reward and three configs that teach a small model one job on one GPU, with the before/after score measured in the run. | [GRPO kits](../examples/kits/index.md) |
 | **LoRA** | Low-Rank Adaptation: trains small adapter matrices beside frozen base weights, so fine-tuning needs a fraction of the memory and the result is a small adapter file. | [Training modes](../getting-started/training-modes.md) |
-| **Pretraining (PT)** | Training on raw text with next-token prediction, from scratch or to continue a model's training on new data. | [Quickstart: Pretraining](../getting-started/quickstart-pretraining.md) |
+| **Pretraining (PT)** | Training on raw text with next-token prediction. `surogate pt` starts from random weights; continued pretraining of an existing model runs through `surogate sft` with `loss_scale: all`. | [Quickstart: Pretraining](../getting-started/quickstart-pretraining.md) |
 | **QLoRA** | LoRA on top of quantized base weights (for example 4-bit or FP8), to fine-tune models that would not otherwise fit in memory. | [QLoRA](../guides/qlora.md) |
 | **RULER** | Rewards from an LLM judge that ranks a group of answers against each other, for tasks with no exact checker. | [RL training](../guides/rl-training.md) |
 | **SFT** | Supervised fine-tuning: training on example conversations or prompt/answer pairs, with the loss on the answers. | [Quickstart: SFT](../getting-started/quickstart-sft.md) |
+| **Candidate loss** | A supervised loss over a supplied set of allowed answer tokens instead of the whole vocabulary, for classification-style training. | [Candidate loss](../reference/candidate-loss.md) |
 
 ## Reinforcement learning
 
@@ -58,7 +59,6 @@ New to some of the vocabulary? This page defines the terms the docs use, grouped
 
 | Term | What it means | Read more |
 |---|---|---|
-| **Candidate loss** | A supervised loss over a supplied set of allowed answer tokens instead of the whole vocabulary, for classification-style training. | [Candidate loss](../reference/candidate-loss.md) |
 | **DFlash** | A drafter model for speculative decoding, run with `--spec`. | [Serving CLI](../inference/cli.md) |
 | **KV cache** | The attention keys and values kept for every token in flight. Its size decides how many requests and how much context fit; FP8 halves it. | [Serving models](../inference/serving-models.md) |
 | **MTP** | Multi-token prediction: extra heads that propose the next few tokens, used for speculative decoding by models that ship them. | [Serving CLI](../inference/cli.md) |

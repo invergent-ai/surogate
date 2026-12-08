@@ -13,7 +13,7 @@ All numbers are total throughput in tokens per second (TPS).
 | **Qwen3 8B**           | 3,4k        | 3,5k         | **3,8k**      | **5,4k**     | **5,0k**       | **6,9k**     | **4,9k**       | **5,0k**       |
 | **Qwen/Qwen3-30B-A3B** | 0.016k      | OOM          | OOM           | OOM          | **0,5k**       | OOM          | **0.5k**       | **0.5k**       |
 
-#### Relative Speedup vs Unsloth NF4
+#### Relative speedup vs Unsloth NF4
 | Model                  | BF16  | FP8   | QoFP8  | FP4   | QoFP4  | QoNF4  |
 | ---------------------- | ----- | ----- | ------ | ----- | ------ | ------ |
 | **Qwen3 0.6B**         | 1.57x | 1.88x | 1.71x  | 1.91x | 1.64x  | 1.69x  |

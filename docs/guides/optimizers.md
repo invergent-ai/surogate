@@ -1,8 +1,8 @@
 # Optimizers
 
-Surogate gives you two optimizers: AdamW 8-bit and NorMuon. Both store their state in 8-bit quantized form, which cuts memory use without hurting training stability.
+Surogate gives you three optimizers: AdamW 8-bit (the default), plain AdamW, and NorMuon. AdamW 8-bit and NorMuon store their state in 8-bit quantized form, which cuts memory use without hurting training stability; `adamw` keeps full-precision state.
 
-## Selecting an Optimizer
+## Selecting an optimizer
 
 Pick one with the `optimizer` option (all optimizer keys are in the [config reference](../reference/config.md#optimizer-settings)):
 
@@ -18,7 +18,7 @@ optimizer: normuon
 
 AdamW 8-bit is the default. It is standard AdamW with the optimizer states stored in 8-bit blockwise quantization, following the bitsandbytes approach.
 
-### How It Works
+### How it works
 
 AdamW keeps two state tensors per parameter:
 - First moment (m): an exponential moving average of the gradients
@@ -37,7 +37,7 @@ v = β₂ · v + (1 - β₂) · g²
 p = p - lr · m / (√v + ε) - lr · wd · p
 ```
 
-### Configuration Options
+### Configuration options
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -45,9 +45,9 @@ p = p - lr · m / (√v + ε) - lr · wd · p
 | `adamw_beta1` | `0.9` | Exponential decay rate for first moment |
 | `adamw_beta2` | `0.999` | Exponential decay rate for second moment |
 | `adamw_epsilon` | `1e-8` | Small constant for numerical stability |
-| `weight_decay` | `0.1` | Weight decay coefficient (decoupled from gradient) |
+| `weight_decay` | `0` | Weight decay coefficient (decoupled from gradient) |
 
-### Example Configuration
+### Example configuration
 
 ```yaml
 optimizer: adamw_8bit
@@ -58,7 +58,7 @@ adamw_epsilon: 1e-8
 weight_decay: 0.1
 ```
 
-### When to Use AdamW
+### When to use AdamW
 
 - General fine-tuning: it works well for most tasks.
 - LoRA training: it is the recommended choice for adapters.
@@ -71,7 +71,7 @@ weight_decay: 0.1
 
 NorMuon (Normalized Momentum with Orthogonalization) applies orthogonalized momentum updates to 2D weight matrices. It is inspired by the Muon optimizer and uses the Polar Express algorithm to orthogonalize matrices efficiently.
 
-### How It Works
+### How it works
 
 NorMuon treats parameters in two groups:
 - 2D weight matrices (attention projections, MLP weights) get orthogonalized momentum updates.
@@ -85,7 +85,7 @@ For each 2D weight, every update runs these steps:
 
 Orthogonalization keeps the weight matrices well conditioned during training, which can help transformer models converge.
 
-### Configuration Options
+### Configuration options
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -93,11 +93,11 @@ Orthogonalization keeps the weight matrices well conditioned during training, wh
 | `normuon_momentum` | `0.95` | Momentum coefficient (β₁) for NorMuon 2D updates |
 | `normuon_beta2` | `0.95` | EMA coefficient for variance estimation |
 | `normuon_cautious_wd` | `true` | Enable cautious (sign-aware) weight decay |
-| `weight_decay` | `0.1` | Weight decay coefficient |
+| `weight_decay` | `0` | Weight decay coefficient |
 
 NorMuon also scales the learning rate by weight shape, `√(max(1, rows/cols))`, which raises the effective learning rate for weights with more inputs than outputs.
 
-### Example Configuration
+### Example configuration
 
 ```yaml
 optimizer: normuon
@@ -108,14 +108,14 @@ normuon_cautious_wd: true
 weight_decay: 0.1
 ```
 
-### When to Use NorMuon
+### When to use NorMuon
 
 - Full fine-tuning: it can converge better when you train the whole model.
 - Pre-training: it was designed for training transformers from scratch.
 - Large models: the benefit of orthogonalization grows with model size.
 - Multi-GPU training: it works with data-parallel training.
 
-### Cautious Weight Decay
+### Cautious weight decay
 
 With `normuon_cautious_wd` on (the default), weight decay applies only where the update direction agrees with the parameter sign:
 
@@ -128,23 +128,23 @@ Weight decay then never pulls against the gradient direction, which can make tra
 
 ---
 
-## Common Options
+## Common options
 
 These options apply to both optimizers:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `max_grad_norm` | `0.0` | Maximum gradient norm for clipping (0 = disabled) |
+| `max_grad_norm` | `1.0` | Maximum gradient norm for clipping (0 = disabled) |
 | `gradient_accumulation_steps` | `4` | Number of micro-steps before optimizer update |
 | `warmup_steps` | `0` | Linear warmup steps from 0 to learning_rate |
 | `warmup_ratio` | `0.0` | Warmup as fraction of total steps |
-| `lr_scheduler_type` | `linear` | Learning rate schedule: `linear`, `cosine`, or `wsd` |
+| `lr_scheduler_type` | `linear` | Learning rate schedule: `linear`, `cosine`, `wsd`, or `constant` |
 | `cooldown_steps` | `0` | Linear cooldown steps at end of training |
 | `final_lr_fraction` | `0.0` | Final LR as fraction of initial (for cooldown) |
 
 ---
 
-## Memory Considerations
+## Memory considerations
 
 Both optimizers keep 8-bit states, which take roughly:
 - AdamW 8-bit: 2.25 bytes per parameter (1 byte for m, 1 byte for v, two FP32 scales per 32 parameters)
@@ -155,23 +155,23 @@ NorMuon needs some extra memory on top:
 - Polar Express workspace: temporary buffers for the matrix operations
 
 If memory is tight:
-- Set `offload_optimizer: true` to keep optimizer state in pinned host memory (see [Offloading](offloading.md#offloading-optimizer-states)).
+- Set `offload_optimizer: true` and `use_zero_copy: true` (or use `cpu_training`) to keep optimizer state in pinned host memory (see [Offloading](offloading.md#offloading-optimizer-states)).
 - Increase `gradient_accumulation_steps` to reduce activation memory.
 
 ---
 
-## Performance Comparison
+## Performance comparison
 
 | Aspect | AdamW 8-bit | NorMuon |
 |--------|-------------|---------|
 | Memory | ~2 bytes/param | ~2 bytes/param + workspace |
 | Speed | Faster | ~15% slower due to orthogonalization |
-| Stability | Very stable | Stable with proper hyperparameters |
+| Stability | Highly stable | Stable with proper hyperparameters |
 | Best for | LoRA, general fine-tuning | Full fine-tuning, pre-training |
 
 ---
 
-## Multi-GPU Training
+## Multi-GPU training
 
 Both optimizers work with data-parallel [multi-GPU training](multi-gpu.md). Gradients are synchronized across GPUs before the optimizer step, and with ZeRO each GPU holds its own shard of the optimizer state.
 

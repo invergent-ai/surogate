@@ -11,14 +11,14 @@ Online QLoRA comes in three formats:
 | ---------------------- | ------------------------------ | ---------------------------- | --------------------------------- |
 | **Format**             | E4M3 (fwd), E5M2 (bwd)         | E2M1 (both)                  | NF4 (4-bit normal float)          |
 | **Scaling**            | Per-tensor delayed             | Two-level block (FP8 + FP32) | Per-block absmax (+ double quant) |
-| **GPU Requirement**    | SM89+ (Ada, Hopper, Blackwell) | SM100+ (Blackwell only)      | Any CUDA GPU                      |
+| **GPU Requirement**    | SM89+ (Ada, Hopper, Blackwell) | SM100+ (Blackwell only)      | Any supported GPU (SM89+)         |
 | **Memory Compression** | ~50% vs FP16                   | ~75% vs FP16                 | ~75% vs FP16                      |
 
-## Pre-Quantized Models
+## Pre-Quantized models
 
 When a Hugging Face model already ships pre-quantized weights (a ModelOpt-quantized checkpoint, for example), Surogate loads the quantized tensors straight from the safetensors files, with no quantization pass at startup. For large models this saves a lot of startup time, and your training run uses exactly the quantized representation of the published checkpoint.
 
-### Supported Formats
+### Supported formats
 
 | Format                                                                                           | HF `quant_method`  | Data dtype | Scale dtype             | Notes                                                       |
 | ------------------------------------------------------------------------------------------------ | ------------------ | ---------- | ----------------------- | ----------------------------------------------------------- |
@@ -27,7 +27,7 @@ When a Hugging Face model already ships pre-quantized weights (a ModelOpt-quanti
 | **compressed-tensors NVFP4**                                                                     | `compressed-tensors` (`nvfp4-pack-quantized` group) | FP4 E2M1 | FP8 block + FP32 global per expert | llm-compressor exports; other modules load as stored (see below) |
 | [**MXFP4**](https://huggingface.co/docs/transformers/en/quantization/mxfp4)                      | `mxfp4`            | FP4 E2M1   | FP8 per-block           | GPT-OSS models only; uses `_blocks`/`_scales` tensor naming |
 
-### How It Works
+### How it works
 
 At startup Surogate reads the `quantization_config` in the model's Hugging Face `config.json` and detects the pre-quantized format from it. You don't need any extra config keys.
 
@@ -52,7 +52,7 @@ Some fused weight tensors (such as `gate_up_proj`) are stored as separate pieces
 - Can't be combined with online QLoRA ([QLoRA settings](../reference/config.md#qlora-settings)): `qlora_fp8`, `qlora_fp4`, and `qlora_bnb` must all be `false`.
 - No adapter merging: `adapter_path` is not supported, because there is no BF16 intermediate.
 
-### Example — Fine-Grained FP8
+### Example: Fine-Grained FP8
 
 ```yaml
 model: nvidia/Llama-3.1-8B-Instruct-FP8
@@ -63,7 +63,7 @@ recipe: bf16
 
 You don't need quantization flags. The format is detected from the checkpoint's `quantization_config`.
 
-### Example — ModelOpt NVFP4
+### Example: ModelOpt NVFP4
 
 ```yaml
 model: nvidia/Llama-3.1-8B-Instruct-NVFP4
@@ -110,7 +110,7 @@ against our serving engine's rollouts of the same checkpoint, as k3 KL per token
 
 At 131k with replicated LoRA r8, the peak per card is 27.3 GB, against 29.7 GB with the FP8 export.
 
-### Example — MXFP4 (GPT-OSS)
+### Example: MXFP4 (GPT-OSS)
 
 ```yaml
 model: nvidia/Nemotron-H-47B-Base-MXFP4
@@ -123,7 +123,7 @@ MXFP4 is only supported for GPT-OSS model architectures for now. The format is d
 
 ---
 
-## QLoRA vs Recipes
+## QLoRA vs recipes
 
 QLoRA decides how the frozen base model weights are stored and used in the forward pass. The base weights stay quantized and are never updated.
 
@@ -139,7 +139,7 @@ QLoRA (base weights) + Recipe (LoRA training) = Full Configuration
 
 FP8 QLoRA stores the base model weights in FP8, which uses ~50% less memory than FP16/BF16.
 
-### How It Works
+### How it works
 
 Base weights are quantized to FP8 in two formats, one for each pass:
 
@@ -148,26 +148,23 @@ Base weights are quantized to FP8 in two formats, one for each pass:
 | **E4M3** | 4 bits   | 3 bits   | 448       | Forward pass (higher precision)      |
 | **E5M2** | 5 bits   | 2 bits   | 57344     | Backward pass (larger dynamic range) |
 
-[Delayed scaling](precision-and-recipes.md#fp8-hybrid) computes scale factors from the previous iteration's abs-max values (over a history window of 1024 by default). This trains more stably than just-in-time scaling.
+[Delayed scaling](precision-and-recipes.md#fp8-hybrid) computes scale factors from the previous iteration's abs-max values (over a history window of 16 steps by default, `fp8_amax_history`). This trains more stably than just-in-time scaling.
 
 ### Parameters
 
 | Parameter                 | Default | Description                          |
 | ------------------------- | ------- | ------------------------------------ |
 | `qlora_fp8`               | false   | Enable FP8 QLoRA                     |
-| `margin`                  | 0       | Margin for scale factor computation  |
-| `amax_history_len`        | 1024    | Length of amax history window        |
-| `amax_compute_algo`       | MAX     | Algorithm: MAX or MOST_RECENT        |
-| `reduce_amax`             | true    | Reduce amax across distributed group |
+| `fp8_amax_history`        | 16      | Length of amax history window        |
 | `skip_quant_first_layers` | 0       | Skip quantization for first N layers |
 | `skip_quant_last_layers`  | 0       | Skip quantization for last N layers  |
 
-### Recommended Recipe Combinations
+### Recommended recipe combinations
 
 | Recipe     | Use Case                                     |
 | ---------- | -------------------------------------------- |
-| **bf16**   | Maximum LoRA accuracy, any GPU (Recommended) |
-| fp8-hybrid | Faster LoRA compute on SM89+ GPUs            |
+| **bf16**   | Maximum LoRA accuracy, any supported GPU (Recommended) |
+| fp8_hybrid | Faster LoRA compute on SM89+ GPUs            |
 | nvfp4      | Maximum speed on Blackwell (experimental)    |
 
 ### Example
@@ -185,7 +182,7 @@ lora_rank: 16
 
 FP4 QLoRA stores the base model weights in NVIDIA's FP4 E2M1 format, which uses ~75% less memory than FP16/BF16. It needs a Blackwell GPU (SM100+).
 
-### How It Works
+### How it works
 
 FP4 E2M1 compresses hard: it has only 8 representable values per sign.
 
@@ -215,15 +212,15 @@ Stability techniques:
 | `qlora_fp4`               | false   | Enable FP4 QLoRA            |
 | `skip_quant_first_layers` | 0       | Skip FP4 for first N layers |
 | `skip_quant_last_layers`  | 0       | Skip FP4 for last N layers  |
-| `backend`                 | cutlass | Backend: cudnn or cutlass   |
+| `fp4_backend`             | cutlass | Backend: cudnn or cutlass   |
 
-### Recommended Recipe Combinations
+### Recommended recipe combinations
 
 | Recipe     | Use Case                                       |
 | ---------- | ---------------------------------------------- |
 | **nvfp4**  | Maximum speed, full FP4 pipeline (Recommended) |
 | bf16       | Higher LoRA accuracy, slower                   |
-| fp8-hybrid | Balance of speed and accuracy                  |
+| fp8_hybrid | Balance of speed and accuracy                  |
 
 ### Example
 
@@ -240,7 +237,7 @@ skip_quant_last_layers: 4
 
 NF4 QLoRA uses the BitsAndBytes NF4 (NormalFloat4) quantization format. It saves ~75% of memory and runs on almost any GPU.
 
-### How It Works
+### How it works
 
 NF4 is a 4-bit data type designed for normally distributed weights:
 
@@ -263,7 +260,7 @@ Double quantization (optional):
 - Groups of 256 blocks share an FP32 scale and offset
 - Reduces scale overhead from 4 bytes to ~1 byte per block
 
-### Memory Layout
+### Memory layout
 
 For a weight tensor with N elements using block size 64:
 
@@ -278,19 +275,19 @@ For a weight tensor with N elements using block size 64:
 | Parameter                | Default | Description                             |
 | ------------------------ | ------- | --------------------------------------- |
 | `qlora_bnb`              | false   | Enable BitsAndBytes NF4 QLoRA           |
-| `qlora_bnb_block_size`   | 64      | Block size for quantization (64 or 128) |
+| `qlora_bnb_block_size`   | 64      | Block size for quantization (64, 128, 256 or 512) |
 | `qlora_bnb_double_quant` | true    | Enable double quantization for scales   |
 
-### GPU Compatibility
+### GPU compatibility
 
-FP8 and FP4 QLoRA need specific GPU architectures. NF4 QLoRA works on any CUDA GPU, and dequantizes on the fly during the forward and backward passes.
+FP8 and FP4 QLoRA need specific GPU architectures. NF4 QLoRA works on any supported GPU, and dequantizes on the fly during the forward and backward passes.
 
-### Recommended Recipe Combinations
+### Recommended recipe combinations
 
 | Recipe     | Use Case                                         |
 | ---------- | ------------------------------------------------ |
 | **bf16**   | Best accuracy, broad compatibility (Recommended) |
-| fp8-hybrid | Faster compute on SM89+ GPUs                     |
+| fp8_hybrid | Faster compute on SM89+ GPUs                     |
 
 ### Example
 

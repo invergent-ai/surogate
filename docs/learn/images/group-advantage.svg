@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 380" font-family="Inter, ui-sans-serif, system-ui, -apple-system, Helvetica, Arial, sans-serif">
+  <title>The group's average is the bar to beat: answers above it get a positive advantage, answers below it a negative one</title>
+  <rect width="960" height="380" rx="14" fill="#0f0f11"/>
+  <text x="32" y="44" fill="#fafafa" font-size="18.5" font-weight="600">Advantage = score − the group's average</text>
+  <text x="32" y="66" fill="#8b8b94" font-size="14">Eight answers to one prompt. Three earn 1, five earn 0, so the average is 3 ÷ 8 = 0.375.</text>
+  <!-- axis: zero at y=230, 1 unit = 160px -->
+  <line x1="120" y1="230" x2="920" y2="230" stroke="rgba(255,255,255,0.25)"/>
+  <text x="108" y="234" fill="#8b8b94" font-size="13" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace">0</text>
+  <text x="108" y="134" fill="#8b8b94" font-size="13" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace">+0.625</text>
+  <text x="108" y="294" fill="#8b8b94" font-size="13" text-anchor="end" font-family="JetBrains Mono, ui-monospace, monospace">−0.375</text>
+  <line x1="120" y1="130" x2="920" y2="130" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 5"/>
+  <line x1="120" y1="290" x2="920" y2="290" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 5"/>
+  <g font-family="JetBrains Mono, ui-monospace, monospace" font-size="13" text-anchor="middle">
+    <!-- bars: width 60, pitch 100, starting x=150 ; rewards 1 0 0 1 0 0 0 1 -->
+    <rect x="150" y="130" width="60" height="100" rx="5" fill="#10b981"/><text x="180" y="122" fill="#10b981">+0.625</text>
+    <rect x="250" y="230" width="60" height="60" rx="5" fill="#ef4444" fill-opacity="0.8"/><text x="280" y="306" fill="#ef4444">−0.375</text>
+    <rect x="350" y="230" width="60" height="60" rx="5" fill="#ef4444" fill-opacity="0.8"/><text x="380" y="306" fill="#ef4444">−0.375</text>
+    <rect x="450" y="130" width="60" height="100" rx="5" fill="#10b981"/><text x="480" y="122" fill="#10b981">+0.625</text>
+    <rect x="550" y="230" width="60" height="60" rx="5" fill="#ef4444" fill-opacity="0.8"/><text x="580" y="306" fill="#ef4444">−0.375</text>
+    <rect x="650" y="230" width="60" height="60" rx="5" fill="#ef4444" fill-opacity="0.8"/><text x="680" y="306" fill="#ef4444">−0.375</text>
+    <rect x="750" y="230" width="60" height="60" rx="5" fill="#ef4444" fill-opacity="0.8"/><text x="780" y="306" fill="#ef4444">−0.375</text>
+    <rect x="850" y="130" width="60" height="100" rx="5" fill="#10b981"/><text x="880" y="122" fill="#10b981">+0.625</text>
+    <g fill="#8b8b94">
+      <text x="180" y="340">#1 · 1</text><text x="280" y="340">#2 · 0</text><text x="380" y="340">#3 · 0</text><text x="480" y="340">#4 · 1</text>
+      <text x="580" y="340">#5 · 0</text><text x="680" y="340">#6 · 0</text><text x="780" y="340">#7 · 0</text><text x="880" y="340">#8 · 1</text>
+    </g>
+  </g>
+  <text x="520" y="364" fill="#8b8b94" font-size="13" text-anchor="middle">answer · score. If all eight had scored 1 (or all 0), every advantage would be 0 and the prompt would teach nothing.</text>
+</svg>

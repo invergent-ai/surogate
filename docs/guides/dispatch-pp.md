@@ -73,7 +73,7 @@ lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_p
 | `offload_master: true` | Streams the frozen base weights from pinned CPU per block. Required for models that can't sit resident; the same scheduler runs without it for models that fit. |
 | `gpus` | Size of the round-robin pool. More GPUs pipeline more stages concurrently for throughput. `gpus: 1` also works (single-GPU streaming). |
 | `recipe` | `bf16` or `fp8_hybrid` (see below). The online NVFP4 recipe is deferred; a pre-quantized NVFP4 checkpoint loads under `bf16` (see [Constraints](#constraints)). |
-| `gradient_accumulation_steps` | Microbatch count — see [Effective batch](#effective-batch-and-throughput). |
+| `gradient_accumulation_steps` | Microbatch count. See [Effective batch](#effective-batch-and-throughput). |
 | `SUROGATE_DISPATCH_STAGE_BLOCKS` | Env var; blocks per stage (default `4`). Larger stages mean fewer cross-stage handoffs but more resident VRAM per stage. |
 | `SUROGATE_DISPATCH_STAGE_PLAN` | Env var; explicit stage sizes, comma-separated, summing to the layer count (e.g. `6,5,5,5,5,5,5,4`). Overrides `SUROGATE_DISPATCH_STAGE_BLOCKS`, for example to give the stage that also runs the lm-head fewer blocks. A plan may have more stages than GPUs: one task per GPU then interleaves the units of all its stages, taking whichever ready stage is furthest behind. |
 | `SUROGATE_DISPATCH_LORA_LOCAL` | Env var; `1` (set by both trainers unless already set): [stage-local LoRA](#stage-local-lora). `0` replicates every adapter on every GPU. |
