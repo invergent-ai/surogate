@@ -717,9 +717,9 @@ UTF-8 without a byte order mark; the text is its content with leading and traili
 not be blank. A request with a system or developer message gets a blank line and the text appended to the first such
 message's content, wherever that message is in the conversation. When that content is a list of parts, the text goes
 into its last text part. A request with neither message gets a system message holding the text, placed first. The
-prompt is built as for a request a client changed the same way, so it is that request's prompt, token for token. A
-request whose first system or developer content is neither a string, a list of parts nor null is refused (HTTP 400)
-by a model that renders from the request body (Qwen4, Inkling-2), rather than served without the text.
+prompt is built as for a request a client changed the same way, so it is that request's prompt, token for token. On
+Qwen4, a chat-completions request whose first system or developer content is neither a string, a list of parts nor
+null is refused (HTTP 400) rather than served without the text; Inkling-2 refuses such content in any case.
 
 ```bash
 --system-prompt-append /etc/surogate/identity.txt

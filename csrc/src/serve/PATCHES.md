@@ -5907,15 +5907,19 @@ report it on every reply, so a client that reads its thinking-token count from t
   goes first), so its parts are joined as a client's own change would be. A renderer that reads the chat-completions
   body (Qwen4's encoder, Inkling-2) gets the text in `PromptOptions::system_prompt_append` and makes the same change
   on the body's messages as it parses them (`inkling_render.h` `append_system_prompt`), so values stay exactly as
-  json.loads reads them; a first system or developer content of another type is refused there (HTTP 400) instead of
-  rendered without the text. With a system turn inserted, `render_with_retention` adds `restored_turn_shift` to the
-  `--thinking-retention` restored-turn indices. Neither the request (logs, routing, retention keys) nor its body is
-  changed or copied. Token-id prompts, `/v1/completions` raw text and the decision routes' prompts are not changed.
+  json.loads reads them. In a part list the text goes into the last part these renderers read as text (a string, or a
+  mapping typed "text", "input_text" or untyped with a string "text"). A first system or developer content of another
+  type is refused (HTTP 400) instead of rendered without the text (Qwen4; Inkling-2 refuses it anyway). With a system
+  turn inserted, `render_with_retention` adds `restored_turn_shift` to the `--thinking-retention` restored-turn
+  indices. Neither the request (logs, routing, retention keys) nor its body is changed or copied. Token-id prompts,
+  `/v1/completions` raw text and the decision routes' prompts are not changed.
 - **Tests.** `sinfer_system_prompt_append_test` (no model or GPU): file loading and refusals (blank, not UTF-8, byte
   order mark also after leading whitespace, too large, missing, a directory); the helpers (target turn, changed
   copy, insertion rule, restored-turn shift); the prompt input with the text against the prompt input of a request
   the client changed itself, compared on every message field, under both text-part joining rules (empty last text
   part, a system turn without text, a later or mid-conversation system turn, tool calls and reasoning); a body passed
   as sent with the text beside it; the body-side change (string, part list, null and absent content, developer,
-  multi-turn, mid-conversation system, refused content types, values kept exactly, the Inkling-2 request parse); the
-  option.
+  multi-turn, mid-conversation system, string / "input_text" / untyped parts, refused content types, other values
+  kept exactly, the Inkling-2 request parse); the option. The Qwen4 encoder's call is covered end to end: a served
+  model's prompt with the option equals the prompt of the client-changed request, token for token, on every chat
+  route.

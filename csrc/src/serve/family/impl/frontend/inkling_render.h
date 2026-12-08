@@ -73,8 +73,9 @@ struct ChatRequest {
 
 /// The server's --system-prompt-append (serve/system_prompt_append.h) on a chat-completions body's `messages` as
 /// json.loads gives them: the first entry whose role is "system" or "developer" gets "\n\n" + `text` appended to its
-/// content (a string; a list of parts: its last text part, or a new text part when it has none; null or absent: the
-/// content becomes "\n\n" + `text`); without such an entry, {"role": "system", "content": text} goes first. Throws
+/// content (a string; a list of parts: its last text part -- a string, or a mapping typed "text", "input_text" or
+/// untyped with a string "text" -- or a new {"type": "text"} part when it has none; null or absent: the content
+/// becomes "\n\n" + `text`); without such an entry, {"role": "system", "content": text} goes first. Throws
 /// RequestError when that content is of another type. `messages` other than a list is left as it is.
 void append_system_prompt(PyValue& messages, std::string_view text);
 

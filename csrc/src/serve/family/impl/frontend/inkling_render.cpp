@@ -417,12 +417,21 @@ void append_system_prompt(PyValue& messages, std::string_view text) {
         } else if (content->is_string()) {
             content->text += separated;
         } else if (content->is_array()) {
+            // The last part a renderer reads as text: a string, or a mapping typed "text", "input_text" or untyped
+            // with a string "text" (Inkling-2 reads all of these; Qwen4's encoder reads strings and "text" parts and
+            // refuses the others whatever their text).
             for (auto part = content->items.rbegin(); part != content->items.rend(); ++part) {
+                if (part->is_string()) {
+                    part->text += separated;
+                    return;
+                }
                 if (!part->is_object()) { continue; }
                 const PyValue* type = part->find("type");
                 PyValue* part_text  = part->find("text");
-                if (type != nullptr && type->is_string() && type->text == "text" && part_text != nullptr &&
-                    part_text->is_string()) {
+                const bool text_type =
+                    type == nullptr || type->is_null() ||
+                    (type->is_string() && (type->text == "text" || type->text == "input_text"));
+                if (text_type && part_text != nullptr && part_text->is_string()) {
                     part_text->text += separated;
                     return;
                 }

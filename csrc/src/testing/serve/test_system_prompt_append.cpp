@@ -277,6 +277,19 @@ void bodies() {
     expected = parts;
     expected[0]["content"][1]["text"] = "B\n\n" + kText;
     expect(applied(parts) == expected, "the last text part gets the text");
+    // What the renderers read as text: a string element, an "input_text" or untyped part with a string text.
+    Json string_part = Json::array({Json{{"role", "system"}, {"content", Json::array({"A", Json{{"type", "image_url"},
+                                                                                             {"image_url", "x"}}})}}});
+    expected = string_part;
+    expected[0]["content"][0] = "A\n\n" + kText;
+    expect(applied(string_part) == expected, "a string part gets the text");
+    for (const Json& part : {Json{{"type", "input_text"}, {"text", "A"}}, Json{{"text", "A"}},
+                             Json{{"type", nullptr}, {"text", "A"}}}) {
+        Json typed = Json::array({Json{{"role", "system"}, {"content", Json::array({part})}}});
+        expected = typed;
+        expected[0]["content"][0]["text"] = "A\n\n" + kText;
+        expect(applied(typed) == expected, "a text part " + part.dump() + " gets the text");
+    }
     Json no_text = Json::array({Json{{"role", "system"}, {"content", Json::array()}}});
     expected = no_text;
     expected[0]["content"].push_back(Json{{"type", "text"}, {"text", "\n\n" + kText}});
@@ -299,7 +312,7 @@ void bodies() {
     ink::append_system_prompt(not_a_list, kText);
     expect(not_a_list.is_string() && not_a_list.text == "x", "messages that are not a list are left alone");
 
-    // Values as json.loads gives them, exact: escapes, big integers, float spellings.
+    // Every other value of the message as json.loads gives it, exact: escapes, big integers, float spellings.
     const std::string sent =
         R"([{"role":"system","content":"caf\u00e9 \ud83d\ude00","n":18446744073709551616,"t":1e2,"p":0.1}])";
     ink::PyValue value = ink::py_json_loads(sent);
