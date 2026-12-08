@@ -584,6 +584,11 @@ private:
         std::function<void(sThreadContext& ctx)> Work;
     };
     std::vector<sThreadContext> mContexts;
+    // Rollout Routing Replay under chunked-sequence steps: the replay rows cover the full [B, T_full] step sequence
+    // while each chunk forward (and its backward recompute) runs [B, T] tokens, so every chunk reads the rows from its
+    // first token. With B == 1 that is a contiguous slice; B > 1 interleaves rows across batch entries, which a slice
+    // cannot express, so it is refused while replay is active. No-op without replay.
+    static void set_chunk_replay_offset(sThreadContext& ctx, long chunk_start, int batch);
     std::mutex mGlobalMutex;
     std::atomic<bool> mIsRunning = false;
     std::atomic<bool> mHasCrashed = false;

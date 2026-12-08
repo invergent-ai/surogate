@@ -1914,7 +1914,7 @@ NB_MODULE(_surogate, m) {
                nb::ndarray<std::int16_t, nb::ndim<4>, nb::c_contig, nb::device::cpu> rows) {
                 const std::size_t local_gpus = static_cast<std::size_t>(trainer->local_world_size());
                 // Rows cover the whole step sequence: under chunked-sequence training each chunk's forward reads
-                // its slice (step_grpo_native_chunked sets the token offset per chunk).
+                // its slice (step and step_grpo_native set the token offset per chunk).
                 const std::size_t tokens = static_cast<std::size_t>(trainer->batch_size()) *
                                            static_cast<std::size_t>(trainer->step_seq_length());
                 if (rows.shape(0) != local_gpus || rows.shape(2) != tokens) {
