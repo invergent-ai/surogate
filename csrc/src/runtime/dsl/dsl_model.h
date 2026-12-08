@@ -317,6 +317,9 @@ public:
     void set_internal_graphs_enabled(bool enabled);
     [[nodiscard]] bool internal_graphs_enabled() const;
     [[nodiscard]] bool has_capture_unsafe_ops() const;
+    /// Whether the forward graph has layers that carry state from token to token outside attention (gated delta
+    /// rule, causal conv1d). Under chunked-sequence training they do not isolate packed documents.
+    [[nodiscard]] bool has_recurrent_sequence_ops() const;
     void prepare_bwd_cross_layer_for_capture();
 
     /// Enable cap-and-pad for outer-capture safety. See

@@ -601,6 +601,16 @@ bool DslModel::has_capture_unsafe_ops() const {
     return mExecutor ? mExecutor->has_capture_unsafe_ops() : false;
 }
 
+bool DslModel::has_recurrent_sequence_ops() const {
+    if (!mModule || !mModule->forward) return false;
+    for (const auto& op : mModule->forward->operations) {
+        // The op type as the graph compiler reads it.
+        const std::string& type = (op.kernel_type.empty() || op.kernel_type == "custom") ? op.name : op.kernel_type;
+        if (type == "chunk_gated_delta_rule" || type == "mamba_conv1d") return true;
+    }
+    return false;
+}
+
 void DslModel::prepare_bwd_cross_layer_for_capture() {
     if (mExecutor) {
         mExecutor->prepare_bwd_cross_layer_for_capture();

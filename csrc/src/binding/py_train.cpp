@@ -772,6 +772,78 @@ void MultiGPUPyTrainer::check_routing_replay(const char* where, bool supported) 
     }
 }
 
+namespace {
+/// The first document start (a position reset: positions[t] != positions[t - 1] + 1, as chunk_pack_meta_from_positions
+/// reads documents) at or before the row's last supervised token, or -1.
+long supervised_document_start(const std::int32_t* positions,
+                               const std::int32_t* targets,
+                               const std::uint8_t* loss_mask,
+                               long length) {
+    long last = -1;
+    for (long t = length - 1; t >= 0 && last < 0; --t) {
+        if ((targets && targets[t] != -100) || (loss_mask && loss_mask[t] != 0)) last = t;
+    }
+    for (long t = 1; t <= last; ++t) {
+        if (positions[t] != positions[t - 1] + 1) return t;
+    }
+    return -1;
+}
+}  // namespace
+
+void MultiGPUPyTrainer::check_packed_chunked_documents(const char* where,
+                                                       const std::vector<SupervisedRow>& rows,
+                                                       long length) const {
+    long row_index = -1;
+    long start = -1;
+    for (std::size_t r = 0; r < rows.size() && start < 0; ++r) {
+        if (!rows[r].positions) continue;  // no position ids: one sequence per row
+        start = supervised_document_start(rows[r].positions, rows[r].targets, rows[r].loss_mask, length);
+        row_index = static_cast<long>(r);
+    }
+    if (start < 0 || mContexts.empty() || !mContexts.front().Model) return;
+    const auto* dsl_model = dynamic_cast<const dsl::DslModel*>(mContexts.front().Model.get());
+    if (!dsl_model || !dsl_model->has_recurrent_sequence_ops()) return;
+    if (!mOptions.AllowPackedChunkedGdn) {
+        throw std::invalid_argument(fmt::format(
+            "{}: row {} packs several documents (a new one starts at token {}) and has supervised tokens after that "
+            "start. Under sequence_chunks > 1 only attention keeps documents apart; this model's gated-delta-rule / "
+            "causal-conv layers carry their state from one document into the next, which changes the loss and the "
+            "gradients. Train one document per row (sample_packing: false; single_sample_bins for GRPO), use "
+            "sequence_chunks: 1, or set allow_packed_chunked_gdn to train with the carried state anyway.",
+            where, row_index, start));
+    }
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+        fprintf(stderr,
+                "[surogate] warning: %s: packed documents under sequence_chunks > 1 (allow_packed_chunked_gdn): the "
+                "gated-delta-rule / causal-conv state is carried across document starts (said once)\n",
+                where);
+    }
+}
+
+std::vector<MultiGPUPyTrainer::SupervisedRow> MultiGPUPyTrainer::chunked_rows(const std::int32_t* positions,
+                                                                             const std::int32_t* targets,
+                                                                             const std::uint8_t* loss_mask,
+                                                                             long length) const {
+    std::vector<SupervisedRow> rows;
+    if (!positions) return rows;
+    const int ep_size = std::max(1, mOptions.EPSize);
+    std::vector<int> blocks;
+    for (int i = 0; i < static_cast<int>(mContexts.size()); ++i) {
+        const int block = host_batch_row_for_local_rank(i, ep_size);
+        bool seen = false;
+        for (const int b : blocks) seen = seen || b == block;
+        if (seen) continue;
+        blocks.push_back(block);
+        for (int b = 0; b < B; ++b) {
+            const long row = static_cast<long>(block) * B + b;
+            rows.push_back({positions + row * length, targets ? targets + row * length : nullptr,
+                            loss_mask ? loss_mask + static_cast<long>(b) * length : nullptr});
+        }
+    }
+    return rows;
+}
+
 void MultiGPUPyTrainer::step_chunked(const std::int32_t* inputs,
                                      const std::int32_t* targets,
                                      const std::int32_t* position_ids,
@@ -784,6 +856,7 @@ void MultiGPUPyTrainer::step_chunked(const std::int32_t* inputs,
     const int ep_size = std::max(1, mOptions.EPSize);
     const long T_full = static_cast<long>(T) * seq_chunks;
     const int accum_eff = mGradAccumulation * seq_chunks;
+    check_packed_chunked_documents("step", chunked_rows(position_ids, targets, nullptr, T_full), T_full);
 
     auto copy_chunk = [&](int c) {
         const long base_pos = static_cast<long>(c) * T;
@@ -1025,6 +1098,9 @@ float MultiGPUPyTrainer::validate_chunked(const std::int32_t* inputs,
                                           const std::int32_t* position_ids,
                                           int seq_chunks) {
     check_routing_replay("validate", /*supported=*/true);
+    check_packed_chunked_documents("validate",
+                                   chunked_rows(position_ids, targets, nullptr, static_cast<long>(T) * seq_chunks),
+                                   static_cast<long>(T) * seq_chunks);
     // Forward-only chunk sweep: each chunk's eval fills the attention KV and
     // GDN state carries exactly like the training sweep, computes its own
     // token-mean loss, and the chunk losses combine weighted by their global
@@ -1158,6 +1234,23 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                                : ((mContexts.front().Model->get_position_ids_buffer().Rank == 3)
                                       ? static_cast<int>(mContexts.front().Model->get_position_ids_buffer().Sizes[0])
                                       : 1);
+
+    // Packed documents under chunks (check_packed_chunked_documents): micro-step j's rank-i rows are row block
+    // j * local_gpus + host_batch_row_for_local_rank(i), as staged below.
+    if (seq_chunks > 1 && position_ids) {
+        std::vector<SupervisedRow> rows;
+        const int ep_size = std::max(1, mOptions.EPSize);
+        for (int j = 0; j < micro_steps; ++j) {
+            for (int i = 0; i < local_gpus; ++i) {
+                const long block = static_cast<long>(j) * local_gpus + host_batch_row_for_local_rank(i, ep_size);
+                for (int b = 0; b < B; ++b) {
+                    const long row = block * B + b;
+                    rows.push_back({position_ids + row * T_step, targets ? targets + row * T_step : nullptr, nullptr});
+                }
+            }
+        }
+        check_packed_chunked_documents("train_step_graphed", rows, T_step);
+    }
 
     // Chunked-sequence: trailing all-padding chunks are skipped exactly —
     // no valid target lives there and causal attention never looks ahead, so
@@ -4777,6 +4870,7 @@ void MultiGPUPyTrainer::step_grpo_native_chunked(const std::int32_t* inputs,
     }
     const int ep_size = std::max(1, mOptions.EPSize);
     const long T_full = static_cast<long>(T) * seq_chunks;
+    check_packed_chunked_documents("step_grpo_native", chunked_rows(position_ids, nullptr, loss_mask, T_full), T_full);
     // Rollout Routing Replay: every chunk forward reads its own slice of the step's rows (set_chunk_replay_offset).
     const int accum_eff = mGradAccumulation * seq_chunks;
 

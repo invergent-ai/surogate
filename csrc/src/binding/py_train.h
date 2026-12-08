@@ -594,6 +594,26 @@ private:
     /// Refuses, before any work runs, a call that reads replay rows it cannot slice per chunk or per micro-step:
     /// batch_size > 1 under chunked-sequence training, or a path without per-chunk offsets (`where` names it).
     void check_routing_replay(const char* where, bool supported) const;
+    /// One host row of a chunked step: its position ids and what supervises it (SFT targets, -100 = none; or a GRPO
+    /// loss mask), `length` tokens each.
+    struct SupervisedRow {
+        const std::int32_t* positions = nullptr;
+        const std::int32_t* targets = nullptr;
+        const std::uint8_t* loss_mask = nullptr;
+    };
+    /// Chunked-sequence training isolates packed documents in attention only: a gated-delta-rule state or a causal
+    /// conv tail runs along the whole row. Refuses (std::invalid_argument, before any work) rows whose supervised
+    /// tokens follow a document start (a position reset) on a model with such layers, unless
+    /// RuntimeOptions::AllowPackedChunkedGdn, which warns once instead. A reset after the last supervised token
+    /// (padding) changes nothing and passes.
+    void check_packed_chunked_documents(const char* where, const std::vector<SupervisedRow>& rows, long length) const;
+    /// The host rows of [rows, length] arrays the local ranks read in a chunked step (rank i: row block
+    /// host_batch_row_for_local_rank(i)); a GRPO loss mask is the one row block every rank uploads. Empty without
+    /// position ids.
+    [[nodiscard]] std::vector<SupervisedRow> chunked_rows(const std::int32_t* positions,
+                                                          const std::int32_t* targets,
+                                                          const std::uint8_t* loss_mask,
+                                                          long length) const;
     std::mutex mGlobalMutex;
     std::atomic<bool> mIsRunning = false;
     std::atomic<bool> mHasCrashed = false;

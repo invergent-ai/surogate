@@ -766,6 +766,11 @@ NB_MODULE(_surogate, m) {
         .def_rw("sequence_chunks",
                 &RuntimeOptions::SequenceChunks,
                 "Chunked-sequence training: process the sequence as N KV-checkpointed chunks (1 = off).")
+        .def_rw("allow_packed_chunked_gdn",
+                &RuntimeOptions::AllowPackedChunkedGdn,
+                "Chunked-sequence training on a model with gated-delta-rule / causal-conv layers: run rows that pack\n"
+                "several supervised documents although those layers carry their state across document starts (only\n"
+                "attention isolates documents under chunks). Default false: such a step is refused.")
         .def_prop_rw(
             "matmul_type",
             [](const RuntimeOptions* opt) { return opt->matmul_dtype(); },

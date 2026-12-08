@@ -80,7 +80,11 @@ void CompiledExecutor::dispatch_mamba_conv1d(const CompiledOp& op) {
 
     if (sequence_chunk_active() && kernel > 1) {
         // (Packed documents are not isolated on this path: the carried tail is the previous
-        // chunk's last inputs whichever document they belong to, as before documents were honoured.)
+        // chunk's last inputs whichever document they belong to, as before documents were honoured.
+        // The gated delta rule's state is carried the same way. The trainer therefore refuses a
+        // chunked step whose supervised tokens follow a packed-document start on a model with
+        // these layers, unless RuntimeOptions::AllowPackedChunkedGdn; see
+        // MultiGPUPyTrainer::check_packed_chunked_documents.)
         // Chunked-sequence carry via the extended-input trick: run the
         // standard kernel (fused activation included) on concat(tail, x) —
         // outputs [K-1, T+K-1) are exactly the values a full-sequence conv
