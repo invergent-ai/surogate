@@ -47,7 +47,7 @@ def _fixture(root: Path, layers=LAYERS) -> Path:
     import torch
     from safetensors.torch import save_file
 
-    out = root / ("tiny_qwen3_5_moe" if layers == LAYERS else "tiny_qwen3_5_moe_" + "_".join(sorted(set(layers))))
+    out = root / ("tiny_qwen3_5_moe" if layers == LAYERS else "tiny_qwen3_5_moe_" + "_".join(layers))
     if (out / "config.json").exists():
         return out
     out.mkdir(parents=True)

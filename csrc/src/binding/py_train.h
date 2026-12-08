@@ -600,12 +600,14 @@ private:
         const std::int32_t* positions = nullptr;
         const std::int32_t* targets = nullptr;
         const std::uint8_t* loss_mask = nullptr;
+        long host_row = 0;  ///< the row's index in the host arrays (named in the error)
     };
     /// Chunked-sequence training isolates packed documents in attention only: a gated-delta-rule state or a causal
     /// conv tail runs along the whole row. Refuses (std::invalid_argument, before any work) rows whose supervised
     /// tokens follow a document start (a position reset) on a model with such layers, unless
-    /// RuntimeOptions::AllowPackedChunkedGdn, which warns once instead. A reset after the last supervised token
-    /// (padding) changes nothing and passes.
+    /// RuntimeOptions::AllowPackedChunkedGdn, which warns once instead (Qwen4's qwen4_ple refuses packed documents in
+    /// any case). A reset after the last supervised token (padding) passes: only the router aux / z losses, which
+    /// cover every token, read the state carried into it.
     void check_packed_chunked_documents(const char* where, const std::vector<SupervisedRow>& rows, long length) const;
     /// The host rows of [rows, length] arrays the local ranks read in a chunked step (rank i: row block
     /// host_batch_row_for_local_rank(i)); a GRPO loss mask is the one row block every rank uploads. Empty without

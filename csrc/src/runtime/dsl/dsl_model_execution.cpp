@@ -601,14 +601,26 @@ bool DslModel::has_capture_unsafe_ops() const {
     return mExecutor ? mExecutor->has_capture_unsafe_ops() : false;
 }
 
-bool DslModel::has_recurrent_sequence_ops() const {
-    if (!mModule || !mModule->forward) return false;
-    for (const auto& op : mModule->forward->operations) {
+namespace {
+bool forward_has_op_type(const dsl::Module* module, std::initializer_list<std::string_view> types) {
+    if (!module || !module->forward) return false;
+    for (const auto& op : module->forward->operations) {
         // The op type as the graph compiler reads it.
         const std::string& type = (op.kernel_type.empty() || op.kernel_type == "custom") ? op.name : op.kernel_type;
-        if (type == "chunk_gated_delta_rule" || type == "mamba_conv1d") return true;
+        for (const std::string_view wanted : types) {
+            if (type == wanted) return true;
+        }
     }
     return false;
+}
+}  // namespace
+
+bool DslModel::has_recurrent_sequence_ops() const {
+    return forward_has_op_type(mModule, {"chunk_gated_delta_rule", "mamba_conv1d", "qwen4_ple"});
+}
+
+bool DslModel::has_document_refusing_ops() const {
+    return forward_has_op_type(mModule, {"qwen4_ple"});
 }
 
 void DslModel::prepare_bwd_cross_layer_for_capture() {

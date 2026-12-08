@@ -774,7 +774,8 @@ void MultiGPUPyTrainer::check_routing_replay(const char* where, bool supported) 
 
 namespace {
 /// The first document start (a position reset: positions[t] != positions[t - 1] + 1, as chunk_pack_meta_from_positions
-/// reads documents) at or before the row's last supervised token, or -1.
+/// reads documents) at or before the row's last supervised token, or -1. Later resets (padding, an unsupervised last
+/// document) are let through: no loss term reads them, except the MoE router aux / z losses, which cover every token.
 long supervised_document_start(const std::int32_t* positions,
                                const std::int32_t* targets,
                                const std::uint8_t* loss_mask,
@@ -798,11 +799,19 @@ void MultiGPUPyTrainer::check_packed_chunked_documents(const char* where,
     for (std::size_t r = 0; r < rows.size() && start < 0; ++r) {
         if (!rows[r].positions) continue;  // no position ids: one sequence per row
         start = supervised_document_start(rows[r].positions, rows[r].targets, rows[r].loss_mask, length);
-        row_index = static_cast<long>(r);
+        row_index = rows[r].host_row;
     }
     if (start < 0 || mContexts.empty() || !mContexts.front().Model) return;
     const auto* dsl_model = dynamic_cast<const dsl::DslModel*>(mContexts.front().Model.get());
     if (!dsl_model || !dsl_model->has_recurrent_sequence_ops()) return;
+    if (dsl_model->has_document_refusing_ops()) {
+        // The unchunked step refuses packed documents for this op (qwen4_ple); the opt-out does not cover it.
+        throw std::invalid_argument(fmt::format(
+            "{}: row {} packs several documents (a new one starts at token {}) with supervised tokens after that "
+            "start; this model's per-layer n-gram embeddings (qwen4_ple) do not support packed documents, chunked or "
+            "not. Train one document per row (sample_packing: false; single_sample_bins for GRPO).",
+            where, row_index, start));
+    }
     if (!mOptions.AllowPackedChunkedGdn) {
         throw std::invalid_argument(fmt::format(
             "{}: row {} packs several documents (a new one starts at token {}) and has supervised tokens after that "
@@ -838,7 +847,7 @@ std::vector<MultiGPUPyTrainer::SupervisedRow> MultiGPUPyTrainer::chunked_rows(co
         for (int b = 0; b < B; ++b) {
             const long row = static_cast<long>(block) * B + b;
             rows.push_back({positions + row * length, targets ? targets + row * length : nullptr,
-                            loss_mask ? loss_mask + static_cast<long>(b) * length : nullptr});
+                            loss_mask ? loss_mask + static_cast<long>(b) * length : nullptr, row});
         }
     }
     return rows;
@@ -1245,7 +1254,8 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                 const long block = static_cast<long>(j) * local_gpus + host_batch_row_for_local_rank(i, ep_size);
                 for (int b = 0; b < B; ++b) {
                     const long row = block * B + b;
-                    rows.push_back({position_ids + row * T_step, targets ? targets + row * T_step : nullptr, nullptr});
+                    rows.push_back(
+                        {position_ids + row * T_step, targets ? targets + row * T_step : nullptr, nullptr, row});
                 }
             }
         }

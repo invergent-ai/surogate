@@ -320,6 +320,9 @@ public:
     /// Whether the forward graph has layers that carry state from token to token outside attention (gated delta
     /// rule, causal conv1d). Under chunked-sequence training they do not isolate packed documents.
     [[nodiscard]] bool has_recurrent_sequence_ops() const;
+    /// Whether the forward graph has an op that refuses packed documents outright (Qwen4's per-layer n-gram
+    /// embedding, qwen4_ple). Under chunked-sequence training its own check cannot see the documents.
+    [[nodiscard]] bool has_document_refusing_ops() const;
     void prepare_bwd_cross_layer_for_capture();
 
     /// Enable cap-and-pad for outer-capture safety. See
