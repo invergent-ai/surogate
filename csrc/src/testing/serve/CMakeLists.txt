@@ -247,9 +247,11 @@ sinfer_add_op_test(sinfer_sparse_moe_fp8_sm90_test SOURCES ops/test_sparse_moe_f
 sinfer_add_op_test(sinfer_ngram_ple_segments_test SOURCES ops/test_ngram_ple_segments.cpp LIBRARIES sinfer_ops)
 sinfer_add_op_test(sinfer_kv_fp4_round_trip_test SOURCES ops/test_kv_fp4_round_trip.cpp LIBRARIES sinfer_ops)
 # The opt-in debug dumps' helpers (core/debug_dump.h): environment gating, record and file formats, the
-# capture check and the device read-back (the device part exits 77 without a GPU).
+# capture check and the device read-backs. The host part also runs as its own entry, so it reports on hosts
+# without a GPU (where the full test exits 77).
 sinfer_add_op_test(sinfer_debug_dump_test SOURCES test_debug_dump.cpp LIBRARIES sinfer_core CUDA::cudart)
 target_compile_options(sinfer_debug_dump_test PRIVATE -UNDEBUG)
+add_test(NAME sinfer_debug_dump_host_test COMMAND sinfer_debug_dump_test --host-only)
 # Packed FP4 K/V cache (--kv-cache-dtype fp4): the codec exact on round-tripped blocks, and every
 # attention route over it bit-identical to BF16 storage of the same values.
 sinfer_add_op_test(sinfer_gqa_attention_kv_fp4_test SOURCES ops/test_gqa_attention_kv_fp4.cu LIBRARIES sinfer_ops)

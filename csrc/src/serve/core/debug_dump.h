@@ -5,16 +5,21 @@
 // off unless its variable is set; a call site reads its variable once into a function-local static, so a
 // disabled dump costs one load and one branch. The dumps read device memory back with a stream
 // synchronisation, so they are for measurement only, and they skip work while a stream is capturing a graph
-// (run the engine with eager prefill / decode to see every forward).
+// (run the engine with eager prefill / decode to see every forward). File writes are serialised by one
+// process-wide mutex, so engines on several threads can share a dump file.
 
 #include "core/device.h"
 
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -26,6 +31,22 @@ namespace sinfer::debug_dump {
 inline const char* env_value(const char* name) {
     const char* value = std::getenv(name);
     return (value != nullptr && *value != '\0') ? value : nullptr;
+}
+
+/// The value of `text` as an int in [1, INT_MAX]; `fallback` when it is null, not a whole number, out of range or
+/// not positive.
+inline int parse_positive(const char* text, int fallback) {
+    if (text == nullptr || *text == '\0') { return fallback; }
+    errno = 0;
+    char* end = nullptr;
+    const long value = std::strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || value < 1 || value > INT_MAX) { return fallback; }
+    return static_cast<int>(value);
+}
+
+/// One warning on stderr the first time a dump fails to write (`flag` is the call site's own).
+inline void warn_once(std::atomic<bool>& flag, const char* dump, const std::string& path) {
+    if (!flag.exchange(true)) { std::fprintf(stderr, "%s: cannot write %s; further failures are silent\n", dump, path.c_str()); }
 }
 
 /// True while `stream` is capturing a CUDA graph: a dump has nothing to read back then.
@@ -41,6 +62,19 @@ std::vector<T> read_device(const void* device, std::size_t count, cudaStream_t s
     std::vector<T> host(count);
     if (count > 0) {
         CUDA_CHECK(cudaMemcpyAsync(host.data(), device, count * sizeof(T), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    return host;
+}
+
+/// `rows` rows of `row_bytes` bytes each, `pitch` bytes apart in device memory, read back packed (row r at
+/// r * row_bytes) on `stream` (synchronises the stream). For strided views: a column slice of a wider array.
+inline std::vector<std::byte> read_device_rows(const void* device, std::size_t row_bytes, std::size_t rows,
+                                               std::size_t pitch, cudaStream_t stream) {
+    std::vector<std::byte> host(row_bytes * rows);
+    if (!host.empty()) {
+        CUDA_CHECK(cudaMemcpy2DAsync(host.data(), row_bytes, device, pitch, row_bytes, rows, cudaMemcpyDeviceToHost,
+                                     stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     return host;
@@ -69,12 +103,25 @@ inline std::vector<std::int64_t> parse_positions(std::string_view text) {
     return out;
 }
 
-/// Writes `data` to `path`, replacing the file. False when the file cannot be written.
-inline bool write_file(const std::string& path, std::span<const std::byte> data) {
-    std::FILE* file = std::fopen(path.c_str(), "wb");
+/// The mutex every dump write holds: records of engines on different threads never interleave.
+inline std::mutex& file_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+/// Appends `data` to `path` (creating it). False when the file cannot be written.
+inline bool append_file(const std::string& path, std::span<const std::byte> data) {
+    const std::lock_guard<std::mutex> lock(file_mutex());
+    std::FILE* file = std::fopen(path.c_str(), "ab");
     if (file == nullptr) { return false; }
     const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), file) == data.size();
     return std::fclose(file) == 0 && ok;
+}
+
+/// Appends one line (a newline is added) to the text file `path`. False when the file cannot be written.
+inline bool append_line(const std::string& path, const std::string& line) {
+    const std::string text = line + "\n";
+    return append_file(path, std::as_bytes(std::span(text.data(), text.size())));
 }
 
 /// SUROGATE_SERVE_HIDDEN_DUMP record: int32 {kHiddenRecordMagic, rows, columns, dtype}, then int32
@@ -84,6 +131,7 @@ inline constexpr std::int32_t kHiddenRecordMagic = 0x48444D50;
 /// Appends one hidden-state record to `path`. False when the file cannot be written.
 inline bool append_hidden_record(const char* path, std::int32_t rows, std::int32_t columns, std::int32_t dtype,
                                  std::span<const std::int32_t> ids, std::span<const std::byte> hidden) {
+    const std::lock_guard<std::mutex> lock(file_mutex());
     std::FILE* file = std::fopen(path, "ab");
     if (file == nullptr) { return false; }
     const std::int32_t header[4] = {kHiddenRecordMagic, rows, columns, dtype};
@@ -93,14 +141,16 @@ inline bool append_hidden_record(const char* path, std::int32_t rows, std::int32
     return std::fclose(file) == 0 && ok;
 }
 
-/// The SUROGATE_SERVE_QSA_DUMP file name of one layer and prompt chunk: L<layer>_p<first position>_<kind>.bin.
-inline std::string qsa_file_name(long layer, std::int64_t first_position, std::string_view kind) {
-    return "L" + std::to_string(layer) + "_p" + std::to_string(first_position) + "_" + std::string(kind) + ".bin";
+/// The SUROGATE_SERVE_QSA_DUMP file name of one full-attention layer (its ordinal among the model's full-attention
+/// layers) and prompt chunk (its first position): L<ordinal>_p<first position>_<kind>.
+inline std::string qsa_file_name(long ordinal, std::int64_t first_position, std::string_view kind) {
+    return "L" + std::to_string(ordinal) + "_p" + std::to_string(first_position) + "_" + std::string(kind);
 }
 
-/// One SUROGATE_SERVE_DSPARK_DRAFT_DUMP line: "dspark-drafts: round=R b=B k=K ids=i0,i1,...".
-inline std::string draft_line(std::uint64_t round, std::int32_t lane, std::span<const std::int32_t> ids) {
-    std::string line = "dspark-drafts: round=" + std::to_string(round) + " b=" + std::to_string(lane) +
+/// One SUROGATE_SERVE_DSPARK_DRAFT_DUMP line: "dspark-drafts: round=R b=B k=K ids=i0,i1,..." (B = the draft's
+/// column in the proposal round).
+inline std::string draft_line(std::uint64_t round, std::int32_t column, std::span<const std::int32_t> ids) {
+    std::string line = "dspark-drafts: round=" + std::to_string(round) + " b=" + std::to_string(column) +
                        " k=" + std::to_string(ids.size()) + " ids=";
     for (std::size_t j = 0; j < ids.size(); ++j) {
         if (j > 0) { line += ','; }

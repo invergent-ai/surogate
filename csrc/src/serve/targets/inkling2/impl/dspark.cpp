@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -666,13 +667,15 @@ void Variant::dspark_propose(const ModelView& model, const family::DSparkRuntime
         detail::dspark_propose(*im.weights, *im.dspark, dspark_kv(rt), g, *rt.work, rt.stream);
     }
     // SUROGATE_SERVE_DSPARK_DRAFT_DUMP=1 (debug only): every draft id of every eager proposal round, one line per
-    // lane on stderr (debug_dump::draft_line); a captured round prints only its round number. Unset, it costs
-    // one branch per round.
+    // draft column of the round on stderr (debug_dump::draft_line). A round run inside a graph capture prints a
+    // CAPTURED line once, at capture; its replays print nothing, so turn decode graphs off to see every round.
+    // Unset, it costs one branch per round.
     static const bool draft_dump = debug_dump::env_value("SUROGATE_SERVE_DSPARK_DRAFT_DUMP") != nullptr;
     if (draft_dump) {
-        static std::uint64_t round = 0;
+        static std::atomic<std::uint64_t> next_round{0};
+        const std::uint64_t round = next_round.fetch_add(1, std::memory_order_relaxed);
         if (debug_dump::stream_capturing(rt.stream)) {
-            std::fprintf(stderr, "dspark-drafts: CAPTURED round=%llu\n", static_cast<unsigned long long>(round++));
+            std::fprintf(stderr, "dspark-drafts: CAPTURED round=%llu\n", static_cast<unsigned long long>(round));
             return;
         }
         const std::size_t n = static_cast<std::size_t>(args.batch) * static_cast<std::size_t>(p.draft_stride);
@@ -682,7 +685,6 @@ void Variant::dspark_propose(const ModelView& model, const family::DSparkRuntime
                                                     std::min<std::size_t>(args.k, p.draft_stride));
             std::fprintf(stderr, "%s\n", debug_dump::draft_line(round, b, ids).c_str());
         }
-        ++round;
     }
 }
 

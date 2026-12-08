@@ -5863,19 +5863,26 @@ report it on every reply, so a client that reads its thinking-token count from t
 - **What.** Three environment-gated dumps for measurement work, all off unless their variable is set:
   - `SUROGATE_SERVE_HIDDEN_DUMP=<path>`: after every eager prefill chunk, one record appended to the file with the
     normalized final hidden state of every prompt column (what the lm_head multiplies) and the chunk's token ids
-    (`debug_dump::append_hidden_record`: int32 {magic, rows, columns, dtype}, int32 ids, column-major states). Same
-    conditions as `SUROGATE_SERVE_NLL_DUMP` (eager prefill: `SUROGATE_SERVE_PREFILL_GRAPH=0`,
-    `SUROGATE_SERVE_NO_MIXED_GRAPH=1`).
-  - `SUROGATE_SERVE_QSA_DUMP=<dir>`: for every eager one-sequence prompt chunk of `SUROGATE_SERVE_QSA_DUMP_WIDTH`
-    columns (default 2,048), each full-attention layer with a QSA indexer writes its raw indexer keys, cache
-    positions and rope positions (`L<layer>_p<first>_{keys,pos,rope}.bin`, a `_meta.txt` with the shapes); for the
-    chunks whose first position is listed in `SUROGATE_SERVE_QSA_DUMP_FULL` (comma-separated) also the indexer
-    input, the normalized and roped indexer queries and the block mask (`_{h,q,mask}.bin`).
+    (`debug_dump::append_hidden_record`: int32 {magic, rows, columns, dtype}, int32 ids, column-major states). A mixed
+    eager round writes one record holding the prompt columns of all its sequences in round order. Same conditions as
+    `SUROGATE_SERVE_NLL_DUMP` (eager prefill: `SUROGATE_SERVE_PREFILL_GRAPH=0`, `SUROGATE_SERVE_NO_MIXED_GRAPH=1`).
+  - `SUROGATE_SERVE_QSA_DUMP=<dir>` (same eager-prefill conditions): for every eager prompt segment of
+    `SUROGATE_SERVE_QSA_DUMP_WIDTH` columns (default 2,048; a one-sequence chunk, or one sequence's segment of a
+    mixed round), each full-attention layer with a QSA indexer appends its raw indexer keys, cache positions and rope
+    positions (`L<ordinal>_p<first>_{keys,pos,rope}.bin`, packed; the ordinal counts full-attention layers only) and
+    a line of shapes to `L<ordinal>_p<first>_meta.txt`. In a sparse round (keys past the indexer budget), segments
+    whose first position is listed in `SUROGATE_SERVE_QSA_DUMP_FULL` (comma-separated) also append the indexer
+    input, the normalized and roped indexer queries and the block mask (`_{h,q,mask}.bin`). Segments with the same
+    layer and first position append to the same files, one meta line each. Nothing is written when the engine's
+    maximum context is below the indexer budget (the indexer never runs there).
   - `SUROGATE_SERVE_DSPARK_DRAFT_DUMP=1` (Inkling-2 DSpark): every draft id of every eager proposal round, one
-    `dspark-drafts: round=R b=B k=K ids=...` line per lane on stderr; a captured round prints its round number only.
+    `dspark-drafts: round=R b=B k=K ids=...` line per draft column of the round on stderr. A round run inside a
+    graph capture prints one `CAPTURED` line at capture and nothing at its replays: turn decode graphs off to see
+    every round.
 - **Cost.** Each call site reads its variable once into a function-local static: unset, a dump is one branch. Set,
   it reads device memory back with a stream synchronisation, so it is for measurement only; nothing is read inside a
-  CUDA graph capture.
+  CUDA graph capture. Writes hold one process-wide mutex; a failed write warns once on stderr.
 - **Tests.** `sinfer_debug_dump_test` (`core/debug_dump.h`): an empty variable counts as unset; the position list
-  parser; hidden records appended and read back field by field; dump files replaced; the draft line format; the
-  capture check outside and inside a capture and the device read-back (GPU; exit 77 without one).
+  and width parsers; hidden records and dump files appended and read back field by field; meta lines; the draft line
+  format; the capture check outside and inside a capture; contiguous and strided device read-backs (GPU; exit 77
+  without one). `sinfer_debug_dump_host_test` runs the host part alone.

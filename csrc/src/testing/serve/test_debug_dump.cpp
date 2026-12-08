@@ -1,11 +1,13 @@
-// The opt-in debug dumps' helpers (core/debug_dump.h): environment gating, the position list, the
-// hidden-state record and file writers, the draft-id line, the capture check and the device read-back.
-// The device part needs a GPU; without one the test checks the host part and exits 77 (skipped).
+// The opt-in debug dumps' helpers (core/debug_dump.h): environment gating, the position list and width parsers,
+// the hidden-state record and file writers, the draft-id line, the capture check and the device read-backs
+// (contiguous and strided). `--host-only` runs the host part alone (exit 0); without that flag the device
+// part needs a GPU, and without one the test exits 77 (skipped).
 
 #include "core/debug_dump.h"
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +59,13 @@ void position_list() {
     assert((dd::parse_positions("0,2048, 4096") == V{0, 2048, 4096}));
     assert((dd::parse_positions(" 12 ,,7,") == V{12, 7}));
     assert((dd::parse_positions("5,x,-3,4a,9") == V{5, 9})); // not whole numbers: skipped
+    assert(dd::parse_positive(nullptr, 2048) == 2048);
+    assert(dd::parse_positive("", 2048) == 2048);
+    assert(dd::parse_positive("512", 2048) == 512);
+    assert(dd::parse_positive("0", 2048) == 2048);
+    assert(dd::parse_positive("-4", 2048) == 2048);
+    assert(dd::parse_positive("12x", 2048) == 2048);
+    assert(dd::parse_positive("99999999999999999999", 2048) == 2048); // out of range
 }
 
 void hidden_records(const std::filesystem::path& dir) {
@@ -87,15 +96,22 @@ void hidden_records(const std::filesystem::path& dir) {
 }
 
 void raw_files(const std::filesystem::path& dir) {
-    assert(dd::qsa_file_name(3, 2048, "keys") == "L3_p2048_keys.bin");
-    const std::string path = (dir / dd::qsa_file_name(0, 0, "pos")).string();
+    assert(dd::qsa_file_name(3, 2048, "keys") == "L3_p2048_keys");
+    const std::string path = (dir / (dd::qsa_file_name(0, 0, "pos") + ".bin")).string();
     const std::vector<std::int32_t> first = {1, 2, 3};
     const std::vector<std::int32_t> second = {9};
-    assert(dd::write_file(path, std::as_bytes(std::span(first))));
-    assert(dd::write_file(path, std::as_bytes(std::span(second)))); // replaced, not appended
+    assert(dd::append_file(path, std::as_bytes(std::span(first))));
+    assert(dd::append_file(path, std::as_bytes(std::span(second)))); // appended: a repeated chunk keeps both
     const auto bytes = read_all(path);
-    assert(bytes.size() == 4 && read_at<std::int32_t>(bytes, 0) == 9);
-    assert(!dd::write_file((dir / "missing" / "x.bin").string(), {}));
+    assert(bytes.size() == 16 && read_at<std::int32_t>(bytes, 0) == 1 && read_at<std::int32_t>(bytes, 12) == 9);
+    const std::string meta = (dir / "meta.txt").string();
+    assert(dd::append_line(meta, "tokens 4") && dd::append_line(meta, "tokens 8"));
+    const auto text = read_all(meta);
+    assert(std::string(reinterpret_cast<const char*>(text.data()), text.size()) == "tokens 4\ntokens 8\n");
+    assert(!dd::append_file((dir / "missing" / "x.bin").string(), {}));
+    std::atomic<bool> warned{false};
+    dd::warn_once(warned, "test", "x");
+    assert(warned.load());
 }
 
 void draft_lines() {
@@ -122,6 +138,15 @@ bool device_part() {
     const auto bytes = dd::read_device<std::byte>(device, 8, stream);
     assert(bytes.size() == 8 && read_at<std::int32_t>(bytes, 4) == values[1]);
     assert(dd::read_device<std::int32_t>(device, 0, stream).empty());
+    // A strided view: 3 rows of 4 int32 values, 10 values apart (a column slice of a [10, 3] array at column 2).
+    const auto rows = dd::read_device_rows(static_cast<const std::int32_t*>(device) + 2, 4 * sizeof(std::int32_t), 3,
+                                           10 * sizeof(std::int32_t), stream);
+    assert(rows.size() == 48);
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            assert(read_at<std::int32_t>(rows, static_cast<std::size_t>(16 * r + 4 * c)) == values[10 * r + 2 + c]);
+        }
+    }
 
     // The capture check: off outside a capture, on inside one (the dumps then read nothing).
     assert(!dd::stream_capturing(stream));
@@ -139,7 +164,8 @@ bool device_part() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool host_only = argc > 1 && std::string(argv[1]) == "--host-only";
     const auto dir = std::filesystem::temp_directory_path() / ("sinfer_debug_dump_test_" + std::to_string(::getpid()));
     std::filesystem::create_directories(dir);
     env_gating();
@@ -147,6 +173,11 @@ int main() {
     hidden_records(dir);
     raw_files(dir);
     draft_lines();
+    if (host_only) {
+        std::filesystem::remove_all(dir);
+        std::cout << "sinfer_debug_dump_test: host part PASS\n";
+        return 0;
+    }
     const bool gpu = device_part();
     std::filesystem::remove_all(dir);
     if (!gpu) {

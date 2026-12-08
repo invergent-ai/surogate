@@ -1937,7 +1937,8 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
 /// prefill chunk, append the head's input -- the normalized final hidden state of every prompt column,
 /// exactly what the lm_head multiplies -- with the chunk's token ids. Record layout:
 /// `debug_dump::append_hidden_record` (int32 {magic, rows, columns, dtype}, int32 ids[columns], then the
-/// column-major hidden states). Unset, it costs one branch per chunk.
+/// column-major hidden states). A mixed eager round writes one record with the prompt columns of all its
+/// sequences in round order (no segment lengths). Unset, it costs one branch per chunk.
 inline void debug_hidden_dump(const Tensor& hidden_all, const Tensor& ids, std::int32_t columns,
                               cudaStream_t stream) {
     static const char* path = debug_dump::env_value("SUROGATE_SERVE_HIDDEN_DUMP");
@@ -1947,8 +1948,11 @@ inline void debug_hidden_dump(const Tensor& hidden_all, const Tensor& ids, std::
     if (!hidden.is_contiguous()) { return; }
     const auto host_ids    = debug_dump::read_device<std::int32_t>(ids.data, static_cast<std::size_t>(columns), stream);
     const auto host_hidden = debug_dump::read_device<std::byte>(hidden.data, hidden.bytes(), stream);
-    (void)debug_dump::append_hidden_record(path, static_cast<std::int32_t>(hidden.ne[0]), columns,
-                                           static_cast<std::int32_t>(hidden.dtype), host_ids, host_hidden);
+    if (!debug_dump::append_hidden_record(path, static_cast<std::int32_t>(hidden.ne[0]), columns,
+                                          static_cast<std::int32_t>(hidden.dtype), host_ids, host_hidden)) {
+        static std::atomic<bool> warned{false};
+        debug_dump::warn_once(warned, "SUROGATE_SERVE_HIDDEN_DUMP", path);
+    }
 }
 
 template <class Arena>
@@ -2300,23 +2304,26 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepst
     }
 }
 
-// `SUROGATE_SERVE_QSA_DUMP=<dir>` (debug only): for every eager one-sequence prompt chunk of
-// SUROGATE_SERVE_QSA_DUMP_WIDTH columns (default 2048), each full-attention layer writes its raw indexer keys,
-// the chunk's cache positions and its rope positions; for the chunks whose first position is listed in
-// SUROGATE_SERVE_QSA_DUMP_FULL (comma-separated) it also writes the indexer input, the normalized and roped
-// indexer queries and the block mask. Files L<layer>_p<first position>_<kind>.bin (raw bytes) and
-// L<layer>_p<first>_meta.txt in that directory. Unset, it costs one branch per layer and chunk.
+// `SUROGATE_SERVE_QSA_DUMP=<dir>` (debug only; eager prefill: SUROGATE_SERVE_PREFILL_GRAPH=0,
+// SUROGATE_SERVE_NO_MIXED_GRAPH=1): for every eager prompt segment of SUROGATE_SERVE_QSA_DUMP_WIDTH columns
+// (default 2048; a one-sequence chunk, or one sequence's segment of a mixed round), each full-attention layer
+// with a QSA indexer writes its raw indexer keys, the cache positions and the rope positions; in a sparse
+// round (keys past the indexer budget), for the segments whose first position is listed in
+// SUROGATE_SERVE_QSA_DUMP_FULL (comma-separated), also the indexer input, the normalized and roped indexer
+// queries and the block mask. Files L<ordinal>_p<first position>_<kind>.bin (raw bytes, packed; ordinal = the
+// layer's index among the full-attention layers) and L<ordinal>_p<first>_meta.txt (one line of shapes per
+// segment). Segments with the same layer and first position (another sequence, a later request) append to
+// the same files. Nothing is written when the engine's maximum context is below the indexer budget (the
+// indexer never runs there).
+// Unset, it costs one branch per layer and segment.
 namespace qsa_dump {
 inline const char* dir() {
     static const char* value = debug_dump::env_value("SUROGATE_SERVE_QSA_DUMP");
     return value;
 }
 inline std::int32_t width() {
-    static const std::int32_t value = [] {
-        const char* raw = debug_dump::env_value("SUROGATE_SERVE_QSA_DUMP_WIDTH");
-        const int parsed = raw != nullptr ? std::atoi(raw) : 2048;
-        return parsed > 0 ? parsed : 2048;
-    }();
+    static const std::int32_t value =
+        debug_dump::parse_positive(debug_dump::env_value("SUROGATE_SERVE_QSA_DUMP_WIDTH"), 2048);
     return value;
 }
 inline bool full(std::int64_t first) {
@@ -2326,10 +2333,28 @@ inline bool full(std::int64_t first) {
     }();
     return std::find(listed.begin(), listed.end(), first) != listed.end();
 }
-inline void write(long layer, std::int64_t first, std::string_view kind, const void* device, std::size_t bytes,
-                  cudaStream_t stream) {
-    const auto host = debug_dump::read_device<std::byte>(device, bytes, stream);
-    (void)debug_dump::write_file(std::string(dir()) + "/" + debug_dump::qsa_file_name(layer, first, kind), host);
+inline std::string path(long ordinal, std::int64_t first, std::string_view kind, std::string_view suffix) {
+    return std::string(dir()) + "/" + debug_dump::qsa_file_name(ordinal, first, kind) + std::string(suffix);
+}
+inline void report(bool ok, const std::string& file) {
+    static std::atomic<bool> warned{false};
+    if (!ok) { debug_dump::warn_once(warned, "SUROGATE_SERVE_QSA_DUMP", file); }
+}
+// Appends a tensor's bytes, packed: contiguous, or a 2-D view whose rows are contiguous (a column slice of a
+// wider array, e.g. one segment's three rope axes). Other layouts are skipped with a warning.
+inline void write(long ordinal, std::int64_t first, std::string_view kind, const Tensor& t, cudaStream_t stream) {
+    const std::string file = path(ordinal, first, kind, ".bin");
+    std::vector<std::byte> host;
+    if (t.is_contiguous()) {
+        host = debug_dump::read_device<std::byte>(t.data, t.bytes(), stream);
+    } else if (t.ne[2] == 1 && t.ne[3] == 1 && t.nb[0] == static_cast<std::int64_t>(dtype_size(t.dtype))) {
+        host = debug_dump::read_device_rows(t.data, static_cast<std::size_t>(t.ne[0]) * t.nb[0], t.ne[1], t.nb[1],
+                                            stream);
+    } else {
+        report(false, file);
+        return;
+    }
+    report(debug_dump::append_file(file, host), file);
 }
 } // namespace qsa_dump
 
@@ -2412,7 +2437,7 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
             cache_positions.numel() == tokens ? cache_positions.view({tokens}) : cache_positions;
         ops::qsa_indexer_append(raw_keys, column_positions, table_rows, columns_per_row,
                                 indexer.key_norm, geometry, cache, s, indexer_positions);
-        // SUROGATE_SERVE_QSA_DUMP (debug only, eager one-sequence prompt chunks of the dump width).
+        // SUROGATE_SERVE_QSA_DUMP (debug only, eager prompt segments of the dump width).
         bool dump = qsa_dump::dir() != nullptr && tokens == qsa_dump::width() && columns_per_row == tokens;
         long dump_layer = -1;
         if (dump) {
@@ -2423,21 +2448,19 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         }
         std::int32_t dump_first = -1;
         if (dump) {
-            dump_first = debug_dump::read_device<std::int32_t>(column_positions.data, 1, s)[0];
-            qsa_dump::write(dump_layer, dump_first, "keys", raw_keys.data, raw_keys.bytes(), s);
-            qsa_dump::write(dump_layer, dump_first, "pos", column_positions.data,
-                            static_cast<std::size_t>(tokens) * sizeof(std::int32_t), s);
-            qsa_dump::write(dump_layer, dump_first, "rope", indexer_positions.data,
-                            static_cast<std::size_t>(indexer_positions.numel()) * sizeof(std::int32_t), s);
-            const std::string meta = std::string(qsa_dump::dir()) + "/L" + std::to_string(dump_layer) + "_p" +
-                                     std::to_string(dump_first) + "_meta.txt";
-            if (std::FILE* f = std::fopen(meta.c_str(), "w")) {
-                std::fprintf(f, "tokens %d keys %d words %d sparse %d rope_ne0 %d rope_ne1 %d rope_nb1 %lld hidden %d\n",
-                             tokens, keys, words, sparse ? 1 : 0, static_cast<int>(indexer_positions.ne[0]),
-                             static_cast<int>(indexer_positions.ne[1]),
-                             static_cast<long long>(indexer_positions.nb[1]), static_cast<int>(hidden.ne[0]));
-                std::fclose(f);
-            }
+            const Tensor first_column = column_positions.ne[0] > 0 ? column_positions.slice(0, 0, 1) : column_positions;
+            dump_first = debug_dump::read_device<std::int32_t>(first_column.data, 1, s)[0];
+            qsa_dump::write(dump_layer, dump_first, "keys", raw_keys, s);
+            qsa_dump::write(dump_layer, dump_first, "pos", column_positions, s);
+            qsa_dump::write(dump_layer, dump_first, "rope", indexer_positions, s);
+            const std::string meta = qsa_dump::path(dump_layer, dump_first, "meta", ".txt");
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                          "tokens %d keys %d words %d sparse %d rope_ne0 %d rope_ne1 %d hidden %d head_dim %d",
+                          tokens, keys, words, sparse ? 1 : 0, static_cast<int>(indexer_positions.ne[0]),
+                          static_cast<int>(indexer_positions.ne[1]), static_cast<int>(hidden.ne[0]),
+                          static_cast<int>(geometry.head_dim));
+            qsa_dump::report(debug_dump::append_line(meta, line), meta);
         }
         if (!sparse) { return ops::GqaBlockMask{}; }
 
@@ -2478,9 +2501,9 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         ops::qsa_indexer_select(heads_norm, column_positions, table_rows, columns_per_row, geometry,
                                 cache, keys, work_, mask, s);
         if (dump && qsa_dump::full(dump_first)) {
-            qsa_dump::write(dump_layer, dump_first, "h", hidden.data, hidden.bytes(), s);
-            qsa_dump::write(dump_layer, dump_first, "q", heads_norm.data, heads_norm.bytes(), s);
-            qsa_dump::write(dump_layer, dump_first, "mask", mask.data, mask.bytes(), s);
+            qsa_dump::write(dump_layer, dump_first, "h", hidden, s);
+            qsa_dump::write(dump_layer, dump_first, "q", heads_norm, s);
+            qsa_dump::write(dump_layer, dump_first, "mask", mask, s);
         }
         if (!tile_lists) {
             return ops::GqaBlockMask{.words  = static_cast<const std::uint32_t*>(mask.data),
