@@ -175,6 +175,9 @@ struct ServeOptions {
     /// --thinking-guard-transition TEXT: the sentence the guard writes before it closes a thought; unset is Qwen3's
     /// thinking-budget sentence (serve/thinking_guard_close.h).
     std::optional<std::string> thinking_guard_transition;
+    /// --system-prompt-append PATH: the file's text (trimmed), added to the system prompt of every chat request
+    /// (serve/system_prompt_append.h). Unset: prompts render as the client sent them.
+    std::optional<std::string> system_prompt_append;
     int default_max_tokens = kDefaultMaxTokens;
     // --overlong-max-tokens reject|cap: what a max_tokens that does not fit the context next to the prompt gets.
     // reject (default) answers HTTP 400 as vLLM 0.31 does; cap is the earlier silent cap to the rest of the

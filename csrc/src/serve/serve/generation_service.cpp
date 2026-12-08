@@ -19,6 +19,7 @@
 #include "serve/translate.h"
 #include "serve/thinking_retention.h"
 #include "serve/thinking_guard_close.h"
+#include "serve/system_prompt_append.h"
 #include "serve/parallel_decoding.h"
 #include "serve/decisions_schema.h"
 #include "serve/decisions_thinking.h"
@@ -707,6 +708,10 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
             std::fprintf(stderr, "thinking-guard: this model has no single reasoning close token; the guard is off\n");
         }
     }
+    if (options_.system_prompt_append) {
+        std::fprintf(stderr, "system-prompt-append: %zu bytes added to every chat request's system prompt\n",
+                     options_.system_prompt_append->size());
+    }
     request_capacity_    = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests);
 }
@@ -921,6 +926,7 @@ PreparedRequest GenerationService::prepare(const GenerationRequest& original,
                 return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
                                      remaining_media_bytes);
             });
+            if (options_.system_prompt_append) { apply_system_prompt_append(*input, *options_.system_prompt_append); }
         }
         prepared.acquisition_seconds =
             std::chrono::duration<double>(Clock::now() - acquisition_started).count();
@@ -1205,6 +1211,7 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
             to_prompt_input(request, semantics, [&](const ContentPart& part) {
                 return acquire_media(part, deadline, is_cancelled, remaining_media_bytes);
             });
+        if (options_.system_prompt_append) { apply_system_prompt_append(input, *options_.system_prompt_append); }
         check_preparation_control(deadline, is_cancelled);
         const PreparationControl control{
             .deadline     = deadline,
@@ -2416,6 +2423,7 @@ std::vector<sinfer::TokenId> GenerationService::tokenize(const GenerationRequest
             auto input = to_prompt_input(request, semantics, [&](const ContentPart& part) {
                 return acquire_media(part, lifetime->deadline, is_cancelled, remaining_media_bytes);
             });
+            if (options_.system_prompt_append) { apply_system_prompt_append(input, *options_.system_prompt_append); }
             ids = engine_->prepare(std::move(input), PreparationControl{
                 .deadline = lifetime->deadline, .cancellation = CancellationView(is_cancelled),
                 .prefix_cache_scope = request.prefix_cache_scope}).token_ids();

@@ -631,6 +631,7 @@ the model's chat template.
 | `--thinking-loop-guard` | off | Close a thought that goes round in circles and answer instead (see [Thinking guard](#thinking-guard)) |
 | `--thinking-answer-reserve N` | off | Close a thought that reaches the request's output budget less `min(N, budget/4)` tokens, so the answer keeps that room; `4096` is a good value |
 | `--thinking-guard-transition TEXT` | Qwen3's sentence | The sentence the guard writes before it closes a thought (needs one of the two guard flags; see [Thinking guard](#thinking-guard)) |
+| `--system-prompt-append PATH` | off | Add the file's text to the system prompt of every chat request (see [System prompt append](#system-prompt-append)) |
 
 Agent harnesses resend the whole conversation every turn, and many rebuild each assistant turn from
 its content and tool calls only (tau2's `to_litellm_messages` does), so a model that relies on its
@@ -707,6 +708,28 @@ on. These requests are served exactly as without it:
 
 The guard only cuts a thought that would have run to the limit. The answer after it is the model's best guess at
 that point, and a hard problem may still be answered wrongly.
+
+#### System prompt append
+
+`--system-prompt-append PATH` adds an operator text, such as the model's identity, to every chat request the server
+renders, so clients need not send it. The text is the file's, with leading and trailing whitespace removed (UTF-8, not
+blank, at most 64 KiB). A request with a system or developer message gets a blank line and the text appended to the
+first such message's content. When that content is a list of parts, the text goes into its last text part. A request
+with neither message gets a system message holding the text, placed first. The result is the prompt a client gets by
+making the same change itself, token for token.
+
+```bash
+--system-prompt-append /etc/surogate/identity.txt
+```
+
+It applies to every model of the server and to every chat route: `/v1/chat/completions` (and its `/tokens` route),
+`/tokenize`, the Responses API (where `instructions` are a developer message) and the Messages API (where `system` is
+a system message), with their token-count routes. These are served exactly as without it:
+- prompts sent as token ids;
+- `/v1/completions` raw-text prompts;
+- the decision routes, which write their own system prompts.
+
+The startup log prints the text's size. The file is read once at startup.
 
 ### Decisions calibration
 

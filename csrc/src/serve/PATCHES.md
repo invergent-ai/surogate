@@ -5891,3 +5891,20 @@ report it on every reply, so a client that reads its thinking-token count from t
   width parsers; hidden records and dump files appended and read back field by field; meta lines; the draft line format;
   the capture check outside and inside a capture; contiguous and strided device read-backs and the packed read of Tensor
   views, including refused layouts (GPU; exit 77 without one). `sinfer_debug_dump_host_test` runs the host part alone.
+
+## 164
+
+**`--system-prompt-append PATH`: an operator text in every chat request's system prompt (2026-12-08).**
+
+- **What.** Off by default. The file is read once at startup (leading and trailing ASCII whitespace removed; UTF-8,
+  not blank, at most 64 KiB). A chat request with a system or developer message gets `"\n\n" + text` appended to the
+  first such message's content (a part list: its last text part, or a new one); a request with neither gets a system
+  message holding the text, first. The rendered prompt equals the one a client gets by making the same change itself.
+- **Where.** `GenerationService` applies it right after `to_prompt_input` in `prepare`, `count_prompt_tokens` and
+  `tokenize` (`serve/system_prompt_append.h`): every chat route (chat completions and `/tokens`, `/tokenize`,
+  Responses, Messages and their token counts) and every model, on the parsed messages and on the chat-completions
+  body a native renderer reads (re-serialized, key order and values kept; an integer outside 64 bits becomes a
+  float). Token-id prompts, `/v1/completions` raw text and the decision routes' prompts are not changed.
+- **Tests.** `sinfer_system_prompt_append_test` (no model or GPU): file loading and refusals, parsed messages, bodies
+  (string, part list, null content, developer, multi-turn with tool calls left alone, unusable bodies unchanged),
+  prompt inputs with and without a body; the serve option.
