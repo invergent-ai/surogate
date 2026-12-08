@@ -352,6 +352,8 @@ void CompiledExecutor::dispatch_gated_delta_rule_common(const CompiledOp& op, co
     }
 
     const bool documents = mCuSeqlensGpu != nullptr && mCuSeqlensCpu != nullptr && mNumDocs > 0;
+    // Under sequence chunks the executor hands over no documents at all (the state runs along the whole row); the
+    // trainer refuses packed supervised documents there instead (check_packed_chunked_documents, py_train.cpp).
     const char* whole_row_reason = sequence_chunk_active() ? "sequence chunks"
                                    : initial_state         ? "an initial state"
                                    : stream_capturing(stream) ? "CUDA graph capture"

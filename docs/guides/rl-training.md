@@ -349,9 +349,10 @@ them depends on where the chunk boundaries fall. A prompt longer than one chunk
 needs no special handling. That is the usual shape of an agentic rollout, where the
 first chunks of every sample hold no loss token at all.
 
-Pair it with `single_sample_bins: true`. Attention in chunked training does not isolate
-packed documents, so a row holding several samples would let them
-attend to each other.
+Pair it with `single_sample_bins: true`. Under chunks, gated-delta-rule and causal-conv layers
+(Qwen3.5/3.6/Qwen4) carry their state from one packed sample into the next. The trainer refuses such a
+row on those models unless `allow_packed_chunked_gdn: true`. The dispatch-PP path does not isolate packed samples
+at all, so it needs one sample per row as well.
 
 ```yaml
 # train.yaml

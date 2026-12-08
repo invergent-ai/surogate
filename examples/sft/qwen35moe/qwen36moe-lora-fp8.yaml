@@ -8,7 +8,8 @@ gradient_accumulation_steps: 4
 gpus: 4
 ep_size: 4
 
-sample_packing: true
+# One example per row: under sequence_chunks the GDN layers would carry their state across packed documents.
+sample_packing: false
 sequence_len: 2048
 sequence_chunks: 8
 

@@ -121,9 +121,11 @@ class GRPOTrainConfig(SFTConfig):
     # Padding multiple for packed micro-batches.
     pad_to_multiple_of: int = 1
     # One sample per micro-batch (disables FFD packing). REQUIRED with
-    # sequence_chunks > 1: chunked training attention has no packed-doc
-    # isolation. Pair with pad_to_multiple_of = chunk size; all-padding
-    # tail chunks are skipped natively.
+    # sequence_chunks > 1 on gated-delta-rule / causal-conv models: their
+    # state crosses packed samples under chunks (the trainer refuses such
+    # rows; allow_packed_chunked_gdn overrides). Pair with
+    # pad_to_multiple_of = chunk size; all-padding tail chunks are skipped
+    # natively.
     single_sample_bins: bool = False
     # Document-level attention masking for packed sequences.
     doc_masking: bool = True

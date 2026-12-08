@@ -16,6 +16,10 @@ the 35B-A3B's, so the recurrent state carries across chunks).
 3. Under Rollout Routing Replay the chunked step replays each token's own row: the replay rows cover the whole
    sequence and every chunk forward (and its backward re-forward) reads its slice. Before, the chunked SFT step left
    the token offset at 0, so every chunk replayed the first chunk's rows.
+4. Packed documents: under chunks only attention keeps them apart (the GDN state and the convolution tail run along
+   the whole row), so on this model a chunked step whose supervised tokens follow a document start is refused unless
+   `allow_packed_chunked_gdn` is set (one warning then); a reset in the padding after the last supervised token, and
+   a model without GDN layers, pass.
 """
 
 from __future__ import annotations
@@ -38,12 +42,12 @@ A_LOG = [[-3.31, -3.97, -2.5, -3.06], [-0.67, -1.98, 0.54, -1.39], [2.88, 0.21, 
 DT_BIAS = [[-4.03, -1.95, 15.56, -4.25], [0.01, -5.03, -0.09, -3.47], [-6.06, -1.94, -1.13, -3.84]]
 
 
-def _fixture(root: Path) -> Path:
+def _fixture(root: Path, layers=LAYERS) -> Path:
     """A random checkpoint in the HF layout (fused experts.gate_up_proj / down_proj), written directly."""
     import torch
     from safetensors.torch import save_file
 
-    out = root / "tiny_qwen3_5_moe"
+    out = root / ("tiny_qwen3_5_moe" if layers == LAYERS else "tiny_qwen3_5_moe_" + "_".join(layers))
     if (out / "config.json").exists():
         return out
     out.mkdir(parents=True)
@@ -54,7 +58,7 @@ def _fixture(root: Path) -> Path:
 
     t = {"model.embed_tokens.weight": w(VOCAB, C), "model.norm.weight": w(C, std=0.1), "lm_head.weight": w(VOCAB, C)}
     conv_dim = 2 * HK * KD + HV * VD
-    for i, kind in enumerate(LAYERS):
+    for i, kind in enumerate(layers):
         p = f"model.layers.{i}."
         t[p + "input_layernorm.weight"] = w(C, std=0.1)
         t[p + "post_attention_layernorm.weight"] = w(C, std=0.1)
@@ -84,10 +88,10 @@ def _fixture(root: Path) -> Path:
         t[p + "mlp.shared_expert_gate.weight"] = w(1, C)
     save_file({k: v.contiguous() for k, v in t.items()}, str(out / "model.safetensors"), metadata={"format": "pt"})
     cfg = dict(architectures=["Qwen3_5MoeForCausalLM"], model_type="qwen3_5_moe_text", hidden_size=C,
-               num_hidden_layers=len(LAYERS), num_attention_heads=HQ, num_key_value_heads=HKV, head_dim=HD,
+               num_hidden_layers=len(layers), num_attention_heads=HQ, num_key_value_heads=HKV, head_dim=HD,
                vocab_size=VOCAB, max_position_embeddings=4096, rms_norm_eps=1e-6, tie_word_embeddings=False,
                attention_bias=False, linear_num_key_heads=HK, linear_key_head_dim=KD, linear_num_value_heads=HV,
-               linear_value_head_dim=VD, linear_conv_kernel_dim=CONV_K, layer_types=LAYERS, eos_token_id=1,
+               linear_value_head_dim=VD, linear_conv_kernel_dim=CONV_K, layer_types=layers, eos_token_id=1,
                num_experts=E, num_experts_per_tok=TOP_K, moe_intermediate_size=M, shared_expert_intermediate_size=M,
                rope_parameters=dict(rope_type="default", rope_theta=1e7, partial_rotary_factor=0.5,
                                     mrope_section=[11, 11, 10], mrope_interleaved=True))
@@ -125,7 +129,7 @@ def setup(tmp_path_factory):
         yield sg, model_dir, root / "live.safetensors", x, y
 
 
-def _trainer(sg, model_dir, *, chunks, accum=1, seq_len=None, aux=0.0, z=0.0):
+def _trainer(sg, model_dir, *, chunks, accum=1, seq_len=None, aux=0.0, z=0.0, allow_packed=False):
     from surogate.dsl.ir_builder import build_dsl_ir_for_model
     from surogate.kernels.jit_compile import compile_jit_kernels
     from surogate.utils.hf import get_model_weights_path
@@ -137,6 +141,7 @@ def _trainer(sg, model_dir, *, chunks, accum=1, seq_len=None, aux=0.0, z=0.0):
         opts.sequence_chunks = chunks
     opts.router_aux_loss_coef = aux
     opts.router_z_loss_coef = z
+    opts.allow_packed_chunked_gdn = allow_packed
     opts.dsl_ir_json = build_dsl_ir_for_model(str(model_dir))
     manifests = compile_jit_kernels(opts.dsl_ir_json)
     if manifests:
@@ -273,3 +278,43 @@ def test_chunked_validate_replays_each_tokens_own_routing(setup):
     effect = abs(replayed - other)
     assert effect > 1e-4 * abs(replayed), (replayed, other)
     assert abs(chunked - replayed) < 0.1 * effect, (chunked, replayed, other)
+
+
+@pytest.mark.gpu
+def test_packed_documents_under_chunks_are_refused_on_gdn_models(setup, tmp_path, capfd):
+    sg, model_dir, live, x, y = setup
+    half = SEQ // 2
+    packed = np.concatenate([np.arange(half), np.arange(half)]).astype(np.int32).reshape(1, SEQ)
+    y_first = y.copy()
+    y_first[:, half:] = -100  # the second document unsupervised: what follows the last target cannot change anything
+    flush = sg.OptimizerConfig(optimizer="adamw_8bit", learning_rate=0.0, weight_decay=0.0, grad_clip=0.0)
+
+    tr = _trainer(sg, model_dir, chunks=4)
+    with pytest.raises(ValueError, match="allow_packed_chunked_gdn"):
+        tr.step(x, y, packed)
+    with pytest.raises(ValueError, match="allow_packed_chunked_gdn"):
+        tr.validate(x, y, packed)
+    mask = np.zeros(SEQ, dtype=np.uint8)
+    mask[half + 4:] = 1
+    zeros = np.zeros(SEQ, dtype=np.float32)
+    with pytest.raises(ValueError, match="allow_packed_chunked_gdn"):
+        tr.step_grpo_native(x, y, zeros - 7.0, zeros + 1.0, mask, np.array([0, half], dtype=np.int32),
+                            np.array([half, SEQ], dtype=np.int32), position_ids=packed, loss_scale=float(mask.sum()))
+    # Refused before any work: the trainer still steps. Resets after the last supervised token pass.
+    tr.step(x, y_first, packed)
+    tr.update_with_config(flush, 1)
+    del tr
+
+    tr = _trainer(sg, model_dir, chunks=4, allow_packed=True)
+    tr.step(x, y, packed)
+    tr.update_with_config(flush, 1)
+    tr.step(x, y, packed)
+    tr.update_with_config(flush, 2)
+    del tr
+    assert capfd.readouterr().err.count("allow_packed_chunked_gdn") == 1  # one warning per process
+
+    # Without GDN / convolution layers the attention path keeps documents apart: nothing to refuse.
+    tr = _trainer(sg, _fixture(tmp_path, ["full_attention"] * 2), chunks=4)
+    tr.step(x, y, packed)
+    tr.update_with_config(flush, 1)
+    del tr

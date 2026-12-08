@@ -472,6 +472,10 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
     ep_load_balance_threshold: float | None = 1.3  # LLEP: LPT activates when max/mean GPU load exceeds this
     ep_plan_refresh_interval: int | None = 16  # LLEP sticky plans: recompute LPT every N steps (1 = every step)
     sequence_chunks: int | None = 1  # KV-checkpointed chunked training: process sequence_len as N chunks (1 = off)
+    # Under sequence_chunks > 1 only attention keeps packed documents apart; gated-delta-rule / causal-conv layers
+    # (Qwen3.5 / Qwen4 hybrids) carry their state across document starts, so the trainer refuses a packed row with
+    # supervised tokens after a document start on such a model. True trains it anyway (one warning).
+    allow_packed_chunked_gdn: bool = False
     # Train each optimizer step's padded rows packed into as few sequence_len windows as they fit
     # (surogate/train/row_packing.py). Runtime only: the shard, the tokenize hash, the rows per
     # step and the loss normalisation are those of padded training. Needs a padded shard
@@ -636,6 +640,7 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
         self.ep_load_balance_threshold = float(cfg.get("ep_load_balance_threshold", self.ep_load_balance_threshold))
         self.ep_plan_refresh_interval = int(cfg.get("ep_plan_refresh_interval", self.ep_plan_refresh_interval))
         self.sequence_chunks = int(cfg.get("sequence_chunks", self.sequence_chunks or 1))
+        self.allow_packed_chunked_gdn = bool(cfg.get("allow_packed_chunked_gdn", self.allow_packed_chunked_gdn))
         self.row_packing = bool(cfg.get("row_packing", self.row_packing))
 
         self.adapter_path = cfg.get("adapter_path", self.adapter_path)
@@ -1265,6 +1270,7 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
         # Chunked-sequence training (validated + flags adjusted BEFORE the
         # RuntimeOptions ctor above; see the block ahead of it)
         self.runtime_config.sequence_chunks = int(self.sequence_chunks or 1)
+        self.runtime_config.allow_packed_chunked_gdn = bool(self.allow_packed_chunked_gdn)
         # MoE loss coefficients (None means use model config default)
         if self.router_aux_loss_coef is not None:
             self.runtime_config.router_aux_loss_coef = float(self.router_aux_loss_coef)

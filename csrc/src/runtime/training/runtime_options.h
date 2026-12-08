@@ -100,6 +100,10 @@ struct RuntimeOptions {
     // across chunks; backward runs chunks in reverse with exact dK/dV
     // accumulation. 1 = off. Requires B=1, BF16 attention, no sample packing.
     int SequenceChunks = 1;
+    // Under SequenceChunks > 1 only attention isolates packed documents: gated-delta-rule states and causal-conv
+    // tails are carried along the whole row, across document starts. The trainer refuses a step whose supervised
+    // tokens follow a document start on a model with such layers; true lets it run (with one warning).
+    bool AllowPackedChunkedGdn = false;
 
     // MoE loss coefficients (override model config when >= 0)
     float RouterAuxLossCoef = -1.0f;  ///< Load balancing auxiliary loss coefficient (-1 = use model config)
