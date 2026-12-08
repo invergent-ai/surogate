@@ -986,6 +986,8 @@ public:
     // backend is plain decode and SUROGATE_SERVE_PREFILL_GRAPH != 0.
     std::optional<PrefillGraphFamily> prefill_graphs;
     DecodeGraphFlavors mtp_graphs;
+    /// The wide MTP bodies with the draft-mask round, for a round with a token-constrained row.
+    DecodeGraphFlavors mtp_constrained_graphs;
     /// The narrow round's graphs, captured only when a width limit makes them reachable.
     DecodeGraphFlavors mtp_narrow_graphs;
     std::array<DecodeGraphFlavors, 16> dflash_graphs;
