@@ -94,10 +94,9 @@ def fixture_dir(tmp_path_factory):
 @pytest.fixture(scope="module", autouse=True)
 def _rope_table_size():
     """The trainers here size their RoPE tables for SEQ positions; restored after this module."""
-    env = pytest.MonkeyPatch()
-    env.setenv("SUROGATE_ROPE_MAX_SEQ", str(SEQ))
-    yield
-    env.undo()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("SUROGATE_ROPE_MAX_SEQ", str(SEQ))
+        yield
 
 
 def _trainer(model_dir, lora=True, init_only=False):

@@ -99,28 +99,27 @@ def setup(tmp_path_factory):
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device")
     # The chunk graphs size their RoPE tables from the chunk; positions reach the full sequence. Restored after
-    # this module, so later tests keep their own table sizes.
-    env = pytest.MonkeyPatch()
-    env.setenv("SUROGATE_ROPE_MAX_SEQ", str(SEQ))
-    root = tmp_path_factory.mktemp("seq_chunks")
-    model_dir = _fixture(root)
-    rng = np.random.default_rng(11)
-    x = rng.integers(3, VOCAB - 12, size=(1, SEQ), dtype=np.int32)
-    y = np.concatenate([x[:, 1:], np.full((1, 1), -100, np.int32)], axis=1).astype(np.int32)
+    # this module (also when the setup fails), so later tests keep their own table sizes.
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("SUROGATE_ROPE_MAX_SEQ", str(SEQ))
+        root = tmp_path_factory.mktemp("seq_chunks")
+        model_dir = _fixture(root)
+        rng = np.random.default_rng(11)
+        x = rng.integers(3, VOCAB - 12, size=(1, SEQ), dtype=np.int32)
+        y = np.concatenate([x[:, 1:], np.full((1, 1), -100, np.int32)], axis=1).astype(np.int32)
 
-    # A nonzero adapter on every LoRA target (the trainer's own init has B = 0).
-    from safetensors.torch import load_file, save_file
+        # A nonzero adapter on every LoRA target (the trainer's own init has B = 0).
+        from safetensors.torch import load_file, save_file
 
-    tr = _trainer(sg, model_dir, chunks=1)
-    tr.export_adapter(str(root / "init"), str(model_dir))
-    del tr
-    init = load_file(str(root / "init" / "adapter_model.safetensors"))
-    g = torch.Generator().manual_seed(20261018)
-    live = {k: (torch.randn(v.shape, generator=g) * (0.05 if "lora_A" in k else 0.02)).to(v.dtype)
-            for k, v in sorted(init.items())}
-    save_file(live, str(root / "live.safetensors"))
-    yield sg, model_dir, root / "live.safetensors", x, y
-    env.undo()
+        tr = _trainer(sg, model_dir, chunks=1)
+        tr.export_adapter(str(root / "init"), str(model_dir))
+        del tr
+        init = load_file(str(root / "init" / "adapter_model.safetensors"))
+        g = torch.Generator().manual_seed(20261018)
+        live = {k: (torch.randn(v.shape, generator=g) * (0.05 if "lora_A" in k else 0.02)).to(v.dtype)
+                for k, v in sorted(init.items())}
+        save_file(live, str(root / "live.safetensors"))
+        yield sg, model_dir, root / "live.safetensors", x, y
 
 
 def _trainer(sg, model_dir, *, chunks, accum=1, seq_len=None, aux=0.0, z=0.0):
