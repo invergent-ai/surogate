@@ -6,9 +6,12 @@
 // disabled dump costs one load and one branch. The dumps read device memory back with a stream
 // synchronisation, so they are for measurement only, and they skip work while a stream is capturing a graph
 // (run the engine with eager prefill / decode to see every forward). File writes are serialised by one
-// process-wide mutex, so engines on several threads can share a dump file.
+// process-wide mutex, and a dump that writes several files for one event holds it across them, so engines on
+// several threads of one process can share a dump path. Engines in separate processes need separate paths.
 
 #include "core/device.h"
+#include "core/dtype.h"
+#include "core/tensor.h"
 
 #include <cuda_runtime.h>
 
@@ -20,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -44,9 +48,13 @@ inline int parse_positive(const char* text, int fallback) {
     return static_cast<int>(value);
 }
 
-/// One warning on stderr the first time a dump fails to write (`flag` is the call site's own).
-inline void warn_once(std::atomic<bool>& flag, const char* dump, const std::string& path) {
-    if (!flag.exchange(true)) { std::fprintf(stderr, "%s: cannot write %s; further failures are silent\n", dump, path.c_str()); }
+/// One warning on stderr the first time a dump fails (`flag` is the call site's own): "<dump>: <problem> <path>;
+/// further failures are silent".
+inline void warn_once(std::atomic<bool>& flag, const char* dump, const std::string& path,
+                      const char* problem = "cannot write") {
+    if (!flag.exchange(true)) {
+        std::fprintf(stderr, "%s: %s %s; further failures are silent\n", dump, problem, path.c_str());
+    }
 }
 
 /// True while `stream` is capturing a CUDA graph: a dump has nothing to read back then.
@@ -68,7 +76,8 @@ std::vector<T> read_device(const void* device, std::size_t count, cudaStream_t s
 }
 
 /// `rows` rows of `row_bytes` bytes each, `pitch` bytes apart in device memory, read back packed (row r at
-/// r * row_bytes) on `stream` (synchronises the stream). For strided views: a column slice of a wider array.
+/// r * row_bytes) on `stream` (synchronises the stream). For a 2-D view sliced along dim 0 (the fastest dim):
+/// each row's elements stay contiguous, the rows keep the full array's pitch.
 inline std::vector<std::byte> read_device_rows(const void* device, std::size_t row_bytes, std::size_t rows,
                                                std::size_t pitch, cudaStream_t stream) {
     std::vector<std::byte> host(row_bytes * rows);
@@ -78,6 +87,21 @@ inline std::vector<std::byte> read_device_rows(const void* device, std::size_t r
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     return host;
+}
+
+/// The bytes of `t` read back packed (element order of its shape, fastest dim first) on `stream`: a contiguous
+/// tensor, or a 2-D view sliced along dim 0 (contiguous elements, rows at least a row apart). Empty for any other
+/// layout (a permuted, broadcast or 3-D strided view).
+inline std::optional<std::vector<std::byte>> read_tensor_packed(const Tensor& t, cudaStream_t stream) {
+    if (t.data == nullptr) { return std::nullopt; }
+    if (t.is_contiguous()) { return read_device<std::byte>(t.data, t.bytes(), stream); }
+    const auto element  = static_cast<std::int64_t>(dtype_size(t.dtype));
+    const std::int64_t row_bytes = static_cast<std::int64_t>(t.ne[0]) * element;
+    if (t.ne[2] == 1 && t.ne[3] == 1 && t.nb[0] == element && t.ne[1] > 0 && t.nb[1] >= row_bytes) {
+        return read_device_rows(t.data, static_cast<std::size_t>(row_bytes), static_cast<std::size_t>(t.ne[1]),
+                                static_cast<std::size_t>(t.nb[1]), stream);
+    }
+    return std::nullopt;
 }
 
 /// A comma-separated list of non-negative integers ("0,2048, 4096"). Blanks around a value are allowed;
@@ -103,15 +127,16 @@ inline std::vector<std::int64_t> parse_positions(std::string_view text) {
     return out;
 }
 
-/// The mutex every dump write holds: records of engines on different threads never interleave.
-inline std::mutex& file_mutex() {
-    static std::mutex mutex;
+/// The mutex every dump write holds: records of engines on different threads never interleave. Recursive, so a
+/// dump that writes several files for one event can hold it across them.
+inline std::recursive_mutex& file_mutex() {
+    static std::recursive_mutex mutex;
     return mutex;
 }
 
 /// Appends `data` to `path` (creating it). False when the file cannot be written.
 inline bool append_file(const std::string& path, std::span<const std::byte> data) {
-    const std::lock_guard<std::mutex> lock(file_mutex());
+    const std::lock_guard<std::recursive_mutex> lock(file_mutex());
     std::FILE* file = std::fopen(path.c_str(), "ab");
     if (file == nullptr) { return false; }
     const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), file) == data.size();
@@ -125,13 +150,14 @@ inline bool append_line(const std::string& path, const std::string& line) {
 }
 
 /// SUROGATE_SERVE_HIDDEN_DUMP record: int32 {kHiddenRecordMagic, rows, columns, dtype}, then int32
-/// ids[columns], then the column-major hidden states (column c = `rows` contiguous elements of `dtype`).
+/// ids[columns], then the column-major hidden states (column c = `rows` contiguous elements of `dtype`). `dtype` is
+/// the engine's DType code (core/dtype.h: BF16 = 0, FP32 = 1, ...).
 inline constexpr std::int32_t kHiddenRecordMagic = 0x48444D50;
 
 /// Appends one hidden-state record to `path`. False when the file cannot be written.
 inline bool append_hidden_record(const char* path, std::int32_t rows, std::int32_t columns, std::int32_t dtype,
                                  std::span<const std::int32_t> ids, std::span<const std::byte> hidden) {
-    const std::lock_guard<std::mutex> lock(file_mutex());
+    const std::lock_guard<std::recursive_mutex> lock(file_mutex());
     std::FILE* file = std::fopen(path, "ab");
     if (file == nullptr) { return false; }
     const std::int32_t header[4] = {kHiddenRecordMagic, rows, columns, dtype};

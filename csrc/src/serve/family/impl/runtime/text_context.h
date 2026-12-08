@@ -481,7 +481,8 @@ public:
                                                            std::int32_t columns_per_row,
                                                            std::int32_t keys,
                                                            PagedKVBatchLayerView cache,
-                                                           const Tensor& valid_columns = Tensor{});
+                                                           const Tensor& valid_columns = Tensor{},
+                                                           bool prompt_segment = false);
     template <class V = Variant>
     ops::GqaBlockMask mtp_indexer_selection(const Tensor& hidden, const Tensor& positions,
         std::int32_t keys, bool append_only = false);

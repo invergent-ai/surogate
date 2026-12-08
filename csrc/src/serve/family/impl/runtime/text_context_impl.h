@@ -1516,7 +1516,7 @@ void TextContext::attn_mix(const FullLayerW& w, Tensor& x, int fidx, int layer, 
                   w, h, T, cache_positions, rope_positions, kv_table_rows, indexer_columns_per_row,
                   static_cast<std::int32_t>(active_gqa_envelope_->max_visible_keys),
                   batch_text_kv_->batch_layer_view(fidx),
-                  active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{});
+                  active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{}, ph == Phase::Prefill);
     if (!mtp && image_attention_end_ &&
         (weights_.vision_geometry.attention_mode == 1 ||
          (weights_.vision_geometry.attention_mode == 2 &&
@@ -1945,7 +1945,11 @@ inline void debug_hidden_dump(const Tensor& hidden_all, const Tensor& ids, std::
     if (path == nullptr || columns < 1 || hidden_all.data == nullptr) { return; }
     if (debug_dump::stream_capturing(stream)) { return; } // a graph body: nothing to read
     const Tensor hidden = hidden_all.slice(1, 0, columns);
-    if (!hidden.is_contiguous()) { return; }
+    if (!hidden.is_contiguous()) {
+        static std::atomic<bool> warned_layout{false};
+        debug_dump::warn_once(warned_layout, "SUROGATE_SERVE_HIDDEN_DUMP", path, "non-contiguous hidden states, skipped for");
+        return;
+    }
     const auto host_ids    = debug_dump::read_device<std::int32_t>(ids.data, static_cast<std::size_t>(columns), stream);
     const auto host_hidden = debug_dump::read_device<std::byte>(hidden.data, hidden.bytes(), stream);
     if (!debug_dump::append_hidden_record(path, static_cast<std::int32_t>(hidden.ne[0]), columns,
@@ -2313,9 +2317,9 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap, const Tensor* deepst
 // queries and the block mask. Files L<ordinal>_p<first position>_<kind>.bin (raw bytes, packed; ordinal = the
 // layer's index among the full-attention layers) and L<ordinal>_p<first>_meta.txt (one line of shapes per
 // segment). Segments with the same layer and first position (another sequence, a later request) append to
-// the same files. Nothing is written when the engine's maximum context is below the indexer budget (the
-// indexer never runs there).
-// Unset, it costs one branch per layer and segment.
+// the same files. Decode and verify rounds are never dumped. Nothing is written when the engine's maximum
+// context is below the indexer budget (the indexer never runs there). Engines in separate processes need
+// separate directories. Unset, it costs one branch per layer and segment.
 namespace qsa_dump {
 inline const char* dir() {
     static const char* value = debug_dump::env_value("SUROGATE_SERVE_QSA_DUMP");
@@ -2340,21 +2344,17 @@ inline void report(bool ok, const std::string& file) {
     static std::atomic<bool> warned{false};
     if (!ok) { debug_dump::warn_once(warned, "SUROGATE_SERVE_QSA_DUMP", file); }
 }
-// Appends a tensor's bytes, packed: contiguous, or a 2-D view whose rows are contiguous (a column slice of a
-// wider array, e.g. one segment's three rope axes). Other layouts are skipped with a warning.
+// Appends a tensor's bytes, packed (debug_dump::read_tensor_packed: contiguous, or a 2-D view sliced along dim 0,
+// e.g. one segment's three rope axes). Other layouts are skipped with a warning.
 inline void write(long ordinal, std::int64_t first, std::string_view kind, const Tensor& t, cudaStream_t stream) {
     const std::string file = path(ordinal, first, kind, ".bin");
-    std::vector<std::byte> host;
-    if (t.is_contiguous()) {
-        host = debug_dump::read_device<std::byte>(t.data, t.bytes(), stream);
-    } else if (t.ne[2] == 1 && t.ne[3] == 1 && t.nb[0] == static_cast<std::int64_t>(dtype_size(t.dtype))) {
-        host = debug_dump::read_device_rows(t.data, static_cast<std::size_t>(t.ne[0]) * t.nb[0], t.ne[1], t.nb[1],
-                                            stream);
-    } else {
-        report(false, file);
+    const auto host = debug_dump::read_tensor_packed(t, stream);
+    if (!host) {
+        static std::atomic<bool> warned_layout{false};
+        debug_dump::warn_once(warned_layout, "SUROGATE_SERVE_QSA_DUMP", file, "unsupported tensor layout, skipped");
         return;
     }
-    report(debug_dump::append_file(file, host), file);
+    report(debug_dump::append_file(file, *host), file);
 }
 } // namespace qsa_dump
 
@@ -2370,7 +2370,8 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
                                                       std::int32_t columns_per_row,
                                                       std::int32_t keys,
                                                       PagedKVBatchLayerView cache,
-                                                      const Tensor& valid_columns) {
+                                                      const Tensor& valid_columns,
+                                                      bool prompt_segment) {
     if constexpr (requires { V::has_glm_indexer; }) {
         const auto& payload = static_cast<const typename V::FullAttentionProjectionWeights&>(*w.projection);
         return V::indexer_selection(hidden, payload.indexer, cfg_geometry(), cache_positions,
@@ -2437,8 +2438,11 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
             cache_positions.numel() == tokens ? cache_positions.view({tokens}) : cache_positions;
         ops::qsa_indexer_append(raw_keys, column_positions, table_rows, columns_per_row,
                                 indexer.key_norm, geometry, cache, s, indexer_positions);
-        // SUROGATE_SERVE_QSA_DUMP (debug only, eager prompt segments of the dump width).
-        bool dump = qsa_dump::dir() != nullptr && tokens == qsa_dump::width() && columns_per_row == tokens;
+        // SUROGATE_SERVE_QSA_DUMP (debug only, eager prompt segments of the dump width). One segment's files are
+        // written under one lock, so engines on several threads keep record i of every file the same segment's.
+        bool dump = prompt_segment && qsa_dump::dir() != nullptr && tokens == qsa_dump::width() &&
+                    columns_per_row == tokens;
+        std::unique_lock<std::recursive_mutex> dump_lock;
         long dump_layer = -1;
         if (dump) {
             for (std::size_t i = 0; i < full_.size(); ++i) {
@@ -2448,6 +2452,7 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
         }
         std::int32_t dump_first = -1;
         if (dump) {
+            dump_lock = std::unique_lock<std::recursive_mutex>(debug_dump::file_mutex());
             const Tensor first_column = column_positions.ne[0] > 0 ? column_positions.slice(0, 0, 1) : column_positions;
             dump_first = debug_dump::read_device<std::int32_t>(first_column.data, 1, s)[0];
             qsa_dump::write(dump_layer, dump_first, "keys", raw_keys, s);
@@ -2456,10 +2461,10 @@ ops::GqaBlockMask TextContext::text_indexer_selection(const FullLayerW& w, const
             const std::string meta = qsa_dump::path(dump_layer, dump_first, "meta", ".txt");
             char line[256];
             std::snprintf(line, sizeof(line),
-                          "tokens %d keys %d words %d sparse %d rope_ne0 %d rope_ne1 %d hidden %d head_dim %d",
+                          "tokens %d keys %d words %d sparse %d rope_ne0 %d rope_ne1 %d hidden %d head_dim %d heads %d",
                           tokens, keys, words, sparse ? 1 : 0, static_cast<int>(indexer_positions.ne[0]),
                           static_cast<int>(indexer_positions.ne[1]), static_cast<int>(hidden.ne[0]),
-                          static_cast<int>(geometry.head_dim));
+                          static_cast<int>(geometry.head_dim), static_cast<int>(geometry.heads));
             qsa_dump::report(debug_dump::append_line(meta, line), meta);
         }
         if (!sparse) { return ops::GqaBlockMask{}; }
@@ -3015,7 +3020,8 @@ PrefillChunkResult TextContext::mixed_chunk_multi(std::span<const MixedPrefillSe
                     const auto& segment = segments[sg];
                     ops::GqaBlockMask selection = text_indexer_selection(
                         full, h.slice(1, off, len), len, positions.slice(0, off, len),
-                        rope_all.slice(0, off, len), io_.text_kv_table_row, len, seen, kv_view);
+                        rope_all.slice(0, off, len), io_.text_kv_table_row, len, seen, kv_view, Tensor{},
+                        /*prompt_segment=*/true);
                     if (segment.vision && segment.vision->control &&
                         (weights_.vision_geometry.attention_mode == 1 ||
                          (weights_.vision_geometry.attention_mode == 2 && layer_window > 0))) {
@@ -3723,7 +3729,7 @@ void TextContext::mixed_graph_window(std::int32_t chunk_bucket, std::int32_t bat
                         full, h.slice(1, 0, prefill_cols), prefill_cols, positions_prefill,
                         rope_all.slice(0, 0, prefill_cols), io_.text_kv_table_row, prefill_cols,
                         static_cast<std::int32_t>(prefill_envelope.max_visible_keys),
-                        kv_view);
+                        kv_view, Tensor{}, /*prompt_segment=*/true);
                     if (owns_kv) {
                         ops::gqa_attention(qa, ka, va, positions_prefill, Tensor{},
                                            io_.text_kv_table_row, cfg_.attention_scale, kv_view,

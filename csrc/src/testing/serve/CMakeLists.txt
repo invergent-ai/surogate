@@ -248,7 +248,7 @@ sinfer_add_op_test(sinfer_ngram_ple_segments_test SOURCES ops/test_ngram_ple_seg
 sinfer_add_op_test(sinfer_kv_fp4_round_trip_test SOURCES ops/test_kv_fp4_round_trip.cpp LIBRARIES sinfer_ops)
 # The opt-in debug dumps' helpers (core/debug_dump.h): environment gating, record and file formats, the
 # capture check and the device read-backs. The host part also runs as its own entry, so it reports on hosts
-# without a GPU (where the full test exits 77).
+# without a usable GPU (the full test exits 77 there); the binary still needs the CUDA driver library to load.
 sinfer_add_op_test(sinfer_debug_dump_test SOURCES test_debug_dump.cpp LIBRARIES sinfer_core CUDA::cudart)
 target_compile_options(sinfer_debug_dump_test PRIVATE -UNDEBUG)
 add_test(NAME sinfer_debug_dump_host_test COMMAND sinfer_debug_dump_test --host-only)

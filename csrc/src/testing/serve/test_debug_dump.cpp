@@ -1,6 +1,6 @@
 // The opt-in debug dumps' helpers (core/debug_dump.h): environment gating, the position list and width parsers,
 // the hidden-state record and file writers, the draft-id line, the capture check and the device read-backs
-// (contiguous and strided). `--host-only` runs the host part alone (exit 0); without that flag the device
+// (contiguous and strided, and the packed read of Tensor views). `--host-only` runs the host part alone (exit 0); without that flag the device
 // part needs a GPU, and without one the test exits 77 (skipped).
 
 #include "core/debug_dump.h"
@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -112,6 +113,12 @@ void raw_files(const std::filesystem::path& dir) {
     std::atomic<bool> warned{false};
     dd::warn_once(warned, "test", "x");
     assert(warned.load());
+    // A dump that writes several files for one event holds the (recursive) file mutex across them.
+    {
+        const std::lock_guard<std::recursive_mutex> segment(dd::file_mutex());
+        assert(dd::append_file(path, std::as_bytes(std::span(second))) && dd::append_line(meta, "tokens 2"));
+    }
+    assert(read_all(path).size() == 20 && read_all(meta).size() == 27);
 }
 
 void draft_lines() {
@@ -147,6 +154,21 @@ bool device_part() {
             assert(read_at<std::int32_t>(rows, static_cast<std::size_t>(16 * r + 4 * c)) == values[10 * r + 2 + c]);
         }
     }
+
+    // The packed read of a Tensor view, as the QSA dump takes it. A dim-0 slice of a [10, 3] array (one segment of
+    // each of three rope axes): 3 rows of 4 values, 10 apart.
+    const sinfer::Tensor array(device, sinfer::DType::I32, {10, 3});
+    const auto strided = dd::read_tensor_packed(array.slice(0, 2, 4), stream);
+    assert(strided.has_value() && *strided == rows);
+    // A dim-1 slice is contiguous: one whole row.
+    const auto row = dd::read_tensor_packed(array.slice(1, 1, 1), stream);
+    assert(row.has_value() && row->size() == 40 && read_at<std::int32_t>(*row, 0) == values[10]);
+    assert(dd::read_tensor_packed(array, stream)->size() == 120);
+    // Other layouts are refused: a permuted view, a 3-D strided view, a null tensor.
+    assert(!dd::read_tensor_packed(array.permute({1, 0, 2, 3}), stream).has_value());
+    const sinfer::Tensor cube(device, sinfer::DType::I32, {10, 3, 2});
+    assert(!dd::read_tensor_packed(cube.slice(0, 2, 4), stream).has_value());
+    assert(!dd::read_tensor_packed(sinfer::Tensor{}, stream).has_value());
 
     // The capture check: off outside a capture, on inside one (the dumps then read nothing).
     assert(!dd::stream_capturing(stream));

@@ -669,6 +669,7 @@ void Variant::dspark_propose(const ModelView& model, const family::DSparkRuntime
     // SUROGATE_SERVE_DSPARK_DRAFT_DUMP=1 (debug only): every draft id of every eager proposal round, one line per
     // draft column of the round on stderr (debug_dump::draft_line). A round run inside a graph capture prints a
     // CAPTURED line once, at capture; its replays print nothing, so turn decode graphs off to see every round.
+    // The round counter is the process's: with several engines in one process their lines interleave.
     // Unset, it costs one branch per round.
     static const bool draft_dump = debug_dump::env_value("SUROGATE_SERVE_DSPARK_DRAFT_DUMP") != nullptr;
     if (draft_dump) {
