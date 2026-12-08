@@ -231,7 +231,8 @@ def test_router_z_loss_weight_does_not_grow_with_the_chunk_count(setup):
 
 @pytest.mark.gpu
 def test_chunked_step_replays_each_tokens_own_routing(setup):
-    # Forced experts: a fixed, distinct pair per token and MoE layer (seeded), unlike the router's own picks.
+    # Forced experts: a fixed, distinct pair per token and layer (seeded), unlike the router's own picks. Replay rows
+    # are indexed by block, so num_layers is num_hidden_layers (every layer of this fixture is MoE).
     rng = np.random.default_rng(7)
     rows = np.ascontiguousarray(np.argsort(rng.random((1, len(LAYERS), SEQ, E)), axis=3)[..., :TOP_K].astype(np.int16))
     _, own = _run(setup, chunks=1)
@@ -244,3 +245,31 @@ def test_chunked_step_replays_each_tokens_own_routing(setup):
     for group, e in err.items():
         assert e < 0.12, (group, err)
         assert e < 0.25 * effect[group], (group, err, effect)
+
+
+@pytest.mark.gpu
+def test_chunked_validate_replays_each_tokens_own_routing(setup):
+    # Each quarter of the sequence replays its own expert pair (chunk c of 4: experts 2c and 2c + 1). Reading the
+    # first chunk's rows everywhere would be the routing `stale` (experts 0 and 1 for every token), so the chunked
+    # validation loss must match the unchunked one far more closely than the two routings' losses match each other.
+    sg, model_dir, live, x, y = setup
+    t = SEQ // 4
+    rows = np.empty((1, len(LAYERS), SEQ, TOP_K), dtype=np.int16)
+    for c in range(4):
+        rows[:, :, c * t:(c + 1) * t] = np.array([2 * c, 2 * c + 1], dtype=np.int16)
+    stale = np.ascontiguousarray(np.concatenate([rows[:, :, :t]] * 4, axis=2))
+
+    def loss(chunks, replay):
+        tr = _trainer(sg, model_dir, chunks=chunks)
+        tr.import_adapter(str(live))
+        tr.set_routing_replay(replay)
+        value = float(tr.validate(x, y))
+        del tr
+        return value
+
+    replayed, other, chunked = loss(1, rows), loss(1, stale), loss(4, rows)
+    print(json.dumps({"validate_loss": {"replayed": replayed, "first_chunk_rows_everywhere": other,
+                                        "replayed_chunked": chunked}}))
+    effect = abs(replayed - other)
+    assert effect > 1e-4 * abs(replayed), (replayed, other)
+    assert abs(chunked - replayed) < 0.1 * effect, (chunked, replayed, other)
