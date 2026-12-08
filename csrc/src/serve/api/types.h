@@ -781,6 +781,10 @@ struct PromptOptions {
     /// Filled by the serving layer only for such a checkpoint; null for every other one, whose prompt is the messages
     /// above (a Qwen4 request without it -- Anthropic / Responses APIs -- is rendered natively from those messages).
     std::shared_ptr<const std::string> raw_chat_request;
+    /// The server's --system-prompt-append text (empty: off). The serving layer adds it to `messages` itself; a
+    /// renderer that reads raw_chat_request adds it to the body's messages as it parses them
+    /// (inkling_render.h append_system_prompt), so the body is never copied for it.
+    std::string system_prompt_append;
 };
 
 struct PromptInput {

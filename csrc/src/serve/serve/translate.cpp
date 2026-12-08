@@ -308,10 +308,7 @@ sinfer::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.add_vision_id         = false;
     input.options.tool_jsons            = effective_tool_jsons(request);
     input.options.raw_chat_request      = request.raw_chat_body;
-    if (request.raw_chat_body && !system_prompt_append.empty()) {
-        input.options.raw_chat_request = std::make_shared<const std::string>(
-            append_system_prompt_to_body(*request.raw_chat_body, system_prompt_append));
-    }
+    input.options.system_prompt_append  = std::string(system_prompt_append);
     if (request.raw_chat_body && !request.raw_chat_images.empty()) {
         if (!acquire_media) { throw std::logic_error("media acquisition callback is not configured"); }
         input.raw_chat_media.reserve(request.raw_chat_images.size());

@@ -1,7 +1,10 @@
 // --system-prompt-append (system_prompt_append.h): the file's text, trimmed, is appended after a blank line to the
-// first system or developer message, or becomes a system message of its own; on a request's messages and on a
-// chat-completions body alike, with everything else in the request left as it was. The prompt input built from the
-// changed request equals the one built from a request the client changed itself.
+// first system or developer message, or becomes a system message of its own; on a request's messages (to_prompt_input)
+// and on a chat-completions body's messages as a body-reading renderer parses them (inkling_render.h), with everything
+// else left as it was. The prompt input built with the text equals the one built from a request the client changed
+// itself.
+#include "family/impl/frontend/inkling_json.h"
+#include "family/impl/frontend/inkling_render.h"
 #include "serve/serve_options.h"
 #include "serve/system_prompt_append.h"
 #include "serve/translate.h"
@@ -21,6 +24,7 @@
 using namespace sinfer::serve;
 using sinfer::ChatRole;
 using Json = nlohmann::ordered_json;
+namespace ink = sinfer::family::frontend_internal::inkling;
 
 namespace {
 
@@ -205,88 +209,111 @@ void requests() {
     request.messages = {turn(ChatRole::User, {"Hi"}), answer, turn(ChatRole::User, {"?"})};
     request.thinking_retention.restored.push_back({.message = 1, .had_reasoning_field = false, .completed_turn = true});
     const sinfer::PromptInput input = prompt_input(request, false, kText);
-    const std::size_t shift = system_prompt_append_inserts(request) ? 1 : 0;
+    const std::size_t shift = restored_turn_shift(request, kText);
     expect(shift == 1 && input.messages.size() == 4 &&
                input.messages.at(request.thinking_retention.restored[0].message + shift).reasoning_content ==
                    "restored",
            "a restored index plus the insertion lands on its turn");
+    expect(restored_turn_shift(request, {}) == 0, "without the text nothing moves");
     expect(request.messages.size() == 3, "the request itself is left as it was");
+    request.messages.insert(request.messages.begin(), turn(ChatRole::System, {"S"}));
+    expect(restored_turn_shift(request, kText) == 0, "an appended system turn moves nothing");
 
-    // A body and messages: both get it, the request's own body is unchanged. Empty messages next to a body (the
-    // renderer reads the body) stay empty.
+    // A body: handed over as sent, the text in the options for the renderer; the messages next to it get it too.
+    // Empty messages next to a body (the renderer reads the body) stay empty.
     const Json body = {{"model", "m"}, {"messages", Json::array({Json{{"role", "user"}, {"content", "Hi"}}})}};
     GenerationRequest with_body;
     with_body.messages = {turn(ChatRole::User, {"Hi"})};
     with_body.raw_chat_body = std::make_shared<const std::string>(body.dump());
     const sinfer::PromptInput both = prompt_input(with_body, false, kText);
-    expect(Json::parse(*both.options.raw_chat_request)["messages"][0]["content"] == kText &&
-               both.messages.size() == 2 && both.messages[0].parts[0].text == kText &&
-               *with_body.raw_chat_body == body.dump(),
-           "a request gets it in its body and its messages");
+    expect(both.options.raw_chat_request == with_body.raw_chat_body && both.options.system_prompt_append == kText &&
+               both.messages.size() == 2 && both.messages[0].parts[0].text == kText,
+           "a body goes as sent with the text beside it; the messages get it");
     with_body.messages.clear();
     const sinfer::PromptInput lenient = prompt_input(with_body, false, kText);
-    expect(lenient.messages.empty() && Json::parse(*lenient.options.raw_chat_request)["messages"].size() == 2,
+    expect(lenient.messages.empty() && lenient.options.system_prompt_append == kText,
            "empty messages next to a body stay empty");
-    expect(prompt_input(with_body, false).options.raw_chat_request == with_body.raw_chat_body,
-           "without the text the body is the request's own");
+    expect(prompt_input(with_body, false).options.system_prompt_append.empty(), "without the text the option is empty");
+}
+
+// The body's messages as a body-reading renderer gets them, with the text applied (inkling_render.h).
+Json applied(const Json& messages) {
+    ink::PyValue value = ink::py_json_loads(messages.dump());
+    ink::append_system_prompt(value, kText);
+    return Json::parse(ink::py_json_dumps(value));
 }
 
 void bodies() {
-    const auto applied = [](const Json& body) { return Json::parse(append_system_prompt_to_body(body.dump(), kText)); };
-    const Json tools = Json::array({Json{{"type", "function"},
-                                         {"function", Json{{"name", "f"}, {"parameters", Json{{"type", "object"}}}}}}});
-
-    // No system message: inserted first; every other field, and the key order, as sent.
-    Json plain = {{"model", "m"}, {"messages", Json::array({Json{{"role", "user"}, {"content", "Hi"}}})},
-                  {"tools", tools}, {"temperature", 0.7}, {"chat_template_kwargs", Json{{"preserve_thinking", true}}}};
+    // No system message: inserted first; every other message as sent.
+    Json plain = Json::array({Json{{"role", "user"}, {"content", "Hi"}}});
     Json expected = plain;
-    expected["messages"].insert(expected["messages"].begin(), Json{{"role", "system"}, {"content", kText}});
-    expect(applied(plain) == expected, "a system message is inserted into the body");
-    expect(applied(plain).dump() == expected.dump(), "the body keeps its key order");
+    expected.insert(expected.begin(), Json{{"role", "system"}, {"content", kText}});
+    expect(applied(plain) == expected, "a system message is inserted");
 
     // A string system content gets "\n\n" + text, exactly as a client's `system + "\n\n" + text`.
     const Json call = {{"id", "c1"}, {"type", "function"}, {"function", Json{{"name", "f"}, {"arguments", "{}"}}}};
-    Json multi = {{"messages", Json::array({
-                       Json{{"role", "system"}, {"content", "Be brief."}}, Json{{"role", "user"}, {"content", "Hi"}},
-                       Json{{"role", "assistant"}, {"content", ""}, {"reasoning_content", "think"},
-                            {"tool_calls", Json::array({call})}},
-                       Json{{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "ok"}},
-                       Json{{"role", "system"}, {"content", "Later."}}})}};
+    Json multi = Json::array({Json{{"role", "system"}, {"content", "Be brief."}},
+                              Json{{"role", "user"}, {"content", "Hi"}},
+                              Json{{"role", "assistant"}, {"content", ""}, {"reasoning_content", "think"},
+                                   {"tool_calls", Json::array({call})}},
+                              Json{{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "ok"}},
+                              Json{{"role", "system"}, {"content", "Later."}}});
     expected = multi;
-    expected["messages"][0]["content"] = "Be brief.\n\n" + kText;
+    expected[0]["content"] = "Be brief.\n\n" + kText;
     expect(applied(multi) == expected,
            "the first system content gets the text; turns, tool calls and later systems not");
+    Json mid = Json::array({Json{{"role", "user"}, {"content", "Hi"}}, Json{{"role", "system"}, {"content", "Mid."}}});
+    expected = mid;
+    expected[1]["content"] = "Mid.\n\n" + kText;
+    expect(applied(mid) == expected, "a mid-conversation first system message gets it");
 
-    // Developer, list content (last text part, or a new part), null content.
-    Json developer = {{"messages", Json::array({Json{{"role", "developer"}, {"content", "Use tools."}}})}};
-    expect(applied(developer)["messages"][0]["content"] == "Use tools.\n\n" + kText, "a developer message gets it");
-    Json parts = {{"messages", Json::array({Json{{"role", "system"},
-                                                 {"content", Json::array({Json{{"type", "text"}, {"text", "A"}},
-                                                                          Json{{"type", "text"}, {"text", "B"}}})}}})}};
+    // Developer, list content (last text part, or a new part), null or absent content.
+    Json developer = Json::array({Json{{"role", "developer"}, {"content", "Use tools."}}});
+    expect(applied(developer)[0]["content"] == "Use tools.\n\n" + kText, "a developer message gets it");
+    Json parts = Json::array({Json{{"role", "system"},
+                                   {"content", Json::array({Json{{"type", "text"}, {"text", "A"}},
+                                                            Json{{"type", "text"}, {"text", "B"}},
+                                                            Json{{"type", "image_url"}, {"image_url", "x"}}})}}});
     expected = parts;
-    expected["messages"][0]["content"][1]["text"] = "B\n\n" + kText;
+    expected[0]["content"][1]["text"] = "B\n\n" + kText;
     expect(applied(parts) == expected, "the last text part gets the text");
-    Json no_text = {{"messages", Json::array({Json{{"role", "system"}, {"content", Json::array()}}})}};
+    Json no_text = Json::array({Json{{"role", "system"}, {"content", Json::array()}}});
     expected = no_text;
-    expected["messages"][0]["content"].push_back(Json{{"type", "text"}, {"text", "\n\n" + kText}});
+    expected[0]["content"].push_back(Json{{"type", "text"}, {"text", "\n\n" + kText}});
     expect(applied(no_text) == expected, "a list without text gets a text part");
-    Json null_content = {{"messages", Json::array({Json{{"role", "system"}, {"content", nullptr}}})}};
-    expect(applied(null_content)["messages"][0]["content"] == "\n\n" + kText, "a null content counts as empty");
+    expect(applied(Json::array({Json{{"role", "system"}, {"content", nullptr}}}))[0]["content"] == "\n\n" + kText,
+           "a null content counts as empty");
+    expect(applied(Json::array({Json{{"role", "system"}}}))[0]["content"] == "\n\n" + kText,
+           "an absent content counts as empty");
 
-    // Left for the renderer to refuse: no messages list, a system content of another type.
-    for (const Json& body : {Json{{"prompt", "x"}}, Json{{"messages", "x"}},
-                             Json{{"messages", Json::array({Json{{"role", "system"}, {"content", 3}}})}}}) {
-        expect(append_system_prompt_to_body(body.dump(), kText) == body.dump(), "an unusable body is returned as is");
+    // A content of another type is refused (a renderer would otherwise serve it without the text); messages that
+    // are not a list are left for the renderer to refuse.
+    for (const Json& content : {Json(3), Json(true), Json{{"text", "x"}}}) {
+        bool refused = false;
+        try {
+            (void)applied(Json::array({Json{{"role", "system"}, {"content", content}}}));
+        } catch (const ink::RequestError&) { refused = true; }
+        expect(refused, "a system content of type " + std::string(content.type_name()) + " is refused");
     }
+    ink::PyValue not_a_list = ink::PyValue::from_string("x");
+    ink::append_system_prompt(not_a_list, kText);
+    expect(not_a_list.is_string() && not_a_list.text == "x", "messages that are not a list are left alone");
 
-    // Values as sent: escapes, number forms, nested objects; only the system content changes.
+    // Values as json.loads gives them, exact: escapes, big integers, float spellings.
     const std::string sent =
-        R"({"messages":[{"role":"user","content":"caf\u00e9 \ud83d\ude00"}],"temperature":1e2,)"
-        R"("top_p":0.10000000000000001,"seed":-9223372036854775808,"n":18446744073709551615,)"
-        R"("logit_bias":{"12":-1.5},"stop":null})";
-    Json value = Json::parse(sent);
-    value["messages"].insert(value["messages"].begin(), Json{{"role", "system"}, {"content", kText}});
-    expect(Json::parse(append_system_prompt_to_body(sent, kText)) == value, "the body's other values are kept");
+        R"([{"role":"system","content":"caf\u00e9 \ud83d\ude00","n":18446744073709551616,"t":1e2,"p":0.1}])";
+    ink::PyValue value = ink::py_json_loads(sent);
+    ink::append_system_prompt(value, kText);
+    ink::PyValue reference = ink::py_json_loads(sent);
+    reference.items[0].find("content")->text += "\n\n" + kText;
+    expect(ink::py_json_dumps(value) == ink::py_json_dumps(reference), "the other values are kept exactly");
+
+    // The Inkling-2 renderer's parse applies it to its messages.
+    const std::string request = R"({"messages":[{"role":"user","content":"Hi"}]})";
+    const ink::ChatRequest parsed = ink::parse_chat_request(request, 0, kText);
+    expect(parsed.messages.items.size() == 2 && parsed.messages.items[0].find("content")->text == kText,
+           "the Inkling-2 request parse inserts the system message");
+    expect(ink::parse_chat_request(request).messages.items.size() == 1, "without the text the parse is as before");
 }
 
 } // namespace

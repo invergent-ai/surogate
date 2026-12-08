@@ -1099,8 +1099,7 @@ sinfer::PreparedPrompt GenerationService::render_with_retention(sinfer::PromptIn
     if (restored.empty()) { return engine_->prepare(std::move(input), control); }
     // The restored indices point into request.messages; a system turn inserted first by --system-prompt-append moves
     // every turn of the prompt input up by one.
-    const std::size_t shift =
-        options_.system_prompt_append && system_prompt_append_inserts(request) ? std::size_t{1} : std::size_t{0};
+    const std::size_t shift = restored_turn_shift(request, system_prompt_append());
     const std::int64_t limit =
         thinking_retention_prompt_limit(static_cast<std::int64_t>(engine_->options().max_context), request.max_tokens);
     std::vector<std::size_t> reasoning_tokens; // each restored turn's reasoning, measured at the first overflow

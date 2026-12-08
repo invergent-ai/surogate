@@ -6,9 +6,10 @@
 // with leading and trailing ASCII whitespace removed. to_prompt_input (translate.h) applies it while it builds the
 // prompt input (chat completions and their token / tokenize routes, Responses, Anthropic Messages and their token
 // counts): the turn that takes the text is translated from a changed copy, so its parts are joined as a client's own
-// change would be, and the chat-completions body a native renderer reads gets the same change. The request itself is
-// not changed. A request whose prompt is token ids or raw text (/v1/completions) is not changed, nor are the
-// decision routes' own prompts.
+// change would be. A renderer that reads the chat-completions body itself (Qwen4, Inkling-2) gets the text in
+// PromptOptions and makes the same change on the body's messages as it parses them (inkling_render.h
+// append_system_prompt). Neither the request nor its body is changed or copied. A request whose prompt is token ids
+// or raw text (/v1/completions) is not changed, nor are the decision routes' own prompts.
 
 #include "serve/request.h"
 
@@ -43,12 +44,8 @@ inline constexpr std::size_t kSystemPromptAppendMaxBytes = 64 * 1024;
 /// A system turn holding `text` alone.
 [[nodiscard]] ChatTurn system_prompt_turn(std::string_view text);
 
-/// `text` added to a chat-completions body (JSON) the same way: the first system or developer entry of `messages`
-/// gets "\n\n" + text appended to its content (a string; for a list of parts, the last text part, or a new text part
-/// when it has none; a null or absent content counts as empty), or a system message holding `text` is inserted
-/// first. A body without a `messages` list, or whose first system / developer content is of another type, is
-/// returned unchanged, for the renderer to refuse as before. The body is otherwise the same JSON values, in the same
-/// key order (an integer outside the 64-bit range comes back as a float).
-[[nodiscard]] std::string append_system_prompt_to_body(const std::string& body, std::string_view text);
+/// What --thinking-retention's restored-turn indices (into request.messages) add to point into the prompt input built
+/// with `text` (to_prompt_input): 1 when a system turn is inserted first, else 0.
+[[nodiscard]] std::size_t restored_turn_shift(const GenerationRequest& request, std::string_view text);
 
 } // namespace sinfer::serve

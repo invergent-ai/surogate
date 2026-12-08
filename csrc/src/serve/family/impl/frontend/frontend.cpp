@@ -1381,7 +1381,8 @@ public:
                 "ask it through /v1/chat/completions");
         }
         const fi::inkling::ChatRequest request =
-            fi::inkling::parse_chat_request(*options.raw_chat_request, inkling_image_limit);
+            fi::inkling::parse_chat_request(*options.raw_chat_request, inkling_image_limit,
+                                            options.system_prompt_append);
         InklingPrompt out;
         std::vector<std::uint64_t> image_tokens;
         if (!request.image_urls.empty()) {
@@ -1625,7 +1626,11 @@ public:
             if (messages == nullptr) { throw fi::inkling::RequestError("missing required field: messages"); }
             std::optional<PyValue> tools;
             if (const PyValue* sent = body.find("tools"); sent != nullptr && !sent->is_null()) { tools = *sent; }
-            return {*messages, std::move(tools)};
+            PyValue conversation = *messages;
+            if (!options.system_prompt_append.empty()) {
+                fi::inkling::append_system_prompt(conversation, options.system_prompt_append);
+            }
+            return {std::move(conversation), std::move(tools)};
         }
         const std::vector<fi::ChatMessage> messages = convert_messages(input.messages);
         if (std::any_of(messages.begin(), messages.end(), [](const fi::ChatMessage& m) { return m.has_media(); })) {

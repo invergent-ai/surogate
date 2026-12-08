@@ -5901,18 +5901,21 @@ report it on every reply, so a client that reads its thinking-token count from t
   with a system or developer message gets `"\n\n" + text` appended to the first such message's content (a part list:
   its last text part, or a new one); a request with neither gets a system message holding the text, first.
 - **Where.** `to_prompt_input` takes the text (empty = off) and `GenerationService` passes it in `prepare`,
-  `count_prompt_tokens` and `tokenize`: every chat route (chat completions and `/tokens`, `/tokenize`, Responses,
-  Messages and their token counts, parallel decoding's classification prompt) and every model. The turn that takes
-  the text is translated from a changed copy of that turn only (or a new system turn goes first), so its parts are
-  joined as a client's own change would be; the chat-completions body a native renderer reads gets the same change
-  (re-serialized: values and key order kept, an integer outside 64 bits becomes a float). With a system turn
-  inserted, `render_with_retention` adds one to the `--thinking-retention` restored-turn indices. The request itself
-  (logs, routing, retention keys) is not changed or copied. Token-id prompts, `/v1/completions` raw text and the
-  decision routes' prompts are not changed.
+  `count_prompt_tokens` and `tokenize`: every chat route (chat completions and their `/tokens` requests sent as
+  messages, `/tokenize`, Responses, Messages and their token counts, parallel decoding's classification prompt) and
+  every model. The turn that takes the text is translated from a changed copy of that turn only (or a new system turn
+  goes first), so its parts are joined as a client's own change would be. A renderer that reads the chat-completions
+  body (Qwen4's encoder, Inkling-2) gets the text in `PromptOptions::system_prompt_append` and makes the same change
+  on the body's messages as it parses them (`inkling_render.h` `append_system_prompt`), so values stay exactly as
+  json.loads reads them; a first system or developer content of another type is refused there (HTTP 400) instead of
+  rendered without the text. With a system turn inserted, `render_with_retention` adds `restored_turn_shift` to the
+  `--thinking-retention` restored-turn indices. Neither the request (logs, routing, retention keys) nor its body is
+  changed or copied. Token-id prompts, `/v1/completions` raw text and the decision routes' prompts are not changed.
 - **Tests.** `sinfer_system_prompt_append_test` (no model or GPU): file loading and refusals (blank, not UTF-8, byte
   order mark also after leading whitespace, too large, missing, a directory); the helpers (target turn, changed
-  copy, insertion rule); the prompt input with the text against the prompt input of a request the client changed
-  itself, compared on every message field, under both text-part joining rules (empty last text part, a system turn
-  without text, a later or mid-conversation system turn, tool calls and reasoning); restored-turn index plus the
-  insertion; bodies (string, part list, null content, developer, multi-turn, unusable bodies unchanged, other values
-  kept); the option.
+  copy, insertion rule, restored-turn shift); the prompt input with the text against the prompt input of a request
+  the client changed itself, compared on every message field, under both text-part joining rules (empty last text
+  part, a system turn without text, a later or mid-conversation system turn, tool calls and reasoning); a body passed
+  as sent with the text beside it; the body-side change (string, part list, null and absent content, developer,
+  multi-turn, mid-conversation system, refused content types, values kept exactly, the Inkling-2 request parse); the
+  option.

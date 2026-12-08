@@ -91,43 +91,8 @@ ChatTurn system_prompt_turn(std::string_view text) {
     return system;
 }
 
-std::string append_system_prompt_to_body(const std::string& body, std::string_view text) {
-    nlohmann::ordered_json json = nlohmann::ordered_json::parse(body);
-    if (!json.is_object()) { return body; }
-    const auto messages = json.find("messages");
-    if (messages == json.end() || !messages->is_array()) { return body; }
-    for (auto& message : *messages) {
-        if (!message.is_object()) { continue; }
-        const auto role = message.find("role");
-        if (role == message.end() || !role->is_string()) { continue; }
-        const std::string& name = role->get_ref<const std::string&>();
-        if (name != "system" && name != "developer") { continue; }
-        auto content = message.find("content");
-        if (content == message.end() || content->is_null()) {
-            message["content"] = separated(text);
-        } else if (content->is_string()) {
-            content->get_ref<std::string&>() += separated(text);
-        } else if (content->is_array()) {
-            bool appended = false;
-            for (auto part = content->rbegin(); part != content->rend(); ++part) {
-                if (!part->is_object()) { continue; }
-                const auto type = part->find("type");
-                const auto part_text = part->find("text");
-                if (type != part->end() && type->is_string() && type->get_ref<const std::string&>() == "text" &&
-                    part_text != part->end() && part_text->is_string()) {
-                    part_text->get_ref<std::string&>() += separated(text);
-                    appended = true;
-                    break;
-                }
-            }
-            if (!appended) { content->push_back({{"type", "text"}, {"text", separated(text)}}); }
-        } else {
-            return body;
-        }
-        return json.dump();
-    }
-    messages->insert(messages->begin(), nlohmann::ordered_json{{"role", "system"}, {"content", std::string(text)}});
-    return json.dump();
+std::size_t restored_turn_shift(const GenerationRequest& request, std::string_view text) {
+    return !text.empty() && system_prompt_append_inserts(request) ? 1 : 0;
 }
 
 } // namespace sinfer::serve
