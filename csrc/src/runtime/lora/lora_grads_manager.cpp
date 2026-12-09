@@ -265,12 +265,13 @@ void ModularLoRAGradsManager::allocate_gradients() {
             }
 
             if (use_shared_expert) {
-                const bool has_shared_lora = mConfig.lora_config.applies_to_gate() ||
-                                             mConfig.lora_config.applies_to_up() || mConfig.lora_config.applies_to_down();
+                const bool shared_gate = mConfig.lora_config.applies_to_gate() && mConfig.shared_gate_target;
+                const bool has_shared_lora =
+                    shared_gate || mConfig.lora_config.applies_to_up() || mConfig.lora_config.applies_to_down();
                 if (has_shared_lora) {
                     full.moe.shared.emplace();
                     shard.moe.shared.emplace();
-                    if (mConfig.lora_config.applies_to_gate()) {
+                    if (shared_gate) {
                         full.moe.shared->gate = alloc_full(C, shared_D, prefix + "_shared_gate");
                         shard.moe.shared->gate = alloc_shard(C, shared_D, prefix + "_shared_gate_shard");
                     }

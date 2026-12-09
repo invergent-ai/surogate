@@ -20,6 +20,7 @@ import re
 import shutil
 import uuid
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import torch
@@ -425,9 +426,15 @@ def _add_delta(weight: torch.Tensor, target: LoRAMergeTarget, delta: torch.Tenso
 def _merge_tensor(
     tensor: torch.Tensor,
     applications: list[tuple[LoRAMergeTarget, torch.Tensor, torch.Tensor, str]],
-    scaling: float,
+    scaling: float | Callable[[int], float],
 ) -> torch.Tensor:
-    """``tensor`` with every LoRA delta aimed at it added, in float32 and rounded once."""
+    """``tensor`` with every LoRA delta aimed at it added, in float32 and rounded once. ``scaling`` is one factor, or
+    a function of a pair's own rank (an adapter with a PEFT ``rank_pattern``)."""
+    if callable(scaling):
+        scale_of = scaling
+    else:
+        def scale_of(rank: int, value: float = scaling) -> float:
+            return value
     orig_dtype = tensor.dtype
     by_expert: dict[int | None, list[tuple[LoRAMergeTarget, torch.Tensor, torch.Tensor, str]]] = defaultdict(list)
     for application in applications:
@@ -440,14 +447,14 @@ def _merge_tensor(
     if None in by_expert:  # a plain linear weight: one [out, in] (or [in, out]) matrix
         merged = tensor.to(torch.float32, copy=True)
         for target, lora_a, lora_b, _ in by_expert[None]:
-            _add_delta(merged, target, _lora_delta(lora_a, lora_b, scaling))
+            _add_delta(merged, target, _lora_delta(lora_a, lora_b, scale_of(lora_a.shape[0])))
         return merged.to(orig_dtype)
 
     merged = tensor.clone()  # a fused [E, ...] experts tensor: merge one expert at a time
     for expert, expert_applications in sorted(by_expert.items()):
         work = merged[expert].to(torch.float32, copy=True)
         for target, lora_a, lora_b, _ in expert_applications:
-            _add_delta(work, target, _lora_delta(lora_a, lora_b, scaling))
+            _add_delta(work, target, _lora_delta(lora_a, lora_b, scale_of(lora_a.shape[0])))
         merged[expert] = work.to(orig_dtype)
     return merged
 
@@ -460,10 +467,17 @@ def _merge_tensor(
 _MERGEABLE_DTYPES = {"F16", "BF16", "F32", "F64"}
 
 
-def _lora_scaling(adapter_config: dict) -> float:
+def _lora_scaling(adapter_config: dict) -> float | Callable[[int], float]:
+    """alpha / r (RS-LoRA: alpha / sqrt(r)). With a PEFT ``rank_pattern`` the modules it names have their own rank
+    and one ``lora_alpha``: the factor is then a function of each pair's own rank (its lora_A rows)."""
     lora_alpha = adapter_config["lora_alpha"]
     lora_rank = adapter_config["r"]
-    if adapter_config.get("use_rslora", False):
+    rslora = adapter_config.get("use_rslora", False)
+    if adapter_config.get("alpha_pattern"):
+        raise AdapterMergeError("adapter_config alpha_pattern is not supported")
+    if adapter_config.get("rank_pattern"):
+        return lambda rank: lora_alpha / (math.sqrt(rank) if rslora else rank)
+    if rslora:
         return lora_alpha / math.sqrt(lora_rank)
     return lora_alpha / lora_rank
 

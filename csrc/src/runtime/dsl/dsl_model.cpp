@@ -1595,6 +1595,7 @@ DslModel::DslModel(const PretrainedConfig& config,
                 layer >= mModelConfig.NumLayers)
                 continue;
             for (const auto& target : info.lora_targets) {
+                if (target.name == "shared_gate") wm.shared_gate_target = true;
                 const int li = modules::linear_target_index(target.name, target.grouped);
                 if (li >= 0) {
                     if (info.shape.size() != 2)
@@ -1666,6 +1667,7 @@ DslModel::DslModel(const PretrainedConfig& config,
         gm.per_layer_dims = mRuntimeConfig.per_layer_dims;
         gm.attention_shapes = wm.attention_shapes;
         gm.linear_shapes = wm.linear_shapes;
+        gm.shared_gate_target = wm.shared_gate_target;
         gm.layer_has_dense_mlp = mRuntimeConfig.layer_has_dense_mlp;
         gm.layer_has_moe = mRuntimeConfig.layer_has_moe;
         if (mIsMoEModel && mModelConfig.moe_config.has_value()) {

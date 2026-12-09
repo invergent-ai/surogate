@@ -537,3 +537,32 @@ def test_quantized_targets_are_refused(tmp_path):
     with pytest.raises(AdapterMergeError, match="F8_E4M3"):
         merge_adapter(str(base_dir), str(tmp_path / "adapter"), str(tmp_path / "out"))
     assert not (tmp_path / "out").exists()
+
+
+def test_rank_pattern_scales_each_module_by_its_own_rank(tmp_path):
+    """A PEFT rank_pattern (the trainer's expert_rank export) gives some modules their own rank under one lora_alpha:
+    each delta is alpha over that module's rank, not over the adapter-wide r."""
+    gen = torch.Generator().manual_seed(7)
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    q_key, k_key = "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight"
+    save_file({q_key: torch.zeros(4, 3), k_key: torch.zeros(4, 3)}, str(base_dir / "model.safetensors"))
+    adapter = {**_random_pair(gen, "model.layers.0.self_attn.q_proj", 3, 4, rank=4, dtype=torch.float32),
+               **_random_pair(gen, "model.layers.0.self_attn.k_proj", 3, 4, rank=2, dtype=torch.float32)}
+    _write_adapter(tmp_path / "adapter", adapter, 4, 8, rank_pattern={"k_proj": 2})
+
+    merge_adapter(str(base_dir), str(tmp_path / "adapter"), str(tmp_path / "out"))
+
+    merged = load_file(str(tmp_path / "out" / "model.safetensors"))
+    torch.testing.assert_close(merged[q_key], _delta(adapter, "model.layers.0.self_attn.q_proj", 8 / 4))
+    torch.testing.assert_close(merged[k_key], _delta(adapter, "model.layers.0.self_attn.k_proj", 8 / 2))
+
+
+def test_alpha_pattern_is_refused(tmp_path):
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    save_file({"model.layers.0.self_attn.q_proj.weight": torch.zeros(4, 3)}, str(base_dir / "model.safetensors"))
+    _write_adapter(tmp_path / "adapter", _adapter_pair("model.layers.0.self_attn.q_proj"), 2, 4,
+                   alpha_pattern={"q_proj": 8})
+    with pytest.raises(AdapterMergeError, match="alpha_pattern"):
+        merge_adapter(str(base_dir), str(tmp_path / "adapter"), str(tmp_path / "out"))

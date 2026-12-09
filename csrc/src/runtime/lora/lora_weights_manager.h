@@ -81,6 +81,10 @@ public:
         std::vector<std::uint8_t> layer_has_dense_mlp;
         std::vector<std::uint8_t> layer_has_moe;
 
+        /// The model's shared expert declares a gate_proj LoRA target (`shared_gate`: a gated shared expert). Only then
+        /// does gate_proj adapt the shared expert's gate; an ungated shared expert has none to adapt.
+        bool shared_gate_target = false;
+
         /// dispatch-PP stage-local LoRA: this rank allocates layer l's adapters only where layer_local[l], the
         /// layers of the stages its GPU runs. Empty = every layer (replicated).
         std::vector<std::uint8_t> layer_local;

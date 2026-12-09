@@ -243,12 +243,13 @@ void ModularLoRAWeightsManager::allocate_block_weights(int layer_idx) {
         }
 
         if (use_shared_expert) {
-            const bool has_shared_lora = mConfig.lora_config.applies_to_gate() || mConfig.lora_config.applies_to_up() ||
-                                         mConfig.lora_config.applies_to_down();
+            const bool shared_gate = mConfig.lora_config.applies_to_gate() && mConfig.shared_gate_target;
+            const bool has_shared_lora =
+                shared_gate || mConfig.lora_config.applies_to_up() || mConfig.lora_config.applies_to_down();
             if (has_shared_lora) {
                 master.moe.shared.emplace();
                 work.moe.shared.emplace();
-                if (mConfig.lora_config.applies_to_gate()) {
+                if (shared_gate) {
                     master.moe.shared->gate.emplace();
                     work.moe.shared->gate.emplace();
                     allocate_layer_weights(*master.moe.shared->gate,
@@ -900,7 +901,7 @@ std::size_t ModularLoRAWeightsManager::num_parameters() const {
         per_layer += per_expert * E;
 
         if (use_shared_expert) {
-            if (mConfig.lora_config.applies_to_gate()) per_layer += r * C + shared_D * r;
+            if (mConfig.lora_config.applies_to_gate() && mConfig.shared_gate_target) per_layer += r * C + shared_D * r;
             if (mConfig.lora_config.applies_to_up()) per_layer += r * C + shared_D * r;
             if (mConfig.lora_config.applies_to_down()) per_layer += r * shared_D + C * r;
         }

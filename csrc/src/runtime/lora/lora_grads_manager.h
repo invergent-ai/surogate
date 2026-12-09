@@ -69,6 +69,9 @@ public:
         std::vector<std::uint8_t> layer_has_dense_mlp;
         std::vector<std::uint8_t> layer_has_moe;
 
+        /// Mirrors ModularLoRAWeightsManager::Config::shared_gate_target.
+        bool shared_gate_target = false;
+
         /// dispatch-PP stage-local LoRA: gradient buffers for layer l only where layer_local[l] (mirrors the
         /// weights manager). Empty = every layer.
         std::vector<std::uint8_t> layer_local;
