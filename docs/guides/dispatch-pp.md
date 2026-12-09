@@ -92,7 +92,9 @@ lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_p
 With `SUROGATE_DISPATCH_LORA_LOCAL=1` (the default under dispatch-PP), each GPU allocates, trains and
 checkpoints only the adapters of the stages it runs (stage `s` on GPU `s % gpus`). Replicated LoRA
 (`0`) keeps every layer's adapter on every GPU, collects every stage's gradients on GPU 0, runs the
-optimizer there and copies the weights back to all GPUs through the host.
+optimizer there and copies the weights back to all GPUs through the host. Its checkpoint holds one shared
+optimizer-state file, which every GPU reads back on resume: GPU 0 writes it alone while only GPU 0 holds optimizer
+state, and every GPU takes part once all of them hold it (after such a resume).
 
 - **What it saves.** Adapter weights, gradients and optimizer state for the other GPUs' layers, plus the
   host round trip on every step. On Qwen3.5-35B-A3B at 131k with expert LoRA (8× RTX 5090), the peak per
@@ -337,7 +339,9 @@ for step_idx, batch in enumerate(batches):
 - **A pipeline that leaves is noticed at once.** The rendezvous connections stay open as a liveness link,
   owned by the trainer. NCCL's abort sends nothing to the peers, and its shared-memory, peer-to-peer and
   InfiniBand paths do not report a peer that left, but a closed socket does. Every wait polls NCCL's errors,
-  the link and a timeout. A link that goes silent ends by TCP keepalive.
+  the link and a timeout. A link that goes silent ends by TCP keepalive. Over shared memory a peer that has
+  already left can still complete an exchange with its last posted data, so an exchange that finishes after a
+  peer's link closed is refused too: the error says the other pipeline left.
 - **Timeouts.** `SUROGATE_DPP_DP_TIMEOUT_S` (default 3600 s, `0` = none) bounds each wait on the peers.
   `SUROGATE_DPP_DP_BARRIER_TIMEOUT_S` (default 4 × that) bounds the first exchange of an apply, which also
   waits for the slowest pipeline. `setup` takes them as `timeout_s` and `barrier_timeout_s`.

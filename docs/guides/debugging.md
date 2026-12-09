@@ -116,6 +116,33 @@ surogate tokenize config.yaml --debug
 
 It prints each token next to its label, so you can confirm that the right spans are ignored.
 
+### A multi-GPU step that stalls
+
+The trainer runs one worker thread per GPU. When the waiting main thread sees no progress for 45 s, it prints
+`MultiGPUPyTrainer: no progress on GPU <g> for 45s; poking workers (lost-wakeup recovery)` and pokes the workers
+with `SIGUSR2`, which wakes a worker that missed a wakeup. With that poke it also writes a stall dump to stderr:
+which phase each worker is in, then each worker's native backtrace.
+
+```
+[stall-dump] no progress for 45s; worker phases:
+[stall-dump]   worker 0 tid 12345: backward-unit stage 3 unit 7 window 12 for 51.2 s
+...
+[stall-dump] backtrace of thread 12345:
+/path/to/libsurogate-common.so(+0x1a2b3c)[0x7f...]
+```
+
+- **Phases.** Dispatch-PP work items report `logprob-unit`, `forward-unit`, `backward-unit`, `backward-reforward`,
+  `chunk-snapshot-save`, `chunk-snapshot-restore` and `idle`, with the stage, unit and window they are on. Other
+  work items still get a backtrace.
+- **Long phases.** A dump also fires when one worker stays in a non-idle phase longer than
+  `SUROGATE_DPP_STALL_DUMP_S` seconds (default 300; a value of 0 or less means the default), even while the other
+  workers make progress. That variable is also the shortest interval between two dumps.
+- **Symbols.** The frame lines are `<object>(+0x<offset>)[0x<pc>]`. Recover a function and line offline with
+  `addr2line -e <object> <offset>`.
+- **No frames.** `SUROGATE_STALL_BACKTRACES=0` keeps the poke for the lost-wakeup recovery but writes no frames.
+
+The dump reads only the workers' state; what the trainer computes does not change.
+
 ### Checkpoint loading on network or FUSE storage
 
 When GPUDirect Storage (cuFile) is available, weights are read through it. It needs the

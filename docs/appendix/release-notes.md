@@ -34,6 +34,9 @@ Merged on `main` after 1.5.18; they ship in the next release.
 
 - **Data parallelism across pipelines.** Several dispatch-PP pipelines, typically one per host, sum their LoRA gradients at every optimizer apply and apply the same update, with checked setup and steps, a liveness link and timeouts. See [Data parallelism across pipelines](../guides/dispatch-pp.md#data-parallelism-across-pipelines). ([#414](https://github.com/invergent-ai/surogate/pull/414))
 - **Stage-local grad norms are summed in a fixed order**, on the host, so the clip does not depend on the NCCL topology. ([#414](https://github.com/invergent-ai/surogate/pull/414))
+- **LoRA checkpoints of replicated adapters on several GPUs no longer crash.** With `SUROGATE_DISPATCH_LORA_LOCAL=0` only GPU 0 holds optimizer state, and the save crashed in a write every GPU had to join. GPU 0 now writes the shared file alone; any other split of the state is refused. See [Stage-local LoRA](../guides/dispatch-pp.md#stage-local-lora). ([#422](https://github.com/invergent-ai/surogate/pull/422))
+- **An exchange a departed pipeline completed is refused.** Over shared memory, a pipeline that has already left can still complete an exchange with its last data; data parallelism across pipelines now refuses it and reports that the other pipeline left. See [Failures and timeouts](../guides/dispatch-pp.md#failures-and-timeouts). ([#422](https://github.com/invergent-ai/surogate/pull/422))
+- **Stall dumps.** When the trainer's workers make no progress for 45 s, or one stays in a phase longer than `SUROGATE_DPP_STALL_DUMP_S` (default 300 s), the trainer prints each worker's phase and native backtrace to stderr. See [A multi-GPU step that stalls](../guides/debugging.md#a-multi-gpu-step-that-stalls). ([#423](https://github.com/invergent-ai/surogate/pull/423))
 
 ### Training fixes
 
