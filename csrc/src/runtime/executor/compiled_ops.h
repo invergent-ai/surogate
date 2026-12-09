@@ -941,7 +941,7 @@ private:
     /// reverse d-tail carry.
     struct ChunkConvState {
         void* tails = nullptr;     ///< [(num_chunks+1) * elems] input dtype
-        void* d_tail = nullptr;    ///< [elems]
+        void* d_tail = nullptr;    ///< [elems] FP32 (the reverse carry; ops/mamba_conv1d.cpp)
         std::size_t elems = 0;     ///< B*conv_dim*(kernel-1)
         ETensorDType dtype = ETensorDType::BF16;
     };

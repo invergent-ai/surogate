@@ -1059,6 +1059,108 @@ void mamba_causal_conv1d_backward(Tensor& dx,
 }
 
 // -----------------------------------------------------------------------------
+// Chunked-sequence convolution carry in FP32
+// -----------------------------------------------------------------------------
+// Under chunked-sequence training each window's convolution reads the previous window's last kernel-1 inputs (the
+// extended-input trick, ops/mamba_conv1d.cpp). Its backward hands the gradient with respect to those inputs to the
+// previous window. These kernels keep that carry in FP32: the tail gradient is computed from the window's extended
+// input with the dense kernel's arithmetic (fp32 tap chain, SiLU backward as (dout * sigmoid) * (1 + y * (1 -
+// sigmoid))), and the previous window adds it to its input gradient with a single rounding.
+
+namespace {
+
+template <typename T>
+__global__ void conv1d_chunk_tail_grad_kernel(float* d_tail, const T* x_ext, const T* weight, const T* dout_ext,
+                                              long rows, int Tlen, int conv_dim, int kernel, bool silu) {
+    const int km1 = kernel - 1;
+    const long idx = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * km1) return;
+    const long row = idx / km1;
+    const int s = static_cast<int>(idx % km1);
+    const T* x = x_ext + row * Tlen;
+    const T* dout = dout_ext + row * Tlen;
+    const T* w = weight + (row % conv_dim) * kernel;
+    auto grad = [&](int r) {
+        float value = to_float(dout[r]);
+        if (silu) {
+            float y = 0.f;
+            for (int j = 0; j < kernel; ++j) {
+                const int source = r - kernel + 1 + j;
+                y += to_float(w[j]) * (source >= 0 ? to_float(x[source]) : 0.f);
+            }
+            const float sigmoid = 1.0f / (1.0f + expf(-y));
+            value = value * sigmoid * (1.0f + y * (1.0f - sigmoid));
+        }
+        return value;
+    };
+    // Outputs before column kernel-1 belong to the previous window (their dout_ext columns are zero): skipped.
+    float dx = 0.f;
+    for (int j = 0; j < kernel; ++j) {
+        const int dest = s + kernel - 1 - j;
+        if (dest >= km1 && dest < Tlen) dx += to_float(w[j]) * grad(dest);
+    }
+    d_tail[idx] = dx;
+}
+
+template <typename T>
+__global__ void conv1d_chunk_add_carry_kernel(T* dx, const float* carry, long rows, int T_len, int km1) {
+    const long idx = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * km1) return;
+    const long row = idx / km1;
+    const int j = static_cast<int>(idx % km1);
+    T* dst = dx + row * T_len + (T_len - km1) + j;
+    *dst = from_float<T>(to_float(*dst) + carry[idx]);
+}
+
+}  // namespace
+
+void mamba_conv1d_chunk_tail_grad(float* d_tail,
+                                  const Tensor& x_ext,
+                                  const Tensor& weight,
+                                  const Tensor& dout_ext,
+                                  int B,
+                                  int Tlen,
+                                  int conv_dim,
+                                  int kernel,
+                                  bool silu,
+                                  cudaStream_t stream) {
+    if (kernel < 2) return;
+    if (x_ext.DType != weight.DType || x_ext.DType != dout_ext.DType) {
+        throw std::logic_error("mamba_conv1d_chunk_tail_grad: x_ext, weight and dout_ext must share a dtype");
+    }
+    if (Tlen < kernel - 1) throw std::logic_error("mamba_conv1d_chunk_tail_grad: window shorter than the tail");
+    const long rows = static_cast<long>(B) * conv_dim;
+    const long n = rows * (kernel - 1);
+    auto launch = [&]<typename D>() {
+        conv1d_chunk_tail_grad_kernel<D><<<div_up(n, 256), 256, 0, stream>>>(
+            d_tail, reinterpret_cast<const D*>(x_ext.Data), reinterpret_cast<const D*>(weight.Data),
+            reinterpret_cast<const D*>(dout_ext.Data), rows, Tlen, conv_dim, kernel, silu);
+    };
+    if (x_ext.DType == ETensorDType::BF16) launch.template operator()<nv_bfloat16>();
+    else if (x_ext.DType == ETensorDType::FP16) launch.template operator()<half>();
+    else if (x_ext.DType == ETensorDType::FP32) launch.template operator()<float>();
+    else throw std::logic_error("mamba_conv1d_chunk_tail_grad: unsupported dtype");
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void mamba_conv1d_chunk_add_carry(Tensor& dx, const float* carry, int B, int T, int conv_dim, int kernel,
+                                  cudaStream_t stream) {
+    if (kernel < 2) return;
+    if (T < kernel - 1) throw std::logic_error("mamba_conv1d_chunk_add_carry: window shorter than the tail");
+    const long rows = static_cast<long>(B) * conv_dim;
+    const long n = rows * (kernel - 1);
+    auto launch = [&]<typename D>() {
+        conv1d_chunk_add_carry_kernel<D><<<div_up(n, 256), 256, 0, stream>>>(reinterpret_cast<D*>(dx.Data), carry,
+                                                                              rows, T, kernel - 1);
+    };
+    if (dx.DType == ETensorDType::BF16) launch.template operator()<nv_bfloat16>();
+    else if (dx.DType == ETensorDType::FP16) launch.template operator()<half>();
+    else if (dx.DType == ETensorDType::FP32) launch.template operator()<float>();
+    else throw std::logic_error("mamba_conv1d_chunk_add_carry: unsupported dtype");
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// -----------------------------------------------------------------------------
 // Selective scan wrappers
 // -----------------------------------------------------------------------------
 

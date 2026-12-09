@@ -171,10 +171,12 @@ void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
     }
 
     if (sequence_chunk_active() && kernel > 1) {
-        // Mirror of the forward's extended-input trick. dx_ext[0:K-1] is the
-        // gradient w.r.t. the previous chunk's tail — handed backward via the
-        // d_tail carry (chunks run last-to-first); the incoming carry adds
-        // into this chunk's last K-1 input-gradient columns.
+        // Mirror of the forward's extended-input trick. The gradient w.r.t. the
+        // previous chunk's tail (dx_ext[0:K-1]) is handed backward via the
+        // d_tail carry (chunks run last-to-first), in FP32: it is recomputed
+        // from x_ext / dout_ext by mamba_conv1d_chunk_tail_grad, and the
+        // incoming carry adds into this chunk's last K-1 input-gradient
+        // columns with one rounding (mamba_conv1d_chunk_add_carry).
         const int Km1 = kernel - 1;
         const std::size_t es = get_dtype_size(x.DType);
         auto& cst = chunk_conv_state(static_cast<long>(B) * conv_dim * Km1, x.DType, op_layer_idx(op));
@@ -194,6 +196,8 @@ void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
                                      cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(x_ext.Data) + Km1 * es, (T + Km1) * es, x.Data, T * es,
                                      T * es, rows, cudaMemcpyDeviceToDevice, stream));
+        // Zero output gradients over the tail columns: the backward kernel's dweight / dbias must not count the
+        // previous window's outputs (mamba_conv1d_chunk_tail_grad skips those columns by itself).
         CUDA_CHECK(cudaMemsetAsync(dout_ext.Data, 0, dout_ext.nelem() * es, stream));
         CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(dout_ext.Data) + Km1 * es, (T + Km1) * es, d_out.Data,
                                      T * es, T * es, rows, cudaMemcpyDeviceToDevice, stream));
@@ -211,17 +215,12 @@ void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
                                      stream);
         CUDA_CHECK(cudaMemcpy2DAsync(dx.Data, T * es, static_cast<std::byte*>(dx_ext.Data) + Km1 * es, (T + Km1) * es,
                                      T * es, rows, cudaMemcpyDeviceToDevice, stream));
-        // Add the incoming carry (next chunk's tail gradient) into this
-        // chunk's last K-1 columns via a zero-padded contiguous helper.
-        Tensor carry_pad = mRunState.temp_alloc(x.DType, {B, conv_dim, T}, "mamba_conv1d_carry_pad");
-        mTemps.push_back(carry_pad);
-        CUDA_CHECK(cudaMemsetAsync(carry_pad.Data, 0, carry_pad.nelem() * es, stream));
-        CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(carry_pad.Data) + (T - Km1) * es, T * es, cst.d_tail,
-                                     Km1 * es, Km1 * es, rows, cudaMemcpyDeviceToDevice, stream));
-        vector_add_sr(dx, dx, carry_pad, 1.0f, dx.nelem(), 0, stream);
+        // Add the incoming FP32 carry (next chunk's tail gradient) into this
+        // chunk's last K-1 columns.
+        mamba_conv1d_chunk_add_carry(dx, static_cast<const float*>(cst.d_tail), B, T, conv_dim, kernel, stream);
         // Emit the new carry AFTER consuming the old one (same stream).
-        CUDA_CHECK(cudaMemcpy2DAsync(cst.d_tail, Km1 * es, dx_ext.Data, (T + Km1) * es, Km1 * es, rows,
-                                     cudaMemcpyDeviceToDevice, stream));
+        mamba_conv1d_chunk_tail_grad(static_cast<float*>(cst.d_tail), x_ext, weight, dout_ext, B, T + Km1, conv_dim,
+                                     kernel, silu, stream);
         store_tensor(op.outputs[0], dx);
         store_tensor(op.outputs[1], dweight_fp32);
         if (op.outputs.size() > 2 && has_dbias) {
