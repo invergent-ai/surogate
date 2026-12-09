@@ -4,6 +4,8 @@ Here is what changed in each Surogate Engine release, newest first.
 
 The full list of changes in every release is on the [GitHub Releases](https://github.com/invergent-ai/surogate/releases) page.
 
+<!-- releases -->
+
 ## December 6, 2026: Surogate Engine 1.5.18
 
 ### Training on images
