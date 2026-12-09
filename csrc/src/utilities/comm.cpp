@@ -18,8 +18,11 @@
 #include <future>
 #include <thread>
 #include <barrier>
+#include <cerrno>
+#include <ctime>
 #include <execinfo.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <nccl.h>
@@ -1848,6 +1851,10 @@ std::size_t watchdog_heartbeat() {
 }
 
 namespace {
+// The poke handler touches these atomics: they must be lock-free to be async-signal-safe.
+static_assert(std::atomic<int>::is_always_lock_free && std::atomic<long>::is_always_lock_free &&
+              std::atomic<std::int64_t>::is_always_lock_free);
+
 struct PhaseSlot {
     std::atomic<int> phase{-1};  // -1: never reported
     std::atomic<int> stage{-1};
@@ -1855,16 +1862,35 @@ struct PhaseSlot {
     std::atomic<int> window{-1};
     std::atomic<long> tid{0};
     std::atomic<std::int64_t> since_ns{0};
-    std::atomic<int> answered{0};  // the last backtrace request this worker's thread answered
 };
 PhaseSlot g_phase_slots[kMaxPhaseWorkers];
-// The current backtrace request id (0: none). A worker thread found in the phase table answers each request once even
-// if it is poked repeatedly; a thread not in the table answers every poke while a request is pending.
+// The current backtrace request id (0: none) and when it was made (CLOCK_MONOTONIC ns). A request is answered on the
+// pokes that follow it within kRequestLifetimeNs; later pokes (e.g. the next lost-wakeup poke) write nothing.
 std::atomic<int> g_backtrace_request{0};
-// Serialises the handlers' output: the workers are poked back to back and would interleave their writes. A spin on a
-// lock-free flag is safe here (the holder is another thread inside the same short handler; SIGUSR2 stays blocked
-// while its own handler runs, so a thread never waits for itself).
+std::atomic<std::int64_t> g_backtrace_request_ns{0};
+constexpr std::int64_t kRequestLifetimeNs = 60LL * 1000000000LL;
+// Which request each poked thread answered last, keyed by thread id: every thread (in the phase table or not) answers
+// each request once, however often it is poked. Slots are claimed by compare-exchange on tid 0 and never freed; once
+// all are taken, an unknown thread answers every poke while a request is pending.
+struct AnswerSlot {
+    std::atomic<long> tid{0};
+    std::atomic<int> answered{0};
+};
+constexpr int kMaxAnswerSlots = 256;
+AnswerSlot g_answer_slots[kMaxAnswerSlots];
+// Serialises the handlers' output: the workers are poked back to back and would interleave their writes. The wait is
+// bounded (kOutputLockWaitNs): the holder resolves symbols in backtrace_symbols_fd, which takes the dynamic loader's
+// lock, and a poked thread may hold that lock (inside dlopen / dlsym) while it waits here. After the bound the waiter
+// writes without the lock (its lines may interleave; nothing deadlocks). SIGUSR2 stays blocked while its own handler
+// runs, so a thread never waits for itself.
 std::atomic_flag g_backtrace_lock = ATOMIC_FLAG_INIT;
+constexpr long kOutputLockWaitNs = 1000000000L;
+
+// Thread id, cached per thread (set_worker_phase runs per stage-unit; never called from the handler).
+long cached_tid() {
+    thread_local const long tid = static_cast<long>(::syscall(SYS_gettid));
+    return tid;
+}
 
 std::int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1887,27 +1913,57 @@ void write_long(int fd, long v) {
     (void)!::write(fd, out, static_cast<std::size_t>(n));
 }
 
-void poke_handler(int) {
-    // Async-signal-safe only: lock-free atomics, write(2), backtrace (warmed up in install_poke_handler).
-    const int request = g_backtrace_request.load(std::memory_order_acquire);
-    if (request == 0) return;
-    const long tid = static_cast<long>(::syscall(SYS_gettid));
-    for (auto& slot : g_phase_slots) {
-        if (slot.tid.load(std::memory_order_relaxed) == tid) {
-            if (slot.answered.exchange(request, std::memory_order_acq_rel) == request) return;
-            break;
+// True if thread `tid` already answered `request` (and records that it answers it now otherwise). Lock-free.
+bool already_answered(long tid, int request) {
+    for (auto& slot : g_answer_slots) {
+        long owner = slot.tid.load(std::memory_order_acquire);
+        if (owner == 0) {
+            if (!slot.tid.compare_exchange_strong(owner, tid, std::memory_order_acq_rel) && owner != tid) continue;
+        } else if (owner != tid) {
+            continue;
         }
+        return slot.answered.exchange(request, std::memory_order_acq_rel) == request;
+    }
+    return false;  // table full: answer every poke
+}
+
+std::int64_t monotonic_ns() {  // clock_gettime is async-signal-safe (std::chrono is not guaranteed to be)
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+void poke_handler(int) {
+    // Async-signal-safe only: lock-free atomics, clock_gettime, write(2), backtrace (warmed up in install_poke_handler).
+    const int saved_errno = errno;  // the interrupted code may be about to read errno
+    const int request = g_backtrace_request.load(std::memory_order_acquire);
+    if (request == 0 ||
+        monotonic_ns() - g_backtrace_request_ns.load(std::memory_order_acquire) > kRequestLifetimeNs) {
+        errno = saved_errno;
+        return;
+    }
+    const long tid = static_cast<long>(::syscall(SYS_gettid));
+    if (already_answered(tid, request)) {
+        errno = saved_errno;
+        return;
     }
     void* frames[64];
     const int n = ::backtrace(frames, 64);
+    bool locked = true;
+    const std::int64_t start = monotonic_ns();
     while (g_backtrace_lock.test_and_set(std::memory_order_acquire)) {
+        if (monotonic_ns() - start > kOutputLockWaitNs) {
+            locked = false;
+            break;
+        }
     }
     static const char head[] = "[stall-dump] backtrace of thread ";
     (void)!::write(2, head, sizeof(head) - 1);
     write_long(2, tid);
     (void)!::write(2, ":\n", 2);
     ::backtrace_symbols_fd(frames, n, 2);
-    g_backtrace_lock.clear(std::memory_order_release);
+    if (locked) g_backtrace_lock.clear(std::memory_order_release);
+    errno = saved_errno;
 }
 }  // namespace
 
@@ -1930,9 +1986,30 @@ void set_worker_phase(int worker, WorkerPhase phase, int stage, int unit, int wi
     slot.stage.store(stage, std::memory_order_relaxed);
     slot.unit.store(unit, std::memory_order_relaxed);
     slot.window.store(window, std::memory_order_relaxed);
-    slot.tid.store(static_cast<long>(::syscall(SYS_gettid)), std::memory_order_relaxed);
+    slot.tid.store(cached_tid(), std::memory_order_relaxed);
     slot.since_ns.store(now_ns(), std::memory_order_relaxed);
     slot.phase.store(static_cast<int>(phase), std::memory_order_release);
+}
+
+void reset_worker_phases() {
+    for (auto& slot : g_phase_slots) {
+        slot.phase.store(-1, std::memory_order_relaxed);
+        slot.stage.store(-1, std::memory_order_relaxed);
+        slot.unit.store(-1, std::memory_order_relaxed);
+        slot.window.store(-1, std::memory_order_relaxed);
+        slot.tid.store(0, std::memory_order_relaxed);
+        slot.since_ns.store(0, std::memory_order_relaxed);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+double stall_dump_interval_s() {
+    static const double interval = [] {
+        const char* env = std::getenv("SUROGATE_DPP_STALL_DUMP_S");
+        const double v = env ? std::atof(env) : 300.0;
+        return v > 0.0 ? v : 300.0;
+    }();
+    return interval;
 }
 
 double oldest_worker_phase_age() {
@@ -1964,6 +2041,7 @@ void dump_worker_phases(std::FILE* out, const char* why) {
 
 void request_worker_backtraces() {
     install_poke_handler();
+    g_backtrace_request_ns.store(monotonic_ns(), std::memory_order_release);
     g_backtrace_request.fetch_add(1, std::memory_order_acq_rel);
 }
 

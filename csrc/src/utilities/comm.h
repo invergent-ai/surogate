@@ -47,11 +47,22 @@ constexpr int kMaxPhaseWorkers = 64;
 const char* worker_phase_name(WorkerPhase phase);
 /// Records worker `worker`'s current phase (worker = GPU index; ignored outside [0, kMaxPhaseWorkers)).
 void set_worker_phase(int worker, WorkerPhase phase, int stage = -1, int unit = -1, int window = -1);
+/// Clears the phase table (a new trainer: no phase of an earlier one, e.g. one left by an exception, is reported).
+void reset_worker_phases();
+/// Sets the worker's phase to Idle when it goes out of scope, also when the work item throws.
+struct WorkerPhaseIdleGuard {
+    int worker;
+    ~WorkerPhaseIdleGuard() { set_worker_phase(worker, WorkerPhase::Idle); }
+};
+/// SUROGATE_DPP_STALL_DUMP_S (default 300 s; values <= 0 mean the default): the shortest interval between two stall
+/// dumps, and the phase length after which a worker counts as stuck.
+double stall_dump_interval_s();
 /// Seconds since the oldest non-idle worker entered its phase (0 when every worker is idle).
 double oldest_worker_phase_age();
 /// Writes one line per worker that ever reported (phase, stage, unit, window, thread id, age) to `out`.
 void dump_worker_phases(std::FILE* out, const char* why);
-/// The next SIGUSR2 each poked thread receives writes that thread's backtrace to stderr (once per request).
+/// The next SIGUSR2 each poked thread receives writes that thread's backtrace to stderr (once per request and thread;
+/// a request is answered for 60 s after it is made).
 void request_worker_backtraces();
 /// Installs the SIGUSR2 handler the pokes use: no SA_RESTART (a blocking call returns EINTR and re-checks its
 /// condition), and the backtrace dump while a request is pending. Idempotent.

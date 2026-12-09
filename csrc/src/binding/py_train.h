@@ -697,9 +697,10 @@ private:
     [[noreturn]] void rethrow_worker_crash();
     void wait_gpu(int gpu);
     // Stall diagnostics for the waiting loops of run_work / wait_gpu (comm.h WorkerPhase): print the worker phase table
-    // and ask every worker for a native backtrace, at most once per SUROGATE_DPP_STALL_DUMP_S (default 300 s) unless
-    // `force`. Called on a 45 s no-progress window and when one worker stays in one phase longer than that interval.
-    void diagnose_stall(const char* why, bool force);
+    // and ask every worker for a native backtrace (written on the next poke), at most once per SUROGATE_DPP_STALL_DUMP_S
+    // (default 300 s). Returns false when rate-limited (nothing printed, no new request). Called on a 45 s no-progress
+    // window and when one worker stays in one phase longer than that interval.
+    bool diagnose_stall(const char* why);
     void check_long_phase(std::chrono::steady_clock::time_point& last_check);
     std::chrono::steady_clock::time_point mLastStallDump{};
 

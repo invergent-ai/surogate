@@ -233,6 +233,7 @@ MultiGPUPyTrainer::MultiGPUPyTrainer(int ngpus,
     }
     mContexts.resize(ngpus);
     init_async_slots(ngpus);
+    ::surogate::reset_worker_phases();  // no phase of an earlier trainer in this process is reported
     mThreads =
         NCCLCommunicator::launch_communicators(ngpus, memcpy_all_gather, memcpy_send_recv, [&](NCCLCommunicator& comm) {
             try {
@@ -309,6 +310,7 @@ MultiGPUPyTrainer::MultiGPUPyTrainer(int ngpus,
 
     mContexts.resize(ngpus);
     init_async_slots(ngpus);
+    ::surogate::reset_worker_phases();  // no phase of an earlier trainer in this process is reported
     mThreads = NCCLCommunicator::launch_communicators_multinode(ngpus,
                                                                 node_rank,
                                                                 num_nodes,
@@ -2256,7 +2258,7 @@ void MultiGPUPyTrainer::wait_gpu(int gpu) {
                     "(lost-wakeup recovery)\n",
                     gpu);
             fflush(stderr);
-            diagnose_stall("no progress for 45s", /*force=*/false);
+            diagnose_stall("no progress for 45s");
             mThreads->poke_workers();
             last_progress = std::chrono::steady_clock::now();
         }
@@ -2265,37 +2267,28 @@ void MultiGPUPyTrainer::wait_gpu(int gpu) {
     }
 }
 
-void MultiGPUPyTrainer::diagnose_stall(const char* why, bool force) {
-    static const double interval = [] {
-        const char* env = std::getenv("SUROGATE_DPP_STALL_DUMP_S");
-        const double v = env ? std::atof(env) : 300.0;
-        return v > 0.0 ? v : 300.0;
-    }();
+bool MultiGPUPyTrainer::diagnose_stall(const char* why) {
     const auto now = std::chrono::steady_clock::now();
-    if (!force && mLastStallDump.time_since_epoch().count() != 0 &&
-        std::chrono::duration<double>(now - mLastStallDump).count() < interval)
-        return;
+    if (mLastStallDump.time_since_epoch().count() != 0 &&
+        std::chrono::duration<double>(now - mLastStallDump).count() < ::surogate::stall_dump_interval_s())
+        return false;
     mLastStallDump = now;
     ::surogate::dump_worker_phases(stderr, why);
     // The next poke makes every worker write its backtrace (comm.cpp poke handler).
     ::surogate::request_worker_backtraces();
+    return true;
 }
 
 void MultiGPUPyTrainer::check_long_phase(std::chrono::steady_clock::time_point& last_check) {
-    static const double interval = [] {
-        const char* env = std::getenv("SUROGATE_DPP_STALL_DUMP_S");
-        const double v = env ? std::atof(env) : 300.0;
-        return v > 0.0 ? v : 300.0;
-    }();
     const auto now = std::chrono::steady_clock::now();
     if (now - last_check < std::chrono::seconds(5)) return;
     last_check = now;
     // A worker in one phase this long while the others may still tick the heartbeat: the no-progress window above
-    // never opens, so dump here (a stuck stage-unit, a snapshot copy, a re-forward that does not end).
-    if (::surogate::oldest_worker_phase_age() > interval) {
-        diagnose_stall("a worker has been in one phase longer than SUROGATE_DPP_STALL_DUMP_S", /*force=*/false);
+    // never opens, so dump here (a stuck stage-unit, a snapshot copy, a re-forward that does not end). Poke only with
+    // a fresh request: a rate-limited check neither prints nor interrupts the workers.
+    if (::surogate::oldest_worker_phase_age() > ::surogate::stall_dump_interval_s() &&
+        diagnose_stall("a worker has been in one phase longer than SUROGATE_DPP_STALL_DUMP_S"))
         mThreads->poke_workers();
-    }
 }
 
 /**
@@ -2369,7 +2362,7 @@ void MultiGPUPyTrainer::run_work(std::function<void(sThreadContext& ctx)> work, 
         } else if (std::chrono::steady_clock::now() - last_progress > std::chrono::seconds(45)) {
             fprintf(stderr, "MultiGPUPyTrainer: no worker progress for 45s; poking workers (lost-wakeup recovery)\n");
             fflush(stderr);
-            diagnose_stall("no progress for 45s", /*force=*/false);
+            diagnose_stall("no progress for 45s");
             mThreads->poke_workers();
             last_progress = std::chrono::steady_clock::now();
         }
@@ -3405,6 +3398,8 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
         dispatch_async(
             [this, inputs, targets, mb_stride, row_tokens, C, units, occ, num_stages, mine, orderp, fwd_outp, &los,
              &his, readyp, lp_out, am_out, keep_chunk_state](sThreadContext& ctx) {
+                // Idle again when the work item ends, also when it throws (no stale phase in a later stall dump).
+                const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->rank()};
                 auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
                 if (!model) throw std::runtime_error("dispatch_pp_forward_logprobs_multigpu: DSL model required");
                 auto* ge = model->graph_executor();
@@ -3483,7 +3478,6 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                 };
                 dpp_run_stages_interleaved(mine, *orderp, /*forward=*/true, ready, run);
                 if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);
-                ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
             },
             g);
     }
@@ -3674,6 +3668,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
             dispatch_async(
                 [this, inputs, mb_stride, row_tokens, M, C, units, occ, s, lo, hi, my_out, up_out, sin, readyp](
                     sThreadContext& ctx) {
+                    // Idle again when the work item ends, also when it throws (no stale phase in a later stall dump).
+                    const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->rank()};
                     auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
                     if (!model) throw std::runtime_error("dispatch_pp_train_step_multigpu: DSL model required");
                     auto* ge = model->graph_executor();
@@ -3722,7 +3718,6 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                         }
                     }
                     if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);
-                    ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
                 },
                 s % ngpu);
         }
@@ -3788,6 +3783,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
             dispatch_async(
                 [this, inputs, targets, custom_dloss, mb_stride, row_tokens, M, C, units, occ, num_stages, mine, orderp,
                  grad_outp, stage_inputsp, &los, &his, readyp, lpm, vtpm, reused](sThreadContext& ctx) {
+                    // Idle again when the work item ends, also when it throws (no stale phase in a later stall dump).
+                    const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->rank()};
                     auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
                     if (!model) throw std::runtime_error("dispatch_pp_train_step_multigpu: DSL model required");
                     auto* ge = model->graph_executor();
@@ -3823,7 +3820,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                             // rebuild it for windows 0 .. chunks-2 (a forward of the stage's blocks only: no head,
                             // no loss). Only the stage's own layers: the GPU may be inside another stage's row.
                             ge->zero_sequence_chunk_dkv(lo, hi);
-                            ::surogate::set_worker_phase(worker, ::surogate::WorkerPhase::SnapshotRestore, s, u, c);
+                            if (reused && chunks > 1)
+                                ::surogate::set_worker_phase(worker, ::surogate::WorkerPhase::SnapshotRestore, s, u, c);
                             const bool restored =
                                 reused && chunks > 1 && ge->restore_sequence_chunk_state(lo, hi, m, chunks);
                             for (int w = 0; !restored && w + 1 < chunks; ++w) {
@@ -3897,7 +3895,6 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                     };
                     dpp_run_stages_interleaved(mine, *orderp, /*forward=*/false, ready, run);
                     if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);
-                    ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
                 },
                 g);
         }
