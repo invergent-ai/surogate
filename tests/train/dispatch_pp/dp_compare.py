@@ -25,6 +25,11 @@ import numpy as np
 # fp32 summation-order noise of one step: the pipelines add their rows' gradients in another order than one pipeline.
 GRAD_REL = 1e-5
 LOSS_REL = 1e-5
+# Step 1 starts from the same adapter in both runs, so the update itself is compared there: the grad norm (normalized
+# by the global valid tokens, as the clip sees it) and the adapter after the step (relative to its move from theta0;
+# measured ~6e-7 on this model, 12-09).
+NORM_REL = 1e-5
+STEP1_ADAPTER_REL = 1e-4
 # F3: the other pipeline's apply fails this fast once one pipeline has failed alone (dp_worker.F3_LIMIT_S; its
 # timeout is far longer).
 F3_LIMIT_S = 120.0
@@ -115,6 +120,9 @@ def compare(shadow: Path, ref: Path, dps: list[Path], reorder: Path | None = Non
     rep["extra_digest"] = [(r.get("extra_digest_mismatch_caught"), r.get("extra_digest_equal_accepted")) for r in rd]
     rep["f3"] = [{k[3:]: r.get(k) for k in ("f3_raised", "f3_seconds", "f3_dp_active_after", "f3_expected_error",
                                            "f3_trainer_alive", "f3_error")} for r in rd]
+    rep["close_ok"] = [r.get("close_ok") for r in rd]
+    rep["f6"] = [(r.get("f6_setup"), r.get("f6_refused"), r.get("f6_dp_active_after")) for r in rd]
+    rep["f3_setup"] = [r.get("f3_setup") for r in rd]
     rep["f5"] = [{k[3:]: r.get(k) for k in ("f5_setup", "f5_raised", "f5_seconds", "f5_dp_active_after",
                                            "f5_adapter_unchanged", "f5_expected_error", "f5_error")} for r in rd]
     rep["setup_s"] = [r.get("setup_s") for r in rd]
@@ -128,6 +136,10 @@ def verdict(rep: dict) -> dict:
                                   and v["grad_tensors"][0] == max(v["grad_tensors"]) and v["grad_norm_shadow"] > 0
                                   for v in steps.values()),
         "E2_loss_same_state": all(v["loss_rel_same_state"] <= LOSS_REL for v in steps.values()),
+        "E4_step1_update": 1 in steps
+        and all(abs(n - steps[1]["grad_norm_ref"]) <= NORM_REL * abs(steps[1]["grad_norm_ref"])
+                for n in steps[1]["grad_norm_dp"])
+        and steps[1]["grad_norm_ref"] > 0 and steps[1]["traj_adapter_rel_to_drift"] <= STEP1_ADAPTER_REL,
         "S1_pipelines_bitwise": all(v["pipelines_bitwise"] and v["digests_equal"] for v in steps.values()),
         # The replay after the checkpoint load gives the same bits as the first pass, on every pipeline.
         "S2_resume": all(all(r["dp_bitwise"]) and r["pipelines_bitwise"] for r in rep["replay"].values())
@@ -141,10 +153,12 @@ def verdict(rep: dict) -> dict:
                                and f["dp_active_after"] is False and f["seconds"] is not None for f in rep["f5"])
         and len(rep["f5"]) >= 2 and F5_TIMEOUT_S <= rep["f5"][0]["seconds"] <= F5_TIMEOUT_S + F3_LIMIT_S
         and all(f["seconds"] <= F3_LIMIT_S for f in rep["f5"][1:]),
+        "C1_close": all(c is True for c in rep["close_ok"]),
+        "F6_out_of_step": all(s is True and r is True and a is False for s, r, a in rep["f6"]),
         "F4_extra_digest": all(a is True and b is True for a, b in rep["extra_digest"]),
         # One pipeline fails alone: both raise, the other one well inside its timeout, both end without data
         # parallelism and stay usable.
-        "F3_one_sided_failure": all(f["raised"] and f["expected_error"] and f["dp_active_after"] is False
+        "F3_one_sided_failure": all(s is True for s in rep["f3_setup"]) and all(f["raised"] and f["expected_error"] and f["dp_active_after"] is False
                                     and f["trainer_alive"] and f["seconds"] is not None
                                     and f["seconds"] <= F3_LIMIT_S for f in rep["f3"]),
     }

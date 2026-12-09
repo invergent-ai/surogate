@@ -37,6 +37,7 @@ struct sSegmentMemory;
 class CommunicatorThreadsPack;
 class NCCLCommunicator;
 class PairCommunicator;
+class PeerLink;
 
 //! \brief A multi-GPU trainer wrapper to be used for python bindings
 //! \details When wrapping the C++ Surogate core for Python, the  main source of difficulty is handling
@@ -337,11 +338,15 @@ public:
     // on, tears it down on this pipeline (dispatch_pp_dp_abort), so the peers fail promptly instead of waiting; the
     // trainer itself stays usable. An apply that every pipeline refuses together (their step facts differ) and a
     // failed check_sync leave it up.
+    // link_fds: connected sockets to the other pipelines, kept open from the rendezvous (ownership passes here, also
+    // when the init fails). Every wait on a peer also ends as soon as one of them closes; closing them (abort, exit)
+    // tells the peers at once, whatever NCCL transport they use.
     void dispatch_pp_dp_init(const std::vector<std::string>& nccl_ids,
                              int rank,
                              int size,
                              double timeout_s,
-                             double barrier_timeout_s = -1.0);
+                             double barrier_timeout_s = -1.0,
+                             const std::vector<int>& link_fds = {});
     // Collective teardown of the pair communicators (mid-step: dispatch_pp_dp_abort).
     void dispatch_pp_dp_close();
     // Local teardown (not collective): this pipeline leaves, every peer's next or pending exchange fails promptly,
@@ -752,7 +757,9 @@ private:
     std::vector<std::unique_ptr<PairCommunicator>> mDppDp;
     int mDppDpRank = 0;
     int mDppDpSize = 1;
-    double mDppDpBarrierTimeoutS = 0.0;  // the apply's step-totals exchange (waits for the slowest pipeline)
+    std::shared_ptr<PeerLink> mDppDpLink;  // liveness link to the other pipelines (see dispatch_pp_dp_init)
+    std::int64_t mDppDpSeq = 0;            // host-level exchanges so far (dpp_dp_header_)
+    double mDppDpBarrierTimeoutS = 0.0;  // the apply's first exchange (waits for the slowest pipeline)
     double mDppDpLastWaitS = 0.0;        // the step-totals exchange: waiting for the slowest pipeline
     double mDppDpLastReduceS = 0.0;      // the gradient-arena sums
     std::size_t mDppDpLastBytes = 0;
@@ -773,6 +780,11 @@ private:
     /// pipeline got there. A pipeline whose sums failed has torn its pairs down, so the others fail here and none of
     /// them applies the update (GPU 0's thread).
     void dpp_dp_commit_(sThreadContext& ctx);
+    /// Every host-level data-parallel call (an apply, dispatch_pp_dp_allreduce, check_sync) first agrees with the other
+    /// pipelines on a fixed-size header (kind, payload size, sequence number), so callers that went out of step are
+    /// refused on every pipeline (and data parallelism torn down) instead of pairing different exchanges.
+    enum class DppDpCall : std::int64_t { Apply = 1, Allreduce = 2, CheckSync = 3 };
+    void dpp_dp_header_(DppDpCall kind, std::int64_t n);
     /// Refuses (before any work) what cross-pipeline data parallelism cannot keep in step; tears it down first, so
     /// the peers do not wait for this pipeline.
     void dpp_dp_refuse_(const char* where);

@@ -9,9 +9,11 @@ sync check, an apply with another step index on one pipeline is refused on both 
 caller digest that differs is caught, a pipeline that fails on its own makes the other's apply fail promptly
 while both trainers stay usable, and a stalled pipeline makes the other time out clearly with no update on either.
 
-Three shapes: one GPU per pipeline (replicated adapters: the master GPU's gradients are summed), two GPUs per pipeline
-with stage-local adapters (every GPU sums its own stage's gradients with its pair), and two GPUs per pipeline with
-replicated adapters (GPU 0 collects every stage's gradients, sums them with its pair and broadcasts the update).
+Four shapes: one GPU per pipeline (replicated adapters: the master GPU's gradients are summed), two GPUs per pipeline
+with stage-local adapters (every GPU sums its own stage's gradients with its pair), two GPUs per pipeline with
+replicated adapters (GPU 0 collects every stage's gradients, sums them with its pair and broadcasts the update), and
+four GPUs per pipeline with stage-local adapters (the pipelines sit on different PCIe placements, so a reduction whose
+order followed the topology would show up as pipelines that are not bitwise equal).
 """
 
 import json
@@ -44,10 +46,16 @@ def _visible_cards():
     return cards
 
 
-def _port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def _ports(n):
+    """n distinct free ports (all held open while they are picked)."""
+    socks = [socket.socket() for _ in range(n)]
+    try:
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
 
 
 def _worker(work, gpus, cards, rank, size, port, plan, *extra, procs=None):
@@ -79,21 +87,22 @@ def _kill_all(procs):
             pass
 
 
-@pytest.mark.parametrize("gpus,replicated", [(1, False), (2, False), (2, True)],
-                         ids=["replicated-1gpu", "stage-local-2gpu", "replicated-2gpu"])
-def test_two_pipelines_match_one(tmp_path, gpus, replicated):
+@pytest.mark.parametrize("gpus,replicated,plan", [(1, False, "2,2"), (2, False, "2,2"), (2, True, "2,2"),
+                                                  (4, False, "1,1,1,1")],
+                         ids=["replicated-1gpu", "stage-local-2gpu", "replicated-2gpu", "stage-local-4gpu"])
+def test_two_pipelines_match_one(tmp_path, gpus, replicated, plan):
     cards = _visible_cards()
     if len(cards) < 2 * gpus:
         pytest.skip(f"needs CUDA_VISIBLE_DEVICES with {2 * gpus} GPUs reserved for this test")
-    plan = "2,2"
     extra = ["--replicated"] if replicated else []
     procs = []
     try:
         ref = _worker(tmp_path / "ref", gpus, cards[:gpus], 0, 1, 0, plan, *extra, procs=procs)
         assert ref.wait(1800) == 0, (tmp_path / "ref.log").read_text()[-4000:]
-        port, port2 = _port(), _port()
+        port, *rest = _ports(4)
+        more = ",".join(str(p) for p in rest)
         dps = [_worker(tmp_path / f"dp{r}", gpus, cards[r * gpus:(r + 1) * gpus], r, 2, port, plan, *extra,
-                       "--port2", str(port2), procs=procs) for r in range(2)]
+                       "--more-ports", more, procs=procs) for r in range(2)]
         for r, p in enumerate(dps):
             assert p.wait(1800) == 0, (tmp_path / f"dp{r}.log").read_text()[-4000:]
         shadow = _worker(tmp_path / "shadow", gpus, cards[:gpus], 0, 1, 0, plan, *extra, "--shadow",

@@ -9,7 +9,9 @@ update.
 What this module adds around the native calls:
 
 * ``setup``: the TCP rendezvous that hands pipeline 0's NCCL ids to the others (no shared filesystem is needed or
-  used), plus a check that every pipeline runs the same configuration fingerprint.
+  used), plus a check that every pipeline runs the same configuration fingerprint. Its connections stay open as a
+  liveness link: the trainer polls them in every wait, so a pipeline that aborts or exits is noticed at once by the
+  others whatever NCCL transport they use (TCP keepalive also ends the wait on a link that went silent).
 * ``shard_rows``: a deterministic split of a step's rows over the pipelines, balanced by tokens, that keeps the rows of
   one group (e.g. one trajectory) together.
 * ``sample_mean_dloss``: per-token loss seeds for a sample-mean objective over the GLOBAL batch.
@@ -87,14 +89,25 @@ def fingerprint(**facts) -> str:
     return hashlib.sha256(blob).hexdigest()[:16]
 
 
+def _keepalive(sock: socket.socket) -> None:
+    """A silent link (no reset, no packets) ends within ~6 min instead of only at the trainer's timeouts."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for opt, val in (("TCP_KEEPIDLE", 120), ("TCP_KEEPINTVL", 30), ("TCP_KEEPCNT", 8)):
+        if hasattr(socket, opt):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+
+
 def rendezvous(rank: int, size: int, host: str, port: int, *, n_ids: int, config_fingerprint: str = "",
-               timeout_s: float = 1800.0, generate_id=None) -> list[bytes]:
+               timeout_s: float = 1800.0, generate_id=None, keep_links: bool = False):
     """Hand pipeline 0's NCCL ids to every other pipeline over TCP; returns the ids (same list on every rank).
 
-    Pipeline 0 listens on (host, port) -- host is the address the others connect to; pipeline 0 binds it as given
-    ("" or "0.0.0.0" = every interface) -- and generates ``n_ids`` ids in its own process (the NCCL bootstrap root
-    lives in the process that generates the id). Every other pipeline connects (retrying until ``timeout_s``) and
-    sends its rank, id count and fingerprint; a mismatch is refused on both sides.
+    Pipeline 0 listens on (host, port) and generates ``n_ids`` ids in its own process (the NCCL bootstrap root lives
+    in the process that generates the id). ``host`` is pipeline 0's address as the others reach it; pipeline 0 binds
+    exactly it ("" or "0.0.0.0": every interface, pipeline 0 only). Every other pipeline connects (retrying until
+    ``timeout_s``) and sends its rank, id count and fingerprint; a mismatch is refused on every pipeline.
+
+    ``keep_links``: return ``(ids, sockets)`` with the connections left open (pipeline 0: one per other pipeline;
+    the others: the one to pipeline 0) for the trainer's liveness link (``setup``).
 
     Pipeline 0 ignores (closes) a connection that does not speak this protocol, and a second hello for a rank already
     seen replaces the first (a restarted peer). Only a real peer with another pipeline count, id count, rank range or
@@ -102,6 +115,8 @@ def rendezvous(rank: int, size: int, host: str, port: int, *, n_ids: int, config
     """
     if size < 2 or not 0 <= rank < size:
         raise ValueError(f"dispatch_pp_dp: pipeline {rank} of {size}")
+    if rank > 0 and host in ("", "0.0.0.0"):
+        raise ValueError("dispatch_pp_dp: the other pipelines need pipeline 0's address, not a wildcard")
     deadline = time.monotonic() + timeout_s
     if rank == 0:
         if generate_id is None:
@@ -112,6 +127,7 @@ def rendezvous(rank: int, size: int, host: str, port: int, *, n_ids: int, config
         srv = socket.create_server(("" if host in ("", "0.0.0.0") else host, port), reuse_port=False)
         srv.settimeout(5.0)
         seen: dict[int, socket.socket] = {}
+        kept = False
         try:
             while len(seen) < size - 1:
                 if time.monotonic() > deadline:
@@ -137,10 +153,13 @@ def rendezvous(rank: int, size: int, host: str, port: int, *, n_ids: int, config
                     problem = (f"configuration fingerprint {hello.get('fingerprint')!r} differs from pipeline 0's "
                                f"{config_fingerprint!r}")
                 if problem:
-                    try:
-                        _send_msg(conn, json.dumps({"error": problem}).encode())
-                    except OSError:
-                        pass
+                    # Tell the refused pipeline, and those already accepted, so none waits for its deadline.
+                    note = json.dumps({"error": f"pipeline {rank_seen} was refused: {problem}"}).encode()
+                    for c in [conn, *seen.values()]:
+                        try:
+                            _send_msg(c, note)
+                        except OSError:
+                            pass
                     conn.close()
                     raise RuntimeError(f"dispatch_pp_dp: refused pipeline {rank_seen}: {problem}")
                 old = seen.pop(rank_seen, None)
@@ -149,9 +168,16 @@ def rendezvous(rank: int, size: int, host: str, port: int, *, n_ids: int, config
                 seen[rank_seen] = conn
             for conn in seen.values():
                 _send_msg(conn, json.dumps({"ok": True}).encode() + b"\n" + b"".join(ids))
+            if keep_links:
+                for conn in seen.values():
+                    conn.settimeout(None)
+                    _keepalive(conn)
+                kept = True
+                return ids, [seen[r] for r in sorted(seen)]
         finally:
-            for conn in seen.values():
-                conn.close()
+            if not kept:
+                for conn in seen.values():
+                    conn.close()
             srv.close()
         return ids
     hello = json.dumps({"magic": _MAGIC.decode(), "rank": rank, "size": size, "n_ids": n_ids,
@@ -160,12 +186,15 @@ def rendezvous(rank: int, size: int, host: str, port: int, *, n_ids: int, config
         # Pipeline 0 may not listen yet, or may drop a connection (e.g. a slow hello): retry until the deadline.
         try:
             conn = socket.create_connection((host, port), timeout=10.0)
+            ok = False
             try:
                 conn.settimeout(max(60.0, deadline - time.monotonic()))
                 _send_msg(conn, hello)
                 reply = _recv_msg(conn)
+                ok = keep_links and not json.loads(reply.partition(b"\n")[0].decode()).get("error")
             finally:
-                conn.close()
+                if not ok:
+                    conn.close()
             break
         except OSError as e:  # ConnectionError and socket.timeout included
             if time.monotonic() > deadline:
@@ -177,8 +206,15 @@ def rendezvous(rank: int, size: int, host: str, port: int, *, n_ids: int, config
     if "error" in status:
         raise RuntimeError(f"dispatch_pp_dp: pipeline 0 refused this pipeline: {status['error']}")
     if len(blob) != 128 * n_ids:
+        if keep_links:
+            conn.close()
         raise ConnectionError("dispatch_pp_dp: truncated NCCL ids")
-    return [blob[i * 128:(i + 1) * 128] for i in range(n_ids)]
+    ids = [blob[i * 128:(i + 1) * 128] for i in range(n_ids)]
+    if keep_links:
+        conn.settimeout(None)
+        _keepalive(conn)
+        return ids, [conn]
+    return ids
 
 
 def setup(trainer, rank: int, size: int, host: str, port: int, *, config_fingerprint: str = "",
@@ -199,9 +235,10 @@ def setup(trainer, rank: int, size: int, host: str, port: int, *, config_fingerp
         timeout_s = float(os.environ.get("SUROGATE_DPP_DP_TIMEOUT_S", "3600"))
     if barrier_timeout_s is None:
         barrier_timeout_s = float(os.environ.get("SUROGATE_DPP_DP_BARRIER_TIMEOUT_S", "-1"))
-    ids = rendezvous(rank, size, host, port, n_ids=int(trainer.local_world_size),
-                     config_fingerprint=config_fingerprint, timeout_s=rendezvous_timeout_s)
-    trainer.dispatch_pp_dp_init(ids, rank, size, timeout_s, barrier_timeout_s)
+    ids, links = rendezvous(rank, size, host, port, n_ids=int(trainer.local_world_size),
+                            config_fingerprint=config_fingerprint, timeout_s=rendezvous_timeout_s, keep_links=True)
+    # The trainer owns the sockets from here on (it closes them on teardown, which tells the other pipelines).
+    trainer.dispatch_pp_dp_init(ids, rank, size, timeout_s, barrier_timeout_s, [s.detach() for s in links])
 
 
 def shard_rows(token_counts: Sequence[int], rank: int, size: int, groups: Sequence | None = None) -> list[int]:

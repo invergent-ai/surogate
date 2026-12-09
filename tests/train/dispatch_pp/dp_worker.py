@@ -16,6 +16,9 @@ parallelism ``dispatch_pp_dp_check_sync`` runs after every step and every load. 
   every pipeline, data parallelism stays up and the open step is dropped; so is an apply in value-head mode (a
   critic step) on one pipeline against one without (an actor step) on the other;
 * F4: a digest of the caller's own state (``extra_digest``) that differs between the pipelines is caught;
+* close: the collective teardown with both pipelines up; then data parallelism is set up again for each check below;
+* F6: the pipelines' calls out of step (one sums host values, the other checks its state) are refused on both and
+  data parallelism goes down on both;
 * F5: set up again with a 20 s timeout; pipeline 1 stalls for 60 s before its apply. Pipeline 0 must end in a
   clear timeout, pipeline 1 must then fail promptly, and neither may change its adapter;
 * F3: pipeline 1 fails on its own (a call that continues a step none left open); pipeline 0's apply must then fail
@@ -58,7 +61,9 @@ def parse():
     ap.add_argument("--size", type=int, default=1)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=29517)
-    ap.add_argument("--port2", type=int, default=0, help="rendezvous port of the F5 setup (default --port + 1)")
+    ap.add_argument("--more-ports", default="",
+                    help="rendezvous ports of the set-ups after the close (F6, F3, F5), comma separated (default "
+                         "--port + 1, + 2, + 3)")
     ap.add_argument("--rows", type=int, default=5)
     ap.add_argument("--seq", type=int, default=1024)
     ap.add_argument("--chunks", type=int, default=2)
@@ -429,8 +434,32 @@ def main():
             res["extra_digest_mismatch_caught"] = "caller state (extra_digest) differs" in str(e)
         trainer.dispatch_pp_dp_check_sync(extra_digest=(1 << 64) - 1)
         res["extra_digest_equal_accepted"] = True
+        # The collective teardown with both pipelines up, then a new set-up (rendezvous) for each check below.
+        more = [int(p) for p in args.more_ports.split(",") if p] or [args.port + 1, args.port + 2, args.port + 3]
+        trainer.dispatch_pp_dp_close()
+        res["close_ok"] = not trainer.dispatch_pp_dp_active
+
+        def again(i, **kw):
+            dp.setup(trainer, args.rank, args.size, args.host, more[i], config_fingerprint=f"{fp}-{i}",
+                     timeout_s=kw.get("timeout_s", DP_TIMEOUT_S), barrier_timeout_s=kw.get("barrier_timeout_s"))
+            return bool(trainer.dispatch_pp_dp_active)
+
+        # F6: the calls out of step: pipeline 0 sums host values, pipeline 1 checks its state. Both are refused at
+        # the header and data parallelism goes down on both.
+        res["f6_setup"] = again(0)
+        try:
+            if args.rank == 0:
+                trainer.dispatch_pp_dp_allreduce([1.0, 2.0, 3.0])
+            else:
+                trainer.dispatch_pp_dp_check_sync()
+            res["f6_refused"] = False
+        except RuntimeError as e:
+            res["f6_refused"] = "out of step" in str(e)
+            res["f6_error"] = str(e)[:400]
+        res["f6_dp_active_after"] = bool(trainer.dispatch_pp_dp_active)
         # F3: pipeline 1 fails on its own: it continues a step, but the refusal above dropped the open one. Its
         # data parallelism goes down with the error, and pipeline 0's next apply must fail promptly.
+        res["f3_setup"] = again(1)
         t0 = time.time()
         try:
             if args.rank == 1:
@@ -457,9 +486,7 @@ def main():
         # F5: a stalled peer. Data parallelism again (a new rendezvous), with a short timeout; pipeline 1 stalls past
         # it. Pipeline 0's apply ends in a timeout and tears down; pipeline 1's apply then fails at once. Neither
         # pipeline applies the update.
-        dp.setup(trainer, args.rank, args.size, args.host, args.port2 or args.port + 1, config_fingerprint=fp + "-f5",
-                 timeout_s=F5_TIMEOUT_S, barrier_timeout_s=F5_TIMEOUT_S)
-        res["f5_setup"] = bool(trainer.dispatch_pp_dp_active)
+        res["f5_setup"] = again(2, timeout_s=F5_TIMEOUT_S, barrier_timeout_s=F5_TIMEOUT_S)
         before = export(trainer, work / "f5_before")
         if args.rank == 1:
             time.sleep(F5_STALL_S)

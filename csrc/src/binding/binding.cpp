@@ -16,7 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <optional>
 #include <fmt/format.h>
 
 #include "py_train.h"
@@ -225,6 +224,20 @@ nb::dlpack::dtype to_dlpack_dtype(ETensorDType dtype) {
 }
 
 #define CHECK_SHAPE(obj, ...) check_shape(obj, #obj, std::array{__VA_ARGS__})
+
+// Argument checks of a dispatch-PP train / scoring call. Under cross-pipeline data parallelism an error here (before
+// the trainer's own guard) tears data parallelism down like any other error of the call, so the other pipelines do
+// not wait for this one. (nanobind's own argument conversion errors happen before this; their caller must call
+// dispatch_pp_dp_abort or exit.)
+template <typename F>
+void dpp_dp_checked(MultiGPUPyTrainer* trainer, F&& checks) {
+    try {
+        checks();
+    } catch (...) {
+        if (trainer->dispatch_pp_dp_active()) trainer->dispatch_pp_dp_abort();
+        throw;
+    }
+}
 
 NB_MODULE(_surogate, m) {
     // Install crash handler for better stack traces on segfaults and other crashes
@@ -1722,8 +1735,10 @@ NB_MODULE(_surogate, m) {
                int num_microbatches,
                bool keep_boundaries,
                bool base_model) {
-                CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
-                CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                dpp_dp_checked(trainer, [&] {
+                    CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                    CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                });
                 auto lp = trainer->dispatch_pp_forward_logprobs_multigpu(inputs.data(),
                                                                         targets.data(),
                                                                         los,
@@ -1769,19 +1784,17 @@ NB_MODULE(_surogate, m) {
                bool zero_grads,
                bool apply_update) {
                 // inputs/targets carry num_microbatches microbatches of [batch_size, seq] each.
-                CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
-                CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
                 const float* custom_dloss_ptr = nullptr;
                 nb::ndarray<float, nb::ndim<2>, nb::c_contig> custom_dloss;  // held for the whole call
-                if (!custom_dloss_obj.is_none()) {
-                    custom_dloss = nb::cast<nb::ndarray<float, nb::ndim<2>, nb::c_contig>>(custom_dloss_obj);
-                    CHECK_SHAPE(custom_dloss, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
-                    custom_dloss_ptr = custom_dloss.data();
-                }
-                // Under cross-pipeline data parallelism an apply also waits for the slowest pipeline: other Python
-                // threads keep running meanwhile (the arrays stay referenced by this call's arguments).
-                std::optional<nb::gil_scoped_release> release;
-                if (trainer->dispatch_pp_dp_active()) release.emplace();
+                dpp_dp_checked(trainer, [&] {
+                    CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                    CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                    if (!custom_dloss_obj.is_none()) {
+                        custom_dloss = nb::cast<nb::ndarray<float, nb::ndim<2>, nb::c_contig>>(custom_dloss_obj);
+                        CHECK_SHAPE(custom_dloss, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                        custom_dloss_ptr = custom_dloss.data();
+                    }
+                });
                 return trainer->dispatch_pp_train_step_multigpu(inputs.data(),
                                                                 targets.data(),
                                                                 los,
@@ -1896,19 +1909,20 @@ NB_MODULE(_surogate, m) {
                int rank,
                int size,
                double timeout_s,
-               double barrier_timeout_s) {
+               double barrier_timeout_s,
+               std::vector<int> link_fds) {
                 std::vector<std::string> ids;
                 ids.reserve(nccl_ids.size());
                 for (const auto& b : nccl_ids)
                     ids.emplace_back(static_cast<const char*>(b.data()), b.size());
-                nb::gil_scoped_release release;
-                trainer->dispatch_pp_dp_init(ids, rank, size, timeout_s, barrier_timeout_s);
+                trainer->dispatch_pp_dp_init(ids, rank, size, timeout_s, barrier_timeout_s, link_fds);
             },
             nb::arg("nccl_ids"),
             nb::arg("rank"),
             nb::arg("size"),
             nb::arg("timeout_s") = 3600.0,
             nb::arg("barrier_timeout_s") = -1.0,
+            nb::arg("link_fds") = std::vector<int>{},
             "dispatch-PP cross-pipeline data parallelism (collective over the pipelines). Every pipeline runs the "
             "same stage plan on its own rows; local GPU g is paired with GPU g of every other pipeline through "
             "nccl_ids[g] (128 bytes each, from generate_nccl_id in pipeline 0's process). From then on every "
@@ -1916,24 +1930,21 @@ NB_MODULE(_surogate, m) {
             "the pipelines before the optimizer, so all pipelines apply the same update. Callers normalize "
             "custom_dloss with GLOBAL counts. Waits on a peer end with an error after timeout_s (0 = never); the "
             "first exchange of an apply, which also waits for the slowest pipeline's rows, after barrier_timeout_s "
-            "(< 0 = 4 x timeout_s). Checks that the pipelines run the same NCCL, GPU count, LoRA gradient layout "
-            "and scaling. LoRA only; one-step-stale updates and the non-dispatch update paths are refused while it "
-            "is on. A failed exchange, or any error out of a dispatch-PP train / scoring call, tears it down on "
-            "this pipeline (dispatch_pp_dp_abort) and raises; the trainer stays usable.")
+            "(< 0 = 4 x timeout_s). link_fds: connected sockets to the other pipelines, kept open from the "
+            "rendezvous (this call takes ownership): every wait also ends as soon as a peer's socket closes, whatever "
+            "NCCL transport is in use, and closing them tells the peers. Checks that the pipelines run the same "
+            "NCCL, GPU model, GPU count, LoRA gradient layout and configuration. LoRA only; one-step-stale updates "
+            "and the non-dispatch update paths are refused while it is on. A failed exchange, or any error out of a "
+            "dispatch-PP train / scoring call, tears it down on this pipeline (dispatch_pp_dp_abort) and raises; the "
+            "trainer stays usable.")
         .def(
             "dispatch_pp_dp_close",
-            [](MultiGPUPyTrainer* trainer) {
-                nb::gil_scoped_release release;
-                trainer->dispatch_pp_dp_close();
-            },
+            [](MultiGPUPyTrainer* trainer) { trainer->dispatch_pp_dp_close(); },
             "Collective teardown of the cross-pipeline pair communicators. Mid-step (an apply_update=False call "
             "left a step open) it acts as dispatch_pp_dp_abort.")
         .def(
             "dispatch_pp_dp_abort",
-            [](MultiGPUPyTrainer* trainer) {
-                nb::gil_scoped_release release;
-                trainer->dispatch_pp_dp_abort();
-            },
+            [](MultiGPUPyTrainer* trainer) { trainer->dispatch_pp_dp_abort(); },
             "Local teardown of the cross-pipeline pair communicators (not collective): the other pipelines' next "
             "or pending exchange fails promptly instead of waiting for their timeout. For a caller that cannot "
             "finish a step the other pipelines expect (e.g. its own error between calls).")
@@ -1944,7 +1955,6 @@ NB_MODULE(_surogate, m) {
         .def(
             "dispatch_pp_dp_allreduce",
             [](MultiGPUPyTrainer* trainer, std::vector<double> values) {
-                nb::gil_scoped_release release;
                 return trainer->dispatch_pp_dp_allreduce(values);
             },
             nb::arg("values"),
@@ -1953,7 +1963,6 @@ NB_MODULE(_surogate, m) {
         .def(
             "dispatch_pp_dp_check_sync",
             [](MultiGPUPyTrainer* trainer, std::uint64_t extra_digest) {
-                nb::gil_scoped_release release;
                 return trainer->dispatch_pp_dp_check_sync(extra_digest);
             },
             nb::arg("extra_digest") = 0,

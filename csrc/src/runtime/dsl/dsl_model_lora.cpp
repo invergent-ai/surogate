@@ -694,10 +694,16 @@ void DslModel::calculate_lora_gradient_norm(NCCLCommunicator& comm, float grad_c
         CUDA_CHECK(cudaMemcpyAsync(&sum_amax[0], buf.template get<float>(), sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(&sum_amax[1], amax_ptr, sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        const float local_sq[2] = {sum_amax[1] * sum_amax[1] * sum_amax[0], 1.0f};
-        CUDA_CHECK(cudaMemcpyAsync(buf.template get<float>(), &local_sq[0], sizeof(float), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(amax_ptr, &local_sq[1], sizeof(float), cudaMemcpyHostToDevice, stream));
-        comm.reduce_norm(buf.template get<float>(), stream);
+        // Summed over the ranks on the host, in rank order: an NCCL float sum adds in the order of the topology's
+        // ring or tree, which can differ between hosts, so two data-parallel pipelines (one per host) could clip by
+        // scales a bit apart and their adapters drift.
+        const float local_sq = sum_amax[1] * sum_amax[1] * sum_amax[0];
+        double total_sq = 0.0;
+        for (const float x : comm.host_all_gather(local_sq))
+            total_sq += static_cast<double>(x);
+        const float global_sq[2] = {static_cast<float>(total_sq), 1.0f};
+        CUDA_CHECK(cudaMemcpyAsync(buf.template get<float>(), &global_sq[0], sizeof(float), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(amax_ptr, &global_sq[1], sizeof(float), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 

@@ -105,7 +105,10 @@ void MultiGPUPyTrainer::dispatch_pp_dp_init(const std::vector<std::string>& nccl
                                             int rank,
                                             int size,
                                             double timeout_s,
-                                            double barrier_timeout_s) {
+                                            double barrier_timeout_s,
+                                            const std::vector<int>& link_fds) {
+    // Owned from here on: on any refusal below the sockets close, so the peers' init ends at once.
+    auto link = std::make_shared<PeerLink>(link_fds);
     if (!mDppDp.empty()) {
         throw std::runtime_error("dispatch_pp_dp_init: cross-pipeline data parallelism is already set up");
     }
@@ -140,17 +143,18 @@ void MultiGPUPyTrainer::dispatch_pp_dp_init(const std::vector<std::string>& nccl
     }
     const double init_timeout = timeout_s > 0.0 ? std::min(timeout_s, kInitTimeoutCapS) : kInitTimeoutCapS;
     std::vector<std::unique_ptr<PairCommunicator>> comms(static_cast<std::size_t>(ngpu));
-    auto fail = [&comms](std::exception_ptr e) {
-        // This pipeline's communicators go at once, so a peer waiting on them fails instead of timing out.
+    auto fail = [&comms, &link](std::exception_ptr e) {
+        // This pipeline's communicators and link go at once, so a peer waiting on them fails instead of timing out.
         for (auto& c : comms)
             if (c) c->abort();
+        link->close_all();
         std::rethrow_exception(e);
     };
     if (std::exception_ptr e = dpp_dp_try_work_(
             [&](sThreadContext& ctx) {
                 const int g = ctx.Communicator->local_rank();
                 comms.at(static_cast<std::size_t>(g)) = std::make_unique<PairCommunicator>(
-                    nccl_ids[static_cast<std::size_t>(g)].data(), rank, size, g, timeout_s, init_timeout);
+                    nccl_ids[static_cast<std::size_t>(g)].data(), rank, size, g, timeout_s, init_timeout, link);
             },
             -1)) {
         fail(e);
@@ -167,6 +171,14 @@ void MultiGPUPyTrainer::dispatch_pp_dp_init(const std::vector<std::string>& nccl
         const Tensor& expert = has_lora ? model->lora_grads().expert_arena() : none;
         const std::int64_t layout =
             has_lora ? static_cast<std::int64_t>(model->lora_grads().layout_digest() >> 2) : -1;
+        // The device decides the reduction grids (block counts follow the SM count): equal GPUs, equal bits.
+        const cudaDeviceProp& prop = ctx.Model->get_run_state().DeviceProp;
+        Fnv device;
+        for (const char* c = prop.name; *c; ++c)
+            device.mix(static_cast<unsigned char>(*c));
+        device.mix(static_cast<std::uint64_t>(prop.major));
+        device.mix(static_cast<std::uint64_t>(prop.minor));
+        device.mix(static_cast<std::uint64_t>(prop.multiProcessorCount));
         const std::vector<std::pair<const char*, std::int64_t>> facts = {
             {"refused", refusal.empty() ? 0 : 1},
             {"NCCL version", PairCommunicator::nccl_version()},
@@ -177,6 +189,8 @@ void MultiGPUPyTrainer::dispatch_pp_dp_init(const std::vector<std::string>& nccl
             {"dense gradient dtype", dense.Data ? static_cast<std::int64_t>(dense.DType) : -1},
             {"expert gradient dtype", expert.Data ? static_cast<std::int64_t>(expert.DType) : -1},
             {"LoRA gradient layout and scaling digest", layout},
+            {"GPU model and SM count", device.fact()},
+            {"liveness link", link->size() > 0 ? 1 : 0},
         };
         std::vector<std::int64_t> v;
         for (const auto& f : facts)
@@ -184,7 +198,7 @@ void MultiGPUPyTrainer::dispatch_pp_dp_init(const std::vector<std::string>& nccl
         for (const auto& f : facts)
             v.push_back(-f.second);
         cudaStream_t stream = ctx.Model->get_run_state().MainStream;
-        comms.at(static_cast<std::size_t>(g))->all_reduce_max_host(v.data(), v.size(), stream);
+        comms.at(static_cast<std::size_t>(g))->all_reduce_max_host(v.data(), v.size(), stream, init_timeout);
         const std::size_t n = facts.size();
         any_refused[static_cast<std::size_t>(g)] = v[0] != 0 ? 1 : 0;
         for (std::size_t i = 1; i < n; ++i) {
@@ -206,11 +220,14 @@ void MultiGPUPyTrainer::dispatch_pp_dp_init(const std::vector<std::string>& nccl
     if (!refusal.empty() || any_refused[0] || !all.empty()) {
         for (auto& c : comms)
             if (c) c->abort();
+        link->close_all();
         if (!refusal.empty()) throw std::runtime_error("dispatch_pp_dp_init: " + refusal);
         if (any_refused[0]) throw std::runtime_error("dispatch_pp_dp_init: another pipeline refused (see its error)");
         throw std::runtime_error("dispatch_pp_dp_init: the pipelines differ: " + all);
     }
     mDppDp = std::move(comms);
+    mDppDpLink = std::move(link);
+    mDppDpSeq = 0;
     mDppDpRank = rank;
     mDppDpSize = size;
     mDppDpBarrierTimeoutS = barrier_timeout_s >= 0.0 ? barrier_timeout_s : 4.0 * std::max(0.0, timeout_s);
@@ -230,6 +247,8 @@ void MultiGPUPyTrainer::dispatch_pp_dp_close() {
         if (c) c->destroy();
     });
     mDppDp.clear();
+    if (mDppDpLink) mDppDpLink->close_all();
+    mDppDpLink.reset();
     mDppDpRank = 0;
     mDppDpSize = 1;
 }
@@ -247,6 +266,8 @@ void MultiGPUPyTrainer::dispatch_pp_dp_abort() noexcept {
         }
     }
     mDppDp.clear();
+    if (mDppDpLink) mDppDpLink->close_all();  // the peers see it at once, whatever their NCCL transport
+    mDppDpLink.reset();
     mDppDpRank = 0;
     mDppDpSize = 1;
     mDppAccumOpen = false;
@@ -258,6 +279,8 @@ std::vector<double> MultiGPUPyTrainer::dispatch_pp_dp_allreduce(const std::vecto
     if (mDppDp.empty()) {
         throw std::runtime_error("dispatch_pp_dp_allreduce: cross-pipeline data parallelism is not set up");
     }
+    DppDpErrorGuard dp_guard(*this);
+    dpp_dp_header_(DppDpCall::Allreduce, static_cast<std::int64_t>(values.size()));
     std::vector<double> out = values;
     dpp_dp_run_(
         [&](sThreadContext& ctx) {
@@ -271,7 +294,9 @@ std::vector<std::uint64_t> MultiGPUPyTrainer::dispatch_pp_dp_check_sync(std::uin
     if (mDppDp.empty()) {
         throw std::runtime_error("dispatch_pp_dp_check_sync: cross-pipeline data parallelism is not set up");
     }
+    DppDpErrorGuard dp_guard(*this);
     const int ngpu = static_cast<int>(mContexts.size());
+    dpp_dp_header_(DppDpCall::CheckSync, ngpu);
     std::vector<std::uint64_t> mine(static_cast<std::size_t>(ngpu), 0);
     std::vector<std::vector<std::uint64_t>> theirs(static_cast<std::size_t>(ngpu));
     std::vector<std::uint64_t> extra_all;
@@ -306,6 +331,7 @@ std::vector<std::uint64_t> MultiGPUPyTrainer::dispatch_pp_dp_check_sync(std::uin
     }
     // Every pipeline sees every digest, so all of them refuse together; data parallelism stays up (e.g. for a
     // checkpoint reload and a second check).
+    if (!bad.empty() || !bad_extra.empty()) mDppDpRefusedTogether = true;
     if (!bad.empty()) {
         throw std::runtime_error("dispatch_pp_dp_check_sync: the pipelines' LoRA state differs: " + bad +
                                  (bad_extra.empty() ? "" : "and the caller's state (extra_digest): " + bad_extra));
@@ -347,13 +373,13 @@ void MultiGPUPyTrainer::dpp_dp_step_totals_(double& loss_sum,
     }
     double v[2] = {loss_sum, static_cast<double>(valid_tokens)};
     const auto t0 = Clock::now();
+    run_work([](sThreadContext&) { CUDA_CHECK(cudaDeviceSynchronize()); }, 0);  // this step's own work first
+    dpp_dp_header_(DppDpCall::Apply, 0);  // waits for the slowest pipeline: the barrier timeout
     dpp_dp_run_(
         [&](sThreadContext& ctx) {
-            CUDA_CHECK(cudaDeviceSynchronize());  // the step's own work first: what remains is waiting for the peers
             cudaStream_t stream = ctx.Model->get_run_state().MainStream;
-            // The first exchange of the apply also waits for the slowest pipeline's rows: the barrier timeout.
-            mDppDp.at(0)->all_reduce_max_host(facts.data(), facts.size(), stream, mDppDpBarrierTimeoutS);
-            mDppDp.at(0)->all_reduce_sum_host(v, 2, stream, mDppDpBarrierTimeoutS);
+            mDppDp.at(0)->all_reduce_max_host(facts.data(), facts.size(), stream);
+            mDppDp.at(0)->all_reduce_sum_host(v, 2, stream);
         },
         0);
     mDppDpLastWaitS = seconds_since(t0);
@@ -396,6 +422,30 @@ std::size_t MultiGPUPyTrainer::dpp_dp_sum_lora_grads_(sThreadContext& ctx) {
         bytes += arena->bytes();
     }
     return bytes;
+}
+
+void MultiGPUPyTrainer::dpp_dp_header_(DppDpCall kind, std::int64_t n) {
+    const std::int64_t k = static_cast<std::int64_t>(kind);
+    const std::int64_t seq = ++mDppDpSeq;
+    std::int64_t h[6] = {k, n, seq, -k, -n, -seq};
+    dpp_dp_run_(
+        [&](sThreadContext& ctx) {
+            // A fixed-size exchange whatever the call: pipelines out of step meet here and see it, instead of
+            // pairing exchanges of different kinds or sizes. Waits for the slowest pipeline (barrier timeout).
+            mDppDp.at(0)->all_reduce_max_host(h, 6, ctx.Model->get_run_state().MainStream, mDppDpBarrierTimeoutS);
+        },
+        0);
+    if (h[0] != -h[3] || h[1] != -h[4] || h[2] != -h[5]) {
+        // Every pipeline sees the same ranges, so all refuse. The callers' sequences differ: no later exchange can be
+        // trusted to pair up, so data parallelism is torn down on every pipeline.
+        const std::string msg = fmt::format(
+            "cross-pipeline data parallelism: the pipelines' calls are out of step (here call {} of kind {} with size "
+            "{}; over the pipelines: call {}..{}, kind {}..{}, size {}..{}; kinds: 1 apply, 2 dispatch_pp_dp_allreduce, "
+            "3 check_sync); data parallelism torn down",
+            seq, k, n, -h[5], h[2], -h[3], h[0], -h[4], h[1]);
+        dispatch_pp_dp_abort();
+        throw std::runtime_error(msg);
+    }
 }
 
 void MultiGPUPyTrainer::dpp_dp_commit_(sThreadContext& ctx) {

@@ -5,11 +5,16 @@
 #include "pair_comm.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <cuda_runtime.h>
 #include <fmt/core.h>
@@ -55,11 +60,76 @@ private:
     int mPrev = -1;
 };
 
+// The waits poll the NCCL state every 0.5 ms; the link every this many polls (~10 ms).
+constexpr int kLinkCheckEvery = 20;
+
 }  // namespace
 
+PeerLink::PeerLink(std::vector<int> fds) : mFds(std::move(fds)) {
+    for (int fd : mFds) {
+        if (fd < 0) throw std::invalid_argument("PeerLink: invalid socket descriptor");
+    }
+}
+
+PeerLink::~PeerLink() {
+    close_all();
+}
+
+bool PeerLink::alive() {
+    if (mDead.load(std::memory_order_acquire)) return false;
+    if (mFds.empty()) return true;
+    std::vector<pollfd> p(mFds.size());
+    for (std::size_t i = 0; i < mFds.size(); ++i)
+        p[i] = pollfd{mFds[i], static_cast<short>(POLLIN | POLLRDHUP), 0};
+    const int n = ::poll(p.data(), p.size(), 0);
+    if (n < 0) {
+        if (errno == EINTR) return true;
+        mDead.store(true, std::memory_order_release);
+        return false;
+    }
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        const short ev = p[i].revents;
+        if (ev & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)) {
+            mDead.store(true, std::memory_order_release);
+            return false;
+        }
+        if (ev & POLLIN) {
+            // The link carries no data: readable means end of stream (0) or an error.
+            char c = 0;
+            const ssize_t r = ::recv(mFds[i], &c, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                mDead.store(true, std::memory_order_release);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void PeerLink::close_all() noexcept {
+    mDead.store(true, std::memory_order_release);
+    for (int& fd : mFds) {
+        if (fd >= 0) {
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+            fd = -1;
+        }
+    }
+}
+
+void PairCommunicator::check_link(const char* what, int& countdown) {
+    if (!mLink || --countdown > 0) return;
+    countdown = kLinkCheckEvery;
+    if (mLink->alive()) return;
+    abort();
+    throw std::runtime_error(fmt::format("PairCommunicator: {} on GPU {} (rank {} / {}): another pipeline left (its "
+                                         "link to this one closed: it aborted, exited or the connection failed)",
+                                         what, mDevice, mRank, mSize));
+}
+
 PairCommunicator::PairCommunicator(const void* nccl_id, int rank, int size, int device, double timeout_s,
-                                   double init_timeout_s)
-    : mRank(rank), mSize(size), mDevice(device), mTimeout(timeout_s) {
+                                   double init_timeout_s, std::shared_ptr<PeerLink> link)
+    : mRank(rank), mSize(size), mDevice(device), mTimeout(timeout_s), mLink(std::move(link)) {
     if (size < 1 || rank < 0 || rank >= size) {
         throw std::invalid_argument(fmt::format("PairCommunicator: rank {} of size {}", rank, size));
     }
@@ -77,10 +147,12 @@ PairCommunicator::PairCommunicator(const void* nccl_id, int rank, int size, int 
     }
     const double init_timeout = init_timeout_s < 0.0 ? mTimeout : init_timeout_s;
     const auto start = Clock::now();
+    int countdown = kLinkCheckEvery;
     while (true) {
         ncclResult_t state = ncclSuccess;
         ncclCommGetAsyncError(mComm, &state);
         if (state == ncclSuccess) break;
+        check_link("init", countdown);
         if (state != ncclInProgress || expired(start, init_timeout)) {
             ncclCommAbort(mComm);
             mComm = nullptr;
@@ -118,6 +190,7 @@ void PairCommunicator::wait(cudaStream_t stream, const char* what, double timeou
     // An enqueue on a non-blocking communicator may still be in progress on the host side, then the stream runs it.
     const double timeout = timeout_s < 0.0 ? mTimeout : timeout_s;
     const auto start = Clock::now();
+    int countdown = kLinkCheckEvery;
     while (true) {
         ncclResult_t state = ncclSuccess;
         ncclCommGetAsyncError(mComm, &state);
@@ -134,6 +207,7 @@ void PairCommunicator::wait(cudaStream_t stream, const char* what, double timeou
                 CUDA_CHECK(q);
             }
         }
+        check_link(what, countdown);
         if (expired(start, timeout)) {
             abort();
             throw std::runtime_error(fmt::format(

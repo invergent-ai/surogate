@@ -862,6 +862,7 @@ if (BUILD_TESTS OR BUILD_TESTS_INTEGRATION)
     add_executable(integration-tests
         src/testing/utilities/test_main.cpp
         src/testing/distributed/test-nccl.cpp
+        src/testing/distributed/test-peer-link.cpp
         src/testing/kernels/test-dpo-dloss.cu
         src/testing/kernels/test-grpo-dloss.cu
         src/testing/kernels/test-candidate-ce.cu

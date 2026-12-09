@@ -193,6 +193,72 @@ def test_rendezvous_refuses_another_gpu_count():
     assert "local GPUs" in str(errs[0]) and "local GPUs" in str(errs[1])
 
 
+def test_rendezvous_keeps_the_links_open_for_liveness():
+    port = _free_port()
+    out, errs = {}, {}
+
+    def fake_id():
+        return b"\x07" * 128
+
+    def run(rank):
+        try:
+            out[rank] = dp.rendezvous(rank, 2, "127.0.0.1", port, n_ids=2, timeout_s=20, generate_id=fake_id,
+                                      keep_links=True)
+        except Exception as e:  # noqa: BLE001 - reported to the test
+            errs[rank] = e
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not errs, errs
+    (ids0, links0), (ids1, links1) = out[0], out[1]
+    assert ids0 == ids1 and len(links0) == 1 and len(links1) == 1
+    a, b = links0[0], links1[0]
+    assert a.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1
+    # Open and silent: nothing to read yet. Closing one end is seen by the other as end of stream.
+    b.setblocking(False)
+    with pytest.raises(BlockingIOError):
+        b.recv(1, socket.MSG_PEEK)
+    a.close()
+    b.setblocking(True)
+    b.settimeout(5)
+    assert b.recv(1) == b""
+    b.close()
+
+
+def test_rendezvous_refusal_reaches_the_pipelines_already_accepted():
+    # Three pipelines; pipeline 2 brings another configuration. Pipeline 1, already accepted, must hear of the refusal
+    # at once instead of waiting for its deadline.
+    port = _free_port()
+    errs, done = {}, {}
+
+    def run(rank, fp, delay):
+        time.sleep(delay)
+        t0 = time.monotonic()
+        try:
+            dp.rendezvous(rank, 3, "127.0.0.1", port, n_ids=1, config_fingerprint=fp, timeout_s=60,
+                          generate_id=lambda: b"\x01" * 128)
+        except Exception as e:  # noqa: BLE001 - reported to the test
+            errs[rank] = e
+        done[rank] = time.monotonic() - t0
+
+    threads = [threading.Thread(target=run, args=a) for a in ((0, "abc", 0.0), (1, "abc", 0.5), (2, "xyz", 2.0))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(90)
+    assert set(errs) == {0, 1, 2}, errs
+    assert "refused" in str(errs[1]) and "fingerprint" in str(errs[1])
+    assert done[1] < 20, done
+
+
+def test_rendezvous_needs_pipeline_0s_address_on_the_others():
+    with pytest.raises(ValueError, match="address"):
+        dp.rendezvous(1, 2, "0.0.0.0", 1, n_ids=1, timeout_s=1)
+
+
 def test_fingerprint_is_order_independent():
     assert dp.fingerprint(a=1, b="x") == dp.fingerprint(b="x", a=1)
     assert dp.fingerprint(a=1) != dp.fingerprint(a=2)
