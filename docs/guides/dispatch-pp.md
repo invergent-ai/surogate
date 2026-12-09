@@ -340,8 +340,8 @@ for step_idx, batch in enumerate(batches):
   owned by the trainer. NCCL's abort sends nothing to the peers, and its shared-memory, peer-to-peer and
   InfiniBand paths do not report a peer that left, but a closed socket does. Every wait polls NCCL's errors,
   the link and a timeout. A link that goes silent ends by TCP keepalive. Over shared memory a peer that has
-  already left can still complete an exchange with its last posted data, so an exchange that finishes after a
-  peer's link closed is refused too: the error says the other pipeline left.
+  already left could still complete an exchange with its last posted data, so once a peer's link has closed no
+  new exchange starts: the error says another pipeline left before the exchange started.
 - **Timeouts.** `SUROGATE_DPP_DP_TIMEOUT_S` (default 3600 s, `0` = none) bounds each wait on the peers.
   `SUROGATE_DPP_DP_BARRIER_TIMEOUT_S` (default 4 × that) bounds the first exchange of an apply, which also
   waits for the slowest pipeline. `setup` takes them as `timeout_s` and `barrier_timeout_s`.
