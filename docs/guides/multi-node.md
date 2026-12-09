@@ -95,6 +95,13 @@ Surogate configures NCCL for you:
 - It falls back to TCP sockets over standard network interfaces.
 - It detects the right network interface on each node.
 
+### Models that need dispatch-PP
+
+The path above is data parallelism for a model whose base weights fit on each GPU. A model trained with
+[dispatch-PP](dispatch-pp.md) can instead run one pipeline per host, with the pipelines' LoRA gradients summed
+at every optimizer step. That runs through the native Python API, not the `distributed` section: see
+[Data parallelism across pipelines](dispatch-pp.md#data-parallelism-across-pipelines).
+
 ## Monitoring
 
 The head node logs training progress:

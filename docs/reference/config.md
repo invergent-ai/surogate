@@ -625,6 +625,7 @@ falling out of sync. Set `resume_from_checkpoint: false` to force a fresh run.
 | --------------------- | ------ | --------- | -------------------------------------------------------------------------- |
 | `lora`                | bool   | `true`    | Whether to use LoRA adapters for training.                                 |
 | `lora_rank`           | int    | `16`      | Rank for LoRA adapters.                                                    |
+| `lora_expert_rank`    | int    | `0`       | Rank of the routed experts' adapters on MoE models; `0` means `lora_rank`. Every other target keeps `lora_rank`, and each adapter's scale is `lora_alpha` over its own rank. The export records it as PEFT `rank_pattern`. Native GRPO co-locate refuses a value other than `0` or `lora_rank`. See [Routed experts at their own rank](../guides/moe.md#routed-experts-at-their-own-rank). |
 | `lora_alpha`          | int    | `32`      | Alpha value for LoRA adapters.                                             |
 | `lora_dropout`        | float  | `0`       | Dropout rate for LoRA adapters.                                            |
 | `lora_dtype`          | string | `"fp32"`  | Data type for LoRA adapters: `"bf16"` or `"fp32"`.                         |
