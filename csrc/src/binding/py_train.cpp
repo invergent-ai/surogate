@@ -234,6 +234,8 @@ MultiGPUPyTrainer::MultiGPUPyTrainer(int ngpus,
     mContexts.resize(ngpus);
     init_async_slots(ngpus);
     ::surogate::reset_worker_phases();  // no phase of an earlier trainer in this process is reported
+    // The poke handler and its backtrace warm-up (loads the unwinder) now, before any worker runs: never first on a stall.
+    ::surogate::install_poke_handler();
     mThreads =
         NCCLCommunicator::launch_communicators(ngpus, memcpy_all_gather, memcpy_send_recv, [&](NCCLCommunicator& comm) {
             try {
@@ -311,6 +313,8 @@ MultiGPUPyTrainer::MultiGPUPyTrainer(int ngpus,
     mContexts.resize(ngpus);
     init_async_slots(ngpus);
     ::surogate::reset_worker_phases();  // no phase of an earlier trainer in this process is reported
+    // The poke handler and its backtrace warm-up (loads the unwinder) now, before any worker runs: never first on a stall.
+    ::surogate::install_poke_handler();
     mThreads = NCCLCommunicator::launch_communicators_multinode(ngpus,
                                                                 node_rank,
                                                                 num_nodes,
@@ -2258,6 +2262,8 @@ void MultiGPUPyTrainer::wait_gpu(int gpu) {
                     "(lost-wakeup recovery)\n",
                     gpu);
             fflush(stderr);
+            // Dumps the phase table and one backtrace per worker (any work item, not only dispatch-PP), and uses up
+            // this interval's dump: a long-phase dump can follow only SUROGATE_DPP_STALL_DUMP_S later.
             diagnose_stall("no progress for 45s");
             mThreads->poke_workers();
             last_progress = std::chrono::steady_clock::now();
@@ -2362,6 +2368,8 @@ void MultiGPUPyTrainer::run_work(std::function<void(sThreadContext& ctx)> work, 
         } else if (std::chrono::steady_clock::now() - last_progress > std::chrono::seconds(45)) {
             fprintf(stderr, "MultiGPUPyTrainer: no worker progress for 45s; poking workers (lost-wakeup recovery)\n");
             fflush(stderr);
+            // Dumps the phase table and one backtrace per worker (any work item, not only dispatch-PP), and uses up
+            // this interval's dump: a long-phase dump can follow only SUROGATE_DPP_STALL_DUMP_S later.
             diagnose_stall("no progress for 45s");
             mThreads->poke_workers();
             last_progress = std::chrono::steady_clock::now();
@@ -3399,7 +3407,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
             [this, inputs, targets, mb_stride, row_tokens, C, units, occ, num_stages, mine, orderp, fwd_outp, &los,
              &his, readyp, lp_out, am_out, keep_chunk_state](sThreadContext& ctx) {
                 // Idle again when the work item ends, also when it throws (no stale phase in a later stall dump).
-                const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->rank()};
+                const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->local_rank()};
                 auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
                 if (!model) throw std::runtime_error("dispatch_pp_forward_logprobs_multigpu: DSL model required");
                 auto* ge = model->graph_executor();
@@ -3416,7 +3424,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                     const int u = (*orderp)[k];
                     const int m = u / C;
                     const int c = u % C;
-                    ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::LogprobUnit, s, u, c);
+                    ::surogate::set_worker_phase(ctx.Communicator->local_rank(), ::surogate::WorkerPhase::LogprobUnit, s, u, c);
                     {
                         const std::size_t window =
                             static_cast<std::size_t>(m) * mb_stride + static_cast<std::size_t>(c) * T;
@@ -3466,14 +3474,14 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                         // can run far longer than its 45 s window; without this tick it pokes busy workers on every long pass).
                         ::surogate::tick_watchdog_heartbeat();
                         // Waiting for the next unit's input is not a phase (the long-phase watchdog ignores idle workers).
-                        ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
+                        ::surogate::set_worker_phase(ctx.Communicator->local_rank(), ::surogate::WorkerPhase::Idle);
                     }
                     const int chunks = (*occ)[static_cast<std::size_t>(m)];
                     if (keep_chunk_state && chunks > 1 && c == chunks - 1) {
-                        ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::SnapshotSave, s,
+                        ::surogate::set_worker_phase(ctx.Communicator->local_rank(), ::surogate::WorkerPhase::SnapshotSave, s,
                                                      u, c);
                         ge->save_sequence_chunk_state(lo, hi, m, chunks);
-                        ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
+                        ::surogate::set_worker_phase(ctx.Communicator->local_rank(), ::surogate::WorkerPhase::Idle);
                     }
                 };
                 dpp_run_stages_interleaved(mine, *orderp, /*forward=*/true, ready, run);
@@ -3669,7 +3677,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                 [this, inputs, mb_stride, row_tokens, M, C, units, occ, s, lo, hi, my_out, up_out, sin, readyp](
                     sThreadContext& ctx) {
                     // Idle again when the work item ends, also when it throws (no stale phase in a later stall dump).
-                    const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->rank()};
+                    const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->local_rank()};
                     auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
                     if (!model) throw std::runtime_error("dispatch_pp_train_step_multigpu: DSL model required");
                     auto* ge = model->graph_executor();
@@ -3683,7 +3691,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                                     std::this_thread::yield();
                                 inj = (*up_out)[static_cast<std::size_t>(u)];
                             }
-                            ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::ForwardUnit, s,
+                            ::surogate::set_worker_phase(ctx.Communicator->local_rank(), ::surogate::WorkerPhase::ForwardUnit, s,
                                                          u, c);
                             (*sin)[static_cast<std::size_t>(u)] = inj;
                             dpp_stage_window(ctx,
@@ -3714,7 +3722,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                             // can run far longer than its 45 s window; without this tick it pokes busy workers on every long pass).
                             ::surogate::tick_watchdog_heartbeat();
                             // Waiting for the next unit's input is not a phase (the long-phase watchdog ignores idle workers).
-                            ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
+                            ::surogate::set_worker_phase(ctx.Communicator->local_rank(), ::surogate::WorkerPhase::Idle);
                         }
                     }
                     if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);
@@ -3784,7 +3792,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                 [this, inputs, targets, custom_dloss, mb_stride, row_tokens, M, C, units, occ, num_stages, mine, orderp,
                  grad_outp, stage_inputsp, &los, &his, readyp, lpm, vtpm, reused](sThreadContext& ctx) {
                     // Idle again when the work item ends, also when it throws (no stale phase in a later stall dump).
-                    const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->rank()};
+                    const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->local_rank()};
                     auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
                     if (!model) throw std::runtime_error("dispatch_pp_train_step_multigpu: DSL model required");
                     auto* ge = model->graph_executor();
@@ -3807,7 +3815,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                         const int c = u % C;
                         const int chunks = (*occ)[static_cast<std::size_t>(m)];
                         const std::size_t row = static_cast<std::size_t>(m) * mb_stride;
-                        const int worker = ctx.Communicator->rank();
+                        const int worker = ctx.Communicator->local_rank();
                         ::surogate::set_worker_phase(worker, ::surogate::WorkerPhase::BackwardUnit, s, u, c);
                         // The sweep keeps no block output for a boundary read, so no stage base is captured; the
                         // stack is reset to the step base after each window instead (the chunk state lives
@@ -3891,7 +3899,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                         // can run far longer than its 45 s window; without this tick it pokes busy workers on every long pass).
                         ::surogate::tick_watchdog_heartbeat();
                         // Waiting for the next unit's input is not a phase (the long-phase watchdog ignores idle workers).
-                        ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
+                        ::surogate::set_worker_phase(ctx.Communicator->local_rank(), ::surogate::WorkerPhase::Idle);
                     };
                     dpp_run_stages_interleaved(mine, *orderp, /*forward=*/false, ready, run);
                     if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);

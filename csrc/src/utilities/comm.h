@@ -64,6 +64,8 @@ void dump_worker_phases(std::FILE* out, const char* why);
 /// The next SIGUSR2 each poked thread receives writes that thread's backtrace to stderr (once per request and thread;
 /// a request is answered for 60 s after it is made).
 void request_worker_backtraces();
+/// Lets a pending request expire at once (later pokes write nothing).
+void cancel_worker_backtraces();
 /// Installs the SIGUSR2 handler the pokes use: no SA_RESTART (a blocking call returns EINTR and re-checks its
 /// condition), and the backtrace dump while a request is pending. Idempotent.
 void install_poke_handler();
@@ -98,8 +100,10 @@ public:
     // Deliver a no-op signal (SIGUSR2, SA_RESTART off) to every worker thread.
     // Interrupts driver/futex waits that missed their wakeup (observed rarely
     // under heavy multi-threaded CUDA load); the wait retries and sees the
-    // completed condition. Safe: the handler does nothing, EINTR-aware code
-    // (CUDA driver, NCCL, libstdc++ atomic waits) simply re-checks.
+    // completed condition. Safe: EINTR-aware code (CUDA driver, NCCL, libstdc++
+    // atomic waits) simply re-checks. The handler does nothing unless a stall dump
+    // requested backtraces (request_worker_backtraces); then it writes the poked
+    // thread's frames to stderr, async-signal-safe.
     virtual void poke_workers() = 0;
 };
 

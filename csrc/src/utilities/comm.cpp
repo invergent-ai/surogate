@@ -20,7 +20,9 @@
 #include <barrier>
 #include <cerrno>
 #include <ctime>
+#include <dlfcn.h>
 #include <execinfo.h>
+#include <link.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -1878,11 +1880,10 @@ struct AnswerSlot {
 };
 constexpr int kMaxAnswerSlots = 256;
 AnswerSlot g_answer_slots[kMaxAnswerSlots];
-// Serialises the handlers' output: the workers are poked back to back and would interleave their writes. The wait is
-// bounded (kOutputLockWaitNs): the holder resolves symbols in backtrace_symbols_fd, which takes the dynamic loader's
-// lock, and a poked thread may hold that lock (inside dlopen / dlsym) while it waits here. After the bound the waiter
-// writes without the lock (its lines may interleave; nothing deadlocks). SIGUSR2 stays blocked while its own handler
-// runs, so a thread never waits for itself.
+// Serialises the handlers' output: the workers are poked back to back and would interleave their writes. The holder
+// only calls write(2) and _dl_find_object (lock-free), so the wait is short; it is still bounded (kOutputLockWaitNs),
+// after which the waiter writes without the lock (its lines may interleave; nothing blocks). SIGUSR2 stays blocked
+// while its own handler runs, so a thread never waits for itself.
 std::atomic_flag g_backtrace_lock = ATOMIC_FLAG_INIT;
 constexpr long kOutputLockWaitNs = 1000000000L;
 
@@ -1913,6 +1914,47 @@ void write_long(int fd, long v) {
     (void)!::write(fd, out, static_cast<std::size_t>(n));
 }
 
+// Async-signal-safe string and hex writers.
+void write_str(int fd, const char* text) {
+    std::size_t n = 0;
+    while (text[n] != '\0') ++n;
+    (void)!::write(fd, text, n);
+}
+
+void write_hex(int fd, std::uintptr_t v) {
+    char buf[2 + 2 * sizeof(v)];
+    int n = sizeof(buf);
+    do {
+        buf[--n] = "0123456789abcdef"[v & 0xf];
+        v >>= 4;
+    } while (v != 0 && n > 2);
+    buf[--n] = 'x';
+    buf[--n] = '0';
+    (void)!::write(fd, buf + n, sizeof(buf) - static_cast<std::size_t>(n));
+}
+
+// One line per frame, "<object>(+0x<offset>)[0x<pc>]" (the offset from the object's load address, for addr2line).
+// _dl_find_object takes no lock (glibc >= 2.35); dladdr / backtrace_symbols_fd take the dynamic loader's lock, which a
+// poked thread may hold (inside dlopen) or need (a thread holding it may wait for a lock the poked thread holds).
+void write_frames(int fd, void* const* frames, int n) {
+    for (int i = 0; i < n; ++i) {
+        const auto pc = reinterpret_cast<std::uintptr_t>(frames[i]);
+        dl_find_object found{};
+        if (::_dl_find_object(frames[i], &found) == 0 && found.dlfo_link_map != nullptr) {
+            const char* name = found.dlfo_link_map->l_name;
+            write_str(fd, (name != nullptr && name[0] != '\0') ? name : "<main>");
+            write_str(fd, "(+");
+            write_hex(fd, pc - static_cast<std::uintptr_t>(found.dlfo_link_map->l_addr));
+            write_str(fd, ")");
+        } else {
+            write_str(fd, "?");
+        }
+        write_str(fd, "[");
+        write_hex(fd, pc);
+        write_str(fd, "]\n");
+    }
+}
+
 // True if thread `tid` already answered `request` (and records that it answers it now otherwise). Lock-free.
 bool already_answered(long tid, int request) {
     for (auto& slot : g_answer_slots) {
@@ -1934,7 +1976,9 @@ std::int64_t monotonic_ns() {  // clock_gettime is async-signal-safe (std::chron
 }
 
 void poke_handler(int) {
-    // Async-signal-safe only: lock-free atomics, clock_gettime, write(2), backtrace (warmed up in install_poke_handler).
+    // Async-signal-safe only: lock-free atomics, clock_gettime, write(2), backtrace and _dl_find_object (both warmed up
+    // in install_poke_handler; neither takes the loader lock). Left: frames registered at run time through
+    // __register_frame (JIT code) make the unwinder take its own registration lock.
     const int saved_errno = errno;  // the interrupted code may be about to read errno
     const int request = g_backtrace_request.load(std::memory_order_acquire);
     if (request == 0 ||
@@ -1961,7 +2005,7 @@ void poke_handler(int) {
     (void)!::write(2, head, sizeof(head) - 1);
     write_long(2, tid);
     (void)!::write(2, ":\n", 2);
-    ::backtrace_symbols_fd(frames, n, 2);
+    write_frames(2, frames, n);
     if (locked) g_backtrace_lock.clear(std::memory_order_release);
     errno = saved_errno;
 }
@@ -2018,7 +2062,9 @@ double oldest_worker_phase_age() {
     for (const auto& slot : g_phase_slots) {
         const int phase = slot.phase.load(std::memory_order_acquire);
         if (phase <= static_cast<int>(WorkerPhase::Idle)) continue;
-        oldest = std::max(oldest, now - slot.since_ns.load(std::memory_order_relaxed));
+        const std::int64_t since = slot.since_ns.load(std::memory_order_relaxed);
+        if (since == 0) continue;  // being reset / written
+        oldest = std::max(oldest, now - since);
     }
     return static_cast<double>(oldest) * 1e-9;
 }
@@ -2029,7 +2075,7 @@ void dump_worker_phases(std::FILE* out, const char* why) {
     for (int w = 0; w < kMaxPhaseWorkers; ++w) {
         const auto& slot = g_phase_slots[w];
         const int phase = slot.phase.load(std::memory_order_acquire);
-        if (phase < 0) continue;
+        if (phase < 0 || slot.since_ns.load(std::memory_order_relaxed) == 0) continue;
         std::fprintf(out, "[stall-dump]   worker %d tid %ld: %s stage %d unit %d window %d for %.1f s\n", w,
                      slot.tid.load(std::memory_order_relaxed), worker_phase_name(static_cast<WorkerPhase>(phase)),
                      slot.stage.load(std::memory_order_relaxed), slot.unit.load(std::memory_order_relaxed),
@@ -2045,12 +2091,19 @@ void request_worker_backtraces() {
     g_backtrace_request.fetch_add(1, std::memory_order_acq_rel);
 }
 
+void cancel_worker_backtraces() {
+    g_backtrace_request_ns.store(0, std::memory_order_release);  // older than any lifetime: expired
+}
+
 void install_poke_handler() {
     static std::once_flag once;
     std::call_once(once, [] {
-        // backtrace() loads libgcc's unwinder on first use (it may allocate): do that here, outside any handler.
+        // backtrace() loads libgcc's unwinder on first use (dlopen: allocates, takes the loader lock), and the first
+        // calls bind their PLT slots: do both here, outside any handler and before any stall.
         void* warm[4];
-        (void)::backtrace(warm, 4);
+        const int n = ::backtrace(warm, 4);
+        dl_find_object found{};
+        if (n > 0) (void)::_dl_find_object(warm[0], &found);
         struct sigaction sa{};
         sa.sa_handler = poke_handler;
         sigemptyset(&sa.sa_mask);

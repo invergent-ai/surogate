@@ -17,6 +17,7 @@
 #include <csignal>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -99,6 +100,8 @@ TEST_CASE("Worker phases are dumped with their stage, unit, window and age", "[s
     try {
         const surogate::WorkerPhaseIdleGuard guard{60};
         surogate::set_worker_phase(60, WorkerPhase::ForwardUnit, 1, 2, 3);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));  // old enough to count if the guard did nothing
+        REQUIRE(surogate::oldest_worker_phase_age() >= 0.02);
         throw std::runtime_error("work item failed");
     } catch (const std::runtime_error&) {
     }
@@ -126,6 +129,32 @@ TEST_CASE("A poked thread writes its backtrace once per request", "[stall-dump]"
     constexpr int kThreads = 3;  // threads 0 and 1 report phases; thread 2 is not in the phase table
     std::vector<long> tids(kThreads, 0);
     std::vector<std::thread> workers;
+    // The cleanup runs also when a REQUIRE fails: fd 2 restored,
+    // threads released and joined (a joinable std::thread must not be destroyed), request expired, table cleared.
+    std::FILE* cap = nullptr;
+    int saved = -1;
+    struct Cleanup {
+        std::function<void()> run;
+        ~Cleanup() { run(); }
+    } cleanup{[&] {
+        if (saved >= 0) {
+            std::fflush(stderr);
+            ::dup2(saved, 2);
+            ::close(saved);
+            saved = -1;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            go = true;
+        }
+        cv.notify_all();
+        for (auto& t : workers)
+            if (t.joinable()) t.join();
+        surogate::cancel_worker_backtraces();
+        surogate::reset_worker_phases();
+        if (cap != nullptr) std::fclose(cap);
+        cap = nullptr;
+    }};
     for (int i = 0; i < kThreads; ++i) {
         workers.emplace_back([&, i] {
             tids[static_cast<std::size_t>(i)] = static_cast<long>(::syscall(SYS_gettid));
@@ -149,10 +178,10 @@ TEST_CASE("A poked thread writes its backtrace once per request", "[stall-dump]"
     };
 
     // Capture fd 2 (the handler writes there directly).
-    std::FILE* cap = std::tmpfile();
+    cap = std::tmpfile();
     REQUIRE(cap != nullptr);
     std::fflush(stderr);
-    const int saved = ::dup(2);
+    saved = ::dup(2);
     REQUIRE(saved >= 0);
     REQUIRE(::dup2(::fileno(cap), 2) >= 0);
     auto captured = [&] {  // what fd 2 received so far (read through /proc: the FILE position stays untouched)
@@ -161,8 +190,9 @@ TEST_CASE("A poked thread writes its backtrace once per request", "[stall-dump]"
         ss << in.rdbuf();
         return ss.str();
     };
+    const std::string head = "[stall-dump] backtrace of thread ";
 
-    // No request pending: a poke writes nothing.
+    // No request pending: a poke writes nothing (other libraries' threads may write to fd 2; none of it is ours).
     const bool quiet_delivered = poke_all();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));  // a handler that was entered has returned
     const std::string quiet = captured();
@@ -170,42 +200,60 @@ TEST_CASE("A poked thread writes its backtrace once per request", "[stall-dump]"
     // A request: every poked thread writes one header and its frames; a second poke round adds nothing.
     surogate::request_worker_backtraces();
     const bool first_delivered = poke_all();
-    const std::string head = "[stall-dump] backtrace of thread ";
     const bool all_written = wait_for([&] { return count(captured(), head) >= kThreads; }, 10.0);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the last frame lines
     const bool second_delivered = poke_all();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // An expired request: a third round writes nothing either.
+    surogate::cancel_worker_backtraces();
+    const bool third_delivered = poke_all();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     std::fflush(stderr);
     ::dup2(saved, 2);
     ::close(saved);
+    saved = -1;
     const std::string text = read_all(cap);
-    std::fclose(cap);
-
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        go = true;
-    }
-    cv.notify_all();
-    for (auto& t : workers) t.join();
-    surogate::reset_worker_phases();
 
     INFO(text);
     REQUIRE(quiet_delivered);
     REQUIRE(first_delivered);
     REQUIRE(second_delivered);
-    REQUIRE(quiet.empty());
+    REQUIRE(third_delivered);
+    REQUIRE(quiet.find("[stall-dump]") == std::string::npos);
     REQUIRE(all_written);
     REQUIRE(count(text, head) == static_cast<std::size_t>(kThreads));
-    for (long tid : tids) {
-        const std::string header = head + std::to_string(tid) + ":\n";
-        REQUIRE(count(text, header) == 1);
-        // backtrace_symbols_fd writes the frames right after the header (output serialised between threads):
-        // the next line is a frame "<object>(<symbol>+<offset>) [<address>]" or "<object>(+<offset>)[<address>]".
-        const std::size_t at = text.find(header) + header.size();
-        const std::string next = text.substr(at, text.find('\n', at) - at);
-        INFO(next);
-        REQUIRE(next.find("[0x") != std::string::npos);
-        REQUIRE(next.rfind("[stall-dump]", 0) == std::string::npos);
+    for (long tid : tids) REQUIRE(count(text, head + std::to_string(tid) + ":\n") == 1);
+
+    // Each thread's block is contiguous: its header, then only frame lines "<object>(+0x<offset>)[0x<pc>]" (or
+    // "?[0x<pc>]") up to the next header; at least one frame per header. Interleaved output would break a line.
+    std::vector<std::string> ours;
+    {
+        std::stringstream lines(text);
+        std::string line;
+        bool in_block = false;
+        while (std::getline(lines, line)) {
+            if (line.rfind(head, 0) == 0) {
+                in_block = true;
+                ours.push_back(line);
+            } else if (in_block && line.rfind("[stall-dump]", 0) != 0 && line.find("[0x") != std::string::npos &&
+                       line.back() == ']') {
+                ours.push_back(line);
+            } else {
+                in_block = false;  // someone else's line
+            }
+        }
     }
+    std::size_t frames = 0;
+    for (std::size_t i = 0; i < ours.size(); ++i) {
+        if (ours[i].rfind(head, 0) == 0) {
+            INFO(ours[i]);
+            REQUIRE(i + 1 < ours.size());
+            REQUIRE(ours[i + 1].rfind(head, 0) != 0);  // a frame follows the header
+        } else {
+            ++frames;
+            REQUIRE(count(ours[i], "[0x") == 1);  // one frame per line
+        }
+    }
+    REQUIRE(frames >= static_cast<std::size_t>(kThreads));
 }
