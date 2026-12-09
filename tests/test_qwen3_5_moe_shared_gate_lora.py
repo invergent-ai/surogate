@@ -93,13 +93,13 @@ def _rope_table_size():
         yield
 
 
-def _trainer(model_dir, lora=True, expert_rank=0):
+def _trainer(model_dir, lora=True, expert_rank=0, graphs=False):
     from surogate import _surogate as sg
     from surogate.dsl.ir_builder import build_dsl_ir_for_model
     from surogate.kernels.jit_compile import compile_jit_kernels
     from surogate.utils.hf import get_model_weights_path
 
-    opts = sg.RuntimeOptions(recipe="bf16", use_cuda_graphs=False, offload_master=False, offload_grads=False,
+    opts = sg.RuntimeOptions(recipe="bf16", use_cuda_graphs=graphs, offload_master=False, offload_grads=False,
                              offload_optimizer=False, offload_residual=False, shard_gradients=True)
     opts.recompute = "true"
     opts.router_aux_loss_coef = 0.0
@@ -379,41 +379,50 @@ def test_checkpoint_without_shared_gate_resumes(fixture_dir, tmp_path, capfd):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("optimizer", ["adamw", "adamw_8bit"])
-def test_resume_after_restart_continues_the_optimizer_step(fixture_dir, tmp_path, capfd, optimizer):
+@pytest.mark.parametrize("optimizer,path", [("adamw", "update"), ("adamw_8bit", "update"),
+                                            ("adamw", "graphed_eager"), ("adamw", "graphed")])
+def test_resume_after_restart_continues_the_optimizer_step(fixture_dir, tmp_path, capfd, optimizer, path):
     """The optimizer's step count survives a checkpoint whatever step the caller passes. A checkpoint saved before
     the first update has no optimizer state: the trainer that loads it restarts Adam at step 1 while the caller's
     steps go on (10, 11). Its next checkpoint records the optimizer's step (2), and a fresh trainer resuming it takes
-    the same update as the first trainer continuing (step 3), not a step-13 bias correction (~0.76x)."""
+    the same update as the first trainer continuing (step 3), not a step-13 bias correction (~0.76x). Paths: step +
+    update_with_config; train_step_graphed without CUDA graphs (its eager branch); train_step_graphed with them (the
+    device step buffer, or the eager fallback where the model cannot be captured)."""
     from surogate import _surogate as sg
 
     x, y = _tokens()
     opt = sg.OptimizerConfig(optimizer=optimizer, learning_rate=1e-4)
-    tr = _trainer(fixture_dir)
+    graphs = path == "graphed"
+
+    def train(tr, step):
+        if path == "update":
+            tr.step(x, y)
+            tr.update_with_config(opt, step)
+        else:
+            tr.train_step_graphed(x, y, opt, step)
+
+    tr = _trainer(fixture_dir, graphs=graphs)
     tr.save_checkpoint(str(tmp_path / "ckpt0"), 0)
     del tr
     torch.cuda.empty_cache()
     capfd.readouterr()
-    tr = _trainer(fixture_dir)
+    tr = _trainer(fixture_dir, graphs=graphs)
     tr.load_checkpoint(str(tmp_path / "ckpt0"), 0)
     err = capfd.readouterr().err
     assert "has no optimizer state" in err, err[-2000:]
     for step in (10, 11):
-        tr.step(x, y)
-        tr.update_with_config(opt, step)
+        train(tr, step)
     tr.save_checkpoint(str(tmp_path / "ckpt1"), 12)
     meta = json.loads(next((tmp_path / "ckpt1").rglob("lora_optimizer.json")).read_text())
     assert meta.get("optimizer_step") == 2, meta
     saved, _ = _export(tr, fixture_dir, tmp_path / "saved")
-    tr.step(x, y)
-    tr.update_with_config(opt, 12)
+    train(tr, 12)
     cont, _ = _export(tr, fixture_dir, tmp_path / "cont")
     del tr
     torch.cuda.empty_cache()
-    tr = _trainer(fixture_dir)
+    tr = _trainer(fixture_dir, graphs=graphs)
     tr.load_checkpoint(str(tmp_path / "ckpt1"), 12)
-    tr.step(x, y)
-    tr.update_with_config(opt, 12)
+    train(tr, 12)
     resumed, _ = _export(tr, fixture_dir, tmp_path / "resumed")
     del tr
     torch.cuda.empty_cache()

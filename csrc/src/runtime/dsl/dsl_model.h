@@ -307,6 +307,8 @@ public:
     /// update after a checkpoint load (so the count goes on from the checkpoint's own, or from 1 after a restart),
     /// >= 1. The same caller step gives the same result when asked again.
     int effective_optimizer_step(int step);
+    /// Records an optimizer update that ran at this effective step (what the next checkpoint records).
+    void note_optimizer_step(int effective_step);
     void update_with_graph_params(NCCLCommunicator& comm,
                                   const optimizers::OptimizerConfig& config,
                                   const float* opt_params,
@@ -738,7 +740,9 @@ private:
     void calculate_lora_gradient_norm(NCCLCommunicator& comm, float grad_clip);
     /// A checkpoint load that cannot restore the optimizer moments: refuses if this trainer already holds optimizer
     /// state, otherwise makes the next update step 1 of a fresh optimizer.
-    void restart_lora_optimizer(const char* why);
+    void restart_lora_optimizer(NCCLCommunicator& comm, const char* why);
+    /// The step state a checkpoint load leaves: the next update's effective step (0 = the caller's step as is).
+    void set_loaded_optimizer_step(int next);
     /// The optimizer step a checkpoint saved now records: the last update's effective step, or the step before the
     /// one a load set up for the next update; 0 if unknown.
     int recorded_optimizer_step() const;
@@ -791,8 +795,8 @@ private:
     float* mMoeActScalesDev = nullptr;
     // The optimizer's own step count across checkpoint loads. A load sets mOptStepNext, the effective step of the next
     // update (the checkpoint's recorded step + 1; 1 when the moments could not be restored); that update fixes
-    // mOptStepOffset = caller's step - mOptStepNext. mOptStepLast is the last update's effective step, which a
-    // checkpoint records. Without a recorded step (older checkpoints) the caller's step is used as is.
+    // mOptStepOffset = caller's step - mOptStepNext. mOptStepLast is the effective step of the last update that ran,
+    // which a checkpoint records. Without a recorded step (older checkpoints) the caller's step is used as is.
     int mOptStepNext = 0;
     int mOptStepOffset = 0;
     int mOptStepLast = 0;

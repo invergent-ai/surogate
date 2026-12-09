@@ -1961,6 +1961,7 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
             wm->after_graph_launch(rs.MainStream);
         }
         CUDA_CHECK(cudaDeviceSynchronize());
+        if (do_graph_update) dsl_model->note_optimizer_step(opt_step_device);
 
         // Refresh loss/norm on host after full-step graph launch.
         CUDA_CHECK(cudaMemcpy(rs.LossHost, rs.Losses.template get<float>(), sizeof(float), cudaMemcpyDeviceToHost));

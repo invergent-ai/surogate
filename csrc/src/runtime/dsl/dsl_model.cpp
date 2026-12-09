@@ -1907,7 +1907,9 @@ void DslModel::update(NCCLCommunicator& comm,
 void DslModel::update_with_config(NCCLCommunicator& comm, const optimizers::OptimizerConfig& config, int step) {
     reset_decode_state();
     ensure_optimizer(mOptimizer, config.type);
-    mOptimizer->step(*this, comm, config, effective_optimizer_step(step));
+    const int effective = effective_optimizer_step(step);
+    mOptimizer->step(*this, comm, config, effective);
+    note_optimizer_step(effective);
 }
 
 void DslModel::update_with_graph_params(NCCLCommunicator& comm,
