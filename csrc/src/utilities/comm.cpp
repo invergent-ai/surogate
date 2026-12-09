@@ -1861,6 +1861,10 @@ PhaseSlot g_phase_slots[kMaxPhaseWorkers];
 // The current backtrace request id (0: none). A worker thread found in the phase table answers each request once even
 // if it is poked repeatedly; a thread not in the table answers every poke while a request is pending.
 std::atomic<int> g_backtrace_request{0};
+// Serialises the handlers' output: the workers are poked back to back and would interleave their writes. A spin on a
+// lock-free flag is safe here (the holder is another thread inside the same short handler; SIGUSR2 stays blocked
+// while its own handler runs, so a thread never waits for itself).
+std::atomic_flag g_backtrace_lock = ATOMIC_FLAG_INIT;
 
 std::int64_t now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -1894,13 +1898,16 @@ void poke_handler(int) {
             break;
         }
     }
+    void* frames[64];
+    const int n = ::backtrace(frames, 64);
+    while (g_backtrace_lock.test_and_set(std::memory_order_acquire)) {
+    }
     static const char head[] = "[stall-dump] backtrace of thread ";
     (void)!::write(2, head, sizeof(head) - 1);
     write_long(2, tid);
     (void)!::write(2, ":\n", 2);
-    void* frames[64];
-    const int n = ::backtrace(frames, 64);
     ::backtrace_symbols_fd(frames, n, 2);
+    g_backtrace_lock.clear(std::memory_order_release);
 }
 }  // namespace
 
