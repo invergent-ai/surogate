@@ -365,6 +365,14 @@ with `--vision`; images and video reach the model through `/v1/chat/completions`
 Responses endpoints refuse media for it). LoRA adapters on the routed and shared experts and on the attention and
 linear-attention projections are supported (see [LoRA adapters](cli.md#lora-adapters)).
 
+For speculative decoding with a separate drafter instead of MTP, convert with `--dflash-model DIR`, the directory
+of the DFlash 2 drafter released for this model (`RadixArk/Qwen4-35B-A3B-Dflash2`), and serve with
+`--spec dflash --draft-tokens N`. The converter carries the drafter in the artifact; it reads the target at the
+block input of the layer after each of its target layers, as SGLang's and vLLM's Qwen4 drafters do.
+`SUROGATE_SERVE_DFLASH_Q4=1` gives the drafter's W8 projections 4-bit copies for decode: the target still checks
+every draft, so this changes how many drafts are accepted, never the output. `--spec-adaptive` does not work with
+this drafter yet; use a fixed `--draft-tokens`.
+
 ## A model larger than the card
 
 When a model's weights don't fit in GPU memory, you can keep part of it in system RAM (see

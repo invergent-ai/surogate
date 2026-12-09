@@ -6,12 +6,20 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
-## December 9, 2026: LoRA, a PPO critic and dispatch-PP across pipelines
+## December 9, 2026: QSA training, a PPO critic, dispatch-PP across pipelines
 
-Among the changes merged on `main` after 1.5.18, which ship in the next release:
+Merged on `main` after 1.5.18; they ship in the next release.
+
+### Qwen4-35B-A3B
+
+- **Training attends as served.** Past 2,051 positions, the trainer's full-attention layers follow the model's frozen QSA indexer, so long rows train the sparse attention the serving engine runs instead of dense attention. `SUROGATE_TRAIN_QSA=0` trains dense. See [Qwen4-35B-A3B: sparse attention as served](../guides/dispatch-pp.md#qwen4-35b-a3b-sparse-attention-as-served). ([#400](https://github.com/invergent-ai/surogate/pull/400))
+- **A DFlash 2 drafter.** Convert with `--dflash-model` and serve with `--spec dflash`. See [Qwen4-35B-A3B in NVFP4](../inference/serving-models.md#qwen4-35b-a3b-in-nvfp4). ([#398](https://github.com/invergent-ai/surogate/pull/398))
+- **Decode on the DGX Spark (GB10)**: faster FP4 K/V cache appends, hyper-connection projections in one pass over the rows, and a batch-consistent kernel for W8 projections at 5-16 columns, which speeds up batched and MTP decode. ([#398](https://github.com/invergent-ai/surogate/pull/398))
+- **`None` and `null` tool arguments are null** where the parameter's schema admits null (`"nullable": true`, or a `null` type, union branch, enum member or const), as vLLM's Qwen4 parser reads them. See [Qwen4-35B-A3B in NVFP4](../inference/serving-models.md#qwen4-35b-a3b-in-nvfp4). ([#402](https://github.com/invergent-ai/surogate/pull/402))
 
 ### LoRA
 
+- **`train_router` trains the router.** Its router LoRA never reached the forward pass and started at zero, so it had no effect. It now enters the forward and starts like every other adapter; the router weight itself stays frozen. Adapters saved with `train_router` by earlier versions hold a zero router adapter. See [Verifying router training](../guides/moe.md#verifying-router-training). ([#403](https://github.com/invergent-ai/surogate/pull/403))
 - **The shared expert's `gate_proj` is adapted.** With `gate_proj` targeted, a SwiGLU shared expert (such as Qwen3.5-MoE's and Qwen4's) now trains and exports its `gate_proj` pair too; before, only `up_proj` and `down_proj` had adapters. Older adapters import with a fresh pair (B = 0), and older checkpoints resume with a fresh optimizer. See [MoE](../guides/moe.md#adapters-saved-before-the-shared-expert-gate_proj-adapter). ([#411](https://github.com/invergent-ai/surogate/pull/411))
 - **Routed experts at their own rank.** `lora_expert_rank` sets the routed experts' adapter rank apart from `lora_rank`; the export records it as PEFT `rank_pattern`, and `surogate merge` and the merge at load (`adapter_path`) scale each pair by alpha over its own rank. See [Routed experts at their own rank](../guides/moe.md#routed-experts-at-their-own-rank). ([#411](https://github.com/invergent-ai/surogate/pull/411))
 - **A resume continues the optimizer's step.** LoRA checkpoints record `optimizer_step`, so Adam's bias correction matches the restored moments whatever step the loop passes. A load that cannot restore the moments restarts the optimizer at step 1 instead of taking several-times-too-large first updates. See [LoRA checkpoints and the optimizer step](../guides/optimizers.md#lora-checkpoints-and-the-optimizer-step). ([#411](https://github.com/invergent-ai/surogate/pull/411))
@@ -26,14 +34,26 @@ Among the changes merged on `main` after 1.5.18, which ship in the next release:
 - **Data parallelism across pipelines.** Several dispatch-PP pipelines, typically one per host, sum their LoRA gradients at every optimizer apply and apply the same update, with checked setup and steps, a liveness link and timeouts. See [Data parallelism across pipelines](../guides/dispatch-pp.md#data-parallelism-across-pipelines). ([#414](https://github.com/invergent-ai/surogate/pull/414))
 - **Stage-local grad norms are summed in a fixed order**, on the host, so the clip does not depend on the NCCL topology. ([#414](https://github.com/invergent-ai/surogate/pull/414))
 
-### Fixes
+### Training fixes
 
+- **Router losses keep their weight under `sequence_chunks`.** Each chunk carried the full router aux / z-loss weight, so a step with N chunks had N times the unchunked weight; each chunk now carries 1/N. See [Chunked-sequence training](../reference/config.md#chunked-sequence-training-long-sequences). ([#403](https://github.com/invergent-ai/surogate/pull/403))
+- **Exports keep `layer_types`.** `export_model` and full-weight checkpoints of hybrid linear-attention models (Qwen3.5/3.6) wrote every layer back as `full_attention`; they now keep the names `config.json` had. ([#403](https://github.com/invergent-ai/surogate/pull/403))
 - **Chunked SFT steps replay each chunk's own routing rows.** With routing replay set and `sequence_chunks > 1`, `step` and `validate` replayed the first chunk's rows for every chunk. `train_step_graphed` and the dispatch-PP multi-GPU forward and train step now refuse replay. ([#407](https://github.com/invergent-ai/surogate/pull/407))
 - **Packed documents under sequence chunks are refused on GDN / conv models.** The delta-rule state and conv tail ran from one packed document into the next; `allow_packed_chunked_gdn: true` trains such rows anyway (Qwen4 refuses packed documents in any case). See [Chunked-sequence training](../reference/config.md#chunked-sequence-training-long-sequences). ([#408](https://github.com/invergent-ai/surogate/pull/408))
 
 ### Serving
 
+- **`--system-prompt-append PATH`** adds an operator text, such as the model's identity, to the system prompt of every chat request, on every chat route, token for token as if the client had added it. See [System prompt append](../inference/cli.md#system-prompt-append). ([#406](https://github.com/invergent-ai/surogate/pull/406))
 - **`--reasoning-effort`** sets the effort of a thinking request that names none. See [Thinking](../inference/cli.md#thinking). ([#409](https://github.com/invergent-ai/surogate/pull/409))
+- **`--thinking-guard-transition TEXT`** sets the sentence the thinking guard writes before it closes a thought, for example one that tells an agent to go on with its next step instead of a final answer. See [Thinking guard](../inference/cli.md#thinking-guard). ([#401](https://github.com/invergent-ai/surogate/pull/401))
+- **A cancelled generation is answered with an error.** A request cut off by a server shutdown gets `503` (or an error event on a stream) instead of a `200` with its text cut short, so clients can retry it. See [Endpoints](../inference/api.md#endpoints). ([#399](https://github.com/invergent-ai/surogate/pull/399))
+- **`/tokenize` no longer fails on partial UTF-8 tokens.** `token_strs` replaces bytes that are not valid UTF-8 on their own with U+FFFD, and the new `token_bytes` lists each token's exact bytes. See [Raw completions and tokenization](../inference/api.md#raw-completions-and-tokenization). ([#399](https://github.com/invergent-ai/surogate/pull/399))
+- **MTP rounds skip the draft-mask step when no request is constrained** (a JSON schema, a required, named or strict tool call, or a thinking budget), which saves a host round trip per round. ([#405](https://github.com/invergent-ai/surogate/pull/405))
+- **Opt-in debug dumps** for measurements: the head's input (`SUROGATE_SERVE_HIDDEN_DUMP`), the QSA indexer (`SUROGATE_SERVE_QSA_DUMP`) and DSpark drafts (`SUROGATE_SERVE_DSPARK_DRAFT_DUMP`). See [Environment](../inference/cli.md#environment). ([#404](https://github.com/invergent-ai/surogate/pull/404))
+
+### Docs
+
+- **Learn pages from zero**: [fine-tuning](../learn/fine-tuning.md), [preference training](../learn/preference-training.md), [reinforcement learning](../learn/reinforcement-learning.md) and [GPUs](../learn/gpus.md), a [Models](../getting-started/models.md) page, and fuller [config](../reference/config.md) and [CLI](../reference/cli.md) references. ([#410](https://github.com/invergent-ai/surogate/pull/410))
 
 ## December 6, 2026: Surogate Engine 1.5.18
 

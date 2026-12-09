@@ -83,7 +83,7 @@ lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_p
 | `SUROGATE_LOGPROB_ARGMAX` | Env var; `1`: `compute_logprobs` also returns each position's top-1 token (`last_logprob_argmax()`), at the cost of one more pass over the vocabulary. Off by default. |
 | `SUROGATE_NO_GRAD_RETIRE` | Env var; `1`: a forward that keeps no saves (log-prob scoring) recycles a layer's op buffers once the next layer ran. Off by default; set for Qwen4-35B-A3B. Not for models whose later layers read an earlier layer's buffers (shared K/V). These Qwen4 switches are set once per process by the IR builder. |
 | `SUROGATE_TRAIN_KV_FP4_ROUND_TRIP` | Env var; `0` switches Qwen4-35B-A3B's K/V FP4 round trip off (on / off comparisons only; the model is trained with it). |
-| `SUROGATE_TRAIN_QSA` | Env var, read when the graph is built; `0` builds Qwen4-35B-A3B's full attention dense. By default its full-attention layers follow the frozen QSA indexer as the serving engine does: a window whose prefix is longer than 2,051 positions attends only to the 512 selected blocks of 4 positions (and the open tail block) of each query; shorter windows run the dense kernels unchanged. The sparse route covers one unpacked row per micro-batch, whole or in windows whose length is a multiple of 4. Past 2,051 positions, other layouts attend densely, as without QSA, and a warning names each layout once: micro-batches of several rows, packed documents (a padding segment counts as one: outside dispatch-PP, the window holding a padded sample's end), rows of more than 262,144 positions, other window lengths, in-process decoding, rollout-parity forwards. `1` makes them an error, and also an indexer or attention geometry the training kernels do not cover, which by default trains dense with a warning. Other values are refused. The saved selection costs 2 KB per token per full-attention layer. |
+| `SUROGATE_TRAIN_QSA` | Env var, read when the graph is built: unset trains Qwen4-35B-A3B's full attention sparse past 2,051 positions, as served; `0` builds it dense; `1` makes every layout the sparse route does not cover an error. Other values are refused. See [Qwen4-35B-A3B: sparse attention as served](#qwen4-35b-a3b-sparse-attention-as-served). |
 | `SUROGATE_TRAIN_W4A4_EMULATION` | Env var; `1`: routed NVFP4 experts read their inputs after the serving engine's W4A4 activation quantization (per-expert static input scales via `set_moe_act_input_scales`), so trainer log-probs match a W4A4-served model. Off by default. |
 | `sequence_chunks` | Runs each row as windows of `sequence_len / sequence_chunks` tokens through every stage. See [Long sequences](#long-sequences-chunked-up-to-131k). |
 
@@ -189,6 +189,29 @@ The step times were measured with bf16 LoRA; fp32 LoRA steps take the same time.
 The stage plan is the setting that matters most. With 8 stages on 8 GPUs, the 6-block first stage and the 4-block
 lm-head stage balance the critical path. A 16-stage plan (two stages per GPU) needs about 2 GB less
 memory per card at 131k, but it is not faster at 32-64k.
+
+### Qwen4-35B-A3B: sparse attention as served
+
+Qwen4-35B-A3B is served with QSA sparse attention on its full-attention layers. A frozen indexer scores blocks of
+4 cached positions, and once a query sees more than 2,051 positions it attends only to the 512 highest-scoring
+complete blocks plus its own open tail block. Dense attention is the served function only up to 2,051 positions,
+so by default the trainer computes the same selection and attends sparsely past it:
+
+- **Rows up to 2,051 positions**, and windows whose prefix is within that length, run the dense kernels unchanged.
+- **The sparse route** covers one unpacked row per micro-batch of at most 262,144 positions, whole or in windows
+  whose length is a multiple of 4. A chunked row carries the block keys of its earlier windows, in the chunk-state
+  snapshots too. The indexer weights (`self_attn.indexer.*`) are frozen.
+- **Other layouts attend densely past 2,051 positions**, as without QSA, with one warning per layout: micro-batches
+  of several rows, packed documents (a padding segment counts as one: outside dispatch-PP, the window holding a
+  padded sample's end), rows of more than 262,144 positions, other window lengths, in-process decoding and
+  rollout-parity forwards. An indexer or attention geometry the training kernels do not cover trains dense with a
+  warning.
+- **`SUROGATE_TRAIN_QSA`.** `0` builds the dense graph, for on / off comparisons; `1` turns each of those dense
+  fallbacks into an error, for runs that must train the served function everywhere.
+- **Memory.** The saved selection costs 2 KB per token per full-attention layer.
+
+To match a model served on the W4A4 expert route as well, add `SUROGATE_TRAIN_W4A4_EMULATION=1` (see
+[Key parameters](#key-parameters)).
 
 ### FP8 weight streaming (`recipe: fp8_hybrid`)
 
