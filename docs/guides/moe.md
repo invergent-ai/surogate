@@ -576,4 +576,9 @@ weight stays frozen. To confirm the router LoRA is training:
 
 3. Compare before and after. Load the merged model and compare its router weights to the original's. They should differ if the router was trained.
 
+Up to Surogate 1.5.18, `train_router` had no effect: the router LoRA never reached the forward pass, and it started
+with A = B = 0, so it could not move. Adapters and checkpoints saved with `train_router` by those versions hold such
+a zero router adapter. They still load, but a run resumed from one keeps its router adapter at zero: train the
+router adapter in a fresh run instead.
+
 Next: [Training metrics](metrics.md#moe-metrics) lists every MoE metric and log field, and [Multi-GPU training](multi-gpu.md) covers the data-parallel side that EP runs alongside.
