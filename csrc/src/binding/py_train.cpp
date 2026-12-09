@@ -32,6 +32,7 @@
 #include "runtime/training/dataloader.h"
 #include "runtime/training/logging.h"
 #include "utilities/comm.h"
+#include "utilities/pair_comm.h"
 #include "kernels/kernels.h"
 #include "runtime/training/model.h"
 #include "runtime/core/model_factory.h"
@@ -1225,6 +1226,7 @@ float MultiGPUPyTrainer::validate_chunked(const std::int32_t* inputs,
  * @return Pair of (loss, grad_norm).
  */
 std::pair<float, float> MultiGPUPyTrainer::update_with_config(const optimizers::OptimizerConfig& config, int step) {
+    dpp_dp_refuse_("update_with_config");
     const bool do_timing = mOptions.TriggerTimingEvents;
     run_work([&, do_timing](sThreadContext& ctx) {
         auto& rs = ctx.Model->get_run_state();
@@ -1259,6 +1261,7 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                                                               const std::int32_t* position_ids,
                                                               const optimizers::OptimizerConfig& config,
                                                               int step) {
+    dpp_dp_refuse_("train_step_graphed");
     refuse_value_head("train_step_graphed");
     // One call runs every micro-step (and every chunk) while replay rows cover one micro-step.
     check_routing_replay("train_step_graphed", /*supported=*/false);
@@ -3038,6 +3041,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step(const std::int32_t* inputs,
                                                 const std::int32_t* targets,
                                                 const optimizers::OptimizerConfig& opt_config,
                                                 int step_idx) {
+    dpp_dp_refuse_("dispatch_pp_train_step");
     refuse_value_head("dispatch_pp_train_step");
     float loss = 0.0f;
     run_work(
@@ -3261,6 +3265,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                                                                            int num_microbatches,
                                                                            bool keep_boundaries,
                                                                            bool base_model) {
+    DppDpErrorGuard dp_guard(*this);  // cross-pipeline data parallelism: an error here must not leave peers waiting
     if (los.size() != his.size() || los.empty()) {
         throw std::runtime_error("dispatch_pp_forward_logprobs_multigpu: bad stage ranges");
     }
@@ -3485,6 +3490,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                                                          bool reuse_forward,
                                                          bool zero_grads,
                                                          bool apply_update) {
+    DppDpErrorGuard dp_guard(*this);  // cross-pipeline data parallelism: an error here must not leave peers waiting
     if (!custom_dloss) refuse_value_head("dispatch_pp_train_step_multigpu");
     if (stale && mValueHeadOn) {
         // The LoRA update would lag one step behind the head's, which take_value_head_grad hands out right away.
@@ -3504,6 +3510,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
     if (zero_grads) {
         mDppAccumOpen = false;
         mDppAccumValidTokens = 0;
+        mDppAccumLossSum = 0.0;
     } else {
         if (!mDppAccumOpen) {
             throw std::runtime_error("dispatch_pp_train_step_multigpu: zero_grads=false continues an optimizer step, "
@@ -3517,6 +3524,10 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
     }
     if (stale && !(zero_grads && apply_update)) {
         throw std::runtime_error("dispatch_pp_train_step_multigpu: one-step-stale updates take one call per step");
+    }
+    if (stale && dispatch_pp_dp_active()) {
+        throw std::runtime_error("dispatch_pp_train_step_multigpu: one-step-stale updates are not available under "
+                                 "cross-pipeline data parallelism");
     }
     const int ngpu = static_cast<int>(mContexts.size());
     const int num_stages = static_cast<int>(los.size());
@@ -3834,6 +3845,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
             wait_gpu(g);
     }
     timer.mark("backward");
+    double call_loss_sum = 0.0;
     {
         // Per valid token over the call, as the gradients are normalized, not a mean of the rows' means.
         double ls = 0.0;
@@ -3843,6 +3855,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
             valid += valid_per_mb[static_cast<std::size_t>(m)];
         }
         loss = static_cast<float>(ls / static_cast<double>(std::max(1L, valid)));
+        call_loss_sum = ls;
     }
     int step_valid_tokens = 0;
     for (int v : valid_per_mb)
@@ -3852,6 +3865,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
         // valid tokens carry over to the call that applies them. These rows' stage boundaries are released here.
         mDppAccumOpen = true;
         mDppAccumValidTokens += step_valid_tokens;
+        mDppAccumLossSum += call_loss_sum;
         mDppAccumTokenScale = token_scale;
         mDppAccumLos = los;
         mDppAccumHis = his;
@@ -3860,8 +3874,20 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
         return loss;
     }
     step_valid_tokens += static_cast<int>(mDppAccumValidTokens);
+    {
+        // The whole optimizer step: every call, and under cross-pipeline data parallelism every pipeline (the
+        // gradients are normalized by the global valid-token count, as one pipeline over all the rows would).
+        double step_loss_sum = mDppAccumLossSum + call_loss_sum;
+        long step_valid = step_valid_tokens;
+        if (dispatch_pp_dp_active()) {
+            dpp_dp_step_totals_(step_loss_sum, step_valid, los, his, step_idx, token_scale, opt_config);
+        }
+        step_valid_tokens = static_cast<int>(step_valid);
+        mDppLastStepLoss = static_cast<float>(step_loss_sum / static_cast<double>(std::max(1L, step_valid)));
+    }
     mDppAccumOpen = false;
     mDppAccumValidTokens = 0;
+    mDppAccumLossSum = 0.0;
 
     // Collect each stage's accumulated grads from its GPU (grads stay resident on the
     // stage's GPU until read here, after the whole backward wavefront). Stage-local LoRA
@@ -3934,6 +3960,21 @@ void MultiGPUPyTrainer::dispatch_pp_apply_grads_(
     int valid_tokens,
     bool token_scale) {
     DppPhaseTimer timer;
+    if (dispatch_pp_dp_active() && dispatch_pp_lora_stage_local()) {
+        // Cross-pipeline data parallelism: GPU g holds the same stages in every pipeline; sum its gradients there.
+        const auto t0 = std::chrono::steady_clock::now();
+        std::atomic<std::size_t> bytes{0};
+        dpp_dp_run_([&](sThreadContext& ctx) { bytes += dpp_dp_sum_lora_grads_(ctx); }, -1);
+        dpp_dp_run_(
+            [&](sThreadContext& ctx) {
+                dpp_dp_test_fault_after_sum_();
+                dpp_dp_commit_(ctx);
+            },
+            0);
+        mDppDpLastReduceS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        mDppDpLastBytes = bytes.load();
+        timer.mark("dp_sum");
+    }
     if (dispatch_pp_lora_stage_local()) {
         // Stage-local adapters: every GPU updates its own stages' adapters where their gradients are. The LoRA norm
         // is summed over the GPUs inside the step (calculate_lora_gradient_norm), so they all run it at once.
@@ -3953,6 +3994,7 @@ void MultiGPUPyTrainer::dispatch_pp_apply_grads_(
     }
     // GPU 0 holds the master replica: write the collected grads into its store and
     // run the optimizer there.
+    std::exception_ptr dp_error;
     run_work(
         [&](sThreadContext& ctx) {
             auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
@@ -3961,10 +4003,28 @@ void MultiGPUPyTrainer::dispatch_pp_apply_grads_(
             // (on this master GPU) scales the grad norm per valid token, not per padded token.
             model->set_dispatch_pp_valid_tokens(valid_tokens, token_scale);
             model->dispatch_pp_write_grads(collected);
+            if (dispatch_pp_dp_active()) {
+                // Replicated adapters: this master GPU now holds every stage's gradients; sum them over the pipelines.
+                // A failed exchange skips the update and surfaces on the host (the worker thread stays alive).
+                try {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    mDppDpLastBytes = dpp_dp_sum_lora_grads_(ctx);
+                    mDppDpLastReduceS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    dpp_dp_test_fault_after_sum_();
+                    dpp_dp_commit_(ctx);
+                } catch (...) {
+                    dp_error = std::current_exception();
+                    return;
+                }
+            }
             mDispatchPpLastGradNorm =
                 model->dispatch_pp_apply_optimizer(*ctx.Communicator, opt_config, opt_step_1based);
         },
         0);
+    if (dp_error) {
+        dispatch_pp_dp_abort();
+        std::rethrow_exception(dp_error);
+    }
     timer.mark("write_grads+optimizer");
     // Broadcast GPU 0's updated weights to every replica so the pool is consistent
     // for the next step's stages (which run on any GPU).

@@ -128,6 +128,16 @@ public:
     void set_schema_hook_registry(const dsl::HookRegistry* registry, std::vector<std::string> schema_ids_by_layer);
     void reduce_layer_gradients(int layer_idx, cudaStream_t stream, NCCLCommunicator& comm);
 
+    /// The two contiguous gradient arenas every full LoRA gradient tensor views (dense targets, expert targets); an
+    /// empty Tensor when there is none. Cross-pipeline data parallelism sums them in place.
+    [[nodiscard]] Tensor& dense_arena() { return mDenseArena; }
+    [[nodiscard]] Tensor& expert_arena() { return mExpertArena; }
+    /// A digest of what the arenas hold: every carved tensor's layer, target, A / B side, shape, dtype and offset, in
+    /// carving order, plus the LoRA configuration that shapes an update (rank, expert rank, alpha, RSLoRA, dropout,
+    /// master and gradient dtypes). Equal sizes with a different digest mean the arenas hold different parameters at
+    /// the same offsets.
+    [[nodiscard]] std::uint64_t layout_digest() const { return mLayoutDigest; }
+
     [[nodiscard]] bool is_first_micro_step() const {
         return mIsFirstMicroStep;
     }
@@ -158,6 +168,7 @@ private:
     // Layout is layer-major, so a per-layer sub-range is contiguous as well.
     Tensor mDenseArena{};
     Tensor mExpertArena{};
+    std::uint64_t mLayoutDigest = 0;
 
     void allocate_gradients();
     void carve_gradient_arenas();

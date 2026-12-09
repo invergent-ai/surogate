@@ -38,6 +38,7 @@ struct LoRARunState {
     Tensor norm_data_ptrs;    // device: void*[N] tensor data pointers
     Tensor norm_sizes;        // device: size_t[N] element counts
     Tensor norm_dtype_flags;  // device: int[N] dtype flags (0=FP32, 1=BF16)
+    Tensor norm_gather;       // device: int[world] (stage-local norm: each rank's squared norm bits in its own slot)
     int norm_num_tensors = 0;
     bool norm_ptrs_initialized = false;
 

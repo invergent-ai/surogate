@@ -225,6 +225,20 @@ nb::dlpack::dtype to_dlpack_dtype(ETensorDType dtype) {
 
 #define CHECK_SHAPE(obj, ...) check_shape(obj, #obj, std::array{__VA_ARGS__})
 
+// Argument checks of a dispatch-PP train / scoring call. Under cross-pipeline data parallelism an error here (before
+// the trainer's own guard) tears data parallelism down like any other error of the call, so the other pipelines do
+// not wait for this one. (nanobind's own argument conversion errors happen before this; their caller must call
+// dispatch_pp_dp_abort or exit.)
+template <typename F>
+void dpp_dp_checked(MultiGPUPyTrainer* trainer, F&& checks) {
+    try {
+        checks();
+    } catch (...) {
+        if (trainer->dispatch_pp_dp_active()) trainer->dispatch_pp_dp_abort();
+        throw;
+    }
+}
+
 NB_MODULE(_surogate, m) {
     // Install crash handler for better stack traces on segfaults and other crashes
     surogate::install_crash_handler();
@@ -1721,8 +1735,10 @@ NB_MODULE(_surogate, m) {
                int num_microbatches,
                bool keep_boundaries,
                bool base_model) {
-                CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
-                CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                dpp_dp_checked(trainer, [&] {
+                    CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                    CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                });
                 auto lp = trainer->dispatch_pp_forward_logprobs_multigpu(inputs.data(),
                                                                         targets.data(),
                                                                         los,
@@ -1768,15 +1784,17 @@ NB_MODULE(_surogate, m) {
                bool zero_grads,
                bool apply_update) {
                 // inputs/targets carry num_microbatches microbatches of [batch_size, seq] each.
-                CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
-                CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
                 const float* custom_dloss_ptr = nullptr;
-                if (!custom_dloss_obj.is_none()) {
-                    auto custom_dloss =
-                        nb::cast<nb::ndarray<float, nb::ndim<2>, nb::c_contig>>(custom_dloss_obj);
-                    CHECK_SHAPE(custom_dloss, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
-                    custom_dloss_ptr = custom_dloss.data();
-                }
+                nb::ndarray<float, nb::ndim<2>, nb::c_contig> custom_dloss;  // held for the whole call
+                dpp_dp_checked(trainer, [&] {
+                    CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                    CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                    if (!custom_dloss_obj.is_none()) {
+                        custom_dloss = nb::cast<nb::ndarray<float, nb::ndim<2>, nb::c_contig>>(custom_dloss_obj);
+                        CHECK_SHAPE(custom_dloss, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                        custom_dloss_ptr = custom_dloss.data();
+                    }
+                });
                 return trainer->dispatch_pp_train_step_multigpu(inputs.data(),
                                                                 targets.data(),
                                                                 los,
@@ -1879,6 +1897,85 @@ NB_MODULE(_surogate, m) {
             "dispatch_pp_last_grad_norm",
             [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_last_grad_norm(); },
             "Grad norm from the last dispatch-PP optimizer apply (for the loss display).")
+        .def(
+            "dispatch_pp_last_step_loss",
+            [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_last_step_loss(); },
+            "Loss of the last applied dispatch-PP optimizer step: summed over all its calls (and, under "
+            "cross-pipeline data parallelism, over every pipeline), per valid token of the whole step.")
+        .def(
+            "dispatch_pp_dp_init",
+            [](MultiGPUPyTrainer* trainer,
+               std::vector<nb::bytes> nccl_ids,
+               int rank,
+               int size,
+               double timeout_s,
+               double barrier_timeout_s,
+               std::vector<int> link_fds) {
+                std::vector<std::string> ids;
+                ids.reserve(nccl_ids.size());
+                for (const auto& b : nccl_ids)
+                    ids.emplace_back(static_cast<const char*>(b.data()), b.size());
+                trainer->dispatch_pp_dp_init(ids, rank, size, timeout_s, barrier_timeout_s, link_fds);
+            },
+            nb::arg("nccl_ids"),
+            nb::arg("rank"),
+            nb::arg("size"),
+            nb::arg("timeout_s") = 3600.0,
+            nb::arg("barrier_timeout_s") = -1.0,
+            nb::arg("link_fds") = std::vector<int>{},
+            "dispatch-PP cross-pipeline data parallelism (collective over the pipelines). Every pipeline runs the "
+            "same stage plan on its own rows; local GPU g is paired with GPU g of every other pipeline through "
+            "nccl_ids[g] (128 bytes each, from generate_nccl_id in pipeline 0's process). From then on every "
+            "dispatch_pp_train_step_multigpu apply sums the LoRA gradients and the step's valid tokens / loss over "
+            "the pipelines before the optimizer, so all pipelines apply the same update. Callers normalize "
+            "custom_dloss with GLOBAL counts. Waits on a peer end with an error after timeout_s (0 = never); the "
+            "first exchange of an apply, which also waits for the slowest pipeline's rows, after barrier_timeout_s "
+            "(< 0 = 4 x timeout_s). link_fds: connected sockets to the other pipelines, kept open from the "
+            "rendezvous (this call takes ownership): every wait also ends as soon as a peer's socket closes, whatever "
+            "NCCL transport is in use, and closing them tells the peers. Checks that the pipelines run the same "
+            "NCCL, GPU model, GPU count, LoRA gradient layout and configuration. LoRA only; one-step-stale updates "
+            "and the non-dispatch update paths are refused while it is on. A failed exchange, or any error out of a "
+            "dispatch-PP train / scoring call, tears it down on this pipeline (dispatch_pp_dp_abort) and raises; the "
+            "trainer stays usable.")
+        .def(
+            "dispatch_pp_dp_close",
+            [](MultiGPUPyTrainer* trainer) { trainer->dispatch_pp_dp_close(); },
+            "Collective teardown of the cross-pipeline pair communicators. Mid-step (an apply_update=False call "
+            "left a step open) it acts as dispatch_pp_dp_abort.")
+        .def(
+            "dispatch_pp_dp_abort",
+            [](MultiGPUPyTrainer* trainer) { trainer->dispatch_pp_dp_abort(); },
+            "Local teardown of the cross-pipeline pair communicators (not collective): the other pipelines' next "
+            "or pending exchange fails promptly instead of waiting for their timeout. For a caller that cannot "
+            "finish a step the other pipelines expect (e.g. its own error between calls).")
+        .def_prop_ro(
+            "dispatch_pp_dp_active", [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_dp_active(); })
+        .def_prop_ro("dispatch_pp_dp_rank", [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_dp_rank(); })
+        .def_prop_ro("dispatch_pp_dp_size", [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_dp_size(); })
+        .def(
+            "dispatch_pp_dp_allreduce",
+            [](MultiGPUPyTrainer* trainer, std::vector<double> values) {
+                return trainer->dispatch_pp_dp_allreduce(values);
+            },
+            nb::arg("values"),
+            "Host values summed over the pipelines (collective), as a list of floats: e.g. the gradients of "
+            "parameters kept outside the trainer, so every pipeline steps them identically.")
+        .def(
+            "dispatch_pp_dp_check_sync",
+            [](MultiGPUPyTrainer* trainer, std::uint64_t extra_digest) {
+                return trainer->dispatch_pp_dp_check_sync(extra_digest);
+            },
+            nb::arg("extra_digest") = 0,
+            "Collective: a 64-bit digest of every local GPU's LoRA state (master adapters of its layers, LoRA "
+            "optimizer moments, optimizer step), compared with the other pipelines; raises if any differs. "
+            "extra_digest (an unsigned 64-bit int) is the caller's digest of state kept outside the trainer (e.g. a "
+            "value head and its optimizer), compared in the same call. Returns this pipeline's digests (one per "
+            "local GPU).")
+        .def(
+            "dispatch_pp_dp_last_timing",
+            [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_dp_last_timing(); },
+            "Timing of the last apply's cross-pipeline exchange: wait_s (the step totals, i.e. waiting for the "
+            "slowest pipeline), reduce_s (the gradient sums), bytes (gradient bytes summed per pipeline).")
         .def(
             "step",
             [](MultiGPUPyTrainer* trainer, TokenArray inputs, TokenArray targets, TokenArray3 position_ids) {
@@ -2953,6 +3050,7 @@ NB_MODULE(_surogate, m) {
             nb::arg("last_positions"),
             "Return float32 next-token logits from the resident policy, one selected position per batch row.")
         .def_prop_ro("world_size", &MultiGPUPyTrainer::world_size, "Number of participating GPUs.")
+        .def_prop_ro("local_world_size", &MultiGPUPyTrainer::local_world_size, "Number of GPUs of this process.")
         .def_prop_ro("batch_size", &MultiGPUPyTrainer::batch_size, "Per-GPU batch size configured for this trainer.")
         .def_prop_ro("seq_length", &MultiGPUPyTrainer::seq_length, "Sequence length configured for this trainer.")
         .def(

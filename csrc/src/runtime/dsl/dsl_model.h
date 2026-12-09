@@ -424,6 +424,10 @@ public:
     modules::ModularLoRAWeightsManager& lora_weights();
     modules::ModularLoRAGradsManager& lora_grads();
     modules::LoRARunState& lora_run_state();
+    /// 64-bit digest of this GPU's LoRA training state: the master A / B of the layers it holds, the LoRA optimizer
+    /// moments (AdamW, 8-bit AdamW or NorMuon) and the optimizer step bookkeeping. Equal digests on two trainers
+    /// mean the same adapters and the same next update (cross-pipeline data parallelism checks it).
+    std::uint64_t lora_state_digest();
     [[nodiscard]] const modules::ModularLoRAConfig& lora_config() const {
         return *mLoRAConfig;
     }

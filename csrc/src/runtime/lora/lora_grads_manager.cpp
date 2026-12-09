@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <fmt/format.h>
 #include <string>
 #include <string_view>
@@ -346,15 +347,48 @@ void ModularLoRAGradsManager::carve_gradient_arenas() {
 
     std::size_t dense_off = 0;
     std::size_t expert_off = 0;
-    for_each_grad([&](LoRATargetId id, Tensor& t) {
-        if (t.Rank <= 0 || t.nelem() == 0) return;
-        const bool expert = lora_target_is_expert(id);
-        const Tensor& arena = expert ? mExpertArena : mDenseArena;
-        std::size_t& off = expert ? expert_off : dense_off;
-        t.Data = arena.Data + off;
-        t.Device = arena.Device;
-        off += aligned(t.bytes());
-    });
+    std::uint64_t h = 1469598103934665603ULL;  // FNV-1a over the layout (layout_digest)
+    auto mix = [&h](std::uint64_t x) { h = (h ^ x) * 1099511628211ULL; };
+    const auto& lc = mConfig.lora_config;
+    mix(static_cast<std::uint64_t>(lc.rank));
+    mix(static_cast<std::uint64_t>(lc.expert_rank));
+    std::uint32_t alpha_bits = 0;
+    static_assert(sizeof(alpha_bits) == sizeof(lc.alpha));
+    std::memcpy(&alpha_bits, &lc.alpha, sizeof(alpha_bits));
+    mix(alpha_bits);
+    mix(lc.use_rs_lora ? 1 : 0);
+    std::uint32_t dropout_bits = 0;
+    std::memcpy(&dropout_bits, &lc.dropout, sizeof(dropout_bits));
+    mix(dropout_bits);
+    mix(static_cast<std::uint64_t>(lc.dtype));
+    mix(static_cast<std::uint64_t>(mConfig.grad_dtype));
+    int layer = 0;
+    for (auto& block : mFullGrads.blocks) {
+        for_each_lora_layer_weight(block, [&](LoRATargetId id, auto& lw) {
+            int side = 0;
+            for (Tensor* tp : {&lw.A, &lw.B}) {
+                Tensor& t = *tp;
+                ++side;
+                if (t.Rank <= 0 || t.nelem() == 0) continue;
+                const bool expert = lora_target_is_expert(id);
+                const Tensor& arena = expert ? mExpertArena : mDenseArena;
+                std::size_t& off = expert ? expert_off : dense_off;
+                t.Data = arena.Data + off;
+                t.Device = arena.Device;
+                mix(static_cast<std::uint64_t>(layer));
+                mix(static_cast<std::uint64_t>(id));
+                mix(static_cast<std::uint64_t>(side));
+                mix(expert ? 1 : 0);
+                mix(static_cast<std::uint64_t>(t.Rank));
+                for (int i = 0; i < t.Rank; ++i)
+                    mix(static_cast<std::uint64_t>(t.Sizes[static_cast<std::size_t>(i)]));
+                mix(off);
+                off += aligned(t.bytes());
+            }
+        });
+        ++layer;
+    }
+    mLayoutDigest = h;
 }
 
 void ModularLoRAGradsManager::zero_all(cudaStream_t stream) {
