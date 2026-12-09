@@ -532,13 +532,13 @@ public:
     ///
     /// Equivalent to forward() + backward() but replaces the standard d_loss=1.0 seeding
     /// with the provided per-token gradient values.  Used by GRPO to feed
-    /// dL_GRPO/d(log_prob_policy)[t] directly through the LM-head backward.
+    /// -dL/d(log_prob_policy)[t] (the gradient w.r.t. the token loss -log p) directly through the LM-head backward.
     ///
     /// inputs:              Forward input tensor (from get_input_buffer()).
     /// position_ids:        Position IDs tensor (from get_position_ids_buffer()).
     /// targets:             Target token IDs tensor (from get_target_buffer()).
     /// per_token_grads_cpu: CPU float32 per-token gradient multipliers, shape [B*T].
-    ///   per_token_grads_cpu[b*T + t] = dL_GRPO / d(log_prob_policy)[b, t].
+    ///   per_token_grads_cpu[b*T + t] = -dL / d(log_prob_policy)[b, t] (dL/dv in value-head mode).
     ///   Masked positions (target==-100) should have 0 gradient.
     /// temperatures: Optional CPU float per-token temperatures, shape [B*T].
     ///   If nullptr, uses temperature=1.0 for all tokens.

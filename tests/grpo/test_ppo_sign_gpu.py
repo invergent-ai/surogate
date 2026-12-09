@@ -2,9 +2,10 @@
 fixture), a fresh LoRA on every target.
 
 * Actor (cross-entropy mode): `ppo_policy_loss(...).dloss` with a positive advantage on a set of tokens raises their
-  log-probs, a negative advantage lowers them. Passing `.grad` (dL/dlogp) instead does the opposite: the check can
-  tell the two apart.
-* Critic (value-head mode): `value_loss(...).dloss` with returns above the current values raises those values.
+  log-probs, a negative advantage lowers them (`.grad`, dL/dlogp, is the opposite seed: passing it with a positive
+  advantage is the negative leg).
+* Critic (value-head mode): `value_loss(...).dloss` raises values that sit below their returns and lowers values above
+  them.
 """
 
 from __future__ import annotations
@@ -54,14 +55,13 @@ def _step(chunks, model_dir, x, y, seed_fn, head=None):
     return before, after
 
 
-def _policy_seed(pos, advantage, use_grad=False):
+def _policy_seed(pos, advantage):
     def seed(logp):
         adv = np.zeros_like(logp)
         adv[pos] = advantage
         w = np.zeros_like(logp)
         w[pos] = 1.0 / len(pos)
-        res = ppo_policy_loss(logp, logp, adv, w, 0.2, 0.2)
-        return res.grad if use_grad else res.dloss
+        return ppo_policy_loss(logp, logp, adv, w, 0.2, 0.2).dloss
 
     return seed
 
@@ -72,26 +72,28 @@ def test_actor_seed_raises_logp_for_positive_advantage(setup):
     up = float((a[pos] - b[pos]).mean())
     b, a = _step(chunks, model_dir, x, y, _policy_seed(pos, -1.0))
     down = float((a[pos] - b[pos]).mean())
-    b, a = _step(chunks, model_dir, x, y, _policy_seed(pos, +1.0, use_grad=True))
-    wrong = float((a[pos] - b[pos]).mean())
-    print({"positive": up, "negative": down, "positive_with_grad": wrong})
+    print({"positive": up, "negative": down})
     assert up > 0 and down < 0, (up, down)
-    assert wrong < 0, wrong  # dL/dlogp is the opposite seed
 
 
-def test_critic_seed_raises_values_below_their_returns(setup):
+def test_critic_seed_moves_values_toward_their_returns(setup):
     chunks, model_dir, x, y, pos = setup
     head = (np.random.default_rng(7).standard_normal(chunks.C) * 0.05).astype(np.float32)
 
-    def seed(v):
-        ret = v.copy()
-        ret[pos] += 1.0
-        w = np.zeros_like(v)
-        w[pos] = 1.0 / len(pos)
-        return value_loss(v, v, ret, w, 10.0).dloss
+    def seed_for(shift):
+        def seed(v):
+            ret = v.copy()
+            ret[pos] += shift
+            w = np.zeros_like(v)
+            w[pos] = 1.0 / len(pos)
+            return value_loss(v, v, ret, w, 10.0).dloss
 
-    b, a = _step(chunks, model_dir, x, y, seed, head=head)
+        return seed
+
+    b, a = _step(chunks, model_dir, x, y, seed_for(+1.0), head=head)
     rise = float((a[pos] - b[pos]).mean())
-    print({"value_rise": rise})
     assert np.abs(b[pos]).mean() > 1e-3, "the head reads no signal"
-    assert rise > 0, rise
+    b, a = _step(chunks, model_dir, x, y, seed_for(-1.0), head=head)
+    fall = float((a[pos] - b[pos]).mean())
+    print({"returns_above": rise, "returns_below": fall})
+    assert rise > 0 and fall < 0, (rise, fall)
