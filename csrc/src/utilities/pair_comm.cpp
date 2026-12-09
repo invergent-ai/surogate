@@ -259,7 +259,18 @@ void PairCommunicator::wait(cudaStream_t stream, const char* what, double timeou
         }
         if (state == ncclSuccess) {
             const cudaError_t q = cudaStreamQuery(stream);
-            if (q == cudaSuccess) return;
+            if (q == cudaSuccess) {
+                // Finished, but a peer that already left may have supplied it: over shared memory a dead peer's last
+                // posted data still completes the exchange. Refuse it rather than use it.
+                if (mLink && !mLink->alive()) {
+                    abort();
+                    throw std::runtime_error(fmt::format(
+                        "PairCommunicator: {} on GPU {} (rank {} / {}): another pipeline left (its link to this one "
+                        "closed) before the exchange could be trusted",
+                        what, mDevice, mRank, mSize));
+                }
+                return;
+            }
             if (q != cudaErrorNotReady) {
                 abort();
                 CUDA_CHECK(q);

@@ -22,6 +22,7 @@
 #include <nlohmann/json.hpp>
 
 #include "runtime/dsl/dsl_run_state.h"
+#include "runtime/lora/lora_checkpoint_plan.h"
 #include "runtime/lora/lora_utils.h"
 #include "runtime/lora/lora_model_utils.h"
 #include "runtime/optimizers/adamw.h"
@@ -110,14 +111,28 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
     const bool per_rank = mLoRAWeights && mLoRAWeights->stage_local();
     const std::string opt_stem = lora_optimizer_file_stem(per_rank, comm.rank());
     const bool write_meta = per_rank || comm.rank() == 0;
+    // Decided over every GPU together: the shared file's writer is a collective of all of them, but with replicated
+    // dispatch-PP adapters only GPU 0 runs the optimizer, so only GPU 0 holds state (until a checkpoint load gives it
+    // to every GPU). A collective entered by GPU 0 alone left the others behind and read their unset writers.
+    const int live_here = (mLoRAAdamWState && (mLoRAAdamWState->initialized || mLoRAAdamWState->values_restored)) ||
+                          (mLoRAAdamW8BitState &&
+                           (mLoRAAdamW8BitState->initialized || mLoRAAdamW8BitState->values_restored)) ||
+                          (mLoRANorMuonState && (mLoRANorMuonState->initialized || mLoRANorMuonState->values_restored))
+                              ? 1
+                              : 0;
+    const auto plan = modules::lora_optimizer_write(per_rank, comm.host_all_gather(live_here), comm.rank());
     auto write_state = [&](ITensorContainer& container) {
         const std::string file = (fs::path(checkpoint_dir) / (opt_stem + ".safetensors")).string();
-        if (per_rank) {
-            write_safetensors(file, container);
-        } else {
+        if (plan == modules::LoRAOptimizerWrite::Collective) {
             write_safetensors(file, container, comm);
+        } else {
+            write_safetensors(file, container);  // OwnFile / RootAlone: this GPU alone
         }
     };
+    if (plan == modules::LoRAOptimizerWrite::Skip) {
+        comm.barrier();
+        return;
+    }
 
     if (mLoRAAdamWState && (mLoRAAdamWState->initialized || mLoRAAdamWState->values_restored)) {
         internal::LoRAAdamWStateContainer container(mLoRAAdamWState.get());
