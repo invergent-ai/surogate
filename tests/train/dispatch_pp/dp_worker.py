@@ -76,6 +76,9 @@ def parse():
     ap.add_argument("--shadow", default="", help="a pipeline's work dir: one-pipeline gradients at its states")
     ap.add_argument("--reorder", action="store_true",
                     help="one pipeline, each step's rows in the calls the two pipelines would make")
+    ap.add_argument("--expect-link-refusal", action="store_true",
+                    help="F5: the late pipeline must fail with the liveness link's refusal to start an exchange "
+                         "(the shared-memory transport, where the peer's stale data could complete it)")
     ap.add_argument("--replicated", action="store_true",
                     help="replicated adapters (every GPU holds all of them; GPU 0 applies the update) instead of "
                          "stage-local ones")
@@ -508,6 +511,8 @@ def main():
                                                                          for k in before)
         if args.rank == 0:
             res["f5_expected_error"] = "did not finish" in res.get("f5_error", "")
+        elif args.expect_link_refusal:
+            res["f5_expected_error"] = "another pipeline left before this exchange started" in res.get("f5_error", "")
         else:
             res["f5_expected_error"] = "PairCommunicator" in res.get("f5_error", "")
         # F7: pipeline 1 fails right after its gradient sums succeeded, before the commit (test hook, read at the

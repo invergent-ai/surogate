@@ -277,8 +277,20 @@ void PairCommunicator::wait(cudaStream_t stream, const char* what, double timeou
     }
 }
 
+void PairCommunicator::check_link_before(const char* what) {
+    // A peer that left before this exchange starts may still complete it: over shared memory its last posted data
+    // stays readable. Refuse to start. (A peer that leaves after finishing the exchange with us is not refused: the
+    // waits only watch the link while the exchange is still running.)
+    if (!mLink || mLink->alive()) return;
+    abort();
+    throw std::runtime_error(fmt::format("PairCommunicator: {} on GPU {} (rank {} / {}): another pipeline left before "
+                                         "this exchange started (its link to this one closed)",
+                                         what, mDevice, mRank, mSize));
+}
+
 void PairCommunicator::all_reduce_sum(void* data, std::size_t count, ETensorDType dtype, cudaStream_t stream) {
     if (!mComm) throw std::runtime_error("PairCommunicator: used after teardown");
+    check_link_before("all-reduce");
     if (count == 0) return;
     const ncclResult_t r = ncclAllReduce(data, data, count, nccl_dtype(dtype), ncclSum, mComm, stream);
     if (r != ncclSuccess && r != ncclInProgress) {
@@ -290,6 +302,7 @@ void PairCommunicator::all_reduce_sum(void* data, std::size_t count, ETensorDTyp
 
 void PairCommunicator::all_reduce_sum_host(double* values, std::size_t n, cudaStream_t stream, double timeout_s) {
     if (!mComm) throw std::runtime_error("PairCommunicator: used after teardown");
+    check_link_before("host all-reduce");
     if (n == 0) return;
     void* dev = scratch(n * sizeof(double));
     CUDA_CHECK(cudaMemcpyAsync(dev, values, n * sizeof(double), cudaMemcpyHostToDevice, stream));
@@ -308,6 +321,7 @@ void PairCommunicator::all_reduce_max_host(std::int64_t* values,
                                            cudaStream_t stream,
                                            double timeout_s) {
     if (!mComm) throw std::runtime_error("PairCommunicator: used after teardown");
+    check_link_before("host max all-reduce");
     if (n == 0) return;
     void* dev = scratch(n * sizeof(std::int64_t));
     CUDA_CHECK(cudaMemcpyAsync(dev, values, n * sizeof(std::int64_t), cudaMemcpyHostToDevice, stream));
@@ -323,6 +337,7 @@ void PairCommunicator::all_reduce_max_host(std::int64_t* values,
 
 std::vector<std::uint64_t> PairCommunicator::all_gather_host(std::uint64_t value, cudaStream_t stream) {
     if (!mComm) throw std::runtime_error("PairCommunicator: used after teardown");
+    check_link_before("all-gather");
     const std::size_t n = static_cast<std::size_t>(mSize);
     auto* dev = static_cast<std::uint64_t*>(scratch((n + 1) * sizeof(std::uint64_t)));
     CUDA_CHECK(cudaMemcpyAsync(dev + n, &value, sizeof(value), cudaMemcpyHostToDevice, stream));

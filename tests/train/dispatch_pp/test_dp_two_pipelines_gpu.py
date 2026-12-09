@@ -73,13 +73,18 @@ def _ports(n):
     return out
 
 
-def _worker(work, gpus, cards, rank, size, port, plan, *extra, procs=None):
+def _worker(work, gpus, cards, rank, size, port, plan, *extra, procs=None, shared_memory=False):
     assert len(cards) == gpus
     env = dict(os.environ)
     # The child sees exactly its own cards, named as the parent's CUDA_VISIBLE_DEVICES names them (physical ids or
     # UUIDs), not by the parent's renumbered indices.
     env.update(CUDA_VISIBLE_DEVICES=",".join(cards), NCCL_SOCKET_IFNAME=env.get("NCCL_SOCKET_IFNAME", "lo"),
                NCCL_IB_DISABLE="1", PYTHONPATH=str(ROOT) + os.pathsep + env.get("PYTHONPATH", ""))
+    # Two processes on one host stand for two hosts: their pair traffic goes over sockets, as between hosts. NCCL's
+    # peer-to-peer path would also fail here: the processes see different CUDA_VISIBLE_DEVICES, so a device index it
+    # takes from one process does not exist in the other ("invalid device ordinal"). shared_memory keeps NCCL's
+    # shared-memory path instead (peer-to-peer still off).
+    env.update(NCCL_P2P_DISABLE="1", NCCL_SHM_DISABLE="0" if shared_memory else "1")
     with open(work.with_suffix(".log"), "w") as log:
         p = subprocess.Popen([sys.executable, "-B", str(HERE / "dp_worker.py"), "--work", str(work), "--gpus",
                               str(gpus), "--plan", plan, "--rank", str(rank), "--size", str(size), "--host",
@@ -102,10 +107,15 @@ def _kill_all(procs):
             pass
 
 
-@pytest.mark.parametrize("gpus,replicated,plan", [(1, False, "2,2"), (2, False, "2,2"), (2, True, "2,2"),
-                                                  (4, False, "1,1,1,1")],
-                         ids=["replicated-1gpu", "stage-local-2gpu", "replicated-2gpu", "stage-local-4gpu"])
-def test_two_pipelines_match_one(tmp_path, gpus, replicated, plan):
+@pytest.mark.parametrize("gpus,replicated,plan,shm", [(1, False, "2,2", False), (2, False, "2,2", False),
+                                                      (2, True, "2,2", False), (4, False, "1,1,1,1", False),
+                                                      (1, False, "2,2", True)],
+                         ids=["replicated-1gpu", "stage-local-2gpu", "replicated-2gpu", "stage-local-4gpu",
+                              "replicated-1gpu-shm"])
+def test_two_pipelines_match_one(tmp_path, gpus, replicated, plan, shm):
+    """shm: the pipelines' pair traffic on NCCL's shared-memory path (peer-to-peer off). Over shared memory a dead
+    peer's last posted data can still complete an exchange; the liveness link must refuse to start it, so F5's late
+    pipeline must report exactly that refusal ("another pipeline left before this exchange started")."""
     cards = _visible_cards()
     if len(cards) < 2 * gpus:
         pytest.skip(f"needs CUDA_VISIBLE_DEVICES with {2 * gpus} GPUs reserved for this test")
@@ -116,8 +126,9 @@ def test_two_pipelines_match_one(tmp_path, gpus, replicated, plan):
         assert ref.wait(1800) == 0, (tmp_path / "ref.log").read_text()[-4000:]
         port, *rest = _ports(5)
         more = ",".join(str(p) for p in rest)
+        shm_args = ["--expect-link-refusal"] if shm else []
         dps = [_worker(tmp_path / f"dp{r}", gpus, cards[r * gpus:(r + 1) * gpus], r, 2, port, plan, *extra,
-                       "--more-ports", more, procs=procs) for r in range(2)]
+                       "--more-ports", more, *shm_args, procs=procs, shared_memory=shm) for r in range(2)]
         for r, p in enumerate(dps):
             assert p.wait(1800) == 0, (tmp_path / f"dp{r}.log").read_text()[-4000:]
         shadow = _worker(tmp_path / "shadow", gpus, cards[:gpus], 0, 1, 0, plan, *extra, "--shadow",
