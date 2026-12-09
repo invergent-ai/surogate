@@ -12,9 +12,9 @@ Merged on `main` after 1.5.18; they ship in the next release.
 
 ### Qwen4-35B-A3B
 
-- **Training attends as served.** Past 2,051 positions, the trainer's full-attention layers follow the model's frozen QSA indexer, so long rows train the sparse attention the serving engine runs instead of dense attention. `SUROGATE_TRAIN_QSA=0` trains dense. See [Qwen4-35B-A3B: sparse attention as served](../guides/dispatch-pp.md#qwen4-35b-a3b-sparse-attention-as-served). ([#400](https://github.com/invergent-ai/surogate/pull/400))
+- **Training attends as served.** Past 2,051 positions, the trainer's full-attention layers follow the model's frozen QSA indexer, so long rows train the sparse attention the serving engine runs instead of dense attention. This covers one unpacked row per micro-batch; other layouts warn and train dense. `SUROGATE_TRAIN_QSA=0` trains dense. See [Qwen4-35B-A3B: sparse attention as served](../guides/dispatch-pp.md#qwen4-35b-a3b-sparse-attention-as-served). ([#400](https://github.com/invergent-ai/surogate/pull/400))
 - **A DFlash 2 drafter.** Convert with `--dflash-model` and serve with `--spec dflash`. See [Qwen4-35B-A3B in NVFP4](../inference/serving-models.md#qwen4-35b-a3b-in-nvfp4). ([#398](https://github.com/invergent-ai/surogate/pull/398))
-- **Decode on the DGX Spark (GB10)**: faster FP4 K/V cache appends, hyper-connection projections in one pass over the rows, and a batch-consistent kernel for W8 projections at 5-16 columns, which speeds up batched and MTP decode. ([#398](https://github.com/invergent-ai/surogate/pull/398))
+- **Decode on smaller GPUs such as the DGX Spark (GB10)**: faster FP4 K/V cache appends, hyper-connection projections in one pass over the rows, and, on GPUs with fewer than 96 SMs, a batch-consistent kernel for W8 projections of hidden size 2048 at 5-16 columns, which speeds up batched decode, MTP included. ([#398](https://github.com/invergent-ai/surogate/pull/398))
 - **`None` and `null` tool arguments are null** where the parameter's schema admits null (`"nullable": true`, or a `null` type, union branch, enum member or const), as vLLM's Qwen4 parser reads them. See [Qwen4-35B-A3B in NVFP4](../inference/serving-models.md#qwen4-35b-a3b-in-nvfp4). ([#402](https://github.com/invergent-ai/surogate/pull/402))
 
 ### LoRA

@@ -368,7 +368,10 @@ linear-attention projections are supported (see [LoRA adapters](cli.md#lora-adap
 For speculative decoding with a separate drafter instead of MTP, convert with `--dflash-model DIR`, the directory
 of the DFlash 2 drafter released for this model (`RadixArk/Qwen4-35B-A3B-Dflash2`), and serve with
 `--spec dflash --draft-tokens N`. The converter carries the drafter in the artifact; it reads the target at the
-block input of the layer after each of its target layers, as SGLang's and vLLM's Qwen4 drafters do.
+block input of the layer after each of its target layers, as SGLang's and vLLM's Qwen4 drafters do. The engine
+refuses a `--max-model-len` past the drafter's context and a `--draft-tokens` of its block size or more (that
+drafter's blocks are 8 tokens, so 7 at most). With `--kv-cache-dtype fp4` the target keeps its packed FP4 cache
+and the drafter's cache is BF16.
 `SUROGATE_SERVE_DFLASH_Q4=1` gives the drafter's W8 projections 4-bit copies for decode: the target still checks
 every draft, so this changes how many drafts are accepted, never the output. `--spec-adaptive` does not work with
 this drafter yet; use a fixed `--draft-tokens`.
