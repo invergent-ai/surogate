@@ -105,8 +105,6 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
     if (!lora_enabled()) return;
     namespace fs = std::filesystem;
 
-    export_adapter(checkpoint_dir, comm);
-
     // dispatch-PP stage-local adapters: each rank's optimizer state covers its own stages' layers, one file per rank.
     const bool per_rank = mLoRAWeights && mLoRAWeights->stage_local();
     const std::string opt_stem = lora_optimizer_file_stem(per_rank, comm.rank());
@@ -129,6 +127,8 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
             write_safetensors(file, container);  // OwnFile / RootAlone: this GPU alone
         }
     };
+    // Decided (and any refusal raised) before anything is written: no partial checkpoint directory.
+    export_adapter(checkpoint_dir, comm);
     if (plan == modules::LoRAOptimizerWrite::Skip) {
         comm.barrier();
         return;

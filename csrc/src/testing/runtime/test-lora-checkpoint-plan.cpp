@@ -39,7 +39,14 @@ TEST_CASE("Stage-local adapters: per-rank files, each GPU alone", "[lora][checkp
     CHECK(lora_optimizer_write(true, live, 2) == LoRAOptimizerWrite::OwnFile);
 }
 
+TEST_CASE("One GPU: its state is the whole state", "[lora][checkpoint]") {
+    CHECK(lora_optimizer_write(false, std::vector<int>{1}, 0) == LoRAOptimizerWrite::Collective);
+    CHECK(lora_optimizer_write(false, std::vector<int>{0}, 0) == LoRAOptimizerWrite::Skip);
+}
+
 TEST_CASE("A split with no consistent writer is refused on every GPU", "[lora][checkpoint]") {
+    CHECK_THROWS_AS(lora_optimizer_write(false, std::vector<int>{0, 1}, 0), std::runtime_error);
+    CHECK_THROWS_AS(lora_optimizer_write(false, std::vector<int>{0, 1}, 1), std::runtime_error);
     const std::vector<int> live{0, 1, 1};
     for (int r = 0; r < 3; ++r)
         CHECK_THROWS_AS(lora_optimizer_write(false, live, r), std::runtime_error);
