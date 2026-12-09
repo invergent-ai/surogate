@@ -4,16 +4,23 @@
 // Chunked-sequence causal convolution backward with the FP32 tail carry (ops/mamba_conv1d.cpp): the windows run
 // last to first, each on its extended input (the previous window's last kernel-1 inputs, then its own), and hand the
 // gradient with respect to those tail inputs to the previous window in FP32. Checked against a double-precision
-// reference of the whole sequence: the carry itself to FP32 accuracy, every input gradient within one BF16 rounding
-// of the reference (the in-window part is rounded once by the backward kernel, the carry is added with one more
-// rounding), the interior columns as the unchunked kernel gives them.
+// reference of the whole sequence: the carry itself to FP32 accuracy, every input gradient within one rounding of the
+// reference (the in-window part is rounded once by the backward kernel, the carry is added with one more rounding),
+// the other columns exactly as the unchunked kernel gives them.
+//
+// The chunked emulation below follows the op's call sequence in dispatch_mamba_conv1d_backward (chunk path): the
+// backward kernel on the extended window, the copy of its last T columns, mamba_conv1d_chunk_add_carry with the
+// incoming carry, then mamba_conv1d_chunk_tail_grad overwriting the carry with this window's. A change of that order
+// or of the extended length there has to be mirrored here.
 
 #include <catch2/catch_test_macros.hpp>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "kernels/kernels.h"
@@ -28,6 +35,21 @@ bool have_gpu() {
     return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
 }
 
+template <typename T> constexpr ETensorDType dtype_of();
+template <> constexpr ETensorDType dtype_of<nv_bfloat16>() { return ETensorDType::BF16; }
+template <> constexpr ETensorDType dtype_of<float>() { return ETensorDType::FP32; }
+
+double to_double(nv_bfloat16 v) { return static_cast<double>(static_cast<float>(v)); }
+double to_double(float v) { return static_cast<double>(v); }
+
+// One rounding step of the element type at the magnitude of v (the spacing of representable values around it).
+template <typename T> double step_at(double v) {
+    const double a = std::max(std::fabs(v), 1e-30);
+    constexpr int mantissa = std::is_same_v<T, float> ? 23 : 7;
+    return std::ldexp(1.0, std::ilogb(a) - mantissa);
+}
+
+template <typename T>
 struct DeviceTensor {
     Tensor tensor;
     DeviceTensor(ETensorDType dtype, std::vector<long> shape) {
@@ -39,171 +61,145 @@ struct DeviceTensor {
         require_cuda(cudaMemset(data, 0, tensor.bytes()));
     }
     ~DeviceTensor() { cudaFree(tensor.Data); }
-    void put(const std::vector<nv_bfloat16>& values) {
-        REQUIRE(values.size() * sizeof(nv_bfloat16) == tensor.bytes());
+    void put(const std::vector<T>& values) {
+        REQUIRE(values.size() * sizeof(T) == tensor.bytes());
         require_cuda(cudaMemcpy(tensor.Data, values.data(), tensor.bytes(), cudaMemcpyHostToDevice));
     }
-    std::vector<nv_bfloat16> get_bf16() {
-        std::vector<nv_bfloat16> result(tensor.nelem());
+    std::vector<T> get() {
+        std::vector<T> result(tensor.nelem());
         require_cuda(cudaMemcpy(result.data(), tensor.Data, tensor.bytes(), cudaMemcpyDeviceToHost));
         return result;
     }
 };
 
-// Deterministic values in [-scale, scale), rounded to BF16.
-std::vector<nv_bfloat16> values(std::size_t n, std::uint32_t seed, float scale) {
-    std::vector<nv_bfloat16> out(n);
+// Deterministic values in [-scale, scale), stored in T.
+template <typename T> std::vector<T> values(std::size_t n, std::uint32_t seed, float scale) {
+    std::vector<T> out(n);
     std::uint32_t state = seed;
     for (auto& v : out) {
         state = state * 1664525u + 1013904223u;
-        v = nv_bfloat16(scale * (static_cast<float>(state >> 8) / 8388608.0f - 1.0f));
+        v = T(scale * (static_cast<float>(state >> 8) / 8388608.0f - 1.0f));
     }
     return out;
 }
 
-double f(nv_bfloat16 v) { return static_cast<double>(static_cast<float>(v)); }
+// act'(y) * dout for the convolution output y (SiLU or identity), in double.
+double output_grad(double y, double dout, bool silu) {
+    if (!silu) return dout;
+    const double s = 1.0 / (1.0 + std::exp(-y));
+    return dout * s * (1.0 + y * (1.0 - s));
+}
 
-// One BF16 rounding step at the magnitude of v (the spacing of the BF16 values around it).
-double bf16_ulp(double v) {
-    const double a = std::max(std::fabs(v), 1e-30);
-    return std::ldexp(1.0, std::ilogb(a) - 7);
+template <typename T> void run_case(int B, int K, bool silu) {
+    constexpr int C = 40, WIN = 16, CHUNKS = 4, TOTAL = WIN * CHUNKS;
+    const int KM1 = K - 1;
+    const long rows = static_cast<long>(B) * C;
+    const auto x = values<T>(static_cast<std::size_t>(rows) * TOTAL, 11u + B, 2.0f);
+    const auto w = values<T>(static_cast<std::size_t>(C) * K, 23u + K, 0.8f);
+    const auto dout = values<T>(static_cast<std::size_t>(rows) * TOTAL, 37u + B, 1.0f);
+    auto X = [&](long row, int t) { return t >= 0 ? to_double(x[row * TOTAL + t]) : 0.0; };
+    auto Wt = [&](long row, int j) { return to_double(w[(row % C) * K + j]); };
+    auto G = [&](long row, int t) {  // act'(y[t]) * dout[t] of the whole sequence
+        double y = 0.0;
+        for (int j = 0; j < K; ++j) y += Wt(row, j) * X(row, t - K + 1 + j);
+        return output_grad(y, to_double(dout[row * TOTAL + t]), silu);
+    };
+
+    // Double-precision reference: dx[s] = sum_j w[j] g[s + K - 1 - j]; carry_ref = the part from later windows.
+    std::vector<double> ref(static_cast<std::size_t>(rows) * TOTAL, 0.0), carry_ref(ref.size(), 0.0);
+    for (long row = 0; row < rows; ++row) {
+        for (int s = 0; s < TOTAL; ++s) {
+            for (int j = 0; j < K; ++j) {
+                const int dst = s + K - 1 - j;
+                if (dst >= TOTAL) continue;
+                const double term = Wt(row, j) * G(row, dst);
+                ref[row * TOTAL + s] += term;
+                if (dst / WIN > s / WIN) carry_ref[row * TOTAL + s] += term;
+            }
+        }
+    }
+
+    const ETensorDType dt = dtype_of<T>();
+    DeviceTensor<T> weight(dt, {C, K});
+    weight.put(w);
+    DeviceTensor<float> dweight(ETensorDType::FP32, {C, K});
+
+    // Unchunked kernel.
+    DeviceTensor<T> x_full(dt, {B, C, TOTAL}), dout_full(dt, {B, C, TOTAL}), dx_full(dt, {B, C, TOTAL});
+    x_full.put(x);
+    dout_full.put(dout);
+    mamba_causal_conv1d_backward(dx_full.tensor, dweight.tensor, nullptr, x_full.tensor, weight.tensor,
+                                 dout_full.tensor, B, TOTAL, C, K, silu, nullptr);
+    require_cuda(cudaDeviceSynchronize());
+    const auto unchunked = dx_full.get();
+
+    // Chunked, last window first.
+    float* carry = nullptr;
+    require_cuda(cudaMalloc(&carry, sizeof(float) * rows * KM1));
+    require_cuda(cudaMemset(carry, 0, sizeof(float) * rows * KM1));
+    std::vector<T> chunked(static_cast<std::size_t>(rows) * TOTAL);
+    const int L = WIN + KM1;
+    for (int win = CHUNKS - 1; win >= 0; --win) {
+        const int p0 = win * WIN;
+        std::vector<T> xe(static_cast<std::size_t>(rows) * L), de(static_cast<std::size_t>(rows) * L);
+        for (long row = 0; row < rows; ++row) {
+            for (int i = 0; i < L; ++i) {
+                const int src = p0 - KM1 + i;
+                xe[row * L + i] = src >= 0 ? x[row * TOTAL + src] : T(0.0f);
+                de[row * L + i] = i >= KM1 ? dout[row * TOTAL + src] : T(0.0f);
+            }
+        }
+        DeviceTensor<T> x_ext(dt, {B, C, L}), dout_ext(dt, {B, C, L}), dx_ext(dt, {B, C, L}), dx(dt, {B, C, WIN});
+        x_ext.put(xe);
+        dout_ext.put(de);
+        mamba_causal_conv1d_backward(dx_ext.tensor, dweight.tensor, nullptr, x_ext.tensor, weight.tensor,
+                                     dout_ext.tensor, B, L, C, K, silu, nullptr);
+        require_cuda(cudaMemcpy2D(dx.tensor.Data, WIN * sizeof(T), dx_ext.tensor.Data + KM1 * sizeof(T),
+                                  L * sizeof(T), WIN * sizeof(T), rows, cudaMemcpyDeviceToDevice));
+        mamba_conv1d_chunk_add_carry(dx.tensor, carry, B, WIN, C, K, nullptr);
+        mamba_conv1d_chunk_tail_grad(carry, x_ext.tensor, weight.tensor, dout_ext.tensor, B, L, C, K, silu, nullptr);
+        require_cuda(cudaDeviceSynchronize());
+        if (win > 0) {
+            // The carry handed to window win-1: the reference's later-window part at positions p0-K+1..p0-1.
+            std::vector<float> got(static_cast<std::size_t>(rows) * KM1);
+            require_cuda(cudaMemcpy(got.data(), carry, sizeof(float) * got.size(), cudaMemcpyDeviceToHost));
+            for (long row = 0; row < rows; ++row)
+                for (int s = 0; s < KM1; ++s) {
+                    const double want = carry_ref[row * TOTAL + p0 - KM1 + s];
+                    REQUIRE(std::fabs(got[row * KM1 + s] - want) <= 1e-5 * (1.0 + std::fabs(want)));
+                }
+        }
+        const auto got = dx.get();
+        for (long row = 0; row < rows; ++row)
+            for (int i = 0; i < WIN; ++i) chunked[row * TOTAL + p0 + i] = got[row * WIN + i];
+    }
+    cudaFree(carry);
+
+    // A column receiving a carry is round(round(in-window part) + carry): within half a step of the in-window part
+    // plus half a step of the result. Every other column equals the unchunked kernel's value (the same arithmetic).
+    for (long row = 0; row < rows; ++row) {
+        for (int t = 0; t < TOTAL; ++t) {
+            const double r = ref[row * TOTAL + t];
+            const double got = to_double(chunked[row * TOTAL + t]);
+            const bool receives_carry = (t % WIN) >= WIN - KM1 && t < TOTAL - KM1;
+            if (receives_carry) {
+                const double in_window = r - carry_ref[row * TOTAL + t];
+                REQUIRE(std::fabs(got - r) <= 0.51 * (step_at<T>(in_window) + step_at<T>(r)) + 1e-6);
+            } else {
+                REQUIRE(got == to_double(unchunked[row * TOTAL + t]));
+                REQUIRE(std::fabs(got - r) <= 0.51 * step_at<T>(r) + 1e-6);
+            }
+        }
+    }
 }
 
 }  // namespace
 
 TEST_CASE("Chunked causal convolution backward carries the tail gradient in FP32", "[kernels][conv-chunk-carry]") {
     if (!have_gpu()) SKIP("CUDA device required");
-    constexpr int C = 48, K = 4, KM1 = K - 1, WIN = 16, CHUNKS = 4, TOTAL = WIN * CHUNKS;
     for (bool silu : {true, false}) {
-        const auto x = values(static_cast<std::size_t>(C) * TOTAL, 11u, 2.0f);
-        const auto w = values(static_cast<std::size_t>(C) * K, 23u, 0.8f);
-        const auto dout = values(static_cast<std::size_t>(C) * TOTAL, 37u, 1.0f);
-
-        // Double-precision reference of the whole sequence: y[t] = sum_j w[j] x[t - K + 1 + j],
-        // g[t] = dout[t] * act'(y[t]), dx[s] = sum_j w[j] g[s + K - 1 - j].
-        std::vector<double> ref(static_cast<std::size_t>(C) * TOTAL, 0.0);
-        for (int c = 0; c < C; ++c) {
-            std::vector<double> g(TOTAL);
-            for (int t = 0; t < TOTAL; ++t) {
-                double y = 0.0;
-                for (int j = 0; j < K; ++j) {
-                    const int src = t - K + 1 + j;
-                    if (src >= 0) y += f(w[c * K + j]) * f(x[c * TOTAL + src]);
-                }
-                double d = f(dout[c * TOTAL + t]);
-                if (silu) {
-                    const double s = 1.0 / (1.0 + std::exp(-y));
-                    d = d * s * (1.0 + y * (1.0 - s));
-                }
-                g[t] = d;
-            }
-            for (int s = 0; s < TOTAL; ++s) {
-                double acc = 0.0;
-                for (int j = 0; j < K; ++j) {
-                    const int dst = s + K - 1 - j;
-                    if (dst < TOTAL) acc += f(w[c * K + j]) * g[dst];
-                }
-                ref[c * TOTAL + s] = acc;
-            }
-        }
-
-        DeviceTensor weight(ETensorDType::BF16, {C, K});
-        weight.put(w);
-        DeviceTensor dweight(ETensorDType::FP32, {C, K});
-
-        // Unchunked kernel: the interior reference for the chunked result.
-        DeviceTensor x_full(ETensorDType::BF16, {1, C, TOTAL}), dout_full(ETensorDType::BF16, {1, C, TOTAL}),
-            dx_full(ETensorDType::BF16, {1, C, TOTAL});
-        x_full.put(x);
-        dout_full.put(dout);
-        mamba_causal_conv1d_backward(dx_full.tensor, dweight.tensor, nullptr, x_full.tensor, weight.tensor,
-                                     dout_full.tensor, 1, TOTAL, C, K, silu, nullptr);
-        require_cuda(cudaDeviceSynchronize());
-        const auto unchunked = dx_full.get_bf16();
-
-        // Chunked, last window first, as ops/mamba_conv1d.cpp runs it.
-        float* carry = nullptr;
-        require_cuda(cudaMalloc(&carry, sizeof(float) * C * KM1));
-        require_cuda(cudaMemset(carry, 0, sizeof(float) * C * KM1));
-        std::vector<nv_bfloat16> chunked(static_cast<std::size_t>(C) * TOTAL);
-        std::vector<std::vector<float>> carries(CHUNKS, std::vector<float>(C * KM1));
-        for (int win = CHUNKS - 1; win >= 0; --win) {
-            const int p0 = win * WIN, L = WIN + KM1;
-            std::vector<nv_bfloat16> xe(static_cast<std::size_t>(C) * L), de(static_cast<std::size_t>(C) * L);
-            for (int c = 0; c < C; ++c) {
-                for (int i = 0; i < L; ++i) {
-                    const int src = p0 - KM1 + i;
-                    xe[c * L + i] = src >= 0 ? x[c * TOTAL + src] : nv_bfloat16(0.0f);
-                    de[c * L + i] = i >= KM1 ? dout[c * TOTAL + src] : nv_bfloat16(0.0f);
-                }
-            }
-            DeviceTensor x_ext(ETensorDType::BF16, {1, C, L}), dout_ext(ETensorDType::BF16, {1, C, L}),
-                dx_ext(ETensorDType::BF16, {1, C, L}), dx(ETensorDType::BF16, {1, C, WIN});
-            x_ext.put(xe);
-            dout_ext.put(de);
-            mamba_causal_conv1d_backward(dx_ext.tensor, dweight.tensor, nullptr, x_ext.tensor, weight.tensor,
-                                         dout_ext.tensor, 1, L, C, K, silu, nullptr);
-            require_cuda(cudaMemcpy2D(dx.tensor.Data, WIN * sizeof(nv_bfloat16),
-                                      dx_ext.tensor.Data + KM1 * sizeof(nv_bfloat16), L * sizeof(nv_bfloat16),
-                                      WIN * sizeof(nv_bfloat16), C, cudaMemcpyDeviceToDevice));
-            mamba_conv1d_chunk_add_carry(dx.tensor, carry, 1, WIN, C, K, nullptr);
-            mamba_conv1d_chunk_tail_grad(carry, x_ext.tensor, weight.tensor, dout_ext.tensor, 1, L, C, K, silu,
-                                         nullptr);
-            require_cuda(cudaDeviceSynchronize());
-            require_cuda(cudaMemcpy(carries[win].data(), carry, sizeof(float) * C * KM1, cudaMemcpyDeviceToHost));
-            const auto got = dx.get_bf16();
-            for (int c = 0; c < C; ++c)
-                for (int i = 0; i < WIN; ++i) chunked[c * TOTAL + p0 + i] = got[c * WIN + i];
-        }
-        cudaFree(carry);
-
-        // The carry window w hands back is the part of the reference input gradient at positions p0-K+1..p0-1 that
-        // comes from this window's outputs (positions >= p0), computed in double here.
-        std::vector<double> carry_ref(static_cast<std::size_t>(C) * TOTAL, 0.0);  // by position; 0 = no carry
-        for (int win = 1; win < CHUNKS; ++win) {
-            const int p0 = win * WIN;
-            for (int c = 0; c < C; ++c) {
-                for (int s = 0; s < KM1; ++s) {
-                    const int pos = p0 - KM1 + s;
-                    double acc = 0.0;
-                    for (int j = 0; j < K; ++j) {
-                        const int dst = pos + K - 1 - j;
-                        if (dst < p0 || dst >= TOTAL) continue;
-                        double y = 0.0;
-                        for (int k = 0; k < K; ++k) {
-                            const int src = dst - K + 1 + k;
-                            if (src >= 0) y += f(w[c * K + k]) * f(x[c * TOTAL + src]);
-                        }
-                        double d = f(dout[c * TOTAL + dst]);
-                        if (silu) {
-                            const double sg = 1.0 / (1.0 + std::exp(-y));
-                            d = d * sg * (1.0 + y * (1.0 - sg));
-                        }
-                        acc += f(w[c * K + j]) * d;
-                    }
-                    const double got = carries[win][c * KM1 + s];
-                    REQUIRE(std::fabs(got - acc) <= 1e-5 * (1.0 + std::fabs(acc)));
-                    carry_ref[c * TOTAL + pos] = acc;
-                }
-            }
-        }
-
-        // A column that receives a carry is round(round(in-window part) + carry): within half a BF16 step of the
-        // in-window part plus half a step of the result (plus FP32 noise). Every other column carries no
-        // contribution from a later window and equals the unchunked kernel's value.
-        for (int c = 0; c < C; ++c) {
-            for (int t = 0; t < TOTAL; ++t) {
-                const double r = ref[c * TOTAL + t];
-                const double got = f(chunked[c * TOTAL + t]);
-                const bool receives_carry = (t % WIN) >= WIN - KM1 && t < TOTAL - KM1;
-                if (receives_carry) {
-                    const double in_window = r - carry_ref[c * TOTAL + t];
-                    REQUIRE(std::fabs(got - r) <= 0.51 * (bf16_ulp(in_window) + bf16_ulp(r)) + 1e-6);
-                } else {
-                    REQUIRE(got == f(unchunked[c * TOTAL + t]));
-                    REQUIRE(std::fabs(got - r) <= 0.51 * bf16_ulp(r) + 1e-6);
-                }
-            }
-        }
+        run_case<nv_bfloat16>(1, 4, silu);
+        run_case<nv_bfloat16>(2, 4, silu);
+        run_case<float>(2, 3, silu);
     }
 }

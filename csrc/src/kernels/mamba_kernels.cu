@@ -1093,10 +1093,11 @@ __global__ void conv1d_chunk_tail_grad_kernel(float* d_tail, const T* x_ext, con
         }
         return value;
     };
+    // Outputs before column kernel-1 belong to the previous window (their dout_ext columns are zero): skipped.
     float dx = 0.f;
     for (int j = 0; j < kernel; ++j) {
         const int dest = s + kernel - 1 - j;
-        if (dest < Tlen) dx += to_float(w[j]) * grad(dest);
+        if (dest >= km1 && dest < Tlen) dx += to_float(w[j]) * grad(dest);
     }
     d_tail[idx] = dx;
 }

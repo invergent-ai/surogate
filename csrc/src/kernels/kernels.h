@@ -4786,7 +4786,7 @@ void mamba_causal_conv1d_backward(Tensor& dx,
                                   int num_docs = 0);
 /// Chunked-sequence convolution carry (ops/mamba_conv1d.cpp): the gradient with respect to the previous window's
 /// last kernel-1 inputs, in FP32. x_ext / dout_ext are the window's extended input and output gradient
-/// [B, conv_dim, Tlen] (Tlen = window + kernel - 1, dout_ext zero over the first kernel-1 columns); d_tail is
+/// [B, conv_dim, Tlen] (Tlen = window + kernel - 1; outputs of the first kernel-1 columns are not read); d_tail is
 /// [B, conv_dim, kernel-1] FP32. The arithmetic is the dense backward's (no bias in the SiLU pre-activation, as
 /// mamba_causal_conv1d_backward).
 void mamba_conv1d_chunk_tail_grad(float* d_tail,
