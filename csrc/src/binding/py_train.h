@@ -461,7 +461,8 @@ public:
                                         const float* temperatures = nullptr);
 
     // GRPO: run one training micro-step with externally-computed per-token gradient multipliers.
-    // per_token_grads[b*T + t] = dL_GRPO/d(log_prob_policy)[b, t].
+    // per_token_grads[b*T + t] = -dL/d(log_prob_policy)[b, t] (the gradient w.r.t. the token loss -log p; dL/dv in
+    // value-head mode).
     // Replaces the standard d_loss=1.0 seeding; call update_with_config() after grad_accum steps.
     void step_with_custom_loss(const std::int32_t* inputs,
                                const std::int32_t* targets,

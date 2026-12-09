@@ -621,7 +621,8 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
         (op.inputs[0].slot == TensorSlot::DLoss || op.inputs[0].slot == TensorSlot::Losses || d_loss_like)) {
         if (mCustomDLossGpu) {
             // GRPO mode: seed d_loss from externally-computed per-token gradients.
-            // mCustomDLossGpu contains B*T float32 values = dL_GRPO/d(log_prob)[t].
+            // mCustomDLossGpu contains B*T float32 values = -dL/d(log_prob)[t], the gradient w.r.t. the token loss
+            // -log p (dL/dv in value-head mode).
             CUDA_CHECK(cudaMemcpyAsync(d_loss.Data,
                                        mCustomDLossGpu,
                                        static_cast<std::size_t>(d_loss.nelem()) * sizeof(float),
