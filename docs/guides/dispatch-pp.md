@@ -291,20 +291,21 @@ trainer.dispatch_pp_dp_check_sync()         # same adapters and optimizer state 
 
 for step_idx, batch in enumerate(batches):
     mine = dp.shard_rows(batch.token_counts, rank, size, groups=batch.group_ids)
+    # One row per micro-batch (per_device_train_batch_size: 1); los / his are the stage plan's layer ranges.
     trainer.dispatch_pp_train_step_multigpu(batch.inputs[mine], batch.targets[mine], los, his,
                                             opt_config, step_idx, num_microbatches=len(mine))
 ```
 
 | Call | What it does |
 | --- | --- |
-| `dp.setup(trainer, rank, size, host, port, ...)` | Collective. A TCP rendezvous: pipeline 0 listens on `host:port`, generates the NCCL ids and hands them to the others (no shared filesystem). Every pipeline must bring the same configuration fingerprint (yours, plus a digest of the installed build); a mismatch is refused on every pipeline. Connections that do not speak the protocol are ignored. Refuses to start without `NCCL_SOCKET_IFNAME`. `rendezvous_timeout_s` defaults to 1800. |
+| `dp.setup(trainer, rank, size, host, port, ...)` | Collective. A TCP rendezvous: pipeline 0 listens on `host:port`, generates the NCCL ids and hands them to the others (no shared filesystem). `size` is at least 2. Every pipeline must bring the same pipeline count, local GPU count and configuration fingerprint (yours, plus a digest of the installed build). A mismatch is refused on pipeline 0 and on the pipelines already connected; the others time out. Connections that do not speak the protocol are ignored. Refuses to start without `NCCL_SOCKET_IFNAME`. `rendezvous_timeout_s` defaults to 1800. |
 | `dp.fingerprint(**facts)` | A short digest of what every pipeline must agree on (stage plan, sequence length, LoRA config, ...). |
 | `dp.shard_rows(token_counts, rank, size, groups=None)` | This pipeline's rows of a step: a deterministic split balanced by tokens. Rows with the same `groups` key (the turns of one trajectory, say) stay on one pipeline. Every pipeline needs at least one row per step, so fewer groups than pipelines is refused. |
 | `dp.sample_mean_dloss(targets, global_samples, sample_rows=None)` | Per-token `custom_dloss` seeds for the mean over samples of each sample's token mean, over the global batch. |
 | `trainer.dispatch_pp_dp_check_sync(extra_digest=0)` | Collective. Compares a 64-bit digest of every GPU's LoRA state (master adapters, optimizer moments, optimizer step) across the pipelines, plus `extra_digest`, your own digest of state kept outside the trainer (a value head, say); raises if any differs. Run it after every adapter or checkpoint load and at every checkpoint. |
 | `trainer.dispatch_pp_dp_allreduce(values)` | Collective. Sums host values over the pipelines, such as the gradients of parameters kept outside the trainer. |
 | `trainer.dispatch_pp_dp_last_timing()` | The last apply's exchange: `wait_s` (waiting for the slowest pipeline), `reduce_s` (the gradient sums) and `bytes`. |
-| `trainer.dispatch_pp_dp_close()` | Collective teardown. |
+| `trainer.dispatch_pp_dp_close()` | Collective teardown. While an `apply_update=False` call has left a step open, it acts as `dispatch_pp_dp_abort()`. |
 | `trainer.dispatch_pp_dp_abort()` | Local teardown: the other pipelines' next exchange fails at once instead of waiting for its timeout. |
 | `dispatch_pp_dp_active`, `dispatch_pp_dp_rank`, `dispatch_pp_dp_size` | Trainer properties. |
 

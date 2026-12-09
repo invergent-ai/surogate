@@ -94,10 +94,10 @@ use_cuda_graphs: false
 ```
 
 With `gate_proj` / `up_proj` / `down_proj` targeted, a model's shared expert is adapted too, each of the
-three projections it has: a SwiGLU shared expert (Qwen3.5-MoE, Qwen4) gets `gate_proj`, `up_proj` and
+three projections it has: a SwiGLU shared expert (such as Qwen3.5-MoE's and Qwen4's) gets `gate_proj`, `up_proj` and
 `down_proj` adapters (exported as `mlp.shared_experts.<proj>`), while a shared expert without a gate
 projection gets no `gate_proj` adapter. Add the pseudo-target `no_shared_expert` to adapt the routed experts
-only (the exported adapter then holds `mlp.experts.N.*` tensors only). The serving engine's adapter modules
+only (the exported adapter then holds no `mlp.shared_experts.*` tensors). The serving engine's adapter modules
 for each model, Qwen4-35B-A3B's shared expert included, are listed under
 [LoRA adapters](../inference/cli.md#lora-adapters).
 
