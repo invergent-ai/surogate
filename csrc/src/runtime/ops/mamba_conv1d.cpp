@@ -196,6 +196,8 @@ void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
                                      cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(x_ext.Data) + Km1 * es, (T + Km1) * es, x.Data, T * es,
                                      T * es, rows, cudaMemcpyDeviceToDevice, stream));
+        // Zero output gradients over the tail columns: the backward kernel's dweight / dbias must not count the
+        // previous window's outputs (mamba_conv1d_chunk_tail_grad skips those columns by itself).
         CUDA_CHECK(cudaMemsetAsync(dout_ext.Data, 0, dout_ext.nelem() * es, stream));
         CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(dout_ext.Data) + Km1 * es, (T + Km1) * es, d_out.Data,
                                      T * es, T * es, rows, cudaMemcpyDeviceToDevice, stream));

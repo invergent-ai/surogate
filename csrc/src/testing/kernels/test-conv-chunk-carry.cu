@@ -4,9 +4,11 @@
 // Chunked-sequence causal convolution backward with the FP32 tail carry (ops/mamba_conv1d.cpp): the windows run
 // last to first, each on its extended input (the previous window's last kernel-1 inputs, then its own), and hand the
 // gradient with respect to those tail inputs to the previous window in FP32. Checked against a double-precision
-// reference of the whole sequence: the carry itself to FP32 accuracy, every input gradient within one rounding of the
-// reference (the in-window part is rounded once by the backward kernel, the carry is added with one more rounding),
-// the other columns exactly as the unchunked kernel gives them.
+// reference of the whole sequence: the carry itself to FP32 accuracy, every input gradient within the storage
+// rounding of the reference (once for the in-window part, once more where the carry is added) plus the FP32
+// arithmetic of the kernels (tap chain, exp, sigmoid; relative to the magnitude of the summed terms), the other
+// columns exactly as the unchunked kernel gives them. The tail kernel ignores the output gradients of the previous
+// window's columns.
 //
 // The chunked emulation below follows the op's call sequence in dispatch_mamba_conv1d_backward (chunk path): the
 // backward kernel on the extended window, the copy of its last T columns, mamba_conv1d_chunk_add_carry with the
@@ -44,6 +46,7 @@ double to_double(float v) { return static_cast<double>(v); }
 
 // One rounding step of the element type at the magnitude of v (the spacing of representable values around it).
 template <typename T> double step_at(double v) {
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>, "BF16 or FP32");
     const double a = std::max(std::fabs(v), 1e-30);
     constexpr int mantissa = std::is_same_v<T, float> ? 23 : 7;
     return std::ldexp(1.0, std::ilogb(a) - mantissa);
@@ -105,8 +108,10 @@ template <typename T> void run_case(int B, int K, bool silu) {
         return output_grad(y, to_double(dout[row * TOTAL + t]), silu);
     };
 
-    // Double-precision reference: dx[s] = sum_j w[j] g[s + K - 1 - j]; carry_ref = the part from later windows.
-    std::vector<double> ref(static_cast<std::size_t>(rows) * TOTAL, 0.0), carry_ref(ref.size(), 0.0);
+    // Double-precision reference: dx[s] = sum_j w[j] g[s + K - 1 - j]; carry_ref = the part from later windows;
+    // mag = sum of |terms| (the scale of the FP32 arithmetic error).
+    std::vector<double> ref(static_cast<std::size_t>(rows) * TOTAL, 0.0), carry_ref(ref.size(), 0.0),
+        mag(ref.size(), 0.0);
     for (long row = 0; row < rows; ++row) {
         for (int s = 0; s < TOTAL; ++s) {
             for (int j = 0; j < K; ++j) {
@@ -114,6 +119,7 @@ template <typename T> void run_case(int B, int K, bool silu) {
                 if (dst >= TOTAL) continue;
                 const double term = Wt(row, j) * G(row, dst);
                 ref[row * TOTAL + s] += term;
+                mag[row * TOTAL + s] += std::fabs(term);
                 if (dst / WIN > s / WIN) carry_ref[row * TOTAL + s] += term;
             }
         }
@@ -134,9 +140,8 @@ template <typename T> void run_case(int B, int K, bool silu) {
     const auto unchunked = dx_full.get();
 
     // Chunked, last window first.
-    float* carry = nullptr;
-    require_cuda(cudaMalloc(&carry, sizeof(float) * rows * KM1));
-    require_cuda(cudaMemset(carry, 0, sizeof(float) * rows * KM1));
+    DeviceTensor<float> carry_buf(ETensorDType::FP32, {rows, KM1}), probe_buf(ETensorDType::FP32, {rows, KM1});
+    float* carry = reinterpret_cast<float*>(carry_buf.tensor.Data);
     std::vector<T> chunked(static_cast<std::size_t>(rows) * TOTAL);
     const int L = WIN + KM1;
     for (int win = CHUNKS - 1; win >= 0; --win) {
@@ -158,6 +163,19 @@ template <typename T> void run_case(int B, int K, bool silu) {
                                   L * sizeof(T), WIN * sizeof(T), rows, cudaMemcpyDeviceToDevice));
         mamba_conv1d_chunk_add_carry(dx.tensor, carry, B, WIN, C, K, nullptr);
         mamba_conv1d_chunk_tail_grad(carry, x_ext.tensor, weight.tensor, dout_ext.tensor, B, L, C, K, silu, nullptr);
+        // The tail kernel ignores the previous window's output gradients: nonzero values there change nothing.
+        {
+            std::vector<T> dirty = de;
+            for (long row = 0; row < rows; ++row)
+                for (int i = 0; i < KM1; ++i) dirty[row * L + i] = T(0.75f + 0.125f * i);
+            DeviceTensor<T> dout_dirty(dt, {B, C, L});
+            dout_dirty.put(dirty);
+            mamba_conv1d_chunk_tail_grad(reinterpret_cast<float*>(probe_buf.tensor.Data), x_ext.tensor, weight.tensor,
+                                         dout_dirty.tensor, B, L, C, K, silu, nullptr);
+            require_cuda(cudaDeviceSynchronize());
+            const auto a = carry_buf.get(), b = probe_buf.get();
+            for (std::size_t i = 0; i < a.size(); ++i) REQUIRE(a[i] == b[i]);
+        }
         require_cuda(cudaDeviceSynchronize());
         if (win > 0) {
             // The carry handed to window win-1: the reference's later-window part at positions p0-K+1..p0-1.
@@ -173,7 +191,6 @@ template <typename T> void run_case(int B, int K, bool silu) {
         for (long row = 0; row < rows; ++row)
             for (int i = 0; i < WIN; ++i) chunked[row * TOTAL + p0 + i] = got[row * WIN + i];
     }
-    cudaFree(carry);
 
     // A column receiving a carry is round(round(in-window part) + carry): within half a step of the in-window part
     // plus half a step of the result. Every other column equals the unchunked kernel's value (the same arithmetic).
@@ -184,10 +201,11 @@ template <typename T> void run_case(int B, int K, bool silu) {
             const bool receives_carry = (t % WIN) >= WIN - KM1 && t < TOTAL - KM1;
             if (receives_carry) {
                 const double in_window = r - carry_ref[row * TOTAL + t];
-                REQUIRE(std::fabs(got - r) <= 0.51 * (step_at<T>(in_window) + step_at<T>(r)) + 1e-6);
+                REQUIRE(std::fabs(got - r) <=
+                        0.51 * (step_at<T>(in_window) + step_at<T>(r)) + 1e-6 * (1.0 + mag[row * TOTAL + t]));
             } else {
                 REQUIRE(got == to_double(unchunked[row * TOTAL + t]));
-                REQUIRE(std::fabs(got - r) <= 0.51 * step_at<T>(r) + 1e-6);
+                REQUIRE(std::fabs(got - r) <= 0.51 * step_at<T>(r) + 1e-6 * (1.0 + mag[row * TOTAL + t]));
             }
         }
     }
