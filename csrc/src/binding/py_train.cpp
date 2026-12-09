@@ -573,11 +573,12 @@ void MultiGPUPyTrainer::import_adapter(std::string path) {
 }
 
 void MultiGPUPyTrainer::refuse_open_dpp_step(const char* where) const {
-    // Gradients of the old weights would be applied to the new ones.
-    if (!mDispatchPpPendingGrads.empty() || mDppAccumOpen) {
+    // Pending stale gradients of the old weights would be applied to the new ones at the next train step. (An
+    // unapplied accumulation, apply_update=false so far, is safe to leave: dpp_weights_replaced bumps the weight
+    // version, so continuing it is refused and a zero_grads=true call discards it, as after a gradient probe.)
+    if (!mDispatchPpPendingGrads.empty()) {
         throw std::logic_error(std::string(where) +
-                               ": a dispatch-PP optimizer step is still open (stale gradients pending, or train-step "
-                               "calls without apply_update); apply it or call dispatch_pp_flush_pending first");
+                               ": stale dispatch-PP gradients are pending; call dispatch_pp_flush_pending first");
     }
 }
 
