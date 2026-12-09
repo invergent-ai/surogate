@@ -93,11 +93,47 @@ max_grad_norm: 0.5
 use_cuda_graphs: false
 ```
 
-With `gate_proj` / `up_proj` / `down_proj` targeted, a model's shared expert is adapted too. Add the
-pseudo-target `no_shared_expert` to adapt the routed experts only (the exported adapter then holds
-`mlp.experts.N.*` tensors only). Qwen4-35B-A3B needs it for serving: the engine runs its BF16 shared
-expert on the native route and accepts routed-expert adapters only, at ranks that are multiples of 8
-up to 32.
+With `gate_proj` / `up_proj` / `down_proj` targeted, a model's shared expert is adapted too, each of the
+three projections it has: a SwiGLU shared expert (such as Qwen3.5-MoE's and Qwen4's) gets `gate_proj`, `up_proj` and
+`down_proj` adapters (exported as `mlp.shared_experts.<proj>`), while a shared expert without a gate
+projection gets no `gate_proj` adapter. Add the pseudo-target `no_shared_expert` to adapt the routed experts
+only (the exported adapter then holds no `mlp.shared_experts.*` tensors). The serving engine's adapter modules
+for each model, Qwen4-35B-A3B's shared expert included, are listed under
+[LoRA adapters](../inference/cli.md#lora-adapters).
+
+#### Adapters saved before the shared-expert `gate_proj` adapter
+
+Adapters and checkpoints saved before the shared expert's `gate_proj` had an adapter hold only its
+`up_proj` / `down_proj` pairs:
+
+- **Importing such an adapter** works: the missing `gate_proj` pair starts fresh (B = 0), so the adapter's
+  function is unchanged, and the trainer prints a warning once. A file that holds only one half (A or B) of
+  that pair is refused.
+- **Resuming such a checkpoint** restores its adapter the same way, but its optimizer state covers fewer
+  parameters than the new adapter, so the optimizer restarts: zero moments and bias correction from step 1.
+  A trainer that already holds optimizer state refuses such a load; load the checkpoint into a fresh trainer.
+
+#### Routed experts at their own rank
+
+`lora_expert_rank` gives the routed experts' adapters a rank of their own. Every other target (attention,
+linear attention, the shared expert, dense MLPs, the router) keeps `lora_rank`. `0`, the default, means
+`lora_rank`.
+
+```yaml
+lora_rank: 16          # attention, linear attention, shared expert, dense MLP
+lora_expert_rank: 8    # the routed experts' gate_proj / up_proj / down_proj
+lora_alpha: 32
+```
+
+- **Scale.** One `lora_alpha` serves both ranks, so each adapter's scale is `lora_alpha` over its own rank
+  (here 32/16 for attention and 32/8 for the routed experts).
+- **Export.** On an MoE model with an expert rank other than `lora_rank`, the PEFT `adapter_config.json`
+  holds `r: lora_rank` plus a `rank_pattern` entry for the routed experts' modules (`experts.<e>.<proj>`).
+  Surogate's serving engine, `surogate merge` and the merge at load (`adapter_path`) read `rank_pattern`.
+  A server that applies one `lora_alpha / r` to every module does not, and would scale the routed experts
+  wrongly.
+- **Native GRPO co-locate** shares one adapter scale with its server and refuses an expert rank other than
+  `lora_rank`; leave `lora_expert_rank` at `0` there.
 
 ## QLoRA for MoE models
 

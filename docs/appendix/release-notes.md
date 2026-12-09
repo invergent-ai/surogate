@@ -6,6 +6,35 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 9, 2026: LoRA, a PPO critic and dispatch-PP across pipelines
+
+Among the changes merged on `main` after 1.5.18, which ship in the next release:
+
+### LoRA
+
+- **The shared expert's `gate_proj` is adapted.** With `gate_proj` targeted, a SwiGLU shared expert (such as Qwen3.5-MoE's and Qwen4's) now trains and exports its `gate_proj` pair too; before, only `up_proj` and `down_proj` had adapters. Older adapters import with a fresh pair (B = 0), and older checkpoints resume with a fresh optimizer. See [MoE](../guides/moe.md#adapters-saved-before-the-shared-expert-gate_proj-adapter). ([#411](https://github.com/invergent-ai/surogate/pull/411))
+- **Routed experts at their own rank.** `lora_expert_rank` sets the routed experts' adapter rank apart from `lora_rank`; the export records it as PEFT `rank_pattern`, and `surogate merge` and the merge at load (`adapter_path`) scale each pair by alpha over its own rank. See [Routed experts at their own rank](../guides/moe.md#routed-experts-at-their-own-rank). ([#411](https://github.com/invergent-ai/surogate/pull/411))
+- **A resume continues the optimizer's step.** LoRA checkpoints record `optimizer_step`, so Adam's bias correction matches the restored moments whatever step the loop passes. A load that cannot restore the moments restarts the optimizer at step 1 instead of taking several-times-too-large first updates. See [LoRA checkpoints and the optimizer step](../guides/optimizers.md#lora-checkpoints-and-the-optimizer-step). ([#411](https://github.com/invergent-ai/surogate/pull/411))
+- **Merging at load finds the shared expert under either name** (`shared_expert` or `shared_experts`). ([#411](https://github.com/invergent-ai/surogate/pull/411))
+
+### RL
+
+- **PPO critic pieces for the native trainer.** Value-head mode (`set_value_head`), `reset_lora_optimizer()` for two adapters in one process, PPO policy and value losses and turn-based GAE (`surogate.grpo.ppo`), and progress rewards from CTRF test reports (`surogate.grpo.ctrf_reward`). See [PPO actor-critic](../guides/rl-training.md#ppo-actor-critic-native-api). ([#412](https://github.com/invergent-ai/surogate/pull/412))
+
+### Dispatch-PP
+
+- **Data parallelism across pipelines.** Several dispatch-PP pipelines, typically one per host, sum their LoRA gradients at every optimizer apply and apply the same update, with checked setup and steps, a liveness link and timeouts. See [Data parallelism across pipelines](../guides/dispatch-pp.md#data-parallelism-across-pipelines). ([#414](https://github.com/invergent-ai/surogate/pull/414))
+- **Stage-local grad norms are summed in a fixed order**, on the host, so the clip does not depend on the NCCL topology. ([#414](https://github.com/invergent-ai/surogate/pull/414))
+
+### Fixes
+
+- **Chunked SFT steps replay each chunk's own routing rows.** With routing replay set and `sequence_chunks > 1`, `step` and `validate` replayed the first chunk's rows for every chunk. `train_step_graphed` and the dispatch-PP multi-GPU forward and train step now refuse replay. ([#407](https://github.com/invergent-ai/surogate/pull/407))
+- **Packed documents under sequence chunks are refused on GDN / conv models.** The delta-rule state and conv tail ran from one packed document into the next; `allow_packed_chunked_gdn: true` trains such rows anyway (Qwen4 refuses packed documents in any case). See [Chunked-sequence training](../reference/config.md#chunked-sequence-training-long-sequences). ([#408](https://github.com/invergent-ai/surogate/pull/408))
+
+### Serving
+
+- **`--reasoning-effort`** sets the effort of a thinking request that names none. See [Thinking](../inference/cli.md#thinking). ([#409](https://github.com/invergent-ai/surogate/pull/409))
+
 ## December 6, 2026: Surogate Engine 1.5.18
 
 ### Training on images

@@ -973,6 +973,81 @@ In a healthy training run:
 - `loss` trends downward
 - `grad_norm` settles instead of growing from step to step. Values above `max_grad_norm` are clipped to it before the update
 
+## PPO actor-critic (native API)
+
+GRPO needs no critic. For PPO with a learned value function, the native trainer and two Python modules provide
+the pieces, and you write the loop around them. The `surogate grpo` commands do not use them.
+
+### Value-head mode
+
+`trainer.set_value_head(w)` turns the trainer into a critic. The LM-head op computes a scalar
+`v[t] = x[t] · w` on the final-norm hidden state `x` instead of the vocabulary projection. `w` is a float32 NumPy
+array of `hidden_size` values; `set_value_head(None)` returns to the LM head.
+
+- **Scoring.** The log-prob scoring calls return `v` where the log-probs would be.
+- **Training.** A train step takes `dL/dv` per token as its per-token gradient (`per_token_grads` of
+  `step_with_custom_loss` on one GPU, `custom_dloss` of the dispatch-PP train step). The gradient reaches the
+  LoRA adapter through the model body; the LM head gets none, and the step's reported loss means nothing in
+  this mode. `trainer.take_value_head_grad(hidden_size)` returns `dL/dw` (FP32, summed over the local GPUs,
+  accumulated like the LoRA gradients since they were last zeroed) and zeroes it.
+- **The bias and the head's optimizer are yours.** The bias adds to every `v`, and its gradient is
+  `sum(dL/dv)`. `ValueHead` below keeps the weight, the bias and their AdamW state.
+- **Where it runs.** One GPU, or [dispatch-PP](dispatch-pp.md), where only the loss stage runs the head. Under
+  [data parallelism across pipelines](dispatch-pp.md#data-parallelism-across-pipelines), sum the head's
+  gradient over the pipelines with `trainer.dispatch_pp_dp_allreduce`.
+- **Refused.** A trainer without LoRA (the critic body is a LoRA adapter), weights of another width or not
+  finite, a train call without a per-token gradient, data-parallel training outside dispatch-PP,
+  `train_step_graphed`, one-step-stale dispatch-PP updates, and generation.
+
+### Two adapters in one process
+
+`trainer.reset_lora_optimizer()` restarts the LoRA optimizer on every GPU: it zeroes the Adam moments in place,
+and the next update runs at optimizer step 1, whatever step you pass. Use it when one process trains two
+adapters in turn, such as an actor and a critic on one base: call it after `import_adapter` of an adapter whose
+optimizer starts fresh. Each reset starts from zero moments: the trainer keeps no optimizer state per adapter.
+A LoRA checkpoint load that restores optimizer state is allowed on a trainer that already holds state. A
+checkpoint saved after the reset and before any update records `optimizer_step` 0 (see
+[LoRA checkpoints and the optimizer step](optimizers.md#lora-checkpoints-and-the-optimizer-step)).
+AdamW and 8-bit AdamW only; NorMuon state is refused, and so is a reset while one-step-stale dispatch-PP
+gradients are pending.
+
+### Losses and advantages
+
+`surogate.grpo.ppo` works in NumPy on the host, on per-token arrays aligned with the trainer's targets: position
+`t` holds the log-prob or value of the token `targets[t]` names, and a mask marks the trained (action) tokens.
+The two losses return a `TokenLoss` with `.loss`, `.grad` (the per-token gradient, already multiplied by
+`weights`) and `.clipfrac`. Mind the sign when you pass `.grad` to the trainer:
+
+- **Actor.** The trainer's per-token gradient is the gradient with respect to `-logp` (the cross-entropy
+  convention), so the actor step takes `-ppo_policy_loss(...).grad`.
+- **Critic.** In value-head mode the per-token gradient is `dL/dv`, so the critic step takes
+  `value_loss(...).grad` as it is.
+
+| Function | What it computes |
+| --- | --- |
+| `token_weights(masks, group_ids)` | Per-token loss weights: a token mean within each rollout group (over all its samples' trained tokens), then a mean over the step's groups. A fully masked group still counts in the mean over groups. |
+| `tb_gae(values, rewards, action_mask, turn_end_mask, is_real_done, gamma_turn=1.0, lambda_turn=1.0, bootstrap_value=None, continuation_advantage=None)` | Turn-based GAE over one sample's tokens: `(advantages, returns)`, zero off the action tokens. The recursion runs over the action tokens only. Its discount and lambda are 1 inside a turn and `gamma_turn` / `lambda_turn` at a turn end, and a real episode end cuts it. A last action token that does not end the episode needs `bootstrap_value` and `continuation_advantage`. Rewards must sit on action tokens, and `is_real_done <= turn_end_mask <= action_mask`. |
+| `ppo_policy_loss(logp, old_logp, advantages, weights, eps_clip, eps_clip_high)` | The clipped surrogate with an asymmetric clip range `[1 - eps_clip, 1 + eps_clip_high]`, no dual clip, reduced as `sum(weights * l)`. `.grad` is `dL/dlogp` per token: negate it for the trainer. |
+| `value_loss(values, old_values, returns, weights, value_clip)` | `max((v_clipped - R)^2, (v - R)^2)` with `v_clipped = old + clamp(v - old, -value_clip, value_clip)`, no 1/2 factor, reduced as `sum(weights * l)`. `.grad` is `dL/dv` per token. |
+| `explained_variance(values, returns, mask)` | `1 - Var(R - V) / Var(R)` over the masked tokens (`nan` when `Var(R)` is 0). |
+| `ValueHead(hidden, init_std=0.02, seed=0)` | The head's FP32 weight (drawn from N(0, `init_std`²)) and bias (0), with their own AdamW: `update(grad_w, grad_b, lr, betas=(0.9, 0.98), eps=1e-8, weight_decay=0.1, clip_scale=1.0)` scales the gradients by `clip_scale` and decays the weight only. `save(path)` writes a NumPy `.npz` (name `path` with the `.npz` suffix, which `ValueHead.load(path)` needs); `load(path, weights_only=True)` takes the weight and bias with a fresh optimizer. |
+
+### Rewards from test reports
+
+`surogate.grpo.ctrf_reward` turns a verifier's CTRF (Common Test Report Format) report (`<trial>/verifier/ctrf.json`,
+as a Harbor trial writes it) into a progress reward, for tasks graded by many checks.
+
+- `read_progress(trial_dir)` reads the report's passed checks `P` and its total (passed + failed + other +
+  pending, or tests - skipped when those are all 0). Its `source` is `ctrf` for a valid report with checks, and
+  otherwise names what is missing, unreadable or empty.
+- `test_count_reward(terminal_reward, progress, divisor)` is `P / D` for a valid report, else the terminal
+  reward, so a solved task without a report does not score 0. It is never negative.
+- `success_smoothed_reward(terminal_reward, progress, divisor)` is `1{terminal >= 1} + P / (P + D)`: every
+  success scores at least 1 and every failure less than 1. `P` is 0 without a valid report.
+- The divisor `D` can differ per task family. `family_id(task_dir)` reads `family_id` from the task's
+  `tests/private/manifest.json`, `clean_divisors(table)` drops entries that are not positive and finite, and
+  `divisor_for(family, table, default)` returns the family's divisor or the default.
+
 ---
 
 ## Configuration reference

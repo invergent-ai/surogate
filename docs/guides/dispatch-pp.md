@@ -99,8 +99,9 @@ optimizer there and copies the weights back to all GPUs through the host.
   card goes from 27.3 to 23.9 GB at r8, and r16, out of memory replicated, fits at 24.5 GB. At 4k the
   r16 train step goes from 5.2 to 1.65 s.
 - **What stays the same.** Log-probs and exported adapters match the replicated run bit for bit, and
-  grad norms to 6e-7. The LoRA grad norm is summed across the GPUs inside the step, and every GPU
-  applies its own update.
+  grad norms to 6e-7. The LoRA grad norm is summed across the GPUs inside the step: each GPU's share is
+  gathered exactly and summed on the host in GPU order, so the norm (and the clip it sets) does not depend
+  on the NCCL topology. Every GPU applies its own update.
 - **Files.** The exported adapter is one PEFT file: rank 0 writes the tensors that every rank
   contributes. A checkpoint holds that adapter plus the optimizer state as one file per rank, and a
   resume reproduces the next steps exactly.
@@ -248,6 +249,87 @@ GRPO learning rates the A matrices barely move. FP32 adds 0.6-0.7 GB per card at
 (round to nearest even): the PEFT layout and size of a bf16 adapter (2.53 GB for r16 on the 35B-A3B's
 experts), which is what a BF16 serving engine loads. Checkpoints keep the FP32 masters.
 `broadcast_dtype: master` broadcasts them as stored.
+
+## Data parallelism across pipelines
+
+Several trainer processes, typically one per host, can each run the same dispatch-PP stage plan on their own
+rows of every optimizer step. At each optimizer apply of `dispatch_pp_train_step_multigpu`, the pipelines sum
+their LoRA gradients, valid tokens and loss, and every pipeline applies the same update to the same adapters.
+It is part of the [native Python API](../reference/python-api.md); the SFT and GRPO trainers do not set it up.
+LoRA only.
+
+- **Pairs of GPUs.** Local GPU `g` holds the same stages in every pipeline, so the trainer links GPU `g` of
+  all pipelines with one NCCL communicator per local GPU and sums each GPU's gradients there (stage-local
+  adapters on every GPU; replicated adapters on GPU 0, after it collects them). Calls with
+  `apply_update=False` and log-prob scoring passes exchange nothing.
+- **Normalization.** The built-in cross-entropy is normalized by the global valid-token count, as one pipeline
+  over all the rows would be, and `dispatch_pp_last_step_loss()` reports the loss of the whole step. Custom
+  per-token gradients (`custom_dloss`) are summed over the pipelines, not averaged: seed them with global
+  counts.
+- **Every apply is checked.** The pipelines first agree on the step: stage plan, step index, loss kind,
+  value-head mode and optimizer configuration. A step that differs is refused on every pipeline, and the open
+  step is dropped. A commit exchange confirms that every pipeline has its sums before any of them runs the
+  optimizer.
+- **Setup is checked.** The pipelines must run the same NCCL version, GPU model and SM count, local GPU count,
+  LoRA gradient layout and configuration, and stage-local setting. A refusal on one pipeline is a refusal on
+  all of them.
+
+### Setting it up
+
+```python
+import os
+from surogate.train import dispatch_pp_dp as dp
+
+# Before the trainer is built: NCCL fixes its network interface at its first use in the process.
+os.environ["NCCL_SOCKET_IFNAME"] = "eth0"   # the interface that reaches the other pipelines
+# os.environ["NCCL_IB_DISABLE"] = "1"       # without RDMA
+
+trainer = build_trainer()                   # the same dispatch-PP LoRA trainer in every pipeline
+dp.setup(trainer, rank, size, "10.0.0.1", 29600,   # pipeline 0's address as the others reach it
+         config_fingerprint=dp.fingerprint(stage_plan="6,5,5,5,5,5,5,4", sequence_len=131072))
+trainer.dispatch_pp_dp_check_sync()         # same adapters and optimizer state everywhere
+
+for step_idx, batch in enumerate(batches):
+    mine = dp.shard_rows(batch.token_counts, rank, size, groups=batch.group_ids)
+    # One row per micro-batch (per_device_train_batch_size: 1); los / his are the stage plan's layer ranges.
+    trainer.dispatch_pp_train_step_multigpu(batch.inputs[mine], batch.targets[mine], los, his,
+                                            opt_config, step_idx, num_microbatches=len(mine))
+```
+
+| Call | What it does |
+| --- | --- |
+| `dp.setup(trainer, rank, size, host, port, ...)` | Collective. A TCP rendezvous: pipeline 0 listens on `host:port`, generates the NCCL ids and hands them to the others (no shared filesystem). `size` is at least 2. Every pipeline must bring the same pipeline count, local GPU count and configuration fingerprint (yours, plus a digest of the installed build). A mismatch is refused on pipeline 0 and on the pipelines already connected; the others time out. Connections that do not speak the protocol are ignored. Refuses to start without `NCCL_SOCKET_IFNAME`. `rendezvous_timeout_s` defaults to 1800. |
+| `dp.fingerprint(**facts)` | A short digest of what every pipeline must agree on (stage plan, sequence length, LoRA config, ...). |
+| `dp.shard_rows(token_counts, rank, size, groups=None)` | This pipeline's rows of a step: a deterministic split balanced by tokens. Rows with the same `groups` key (the turns of one trajectory, say) stay on one pipeline. Every pipeline needs at least one row per step, so fewer groups than pipelines is refused. |
+| `dp.sample_mean_dloss(targets, global_samples, sample_rows=None)` | Per-token `custom_dloss` seeds for the mean over samples of each sample's token mean, over the global batch. |
+| `trainer.dispatch_pp_dp_check_sync(extra_digest=0)` | Collective. Compares a 64-bit digest of every GPU's LoRA state (master adapters, optimizer moments, optimizer step) across the pipelines, plus `extra_digest`, your own digest of state kept outside the trainer (a value head, say); raises if any differs. Run it after every adapter or checkpoint load and at every checkpoint. |
+| `trainer.dispatch_pp_dp_allreduce(values)` | Collective. Sums host values over the pipelines, such as the gradients of parameters kept outside the trainer. |
+| `trainer.dispatch_pp_dp_last_timing()` | The last apply's exchange: `wait_s` (waiting for the slowest pipeline), `reduce_s` (the gradient sums) and `bytes`. |
+| `trainer.dispatch_pp_dp_close()` | Collective teardown. While an `apply_update=False` call has left a step open, it acts as `dispatch_pp_dp_abort()`. |
+| `trainer.dispatch_pp_dp_abort()` | Local teardown: the other pipelines' next exchange fails at once instead of waiting for its timeout. |
+| `dispatch_pp_dp_active`, `dispatch_pp_dp_rank`, `dispatch_pp_dp_size` | Trainer properties. |
+
+### Failures and timeouts
+
+- **A pipeline that leaves is noticed at once.** The rendezvous connections stay open as a liveness link,
+  owned by the trainer. NCCL's abort sends nothing to the peers, and its shared-memory, peer-to-peer and
+  InfiniBand paths do not report a peer that left, but a closed socket does. Every wait polls NCCL's errors,
+  the link and a timeout. A link that goes silent ends by TCP keepalive.
+- **Timeouts.** `SUROGATE_DPP_DP_TIMEOUT_S` (default 3600 s, `0` = none) bounds each wait on the peers.
+  `SUROGATE_DPP_DP_BARRIER_TIMEOUT_S` (default 4 × that) bounds the first exchange of an apply, which also
+  waits for the slowest pipeline. `setup` takes them as `timeout_s` and `barrier_timeout_s`.
+- **Errors.** A failed exchange, or any error out of a dispatch-PP train or scoring call (argument checks
+  included), tears data parallelism down on that pipeline and raises. The trainer stays usable, and the other
+  pipelines' next exchange fails promptly. The pipelines may no longer hold the same adapters: resume every
+  pipeline from the same checkpoint, call `setup` again, then `dispatch_pp_dp_check_sync()`. A step refused by
+  every pipeline, or a failed sync check, keeps data parallelism up.
+- **Your own errors.** If your code cannot finish a step the other pipelines expect, call
+  `trainer.dispatch_pp_dp_abort()` (or exit), so they fail promptly too.
+
+While it is on, `update_with_config`, `train_step_graphed`, the single-GPU `dispatch_pp_train_step` and
+one-step-stale updates are refused, and the refusal tears data parallelism down on that pipeline. Set it up
+between optimizer steps: `dispatch_pp_dp_init` is refused while an `apply_update=False` call has left a step
+open or a one-step-stale update is pending.
 
 ## Constraints
 
