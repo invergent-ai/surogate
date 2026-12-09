@@ -1,8 +1,8 @@
 """Value-head mode (PPO critic) under dispatch-PP matches the one-GPU path.
 
 The critic's values come from the lm-head op of the loss-owning stage, and its per-token gradient dL/dv enters there
-as the custom d_loss. Against a one-GPU trainer on the same mini model and the same head: the scored values, the
-head's weight gradient and the gradients of the transformer blocks agree.
+as the custom d_loss. Against a one-GPU trainer on the same mini model, LoRA (the critic body) and head: the scored
+values, the head's weight gradient and the LoRA gradients of every block agree.
 """
 
 import gc
@@ -74,7 +74,7 @@ def _build_trainer(model_dir, ngpu):
         grad_accum=1,
         memcpy_all_gather=True,
         memcpy_send_recv=True,
-        lora_config=None,
+        lora_config=sg.LoRAAdapterConfig(rank=8, alpha=16, dropout=0, dtype="fp32", target_modules=["all"]),
         qlora_config=None,
     )
     trainer.import_weights(get_model_weights_path(str(model_dir)))
@@ -82,11 +82,12 @@ def _build_trainer(model_dir, ngpu):
 
 
 def _block_grads(trainer, stages):
-    """Gradients of the transformer blocks, each from the GPU whose stage [lo, hi] holds its layer."""
+    """LoRA gradients of the transformer blocks, each from the GPU whose stage [lo, hi] holds its layer (a fresh
+    adapter has B = 0, so only the B matrices carry gradient)."""
     out = {}
     for gpu, (lo, hi) in stages.items():
-        for name, t in trainer.get_gradients(gpu).items():
-            m = re.match(r"blocks\[(\d+)\]\.", name)
+        for name, t in trainer.get_lora_gradients(gpu).items():
+            m = re.search(r"layers\.(\d+)\.", name)
             if m and lo <= int(m.group(1)) <= hi:
                 out[name] = torch.from_dlpack(t).double().cpu().numpy().ravel().copy()
     return out
@@ -108,10 +109,10 @@ def test_value_head_under_dispatch_pp_matches_one_gpu():
     g = np.zeros((BATCH, SEQ_LEN), np.float32)
     g[valid] = (rng.standard_normal(int(valid.sum())) / valid.sum()).astype(np.float32)
 
-    # One GPU: values from the scoring path, the head gradient and the full gradient norm of L = sum_t g_t v_t.
+    # One GPU: values from the scoring path, the head gradient and the LoRA gradients of L = sum_t g_t v_t.
     tr = _build_trainer(model_dir, 1)
     tr.set_value_head(w)
-    v_one = np.asarray(tr.compute_logprobs(x, y, use_lora=False))
+    v_one = np.asarray(tr.compute_logprobs(x, y, use_lora=True))
     tr.step_with_custom_loss(x, y, g)
     dw_one = np.asarray(tr.take_value_head_grad(hidden))
     blocks_one = _block_grads(tr, {0: (0, NUM_LAYERS - 1)})
