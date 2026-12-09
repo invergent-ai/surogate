@@ -364,8 +364,7 @@ void CompiledExecutor::zero_sequence_chunk_dkv(int lo, int hi) {
     }
     for (auto& [layer, st] : mChunkConv) {
         if (layer < lo || layer > hi) continue;
-        if (st.d_tail)
-            CUDA_CHECK(cudaMemsetAsync(st.d_tail, 0, st.elems * get_dtype_size(st.dtype), mRunState.MainStream));
+        if (st.d_tail) CUDA_CHECK(cudaMemsetAsync(st.d_tail, 0, st.elems * sizeof(float), mRunState.MainStream));
     }
     for (auto& [layer, st] : mChunkPle) {
         if (layer < lo || layer > hi) continue;
@@ -567,9 +566,9 @@ CompiledExecutor::ChunkConvState& CompiledExecutor::chunk_conv_state(long elems,
         if (st.d_tail) CUDA_CHECK(cudaFreeAsync(st.d_tail, stream));
         const std::size_t slots = static_cast<std::size_t>(mChunkCount) + 1;
         CUDA_CHECK(cudaMallocAsync(&st.tails, slots * need * es, stream));
-        CUDA_CHECK(cudaMallocAsync(&st.d_tail, need * es, stream));
+        CUDA_CHECK(cudaMallocAsync(&st.d_tail, need * sizeof(float), stream));  // the carry is FP32
         CUDA_CHECK(cudaMemsetAsync(st.tails, 0, slots * need * es, stream));
-        CUDA_CHECK(cudaMemsetAsync(st.d_tail, 0, need * es, stream));
+        CUDA_CHECK(cudaMemsetAsync(st.d_tail, 0, need * sizeof(float), stream));
         st.elems = need;
         st.dtype = dtype;
     }

@@ -4784,6 +4784,24 @@ void mamba_causal_conv1d_backward(Tensor& dx,
                                   cudaStream_t stream,
                                   const int* cu_seqlens = nullptr,
                                   int num_docs = 0);
+/// Chunked-sequence convolution carry (ops/mamba_conv1d.cpp): the gradient with respect to the previous window's
+/// last kernel-1 inputs, in FP32. x_ext / dout_ext are the window's extended input and output gradient
+/// [B, conv_dim, Tlen] (Tlen = window + kernel - 1, dout_ext zero over the first kernel-1 columns); d_tail is
+/// [B, conv_dim, kernel-1] FP32. The arithmetic is the dense backward's (no bias in the SiLU pre-activation, as
+/// mamba_causal_conv1d_backward).
+void mamba_conv1d_chunk_tail_grad(float* d_tail,
+                                  const Tensor& x_ext,
+                                  const Tensor& weight,
+                                  const Tensor& dout_ext,
+                                  int B,
+                                  int Tlen,
+                                  int conv_dim,
+                                  int kernel,
+                                  bool silu,
+                                  cudaStream_t stream);
+/// Adds an FP32 carry [B, conv_dim, kernel-1] into the last kernel-1 columns of dx [B, conv_dim, T], one rounding.
+void mamba_conv1d_chunk_add_carry(Tensor& dx, const float* carry, int B, int T, int conv_dim, int kernel,
+                                  cudaStream_t stream);
 
 // Selective scan wrappers (Mamba2).
 void mamba_selective_scan_forward(Tensor& out,
