@@ -6,6 +6,7 @@
 #ifndef SUROGATE_SRC_BINDING_PY_TRAIN_H
 #define SUROGATE_SRC_BINDING_PY_TRAIN_H
 
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <string>

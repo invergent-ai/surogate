@@ -7,6 +7,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <link.h>
 #include <pthread.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -256,4 +257,99 @@ TEST_CASE("A poked thread writes its backtrace once per request", "[stall-dump]"
         }
     }
     REQUIRE(frames >= static_cast<std::size_t>(kThreads));
+    // The frames name their objects (_dl_find_object found them), not only "?[0x...]".
+    std::size_t named = 0;
+    for (const auto& line : ours) named += line.find("(+0x") != std::string::npos ? 1 : 0;
+    REQUIRE(named >= static_cast<std::size_t>(kThreads));
+}
+
+namespace {
+std::atomic<bool> g_in_iterate{false};
+std::atomic<bool> g_leave_iterate{false};
+int hold_loader_lock(struct dl_phdr_info*, std::size_t, void*) {
+    // dl_iterate_phdr holds the loader's write lock while it runs this callback.
+    g_in_iterate.store(true);
+    while (!g_leave_iterate.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return 1;  // stop after the first object
+}
+}  // namespace
+
+TEST_CASE("A poked thread writes its frames while another thread holds the loader's lock", "[stall-dump]") {
+    // The helper holds the loader's write lock (dl_iterate_phdr). An unwinder or frame lookup that walks the objects
+    // with dl_iterate_phdr would block here until the helper leaves the callback; the handler must not. (dladdr and
+    // backtrace_symbols_fd take the other loader lock, dl_load_lock, which a test cannot hold without a library whose
+    // constructor blocks; the handler calls neither.)
+    surogate::reset_worker_phases();
+    surogate::install_poke_handler();
+    std::mutex mu;
+    std::condition_variable cv;
+    bool go = false;
+    std::atomic<long> tid{0};
+    std::FILE* cap = nullptr;
+    int saved = -1;
+    std::thread worker;
+    std::thread holder;
+    struct Cleanup {
+        std::function<void()> run;
+        ~Cleanup() { run(); }
+    } cleanup{[&] {
+        g_leave_iterate.store(true);
+        if (holder.joinable()) holder.join();
+        if (saved >= 0) {
+            std::fflush(stderr);
+            ::dup2(saved, 2);
+            ::close(saved);
+            saved = -1;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            go = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+        surogate::cancel_worker_backtraces();
+        surogate::reset_worker_phases();
+        if (cap != nullptr) std::fclose(cap);
+        cap = nullptr;
+        g_in_iterate.store(false);
+        g_leave_iterate.store(false);
+    }};
+    worker = std::thread([&] {
+        tid.store(static_cast<long>(::syscall(SYS_gettid)));
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return go; });
+    });
+    REQUIRE(wait_for([&] { return tid.load() != 0; }, 10.0));
+    cap = std::tmpfile();
+    REQUIRE(cap != nullptr);
+    std::fflush(stderr);
+    saved = ::dup(2);
+    REQUIRE(saved >= 0);
+    REQUIRE(::dup2(::fileno(cap), 2) >= 0);
+
+    holder = std::thread([] { ::dl_iterate_phdr(hold_loader_lock, nullptr); });
+    const bool holding = wait_for([] { return g_in_iterate.load(); }, 10.0);
+    surogate::request_worker_backtraces();
+    pthread_kill(worker.native_handle(), SIGUSR2);
+    const std::string header = "[stall-dump] backtrace of thread " + std::to_string(tid.load()) + ":\n";
+    const bool written = wait_for(
+        [&] {
+            std::ifstream in("/proc/self/fd/" + std::to_string(::fileno(cap)));
+            std::stringstream ss;
+            ss << in.rdbuf();
+            const std::string text = ss.str();
+            const std::size_t at = text.find(header);
+            return at != std::string::npos && text.find("]\n", at + header.size()) != std::string::npos;
+        },
+        5.0);
+    g_leave_iterate.store(true);  // release the loader lock before any check can throw
+    holder.join();
+    std::fflush(stderr);
+    ::dup2(saved, 2);
+    ::close(saved);
+    saved = -1;
+    const std::string text = read_all(cap);
+    INFO(text);
+    REQUIRE(holding);
+    REQUIRE(written);
 }

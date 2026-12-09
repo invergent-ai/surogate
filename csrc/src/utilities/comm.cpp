@@ -1535,9 +1535,10 @@ public:
     }
 
     void poke_workers() override {
-        // One-time: install a no-op SIGUSR2 handler WITHOUT SA_RESTART so a
-        // poked thread's blocking syscall returns EINTR and re-checks its
-        // condition (lost-wakeup recovery).
+        // Idempotent (installed when the trainer is built): the SIGUSR2 handler
+        // WITHOUT SA_RESTART, so a poked thread's blocking syscall returns EINTR
+        // and re-checks its condition (lost-wakeup recovery). It writes the
+        // thread's frames only while a stall dump's request is pending.
         ::surogate::install_poke_handler();
         for (auto& t : mThreads) {
             if (t.joinable()) {
@@ -1871,6 +1872,9 @@ PhaseSlot g_phase_slots[kMaxPhaseWorkers];
 std::atomic<int> g_backtrace_request{0};
 std::atomic<std::int64_t> g_backtrace_request_ns{0};
 constexpr std::int64_t kRequestLifetimeNs = 60LL * 1000000000LL;
+constexpr std::int64_t kRequestExpired = INT64_MIN;
+// Set once the handler's unwinder is warmed up (install_poke_handler); false also when SUROGATE_STALL_BACKTRACES=0.
+std::atomic<bool> g_backtrace_ready{false};
 // Which request each poked thread answered last, keyed by thread id: every thread (in the phase table or not) answers
 // each request once, however often it is poked. Slots are claimed by compare-exchange on tid 0 and never freed; once
 // all are taken, an unknown thread answers every poke while a request is pending.
@@ -1889,7 +1893,7 @@ constexpr long kOutputLockWaitNs = 1000000000L;
 
 // Thread id, cached per thread (set_worker_phase runs per stage-unit; never called from the handler).
 long cached_tid() {
-    thread_local const long tid = static_cast<long>(::syscall(SYS_gettid));
+    thread_local const long tid = static_cast<long>(::gettid());
     return tid;
 }
 
@@ -1898,60 +1902,66 @@ std::int64_t now_ns() {
         .count();
 }
 
-// Async-signal-safe decimal writer (no stdio, no allocation).
-void write_long(int fd, long v) {
-    char buf[24];
-    int n = 0;
-    const bool neg = v < 0;
-    unsigned long u = neg ? static_cast<unsigned long>(-v) : static_cast<unsigned long>(v);
-    do {
-        buf[n++] = static_cast<char>('0' + u % 10);
-        u /= 10;
-    } while (u != 0 && n < 22);
-    if (neg) buf[n++] = '-';
-    char out[24];
-    for (int i = 0; i < n; ++i) out[i] = buf[n - 1 - i];
-    (void)!::write(fd, out, static_cast<std::size_t>(n));
-}
-
-// Async-signal-safe string and hex writers.
-void write_str(int fd, const char* text) {
+// Fixed-size text buffer for the poke handler (async-signal-safe: no allocation, no stdio). A full buffer drops the
+// rest of the text; the last character is then a newline.
+struct OutBuf {
+    char data[16384];
     std::size_t n = 0;
-    while (text[n] != '\0') ++n;
-    (void)!::write(fd, text, n);
-}
-
-void write_hex(int fd, std::uintptr_t v) {
-    char buf[2 + 2 * sizeof(v)];
-    int n = sizeof(buf);
-    do {
-        buf[--n] = "0123456789abcdef"[v & 0xf];
-        v >>= 4;
-    } while (v != 0 && n > 2);
-    buf[--n] = 'x';
-    buf[--n] = '0';
-    (void)!::write(fd, buf + n, sizeof(buf) - static_cast<std::size_t>(n));
-}
+    void put(const char* text) {
+        while (*text != '\0' && n < sizeof(data)) data[n++] = *text++;
+    }
+    void put_dec(long v) {
+        char tmp[24];
+        int k = 0;
+        unsigned long u = v < 0 ? 0UL - static_cast<unsigned long>(v) : static_cast<unsigned long>(v);
+        do {
+            tmp[k++] = static_cast<char>('0' + u % 10);
+            u /= 10;
+        } while (u != 0 && k < 22);
+        if (v < 0) tmp[k++] = '-';
+        while (k > 0 && n < sizeof(data)) data[n++] = tmp[--k];
+    }
+    void put_hex(std::uintptr_t v) {
+        char tmp[2 * sizeof(v)];
+        int k = 0;
+        do {
+            tmp[k++] = "0123456789abcdef"[v & 0xf];
+            v >>= 4;
+        } while (v != 0 && k < static_cast<int>(sizeof(tmp)));
+        put("0x");
+        while (k > 0 && n < sizeof(data)) data[n++] = tmp[--k];
+    }
+    void write_to(int fd) {
+        if (n == sizeof(data)) data[n - 1] = '\n';
+        std::size_t off = 0;
+        while (off < n) {
+            const ssize_t w = ::write(fd, data + off, n - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) break;
+            off += static_cast<std::size_t>(w);
+        }
+    }
+};
 
 // One line per frame, "<object>(+0x<offset>)[0x<pc>]" (the offset from the object's load address, for addr2line).
 // _dl_find_object takes no lock (glibc >= 2.35); dladdr / backtrace_symbols_fd take the dynamic loader's lock, which a
 // poked thread may hold (inside dlopen) or need (a thread holding it may wait for a lock the poked thread holds).
-void write_frames(int fd, void* const* frames, int n) {
+void put_frames(OutBuf& out, void* const* frames, int n) {
     for (int i = 0; i < n; ++i) {
         const auto pc = reinterpret_cast<std::uintptr_t>(frames[i]);
         dl_find_object found{};
         if (::_dl_find_object(frames[i], &found) == 0 && found.dlfo_link_map != nullptr) {
             const char* name = found.dlfo_link_map->l_name;
-            write_str(fd, (name != nullptr && name[0] != '\0') ? name : "<main>");
-            write_str(fd, "(+");
-            write_hex(fd, pc - static_cast<std::uintptr_t>(found.dlfo_link_map->l_addr));
-            write_str(fd, ")");
+            out.put((name != nullptr && name[0] != '\0') ? name : "<main>");
+            out.put("(+");
+            out.put_hex(pc - static_cast<std::uintptr_t>(found.dlfo_link_map->l_addr));
+            out.put(")");
         } else {
-            write_str(fd, "?");
+            out.put("?");
         }
-        write_str(fd, "[");
-        write_hex(fd, pc);
-        write_str(fd, "]\n");
+        out.put("[");
+        out.put_hex(pc);
+        out.put("]\n");
     }
 }
 
@@ -1981,18 +1991,26 @@ void poke_handler(int) {
     // __register_frame (JIT code) make the unwinder take its own registration lock.
     const int saved_errno = errno;  // the interrupted code may be about to read errno
     const int request = g_backtrace_request.load(std::memory_order_acquire);
-    if (request == 0 ||
-        monotonic_ns() - g_backtrace_request_ns.load(std::memory_order_acquire) > kRequestLifetimeNs) {
+    const std::int64_t made = g_backtrace_request_ns.load(std::memory_order_acquire);
+    if (request == 0 || made == kRequestExpired || monotonic_ns() - made > kRequestLifetimeNs ||
+        !g_backtrace_ready.load(std::memory_order_acquire)) {
         errno = saved_errno;
         return;
     }
-    const long tid = static_cast<long>(::syscall(SYS_gettid));
+    const long tid = static_cast<long>(::gettid());
     if (already_answered(tid, request)) {
         errno = saved_errno;
         return;
     }
     void* frames[64];
     const int n = ::backtrace(frames, 64);
+    // The whole block is formatted first (on this thread's stack) and written in one or a few write(2) calls under the
+    // output lock.
+    OutBuf out;
+    out.put("[stall-dump] backtrace of thread ");
+    out.put_dec(tid);
+    out.put(":\n");
+    put_frames(out, frames, n);
     bool locked = true;
     const std::int64_t start = monotonic_ns();
     while (g_backtrace_lock.test_and_set(std::memory_order_acquire)) {
@@ -2000,12 +2018,10 @@ void poke_handler(int) {
             locked = false;
             break;
         }
+        const timespec pause{0, 100000};  // 100 us; nanosleep is async-signal-safe
+        ::nanosleep(&pause, nullptr);
     }
-    static const char head[] = "[stall-dump] backtrace of thread ";
-    (void)!::write(2, head, sizeof(head) - 1);
-    write_long(2, tid);
-    (void)!::write(2, ":\n", 2);
-    write_frames(2, frames, n);
+    out.write_to(2);
     if (locked) g_backtrace_lock.clear(std::memory_order_release);
     errno = saved_errno;
 }
@@ -2092,7 +2108,7 @@ void request_worker_backtraces() {
 }
 
 void cancel_worker_backtraces() {
-    g_backtrace_request_ns.store(0, std::memory_order_release);  // older than any lifetime: expired
+    g_backtrace_request_ns.store(kRequestExpired, std::memory_order_release);
 }
 
 void install_poke_handler() {
@@ -2100,10 +2116,15 @@ void install_poke_handler() {
     std::call_once(once, [] {
         // backtrace() loads libgcc's unwinder on first use (dlopen: allocates, takes the loader lock), and the first
         // calls bind their PLT slots: do both here, outside any handler and before any stall.
+        // SUROGATE_STALL_BACKTRACES=0 keeps the handler for the lost-wakeup pokes but writes no frames (e.g. with a
+        // libgcc_s whose unwinder still walks the objects through dl_iterate_phdr, which takes the loader's lock).
+        const char* env = std::getenv("SUROGATE_STALL_BACKTRACES");
+        const bool enabled = !(env != nullptr && env[0] == '0' && env[1] == '\0');
         void* warm[4];
-        const int n = ::backtrace(warm, 4);
+        const int n = enabled ? ::backtrace(warm, 4) : 0;
         dl_find_object found{};
         if (n > 0) (void)::_dl_find_object(warm[0], &found);
+        g_backtrace_ready.store(enabled && n > 0, std::memory_order_release);
         struct sigaction sa{};
         sa.sa_handler = poke_handler;
         sigemptyset(&sa.sa_mask);

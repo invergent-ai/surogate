@@ -67,7 +67,8 @@ void request_worker_backtraces();
 /// Lets a pending request expire at once (later pokes write nothing).
 void cancel_worker_backtraces();
 /// Installs the SIGUSR2 handler the pokes use: no SA_RESTART (a blocking call returns EINTR and re-checks its
-/// condition), and the backtrace dump while a request is pending. Idempotent.
+/// condition), and the backtrace dump while a request is pending (not with SUROGATE_STALL_BACKTRACES=0). Idempotent;
+/// warms up the unwinder, so call it before any worker can stall (the trainer constructors do).
 void install_poke_handler();
 }  // namespace surogate
 
