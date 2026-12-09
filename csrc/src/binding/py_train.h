@@ -327,6 +327,12 @@ public:
     // W4A4 emulation of the routed NVFP4 experts: the checkpoint's per-expert input_scale, [layers][2][experts]
     // (0 = gate/up, 1 = down), copied to every GPU.
     void set_moe_act_input_scales(const float* host, int layers, int experts);
+    /// Value-head mode on every GPU (PPO critic): FP32 [hidden] weights, nullptr = off. See DslModel::set_value_head.
+    void set_value_head(const float* host_w, long columns);
+    /// Sum over GPUs of the accumulated value-head weight gradient; zeroes the accumulators.
+    std::vector<float> take_value_head_grad(long columns);
+    /// Fresh LoRA optimizer on every GPU (zero moments, next update at step 1). See DslModel::reset_lora_optimizer.
+    void reset_lora_optimizer();
     // Apply the last deferred (stale) gradients, if any.
     void dispatch_pp_flush_pending(const optimizers::OptimizerConfig& opt_config);
     std::vector<std::pair<std::string, Tensor>> get_lora_gradients(int gpu_id);
@@ -669,8 +675,18 @@ private:
     std::vector<std::vector<dsl::StageBoundary>> mDppKeptBoundaries;
     std::vector<std::int32_t> mLastArgmax;
     std::uint64_t mDppKeptKey = 0;
-    // Bumped by every dispatch-PP weight update, so kept boundaries never outlive their weights.
+    // Bumped by every dispatch-PP weight update (and by adapter imports / checkpoint loads), so kept boundaries never
+    // outlive their weights.
     std::uint64_t mDppWeightVersion = 0;
+    // New LoRA weights from outside an update (import_adapter, load_checkpoint, reset_lora_optimizer): invalidate the
+    // kept dispatch-PP boundaries.
+    void dpp_weights_replaced();
+    // Refuse to replace the LoRA weights / optimizer while stale dispatch-PP gradients are pending.
+    void refuse_open_dpp_step(const char* where) const;
+    // Value-head mode is on (set_value_head): training needs a custom per-token gradient dL/dv.
+    bool mValueHeadOn = false;
+    // Refuse a train call without dL/dv in value-head mode, before any GPU work.
+    void refuse_value_head(const char* where) const;
     // An optimizer step open over several train-step calls (apply_update=false so far): the valid tokens of its
     // calls, and what the remaining calls must share with them.
     bool mDppAccumOpen = false;

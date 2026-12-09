@@ -432,3 +432,58 @@ def test_resume_after_restart_continues_the_optimizer_step(fixture_dir, tmp_path
     ratio = float(d_res.norm() / d_cont.norm())
     cos = float(torch.nn.functional.cosine_similarity(d_res, d_cont, dim=0))
     assert 0.99 <= ratio <= 1.01 and cos >= 0.999, (ratio, cos)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("optimizer", ["adamw", "adamw_8bit"])
+def test_reset_lora_optimizer_matches_a_fresh_trainer(fixture_dir, tmp_path, optimizer):
+    """reset_lora_optimizer restarts Adam in a live trainer (one process training several adapters in turn). After
+    two updates, an adapter import and a reset, the next update (caller step 7) equals a fresh trainer's first update
+    (caller step 0 = optimizer step 1) from the same adapter. A checkpoint saved right after the reset records step 0,
+    so resuming it also starts at optimizer step 1."""
+    from surogate import _surogate as sg
+
+    x, y = _tokens()
+    opt = sg.OptimizerConfig(optimizer=optimizer, learning_rate=1e-4)
+
+    def first_update(tr, step):
+        tr.step(x, y)
+        tr.update_with_config(opt, step)
+
+    tr = _trainer(fixture_dir)
+    for step in (0, 1):
+        first_update(tr, step)
+    start, _ = _export(tr, fixture_dir, tmp_path / "start")
+    tr.import_adapter(str(tmp_path / "start" / "adapter_model.safetensors"))
+    tr.reset_lora_optimizer()
+    tr.save_checkpoint(str(tmp_path / "ck"), 7)
+    meta = json.loads(next((tmp_path / "ck").rglob("lora_optimizer.json")).read_text())
+    assert meta.get("optimizer_step") == 0, meta
+    first_update(tr, 7)
+    live, _ = _export(tr, fixture_dir, tmp_path / "live")
+    del tr
+    torch.cuda.empty_cache()
+
+    tr = _trainer(fixture_dir)
+    tr.import_adapter(str(tmp_path / "start" / "adapter_model.safetensors"))
+    first_update(tr, 0)
+    fresh, _ = _export(tr, fixture_dir, tmp_path / "fresh")
+    del tr
+    torch.cuda.empty_cache()
+
+    tr = _trainer(fixture_dir)
+    tr.load_checkpoint(str(tmp_path / "ck"), 7)
+    first_update(tr, 7)
+    resumed, _ = _export(tr, fixture_dir, tmp_path / "resumed")
+    del tr
+    torch.cuda.empty_cache()
+
+    def delta(d):
+        return torch.cat([(d[k].float() - start[k].float()).flatten() for k in sorted(start)])
+
+    d_fresh = delta(fresh)
+    assert float(d_fresh.norm()) > 0
+    for label, d in (("live", delta(live)), ("resumed", delta(resumed))):
+        ratio = float(d.norm() / d_fresh.norm())
+        cos = float(torch.nn.functional.cosine_similarity(d, d_fresh, dim=0))
+        assert 0.99 <= ratio <= 1.01 and cos >= 0.999, (label, ratio, cos)

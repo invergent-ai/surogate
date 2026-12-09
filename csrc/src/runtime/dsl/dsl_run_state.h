@@ -535,6 +535,15 @@ public:
     const float* moe_act_input_scale = nullptr;
     int moe_act_scale_layers = 0;
     int moe_act_scale_experts = 0;
+
+    /// Scalar value head (PPO critic), owned by the model; nullptr = the LM head as usual. When set, the lm-head loss
+    /// op computes v[t] = x_final[t] . value_head_w (FP32 [value_head_columns]) instead of logits: the log-prob mode
+    /// returns v (the loss slots hold -v), and the backward takes dL/dv[t] from the custom per-token gradient, writes
+    /// dL/dx_final and adds sum_t dL/dv[t] x_final[t] into value_head_dw (FP32; zeroed with the LoRA gradients, by
+    /// set_value_head and by take_value_head_grad).
+    const float* value_head_w = nullptr;
+    float* value_head_dw = nullptr;
+    long value_head_columns = 0;
     /// The scales of one layer's projection, or nullptr when the layer is outside the table.
     [[nodiscard]] const float* moe_act_input_scales_for(int layer_idx, int projection) const noexcept {
         if (!moe_act_input_scale || layer_idx < 0 || layer_idx >= moe_act_scale_layers) return nullptr;

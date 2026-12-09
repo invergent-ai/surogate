@@ -586,6 +586,7 @@ target_sources(surogate-common PRIVATE
     src/kernels/ep_dispatch.cu
     src/kernels/mamba_kernels.cu
     src/kernels/column_scale.cu
+    src/kernels/value_head.cu
     src/kernels/rope.cu
     src/kernels/kv_fp4_round_trip.cu
     src/kernels/moe_nvfp4_act_quant.cu

@@ -1705,6 +1705,8 @@ DslModel::~DslModel() {
     if (mScoreLpDev) cudaFree(mScoreLpDev);
     if (mScoreArgmaxDev) cudaFree(mScoreArgmaxDev);
     if (mMoeActScalesDev) cudaFree(mMoeActScalesDev);
+    if (mValueHeadDev) cudaFree(mValueHeadDev);
+    if (mValueHeadGradDev) cudaFree(mValueHeadGradDev);
 }
 
 const GraphExecutor* DslModel::graph_executor() const {

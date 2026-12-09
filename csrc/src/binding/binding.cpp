@@ -1845,6 +1845,37 @@ NB_MODULE(_surogate, m) {
             "W4A4 emulation of routed NVFP4 experts (SUROGATE_TRAIN_W4A4_EMULATION=1): the checkpoint's per-expert "
             "ModelOpt input_scale as float32 [layers][2][experts] (0 = gate/up input, 1 = down input).")
         .def(
+            "set_value_head",
+            [](MultiGPUPyTrainer* trainer, nb::object weights) {
+                if (weights.is_none()) {
+                    trainer->set_value_head(nullptr, 0);
+                    return;
+                }
+                auto w = nb::cast<nb::ndarray<float, nb::ndim<1>, nb::c_contig, nb::device::cpu>>(weights);
+                trainer->set_value_head(w.data(), static_cast<long>(w.shape(0)));
+            },
+            nb::arg("weights").none(),
+            "Value-head mode (PPO critic): float32 [hidden_size] weights of a scalar head on the final-norm hidden "
+            "state; None turns it off. While on, the lm-head op returns v[t] = x_final[t] . w in the log-prob slots of "
+            "the scoring calls, and a train step needs custom_dloss = dL/dv per token; the LM head gets no gradient. "
+            "The bias is the caller's (it adds to every v and its gradient is sum(dL/dv)). Every set zeroes the "
+            "weight-gradient accumulator. Train calls without custom_dloss are refused while it is on; "
+            "data-parallel (non dispatch-PP) training is refused too.")
+        .def(
+            "reset_lora_optimizer",
+            [](MultiGPUPyTrainer* trainer) { trainer->reset_lora_optimizer(); },
+            "Restart the LoRA optimizer on every GPU: zero Adam moments, and the next update runs at step 1 (bias "
+            "correction from the start) whatever step the caller passes. For one process that trains several "
+            "adapters in turn (PPO actor / critic): after import_adapter of an adapter that starts a fresh "
+            "optimizer. AdamW and 8-bit AdamW only.")
+        .def(
+            "take_value_head_grad",
+            [](MultiGPUPyTrainer* trainer, long columns) { return trainer->take_value_head_grad(columns); },
+            nb::arg("columns"),
+            "dL/dw of the value head (summed over GPUs, float32 list), accumulated like the LoRA gradients since "
+            "they were last zeroed (micro-step 0 / zero_grads) or since the last set_value_head / take; zeroes the "
+            "accumulators.")
+        .def(
             "dispatch_pp_last_grad_norm",
             [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_last_grad_norm(); },
             "Grad norm from the last dispatch-PP optimizer apply (for the loss display).")
