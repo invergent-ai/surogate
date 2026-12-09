@@ -130,6 +130,8 @@ private:
 
     float mScaling = 0.0f;  ///< alpha / rank (or alpha / sqrt(rank) for RS-LoRA)
     int mRank = 0;
+    float mAlpha = 0.0f;      ///< lora_alpha (per-module scale for rank_pattern modules)
+    bool mUseRSLoRA = false;
 
     /// Map: HF weight base name (without ".weight") → LoRA pair keys.
     /// e.g., "model.layers.0.self_attn.q_proj" → {lora_a_key, lora_b_key}

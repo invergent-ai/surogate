@@ -81,6 +81,10 @@ public:
         std::vector<std::uint8_t> layer_has_dense_mlp;
         std::vector<std::uint8_t> layer_has_moe;
 
+        /// The model's shared expert declares a gate_proj LoRA target (`shared_gate`: a gated shared expert). Only then
+        /// does gate_proj adapt the shared expert's gate; an ungated shared expert has none to adapt.
+        bool shared_gate_target = false;
+
         /// dispatch-PP stage-local LoRA: this rank allocates layer l's adapters only where layer_local[l], the
         /// layers of the stages its GPU runs. Empty = every layer (replicated).
         std::vector<std::uint8_t> layer_local;
@@ -164,6 +168,15 @@ public:
         return mConfig.lora_config.scaling();
     }
 
+    /// The last import_from_file found no shared-expert gate_proj adapter (an adapter exported before it existed) and
+    /// started that adapter fresh.
+    [[nodiscard]] bool shared_gate_filled() const { return mSharedGateFilled; }
+
+    /// LoRA scaling factor of the routed-expert adapters (alpha over the routed-expert rank).
+    [[nodiscard]] float expert_scaling() const {
+        return mConfig.lora_config.expert_scaling();
+    }
+
     /**
      * @brief Check if LoRA is enabled
      */
@@ -234,6 +247,7 @@ public:
 private:
     Config mConfig;
     TensorAllocator* mAllocator;
+    bool mSharedGateFilled = false;
 
     // EP export staging: grouped adapters all-gathered across ranks and staged
     // into HOST buffers (device temps are per-layer and freed immediately).
@@ -285,7 +299,8 @@ private:
                                 LoRALayerWeights<Tensor>& work,
                                 int in_features,
                                 int out_features,
-                                const std::string& name);
+                                const std::string& name,
+                                int rank = 0);  ///< 0 = the config's rank
     void allocate_block_weights(int layer_idx);
     void allocate_grouped_moe_weights(LoRAGroupedExpertWeights<TensorShard>& master_moe,
                                       LoRAGroupedExpertWeights<Tensor>& work_moe,

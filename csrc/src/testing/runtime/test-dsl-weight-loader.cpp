@@ -488,6 +488,44 @@ TEST_CASE("Stacked adapters merge into pageable host masters", "[weight-loader]"
     REQUIRE(values(host) == expected);
 }
 
+TEST_CASE("Shared-expert adapters merge under the checkpoint's singular name, scaled by their own rank", "[weight-loader]") {
+    require_gpu();
+    // The trainer exports the shared expert as `shared_experts` (plural); Qwen-MoE checkpoints name it `shared_expert`.
+    // The adapter's r is 4 with a rank_pattern; this pair has rank 2, so its scale is alpha / 2 = 4, not alpha / r = 2.
+    const std::vector<float> w = sequence(12);
+    const std::vector<float> a{1, 0, 2, 1, 0, 1, 1, 2};
+    const std::vector<float> b{1, 2, 0, 1, 3, 0};
+    Checkpoint base({{"model.layers.0.mlp.shared_expert.gate_proj.weight", {3, 4}, w}});
+    Checkpoint adapter({{"base_model.model.model.layers.0.mlp.shared_experts.gate_proj.lora_A.weight", {2, 4}, a},
+                        {"base_model.model.model.layers.0.mlp.shared_experts.gate_proj.lora_B.weight", {3, 2}, b}});
+    std::filesystem::rename(adapter.path, adapter.directory / "adapter_model.safetensors");
+    adapter.path = (adapter.directory / "adapter_model.safetensors").string();
+    std::ofstream(adapter.directory / "adapter_config.json")
+        << R"({"r": 4, "lora_alpha": 8, "rank_pattern": {"shared_experts.gate_proj": 2}})";
+    SafeTensorsReader base_reader(base.path);
+    dsl::MappingTable mapping{
+        {"gate", {.kind = Kind::Direct, .source = "model.layers.0.mlp.shared_expert.gate_proj.weight"}}};
+    qlora::AdapterMerger merger(adapter.directory.string(), mapping, base_reader);
+
+    std::vector<float> expected = w;  // W + (alpha / 2) * B @ A
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            for (int k = 0; k < 2; ++k) expected[row * 4 + col] += 4.0f * b[row * 2 + k] * a[k * 4 + col];
+        }
+    }
+    std::vector<nv_bfloat16> host_buffer(12);
+    std::transform(w.begin(), w.end(), host_buffer.begin(), [](float x) { return __float2bfloat16(x); });
+    TensorAllocator allocator;
+    auto device = allocate(allocator, {3, 4}, ETensorDType::BF16);
+    CUDA_CHECK(cudaMemcpy(device.Data, host_buffer.data(), device.bytes(), cudaMemcpyHostToDevice));
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    merger.apply("gate", device, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    REQUIRE(values(device) == expected);
+}
+
 // #270's check on a real checkpoint, run by hand:
 //   SUROGATE_LOAD_CHECK_PATH=/path/to/model dsl-weight-loader-tests "[load-check]"
 // Every tensor of every *.safetensors file is read in full into a pageable host buffer, as a

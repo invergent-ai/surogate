@@ -303,6 +303,12 @@ public:
                 float weight_decay,
                 float grad_clip) override;
     void update_with_config(NCCLCommunicator& comm, const optimizers::OptimizerConfig& config, int step) override;
+    /// The step the optimizer sees for the caller's step: the caller's step shifted by the offset fixed at the first
+    /// update after a checkpoint load (so the count goes on from the checkpoint's own, or from 1 after a restart),
+    /// >= 1. The same caller step gives the same result when asked again.
+    int effective_optimizer_step(int step);
+    /// Records an optimizer update that ran at this effective step (what the next checkpoint records).
+    void note_optimizer_step(int effective_step);
     void update_with_graph_params(NCCLCommunicator& comm,
                                   const optimizers::OptimizerConfig& config,
                                   const float* opt_params,
@@ -732,6 +738,14 @@ private:
     update_lora_adamw_8bit_graph(NCCLCommunicator& comm, float grad_clip, const float* opt_params, const int* opt_step);
     void update_lora_normuon(NCCLCommunicator& comm, const optimizers::OptimizerConfig& config, int step);
     void calculate_lora_gradient_norm(NCCLCommunicator& comm, float grad_clip);
+    /// A checkpoint load that cannot restore the optimizer moments: refuses if this trainer already holds optimizer
+    /// state, otherwise makes the next update step 1 of a fresh optimizer.
+    void restart_lora_optimizer(NCCLCommunicator& comm, const char* why);
+    /// The step state a checkpoint load leaves: the next update's effective step (0 = the caller's step as is).
+    void set_loaded_optimizer_step(int next);
+    /// The optimizer step a checkpoint saved now records: the last update's effective step, or the step before the
+    /// one a load set up for the next update; 0 if unknown.
+    int recorded_optimizer_step() const;
     void populate_lora_norm_pointers(NCCLCommunicator& comm, cudaStream_t stream);
     void initialize_lora_multi_tensor_state(NCCLCommunicator& comm, cudaStream_t stream);
     void initialize_lora_adamw_state(NCCLCommunicator& comm, cudaStream_t stream);
@@ -779,6 +793,13 @@ private:
     std::size_t mScoreCap = 0;
     void ensure_score_scratch(std::size_t tokens, bool with_logprobs = true);
     float* mMoeActScalesDev = nullptr;
+    // The optimizer's own step count across checkpoint loads. A load sets mOptStepNext, the effective step of the next
+    // update (the checkpoint's recorded step + 1; 1 when the moments could not be restored); that update fixes
+    // mOptStepOffset = caller's step - mOptStepNext. mOptStepLast is the effective step of the last update that ran,
+    // which a checkpoint records. Without a recorded step (older checkpoints) the caller's step is used as is.
+    int mOptStepNext = 0;
+    int mOptStepOffset = 0;
+    int mOptStepLast = 0;
     float mDispatchPpLastLoss = 0.0f;         // mean loss stashed by the dispatch backward's forward
     int mDispatchPpLossValidTokens = 0;       // valid (non-pad) target tokens the loss stage counted
                                               // for the current microbatch (read back per microbatch)

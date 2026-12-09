@@ -1393,8 +1393,12 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
             }
         }
 
-        // Update optimizer parameters on device (dynamic LR/step support).
+        // Update optimizer parameters on device (dynamic LR/step support). The graph's optimizer reads the step the
+        // optimizer itself is at (a checkpoint load can shift it from the caller's); the eager fallbacks below take
+        // the caller's step and shift it themselves.
         const int opt_step_host = step + 1;
+        auto* step_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
+        const int opt_step_device = step_model ? step_model->effective_optimizer_step(opt_step_host) : opt_step_host;
         if (config.type == optimizers::OptimizerType::NORMUON) {
             // NorMuon graph params layout:
             // [0] = normuon_lr, [1] = normuon_momentum, [2] = normuon_beta2, [3] = weight_decay
@@ -1426,8 +1430,8 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                                        rs.MainStream));
         }
         CUDA_CHECK(cudaMemcpyAsync(gs.opt_step.Data,
-                                   &opt_step_host,
-                                   sizeof(opt_step_host),
+                                   &opt_step_device,
+                                   sizeof(opt_step_device),
                                    cudaMemcpyHostToDevice,
                                    rs.MainStream));
 
@@ -1957,6 +1961,7 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
             wm->after_graph_launch(rs.MainStream);
         }
         CUDA_CHECK(cudaDeviceSynchronize());
+        if (do_graph_update) dsl_model->note_optimizer_step(opt_step_device);
 
         // Refresh loss/norm on host after full-step graph launch.
         CUDA_CHECK(cudaMemcpy(rs.LossHost, rs.Losses.template get<float>(), sizeof(float), cudaMemcpyDeviceToHost));
@@ -2324,6 +2329,7 @@ void MultiGPUPyTrainer::main_loop(NCCLCommunicator& comm) {
         // Convert LoRAAdapterConfig -> modular LoRA config
         modules::ModularLoRAConfig mod_lora;
         mod_lora.rank = mLoRAConfig->Rank;
+        mod_lora.expert_rank = mLoRAConfig->ExpertRank;
         mod_lora.alpha = mLoRAConfig->Alpha;
         mod_lora.dropout = mLoRAConfig->Dropout;
         mod_lora.dtype = mLoRAConfig->DType;
@@ -4162,6 +4168,7 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                 // Shared experts and the router, as the export writes them.
                 if (!is_nemotron) {
                     if (block.moe.shared.has_value()) {
+                        add_layer(prefix + ".mlp.shared_experts.gate_proj", block.moe.shared->gate);
                         add_layer(prefix + ".mlp.shared_experts.up_proj", block.moe.shared->up);
                         add_layer(prefix + ".mlp.shared_experts.down_proj", block.moe.shared->down);
                     }
@@ -4286,6 +4293,7 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                 // Shared experts and the router, as the export writes them.
                 if (!is_nemotron) {
                     if (block.moe.shared.has_value()) {
+                        add_layer(prefix + ".mlp.shared_experts.gate_proj", block.moe.shared->gate);
                         add_layer(prefix + ".mlp.shared_experts.up_proj", block.moe.shared->up);
                         add_layer(prefix + ".mlp.shared_experts.down_proj", block.moe.shared->down);
                     }

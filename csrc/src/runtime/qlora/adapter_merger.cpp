@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <utility>
 
 #include <cuda_bf16.h>
 #include <fmt/format.h>
@@ -52,6 +53,13 @@ AdapterMerger::AdapterMerger(const std::string& adapter_dir,
         mScaling = alpha / std::sqrt(static_cast<float>(mRank));
     } else {
         mScaling = alpha / static_cast<float>(mRank);
+    }
+    // A PEFT rank_pattern gives some modules their own rank (one lora_alpha): their scale is alpha over the
+    // module's own rank, read from its lora_A rows at merge time. An alpha_pattern is not supported.
+    mAlpha = alpha;
+    mUseRSLoRA = use_rslora;
+    if (cfg.contains("alpha_pattern") && cfg.at("alpha_pattern").is_object() && !cfg.at("alpha_pattern").empty()) {
+        throw std::runtime_error("AdapterMerger: adapter_config alpha_pattern is not supported");
     }
 
     // ---- Build adapter target index from safetensors entries ----
@@ -183,7 +191,20 @@ void AdapterMerger::merge_component(const std::string& hf_base_name,
                                     long component_rows,
                                     cudaStream_t stream) {
     auto target_it = mAdapterTargets.find(hf_base_name);
-    if (target_it == mAdapterTargets.end()) return;
+    if (target_it == mAdapterTargets.end()) {
+        // The shared expert is `shared_experts` in the trainer's adapters (and in DeepSeek / GLM checkpoints) but
+        // `shared_expert` in Qwen2/3-MoE-style checkpoints (Qwen3-Next, Qwen3.5/3.6-MoE, Qwen4): try the other name.
+        for (const auto& [from, to] : {std::pair<std::string, std::string>{".shared_expert.", ".shared_experts."},
+                                       std::pair<std::string, std::string>{".shared_experts.", ".shared_expert."}}) {
+            const auto pos = hf_base_name.find(from);
+            if (pos == std::string::npos) continue;
+            std::string alias = hf_base_name;
+            alias.replace(pos, from.size(), to);
+            target_it = mAdapterTargets.find(alias);
+            if (target_it != mAdapterTargets.end()) break;
+        }
+        if (target_it == mAdapterTargets.end()) return;
+    }
 
     const auto& pair = target_it->second;
 
@@ -250,7 +271,10 @@ void AdapterMerger::merge_component(const std::string& hf_base_name,
 
     cublasSetStream(mCublasHandle, stream);
 
-    const float alpha_val = mScaling;
+    // alpha over this module's own rank (== mScaling unless a rank_pattern gave it another rank).
+    const float alpha_val = R == mRank ? mScaling
+                                       : (mUseRSLoRA ? mAlpha / std::sqrt(static_cast<float>(R))
+                                                     : mAlpha / static_cast<float>(R));
     const float beta_val = 1.0f;
 
     const long lda_W = bf16_weight.Rank >= 2 ? bf16_weight.Sizes[bf16_weight.Rank - 1] : 1;

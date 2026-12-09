@@ -99,7 +99,7 @@ def _rope_table_size():
         yield
 
 
-def _trainer(model_dir, lora=True, init_only=False):
+def _trainer(model_dir, lora=True, init_only=False, expert_rank=0):
     from surogate import _surogate as sg
     from surogate.dsl.ir_builder import build_dsl_ir_for_model
     from surogate.kernels.jit_compile import compile_jit_kernels
@@ -115,7 +115,7 @@ def _trainer(model_dir, lora=True, init_only=False):
     if manifests:
         opts.jit_kernel_manifests = manifests
     lora_config = (sg.LoRAAdapterConfig(rank=RANK, alpha=ALPHA, dropout=0, dtype="bf16", target_modules=["all"],
-                                        train_router=True) if lora else None)
+                                        train_router=True, expert_rank=expert_rank) if lora else None)
     tr = sg.SurogateTrainer(ngpu=1, config=sg.PretrainedConfig.from_pretrained(str(model_dir), "bf16"),
                             options=opts, batch_size=1, seq_len=SEQ, grad_accum=1, memcpy_all_gather=True,
                             memcpy_send_recv=True, lora_config=lora_config, qlora_config=None)
@@ -164,7 +164,8 @@ def _init_adapter(tr, model_dir, tmp):
 
 def _reference(model_dir, adapter, x, y, dtype):
     """Mean-CE gradients of every LoRA tensor, HF Qwen3.5-MoE modeling code with the adapter applied as PEFT
-    defines it: y = W x + (alpha / r) B (A x)."""
+    defines it: y = W x + (alpha / r) B (A x), r = the pair's own rank (its lora_A rows; a rank_pattern gives the
+    routed experts their own)."""
     import torch.nn.functional as F
     import transformers
 
@@ -191,12 +192,12 @@ def _reference(model_dir, adapter, x, y, dtype):
             s = hidden_states[tok]
             gate, up = F.linear(s, self.gate_up_proj[e]).chunk(2, dim=-1)
             a, b = lo[(e, "gate_proj")]
-            gate = gate + SCALE * ((s @ a.t()) @ b.t())
+            gate = gate + ALPHA / a.shape[0] * ((s @ a.t()) @ b.t())
             a, b = lo[(e, "up_proj")]
-            up = up + SCALE * ((s @ a.t()) @ b.t())
+            up = up + ALPHA / a.shape[0] * ((s @ a.t()) @ b.t())
             h = self.act_fn(gate) * up
             a, b = lo[(e, "down_proj")]
-            o = F.linear(h, self.down_proj[e]) + SCALE * ((h @ a.t()) @ b.t())
+            o = F.linear(h, self.down_proj[e]) + ALPHA / a.shape[0] * ((h @ a.t()) @ b.t())
             final.index_add_(0, tok, (o * top_k_weights[tok, pos, None]).to(final.dtype))
         return final
 
@@ -216,7 +217,8 @@ def _reference(model_dir, adapter, x, y, dtype):
             named[hf]._lora = (a, b)
             named[hf].forward = router_forward.__get__(named[hf])
         else:
-            named[hf].register_forward_hook(lambda mod, inp, o, a=a, b=b: o + SCALE * ((inp[0] @ a.t()) @ b.t()))
+            named[hf].register_forward_hook(
+                lambda mod, inp, o, a=a, b=b: o + ALPHA / a.shape[0] * ((inp[0] @ a.t()) @ b.t()))
     for path, lo in experts.items():
         named[path]._lora = lo
         named[path].forward = experts_forward.__get__(named[path])
@@ -326,15 +328,18 @@ def test_router_lora_forward_matches_merged_router(fixture_dir, tmp_path):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("variant", ["all_random", "router_only"])
+@pytest.mark.parametrize("variant", ["all_random", "router_only", "expert_rank"])
 def test_router_lora_gradients_match_reference(fixture_dir, tmp_path, variant):
+    """expert_rank: the routed experts at rank RANK / 2 (scale alpha / (RANK / 2)), every other target at RANK."""
     from safetensors.torch import save_file
 
     x, y = _tokens()
     n_valid = int((y != -100).sum())
-    tr = _trainer(fixture_dir)
+    tr = _trainer(fixture_dir, expert_rank=RANK // 2 if variant == "expert_rank" else 0)
     init = _init_adapter(tr, fixture_dir, tmp_path)
-    adapter = _all_random(init) if variant == "all_random" else _router_only(init)
+    adapter = _router_only(init) if variant == "router_only" else _all_random(init)
+    if variant == "expert_rank":
+        assert {v.shape[0] for k, v in init.items() if ".mlp.experts." in k and ".lora_A." in k} == {RANK // 2}
     save_file(adapter, str(tmp_path / "live.safetensors"))
     tr.import_adapter(str(tmp_path / "live.safetensors"))
     tr.step(x, y)

@@ -49,6 +49,7 @@ void ModularLoRAGradsManager::allocate_gradients() {
     const int global_q_out = mConfig.num_query_heads * mConfig.head_size;
     const int global_kv_out = mConfig.num_kv_heads * mConfig.head_size;
     const int r = mConfig.lora_config.rank;
+    const int re = mConfig.lora_config.routed_expert_rank();  // grouped (routed) expert adapters
     // EP: grad buffers mirror the weights manager's local expert shard.
     const int E = mConfig.effective_grouped_experts();
 
@@ -127,8 +128,8 @@ void ModularLoRAGradsManager::allocate_gradients() {
     auto alloc_grouped_full = [&](int in_f, int out_f, const std::string& name) -> LoRAGroupedLayerWeights<Tensor> {
         (void)name;
         LoRAGroupedLayerWeights<Tensor> w;
-        w.A = Tensor::empty(mConfig.grad_dtype, {E, r, in_f});
-        w.B = Tensor::empty(mConfig.grad_dtype, {E, out_f, r});
+        w.A = Tensor::empty(mConfig.grad_dtype, {E, re, in_f});
+        w.B = Tensor::empty(mConfig.grad_dtype, {E, out_f, re});
         return w;
     };
     auto alloc_grouped_shard =
@@ -138,9 +139,9 @@ void ModularLoRAGradsManager::allocate_gradients() {
             return w;
         }
         w.A = TensorShard(
-            mAllocator->allocate(mConfig.grad_dtype, (name + "_A").c_str(), EAllocationType::ON_DEVICE, {E, r, in_f}));
+            mAllocator->allocate(mConfig.grad_dtype, (name + "_A").c_str(), EAllocationType::ON_DEVICE, {E, re, in_f}));
         w.B = TensorShard(
-            mAllocator->allocate(mConfig.grad_dtype, (name + "_B").c_str(), EAllocationType::ON_DEVICE, {E, out_f, r}));
+            mAllocator->allocate(mConfig.grad_dtype, (name + "_B").c_str(), EAllocationType::ON_DEVICE, {E, out_f, re}));
         return w;
     };
 
@@ -264,11 +265,16 @@ void ModularLoRAGradsManager::allocate_gradients() {
             }
 
             if (use_shared_expert) {
+                const bool shared_gate = mConfig.lora_config.applies_to_gate() && mConfig.shared_gate_target;
                 const bool has_shared_lora =
-                    mConfig.lora_config.applies_to_up() || mConfig.lora_config.applies_to_down();
+                    shared_gate || mConfig.lora_config.applies_to_up() || mConfig.lora_config.applies_to_down();
                 if (has_shared_lora) {
                     full.moe.shared.emplace();
                     shard.moe.shared.emplace();
+                    if (shared_gate) {
+                        full.moe.shared->gate = alloc_full(C, shared_D, prefix + "_shared_gate");
+                        shard.moe.shared->gate = alloc_shard(C, shared_D, prefix + "_shared_gate_shard");
+                    }
                     if (mConfig.lora_config.applies_to_up()) {
                         full.moe.shared->up = alloc_full(C, shared_D, prefix + "_shared_up");
                         shard.moe.shared->up = alloc_shard(C, shared_D, prefix + "_shared_up_shard");

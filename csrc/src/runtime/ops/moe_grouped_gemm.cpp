@@ -392,8 +392,8 @@ void CompiledExecutor::dispatch_moe_grouped_gemm(const CompiledOp& op) {
             }
             if (up_ptr && up_ptr->has_value()) {
                 const auto& lora_up = *up_ptr;
-                const int rank = mLoRAConfig->rank;
-                const float scaling = mLoRAConfig->scaling();
+                const int rank = mLoRAConfig->routed_expert_rank();
+                const float scaling = mLoRAConfig->expert_scaling();
                 const float dropout = mLoRAConfig->dropout;
                 const bool training = mLoRARunState->is_training;
                 const long total_tokens_l = total_tokens;
@@ -917,8 +917,8 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_backward(const CompiledOp& op) 
             }
             if (up_ptr && up_ptr->has_value()) {
                 const auto& lora_up = *up_ptr;
-                const int rank = mLoRAConfig->rank;
-                const float scaling = mLoRAConfig->scaling();
+                const int rank = mLoRAConfig->routed_expert_rank();
+                const float scaling = mLoRAConfig->expert_scaling();
                 const float dropout = mLoRAConfig->dropout;
                 const bool training = mLoRARunState->is_training;
                 const long total_tokens_l = d_out.Sizes[0];
