@@ -120,6 +120,8 @@ TEST_CASE("A poked worker writes its backtrace once per request", "[stall-dump]"
     surogate::set_worker_phase(50, WorkerPhase::Idle);
     surogate::set_worker_phase(51, WorkerPhase::Idle);
 
+    INFO(text);
+    INFO("tids " << tids[0] << " " << tids[1]);
     REQUIRE(count(text, "[stall-dump] backtrace of thread ") == 2);
     for (long tid : tids) {
         REQUIRE(count(text, "[stall-dump] backtrace of thread " + std::to_string(tid) + ":\n") == 1);
