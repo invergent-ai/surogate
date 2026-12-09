@@ -34,6 +34,9 @@ def test_read_progress_sources(tmp_path):
     assert read_progress(None).source == "missing_trial"
     assert read_progress(_trial(tmp_path, "none", None)).source == "missing_ctrf"
     assert read_progress(_trial(tmp_path, "bad", "{not json")).source == "invalid_ctrf"
+    # json reads Infinity; an infinite count reads as 0 instead of raising OverflowError
+    inf = read_progress(_trial(tmp_path, "inf", '{"results": {"summary": {"tests": 3, "passed": Infinity}}}'))
+    assert inf.passed == 0
     p = read_progress(_trial(tmp_path, "ok", _summary(tests=10, passed=6, failed=3, skipped=1)))
     assert (p.source, p.passed, p.total) == ("ctrf", 6, 9)
     assert p.score == pytest.approx(6 / 9)

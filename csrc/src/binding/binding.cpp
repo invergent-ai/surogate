@@ -1851,7 +1851,7 @@ NB_MODULE(_surogate, m) {
                     trainer->set_value_head(nullptr, 0);
                     return;
                 }
-                auto w = nb::cast<nb::ndarray<float, nb::ndim<1>, nb::c_contig>>(weights);
+                auto w = nb::cast<nb::ndarray<float, nb::ndim<1>, nb::c_contig, nb::device::cpu>>(weights);
                 trainer->set_value_head(w.data(), static_cast<long>(w.shape(0)));
             },
             nb::arg("weights").none(),
@@ -1859,7 +1859,8 @@ NB_MODULE(_surogate, m) {
             "state; None turns it off. While on, the lm-head op returns v[t] = x_final[t] . w in the log-prob slots of "
             "the scoring calls, and a train step needs custom_dloss = dL/dv per token; the LM head gets no gradient. "
             "The bias is the caller's (it adds to every v and its gradient is sum(dL/dv)). Every set zeroes the "
-            "weight-gradient accumulator.")
+            "weight-gradient accumulator. Train calls without custom_dloss are refused while it is on; "
+            "data-parallel (non dispatch-PP) training is refused too.")
         .def(
             "reset_lora_optimizer",
             [](MultiGPUPyTrainer* trainer) { trainer->reset_lora_optimizer(); },

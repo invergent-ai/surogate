@@ -43,17 +43,23 @@ def test_value_head_values_and_gradients_match_reference(fixture_dir, tmp_path):
     tr.step_with_custom_loss(x, y, g)
     ours = {k: torch.from_dlpack(v).double().cpu() for k, v in tr.get_lora_gradients(0).items()}
     dw_ours = np.array(tr.take_value_head_grad(hidden), np.float64)
+    assert not np.any(tr.take_value_head_grad(hidden)), "take_value_head_grad must zero the accumulator"
     tr.set_value_head(None)
     lp_after = np.array(tr.compute_logprobs(x, y, use_lora=True)[0])
     from surogate import _surogate as sg
 
     tr.update_with_config(sg.OptimizerConfig(optimizer="adamw", learning_rate=0.0), 1)  # closes the micro-step
     tr.set_value_head(w)
-    with pytest.raises(Exception, match="dL/dv"):  # last: the trainer is not used after a refused step
+    with pytest.raises(ValueError, match="dL/dv"):  # refused on the host, before any GPU work
         tr.step(x, y)
+    # the refusal left the trainer usable: the value-head scoring and, after set_value_head(None), the LM head
+    v_again = np.array(tr.compute_logprobs(x, y, use_lora=True)[0], np.float64)[valid]
+    tr.set_value_head(None)
+    lp_again = np.array(tr.compute_logprobs(x, y, use_lora=True)[0])
     del tr
     torch.cuda.empty_cache()
     assert np.array_equal(lp_before, lp_after), "the LM head did not come back after the value-head mode"
+    assert np.array_equal(v_ours, v_again) and np.array_equal(lp_before, lp_again), "trainer changed by the refusal"
 
     def reference(dtype):
         wt = torch.tensor(w, dtype=torch.float32, device="cuda", requires_grad=True)

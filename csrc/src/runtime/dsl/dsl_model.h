@@ -279,6 +279,8 @@ public:
     /// Copies the accumulated value-head weight gradient (FP32 [hidden]) to host and zeroes it on the device.
     void take_value_head_grad(float* host_out, long columns);
     [[nodiscard]] bool value_head_active() const noexcept;
+    /// Zero the value-head weight gradient where the LoRA gradients are zeroed (micro-step 0).
+    void value_head_start_micro_step(cudaStream_t stream, int micro_step);
     // Valid (non-pad) tokens the loss stage counted for the last microbatch; the multi-GPU
     // trainer sums these across microbatches and publishes the total via the setter below so
     // dispatch_pp_apply_optimizer (which runs on the master GPU, not the loss GPU) can scale

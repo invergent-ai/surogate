@@ -567,6 +567,20 @@ void MultiGPUPyTrainer::import_adapter(std::string path) {
         }
         model->import_adapter(path, *ctx.Communicator);
     });
+    dpp_weights_replaced();
+}
+
+void MultiGPUPyTrainer::dpp_weights_replaced() {
+    ++mDppWeightVersion;
+    mDppKeptBoundaries.clear();
+}
+
+void MultiGPUPyTrainer::refuse_value_head(const char* where) const {
+    if (mValueHeadOn) {
+        throw std::invalid_argument(std::string(where) +
+                                    ": value-head mode (set_value_head) trains only from per-token gradients dL/dv "
+                                    "(custom_dloss); call set_value_head(None) first for a cross-entropy step");
+    }
 }
 
 /**
@@ -593,6 +607,7 @@ void MultiGPUPyTrainer::load_checkpoint(std::string directory, int step, DataLoa
         // (chunk_index is rank-local, so every node restores from the same record)
         ::load_checkpoint(directory, step, *ctx.Model, ctx.Communicator->local_rank() == 0 ? loader : nullptr, *ctx.Communicator);
     });
+    dpp_weights_replaced();
 }
 
 /**
@@ -632,6 +647,7 @@ void MultiGPUPyTrainer::step(const std::int32_t* inputs,
                              const std::int32_t* position_ids,
                              int position_planes,
                              std::size_t position_plane_stride) {
+    refuse_value_head("step");
     if (mOptions.SequenceChunks > 1) {
         refuse_chunked_position_planes("step", position_planes);
         step_chunked(inputs, targets, position_ids, mOptions.SequenceChunks);
@@ -857,6 +873,7 @@ void MultiGPUPyTrainer::step_chunked(const std::int32_t* inputs,
                                      const std::int32_t* targets,
                                      const std::int32_t* position_ids,
                                      int seq_chunks) {
+    refuse_value_head("step_chunked");
     if (mTrainMicroStep >= mGradAccumulation) {
         throw std::runtime_error(
             fmt::format("step_chunked: micro_step {} >= grad_accumulation {}", mTrainMicroStep, mGradAccumulation));
@@ -3005,6 +3022,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step(const std::int32_t* inputs,
                                                 const std::int32_t* targets,
                                                 const optimizers::OptimizerConfig& opt_config,
                                                 int step_idx) {
+    refuse_value_head("dispatch_pp_train_step");
     float loss = 0.0f;
     run_work(
         [&](sThreadContext& ctx) {
@@ -3451,6 +3469,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                                                          bool reuse_forward,
                                                          bool zero_grads,
                                                          bool apply_update) {
+    if (!custom_dloss) refuse_value_head("dispatch_pp_train_step_multigpu");
     if (los.size() != his.size() || los.empty()) {
         throw std::runtime_error("dispatch_pp_train_step_multigpu: bad stage ranges");
     }
@@ -4635,9 +4654,15 @@ void MultiGPUPyTrainer::set_value_head(const float* host_w, long columns) {
         }
         dsl_model->set_value_head(host_w, columns);
     });
+    mValueHeadOn = host_w != nullptr;
 }
 
 void MultiGPUPyTrainer::reset_lora_optimizer() {
+    if (!mDispatchPpPendingGrads.empty() || mDppAccumOpen) {
+        throw std::logic_error("reset_lora_optimizer: a dispatch-PP optimizer step is still open (stale gradients "
+                               "pending, or train-step calls without apply_update); apply or flush it first");
+    }
+    dpp_weights_replaced();
     run_work([](sThreadContext& ctx) {
         auto* dsl_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
         if (!dsl_model) {
@@ -4674,6 +4699,11 @@ void MultiGPUPyTrainer::step_with_custom_loss(const std::int32_t* inputs,
                                               const float* per_token_grads,
                                               const std::int32_t* position_ids,
                                               const float* temperatures) {
+    if (mValueHeadOn && world_size() > 1) {
+        // The LoRA gradients of a data-parallel step are averaged over the ranks; the head's dL/dw is summed by
+        // take_value_head_grad (right for dispatch-PP, where only the loss stage holds it).
+        throw std::invalid_argument("step_with_custom_loss: value-head mode trains on one GPU or under dispatch-PP, not data-parallel");
+    }
     // Distribute inputs, targets, and position_ids to each GPU's CPU-side buffers.
     const int ep_size = std::max(1, mOptions.EPSize);
     for (int i = 0; i < (int)mContexts.size(); ++i) {
@@ -4769,6 +4799,7 @@ void MultiGPUPyTrainer::step_grpo_native(const std::int32_t* inputs,
                                          float ratio_clip,
                                          int position_planes,
                                          std::size_t position_plane_stride) {
+    refuse_value_head("step_grpo_native");
     if (mOptions.SequenceChunks > 1) {
         step_grpo_native_chunked(inputs, targets, inference_logprobs, advantages, loss_mask,
                                  sample_starts, sample_ends, sample_count, position_ids,
@@ -4920,6 +4951,7 @@ void MultiGPUPyTrainer::step_grpo_native_chunked(const std::int32_t* inputs,
                                                  float ratio_clip,
                                                  int seq_chunks,
                                                  int position_planes) {
+    refuse_value_head("step_grpo_native_chunked");
     if (mTrainMicroStep >= mGradAccumulation) {
         throw std::runtime_error(fmt::format(
             "step_grpo_native_chunked: micro_step {} >= grad_accumulation {}", mTrainMicroStep, mGradAccumulation));
@@ -5111,6 +5143,7 @@ void MultiGPUPyTrainer::step_with_kd(const std::int32_t* inputs,
                                      float ce_weight,
                                      bool candidate_only,
                                      const std::string& candidate_objective) {
+    refuse_value_head("step_with_kd");
     const auto objective = parse_candidate_objective(candidate_objective);
     if (objective != CandidateObjective::CrossEntropy &&
         (!candidate_only || !mLoRAConfig.has_value() || !mOptions.TrainingRecipe ||
@@ -5271,6 +5304,7 @@ void MultiGPUPyTrainer::step_dpo_native(const std::int32_t* inputs,
                                         float beta,
                                         int length_norm,
                                         DpoHostLayout layout) {
+    refuse_value_head("step_dpo_native");
     const int ep_size = std::max(1, mOptions.EPSize);
     const int host_rows = std::max(1, (int)mContexts.size() / ep_size);
     if (layout.token_rows != 1 && layout.token_rows != host_rows) {
@@ -5607,6 +5641,11 @@ std::vector<float> MultiGPUPyTrainer::forward_for_grpo(const std::int32_t* input
 }
 
 void MultiGPUPyTrainer::backward_grpo(const float* per_token_grads) {
+    if (mValueHeadOn && world_size() > 1) {
+        // The LoRA gradients of a data-parallel step are averaged over the ranks; the head's dL/dw is summed by
+        // take_value_head_grad (right for dispatch-PP, where only the loss stage holds it).
+        throw std::invalid_argument("backward_grpo: value-head mode trains on one GPU or under dispatch-PP, not data-parallel");
+    }
     if (mTrainMicroStep >= mGradAccumulation) {
         throw std::runtime_error(
             fmt::format("backward_grpo: micro_step {} >= grad_accumulation {}", mTrainMicroStep, mGradAccumulation));

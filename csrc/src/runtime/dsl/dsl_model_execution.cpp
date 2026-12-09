@@ -256,6 +256,7 @@ void DslModel::backward(Tensor inputs, Tensor targets, NCCLCommunicator& comm, i
     cudaStream_t main_stream = rs.MainStream;
 
     mLoRAGrads->start_micro_step(main_stream, micro_step, grad_accum_steps);
+    value_head_start_micro_step(main_stream, micro_step);
 
     auto request =
         causal_lm_profile()
@@ -572,6 +573,7 @@ void DslModel::zero_grads(cudaStream_t stream) {
     if (mLoRAGrads) {
         mLoRAGrads->zero_all(stream);
     }
+    value_head_start_micro_step(stream, 0);
 }
 
 void DslModel::begin_training_step() {
@@ -691,10 +693,17 @@ void DslModel::set_value_head(const float* host_w, long columns) {
     if (!mRunState) {
         throw std::logic_error("set_value_head called before allocate_run_state()");
     }
+    // The head is chosen on the host when the lm-head op runs, so captured CUDA graphs bake in the mode that was
+    // active at capture: drop them whenever the mode changes.
+    const bool was_active = value_head_active();
     if (!host_w) {
         mRunState->value_head_w = nullptr;
         mRunState->value_head_dw = nullptr;
         mRunState->value_head_columns = 0;
+        if (was_active) {
+            CUDA_CHECK(cudaStreamSynchronize(mRunState->MainStream));
+            invalidate_cuda_graphs();
+        }
         return;
     }
     if (columns != static_cast<long>(mModelConfig.HiddenSize)) {
@@ -720,6 +729,17 @@ void DslModel::set_value_head(const float* host_w, long columns) {
     mRunState->value_head_w = mValueHeadDev;
     mRunState->value_head_dw = mValueHeadGradDev;
     mRunState->value_head_columns = columns;
+    if (!was_active) {
+        invalidate_cuda_graphs();
+    }
+}
+
+void DslModel::value_head_start_micro_step(cudaStream_t stream, int micro_step) {
+    // dL/dw accumulates like the LoRA gradients: zeroed where they are (micro-step 0, zero_grads).
+    if (micro_step == 0 && mRunState && mRunState->value_head_dw) {
+        CUDA_CHECK(cudaMemsetAsync(mRunState->value_head_dw, 0,
+                                   static_cast<std::size_t>(mRunState->value_head_columns) * sizeof(float), stream));
+    }
 }
 
 void DslModel::take_value_head_grad(float* host_out, long columns) {
@@ -1504,6 +1524,7 @@ void DslModel::step_with_custom_loss(Tensor inputs,
     ensure_lora_run_state(comm, (int)inputs.Sizes[0], (int)inputs.Sizes[1]);
 
     mLoRAGrads->start_micro_step(main_stream, micro_step, grad_accum_steps);
+    value_head_start_micro_step(main_stream, micro_step);
 
     auto backward_request =
         causal_lm_profile()
@@ -1634,6 +1655,7 @@ void DslModel::backward_grpo(Tensor inputs,
         ensure_lora_run_state(comm, (int)inputs.Sizes[0], (int)inputs.Sizes[1]);
 
         mLoRAGrads->start_micro_step(main_stream, micro_step, grad_accum_steps);
+        value_head_start_micro_step(main_stream, micro_step);
 
         auto request =
             causal_lm_profile()
@@ -1847,6 +1869,7 @@ void DslModel::step_grpo_native_window(Tensor inputs,
     }
 
     mLoRAGrads->start_micro_step(main_stream, micro_step, grad_accum_steps);
+    value_head_start_micro_step(main_stream, micro_step);
     auto backward_request =
         causal_lm_profile()
             .make_backward_request(rs, mModelConfig, mOptions, inputs, targets, grad_accum_steps, micro_step);
@@ -2044,6 +2067,7 @@ void DslModel::step_with_kd(Tensor inputs,
     }
 
     mLoRAGrads->start_micro_step(main_stream, micro_step, grad_accum_steps);
+    value_head_start_micro_step(main_stream, micro_step);
     auto backward_request =
         causal_lm_profile()
             .make_backward_request(rs, mModelConfig, mOptions, inputs, targets, grad_accum_steps, micro_step);
@@ -2238,6 +2262,7 @@ void DslModel::dispatch_pp_backward_stage(Tensor inputs,
         // optimizer's per-token normalization (effective batch = total_micro x B).
         ensure_lora_run_state(comm, static_cast<int>(B), static_cast<int>(T));
         lora_grads().start_micro_step(mRunState->MainStream, micro_step, total_micro);
+        value_head_start_micro_step(mRunState->MainStream, micro_step);
         mRunState->GradAccumSteps = total_micro;
     }
     const CompiledGraph* fwd = ge->compiled_forward();
@@ -3054,6 +3079,7 @@ void DslModel::step_dpo_native(Tensor inputs,
     }
 
     mLoRAGrads->start_micro_step(main_stream, micro_step, grad_accum_steps);
+    value_head_start_micro_step(main_stream, micro_step);
     auto backward_request =
         causal_lm_profile()
             .make_backward_request(rs, mModelConfig, mOptions, inputs, targets, grad_accum_steps, micro_step);

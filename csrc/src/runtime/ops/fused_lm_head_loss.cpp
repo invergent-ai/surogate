@@ -283,7 +283,8 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
                 value_head_forward(loss.get<float>(), xF_flat, mRunState.value_head_w, BT, C, mRunState.MainStream,
                                    -1.0f);
             } else {
-                CUDA_CHECK(cudaMemsetAsync(loss.Data, 0, loss.bytes(), mRunState.MainStream));
+                // Paths that read -loss (dispatch-PP scoring) would silently get zeros instead of v.
+                throw std::runtime_error("value-head mode: the loss buffer must be FP32 [B*T] to carry -v");
             }
         }
         return;

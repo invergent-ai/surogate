@@ -675,8 +675,16 @@ private:
     std::vector<std::vector<dsl::StageBoundary>> mDppKeptBoundaries;
     std::vector<std::int32_t> mLastArgmax;
     std::uint64_t mDppKeptKey = 0;
-    // Bumped by every dispatch-PP weight update, so kept boundaries never outlive their weights.
+    // Bumped by every dispatch-PP weight update (and by adapter imports / checkpoint loads), so kept boundaries never
+    // outlive their weights.
     std::uint64_t mDppWeightVersion = 0;
+    // New LoRA weights from outside an update (import_adapter, load_checkpoint, reset_lora_optimizer): invalidate the
+    // kept dispatch-PP boundaries.
+    void dpp_weights_replaced();
+    // Value-head mode is on (set_value_head): training needs a custom per-token gradient dL/dv.
+    bool mValueHeadOn = false;
+    // Refuse a train call without dL/dv in value-head mode, before any GPU work.
+    void refuse_value_head(const char* where) const;
     // An optimizer step open over several train-step calls (apply_update=false so far): the valid tokens of its
     // calls, and what the remaining calls must share with them.
     bool mDppAccumOpen = false;

@@ -26,7 +26,9 @@ def token_weights(masks: list[np.ndarray], group_ids: list[int]) -> list[np.ndar
     """Per-token loss weights: token mean within each rollout group, then mean over the groups.
 
     A group's denominator is the sum of the trained tokens of all its samples (a trajectory split into several
-    samples is still one mean). Samples of an empty group get zero weight."""
+    samples is still one mean). Samples of an empty group get zero weight, but the group still counts in the mean
+    over groups, as in the reference trainer (its step divides by the number of groups in the step, removed or
+    fully masked samples included)."""
     if len(masks) != len(group_ids):
         raise ValueError("masks and group_ids must have the same length")
     totals: dict[int, float] = {}

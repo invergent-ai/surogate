@@ -26,6 +26,11 @@ def test_token_weights_mean_per_group_then_over_groups():
     assert sum(x.sum() for x in w) == pytest.approx(1.0)
     with pytest.raises(ValueError):
         token_weights(masks, groups[:2])
+    # a fully masked group (a removed sample) still counts in the mean over groups, as the reference's step does
+    w = token_weights(masks + [np.zeros(3)], groups + [9])
+    np.testing.assert_allclose(w[2], [1 / 15] * 5)
+    assert not w[3].any()
+    assert sum(x.sum() for x in w) == pytest.approx(2 / 3)
 
 
 def _episode(seed=0, n=12):

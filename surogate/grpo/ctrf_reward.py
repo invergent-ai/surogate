@@ -37,9 +37,11 @@ class Progress:
 
 
 def _int_field(mapping: dict[str, Any], key: str) -> int:
+    # OverflowError: json accepts Infinity, and int(inf) raises it (the reference code would crash on such a report;
+    # here it reads as 0 like any other invalid count).
     try:
         return max(0, int(mapping.get(key, 0)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
