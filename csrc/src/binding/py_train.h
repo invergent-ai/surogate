@@ -6,6 +6,7 @@
 #ifndef SUROGATE_SRC_BINDING_PY_TRAIN_H
 #define SUROGATE_SRC_BINDING_PY_TRAIN_H
 
+#include <exception>
 #include <memory>
 #include <string>
 #include <utility>
@@ -35,6 +36,7 @@ struct GPUUtilInfo;
 struct sSegmentMemory;
 class CommunicatorThreadsPack;
 class NCCLCommunicator;
+class PairCommunicator;
 
 //! \brief A multi-GPU trainer wrapper to be used for python bindings
 //! \details When wrapping the C++ Surogate core for Python, the  main source of difficulty is handling
@@ -317,6 +319,53 @@ public:
     // Grad norm computed by the last dispatch_pp optimizer apply (for the loss display).
     float dispatch_pp_last_grad_norm() const {
         return mDispatchPpLastGradNorm;
+    }
+    // Loss of the last applied dispatch-PP optimizer step: summed over all its calls (and, under cross-pipeline data
+    // parallelism, over every pipeline), per valid token of the whole step.
+    float dispatch_pp_last_step_loss() const {
+        return mDppLastStepLoss;
+    }
+
+    // ---- dispatch-PP cross-pipeline data parallelism ----
+    // Several processes (typically one per host) each run the same dispatch-PP stage plan on their own rows. Each
+    // local GPU g gets a pair communicator with GPU g of every other pipeline (nccl_ids[g], 128 bytes each, generated
+    // by pipeline 0's process). At every optimizer apply the LoRA gradient arenas are summed over the pipelines and
+    // the step's valid tokens / loss are summed, so every pipeline applies the same update. Collective.
+    // timeout_s bounds every wait on the peers (0 = never); barrier_timeout_s bounds the apply's first exchange, which
+    // also waits for the slowest pipeline's rows (< 0 = 4 x timeout_s).
+    // Any error of a data-parallel exchange, and any exception out of a dispatch-PP train or scoring call while it is
+    // on, tears it down on this pipeline (dispatch_pp_dp_abort), so the peers fail promptly instead of waiting; the
+    // trainer itself stays usable. An apply that every pipeline refuses together (their step facts differ) and a
+    // failed check_sync leave it up.
+    void dispatch_pp_dp_init(const std::vector<std::string>& nccl_ids,
+                             int rank,
+                             int size,
+                             double timeout_s,
+                             double barrier_timeout_s = -1.0);
+    // Collective teardown of the pair communicators (mid-step: dispatch_pp_dp_abort).
+    void dispatch_pp_dp_close();
+    // Local teardown (not collective): this pipeline leaves, every peer's next or pending exchange fails promptly,
+    // an open accumulation is dropped. For error paths: a pipeline that cannot finish a step the peers expect.
+    void dispatch_pp_dp_abort() noexcept;
+    [[nodiscard]] bool dispatch_pp_dp_active() const {
+        return !mDppDp.empty();
+    }
+    [[nodiscard]] int dispatch_pp_dp_rank() const {
+        return mDppDpRank;
+    }
+    [[nodiscard]] int dispatch_pp_dp_size() const {
+        return mDppDpSize;
+    }
+    // Host values summed over the pipelines (collective); e.g. gradients of parameters kept outside the trainer.
+    std::vector<double> dispatch_pp_dp_allreduce(const std::vector<double>& values);
+    // Every local GPU's LoRA state digest (lora_state_digest); throws when another pipeline's differs (collective).
+    // extra_digest: the caller's digest of state kept outside the trainer (e.g. a value head and its optimizer),
+    // compared across the pipelines in the same call.
+    std::vector<std::uint64_t> dispatch_pp_dp_check_sync(std::uint64_t extra_digest = 0);
+    // Timing of the last apply's cross-pipeline exchange: {wait_s, reduce_s, bytes}.
+    std::unordered_map<std::string, double> dispatch_pp_dp_last_timing() const {
+        return {{"wait_s", mDppDpLastWaitS}, {"reduce_s", mDppDpLastReduceS},
+                {"bytes", static_cast<double>(mDppDpLastBytes)}};
     }
     // Top-1 token per position of the last scoring pass, laid out like its log-probs; -1 where the target was masked.
     // compute_logprobs: only with SUROGATE_LOGPROB_ARGMAX=1, empty otherwise. dispatch_pp_forward_logprobs_multigpu:
@@ -694,6 +743,60 @@ private:
     bool mDppAccumTokenScale = true;
     std::vector<int> mDppAccumLos, mDppAccumHis;
     std::uint64_t mDppAccumWeightVersion = 0;
+    // Loss summed over the valid tokens of the open optimizer step's calls (per-token loss x valid tokens).
+    double mDppAccumLossSum = 0.0;
+    float mDppLastStepLoss = 0.0f;
+
+    // Cross-pipeline data parallelism (dispatch_pp_dp_init): one pair communicator per local GPU, linking it with
+    // the same GPU index of every other pipeline. Empty = off.
+    std::vector<std::unique_ptr<PairCommunicator>> mDppDp;
+    int mDppDpRank = 0;
+    int mDppDpSize = 1;
+    double mDppDpBarrierTimeoutS = 0.0;  // the apply's step-totals exchange (waits for the slowest pipeline)
+    double mDppDpLastWaitS = 0.0;        // the step-totals exchange: waiting for the slowest pipeline
+    double mDppDpLastReduceS = 0.0;      // the gradient-arena sums
+    std::size_t mDppDpLastBytes = 0;
+    // Set when every pipeline refused the current apply together (their step facts differ): data parallelism stays up.
+    bool mDppDpRefusedTogether = false;
+    /// Sums the step's loss and valid tokens over the pipelines (GPU 0's pair), after checking that every pipeline
+    /// applies the same step (stage plan, step index, loss kind, value-head mode, optimizer configuration).
+    void dpp_dp_step_totals_(double& loss_sum,
+                             long& valid_tokens,
+                             const std::vector<int>& los,
+                             const std::vector<int>& his,
+                             int step_idx,
+                             bool token_scale,
+                             const optimizers::OptimizerConfig& opt_config);
+    /// Sums this GPU's LoRA gradient arenas with its pair, in place; returns the bytes summed.
+    std::size_t dpp_dp_sum_lora_grads_(sThreadContext& ctx);
+    /// After this pipeline's gradient sums succeeded: one small exchange on GPU 0's pair that completes only when every
+    /// pipeline got there. A pipeline whose sums failed has torn its pairs down, so the others fail here and none of
+    /// them applies the update (GPU 0's thread).
+    void dpp_dp_commit_(sThreadContext& ctx);
+    /// Refuses (before any work) what cross-pipeline data parallelism cannot keep in step; tears it down first, so
+    /// the peers do not wait for this pipeline.
+    void dpp_dp_refuse_(const char* where);
+    /// Runs `work` on the GPU threads (idx as run_work) and catches per GPU, so a failed exchange with the peers does
+    /// not end the trainer's worker threads. Returns the first error, if any.
+    std::exception_ptr dpp_dp_try_work_(const std::function<void(sThreadContext& ctx)>& work, int idx);
+    /// dpp_dp_try_work_; on an error, tears data parallelism down on this pipeline and rethrows.
+    void dpp_dp_run_(const std::function<void(sThreadContext& ctx)>& work, int idx);
+
+    // Under cross-pipeline data parallelism, an exception leaving a dispatch-PP train or scoring call tears the pair
+    // communicators down on this pipeline (dispatch_pp_dp_abort): the peers would otherwise wait for this pipeline
+    // until their timeout. Not when every pipeline refused the apply together (mDppDpRefusedTogether).
+    class DppDpErrorGuard {
+    public:
+        explicit DppDpErrorGuard(MultiGPUPyTrainer& trainer);
+        ~DppDpErrorGuard();
+        DppDpErrorGuard(const DppDpErrorGuard&) = delete;
+        DppDpErrorGuard& operator=(const DppDpErrorGuard&) = delete;
+
+    private:
+        MultiGPUPyTrainer& mTrainer;
+        bool mActive;
+        int mUncaught;
+    };
 };
 
 #endif  //SUROGATE_SRC_BINDING_PY_TRAIN_H

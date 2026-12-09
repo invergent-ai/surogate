@@ -391,6 +391,7 @@ target_sources(surogate-common PRIVATE
     src/utilities/lazy_allocator.cpp
     src/utilities/utils.cpp
     src/utilities/comm.cpp
+    src/utilities/pair_comm.cpp
     src/utilities/tensor.cpp
     src/utilities/sol.cpp
     src/utilities/dtype.cpp
@@ -409,6 +410,7 @@ target_sources(surogate-common PRIVATE
     src/runtime/dsl/dsl_model_execution.cpp
     src/runtime/dsl/dsl_model_helpers.cpp
     src/runtime/dsl/dsl_model_lora.cpp
+    src/runtime/dsl/dsl_model_dp_digest.cpp
     src/runtime/dsl/dsl_model_weights.cpp
     src/runtime/dsl/dsl_param_store.cpp
     src/runtime/dsl/dsl_grad_store.cpp
@@ -798,6 +800,7 @@ if (PYTHON_BINDING)
     find_package(Python COMPONENTS Interpreter Development.Module OPTIONAL_COMPONENTS Development.SABIModule)
     FetchContent_MakeAvailable(nanobind)
     nanobind_add_module(_surogate STABLE_ABI NOSTRIP src/binding/binding.cpp src/binding/py_train.cpp
+                        src/binding/py_train_dpp_dp.cpp
                         src/runtime/executor/dispatch_pp_phase0.cpp)
     target_link_libraries(_surogate PUBLIC surogate-common Python::Module fmt::fmt-header-only)
     # mem_eff is a static archive; binding.cpp directly references
