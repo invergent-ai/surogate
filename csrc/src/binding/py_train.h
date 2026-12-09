@@ -327,6 +327,12 @@ public:
     // W4A4 emulation of the routed NVFP4 experts: the checkpoint's per-expert input_scale, [layers][2][experts]
     // (0 = gate/up, 1 = down), copied to every GPU.
     void set_moe_act_input_scales(const float* host, int layers, int experts);
+    /// Value-head mode on every GPU (PPO critic): FP32 [hidden] weights, nullptr = off. See DslModel::set_value_head.
+    void set_value_head(const float* host_w, long columns);
+    /// Sum over GPUs of the accumulated value-head weight gradient; zeroes the accumulators.
+    std::vector<float> take_value_head_grad(long columns);
+    /// Fresh LoRA optimizer on every GPU (zero moments, next update at step 1). See DslModel::reset_lora_optimizer.
+    void reset_lora_optimizer();
     // Apply the last deferred (stale) gradients, if any.
     void dispatch_pp_flush_pending(const optimizers::OptimizerConfig& opt_config);
     std::vector<std::pair<std::string, Tensor>> get_lora_gradients(int gpu_id);

@@ -273,6 +273,12 @@ public:
     // [layers][2][experts] (0 = gate/up input, 1 = down input), copied to this GPU. Used by the MoE GEMM ops when
     // SUROGATE_TRAIN_W4A4_EMULATION=1.
     void set_moe_act_input_scales(const float* host, int layers, int experts);
+    /// Value-head mode (PPO critic): host FP32 [hidden] weights; nullptr turns the mode off (the LM head again).
+    /// The weights are copied; the gradient accumulator is zeroed on every set.
+    void set_value_head(const float* host_w, long columns);
+    /// Copies the accumulated value-head weight gradient (FP32 [hidden]) to host and zeroes it on the device.
+    void take_value_head_grad(float* host_out, long columns);
+    [[nodiscard]] bool value_head_active() const noexcept;
     // Valid (non-pad) tokens the loss stage counted for the last microbatch; the multi-GPU
     // trainer sums these across microbatches and publishes the total via the setter below so
     // dispatch_pp_apply_optimizer (which runs on the master GPU, not the loss GPU) can scale
@@ -309,6 +315,10 @@ public:
     int effective_optimizer_step(int step);
     /// Records an optimizer update that ran at this effective step (what the next checkpoint records).
     void note_optimizer_step(int effective_step);
+    /// Restarts the LoRA optimizer on purpose: zero Adam moments, and the next update runs at step 1 (bias correction
+    /// from the start) whatever step the caller passes. For one process that trains several adapters in turn (PPO
+    /// actor / critic) and loads an adapter that is to start a fresh optimizer. AdamW and 8-bit AdamW only.
+    void reset_lora_optimizer();
     void update_with_graph_params(NCCLCommunicator& comm,
                                   const optimizers::OptimizerConfig& config,
                                   const float* opt_params,
@@ -746,6 +756,7 @@ private:
     /// The optimizer step a checkpoint saved now records: the last update's effective step, or the step before the
     /// one a load set up for the next update; 0 if unknown.
     int recorded_optimizer_step() const;
+    bool optimizer_step_known() const;
     void populate_lora_norm_pointers(NCCLCommunicator& comm, cudaStream_t stream);
     void initialize_lora_multi_tensor_state(NCCLCommunicator& comm, cudaStream_t stream);
     void initialize_lora_adamw_state(NCCLCommunicator& comm, cudaStream_t stream);
@@ -800,6 +811,9 @@ private:
     int mOptStepNext = 0;
     int mOptStepOffset = 0;
     int mOptStepLast = 0;
+    float* mValueHeadDev = nullptr;      // FP32 [hidden] value-head weights (value-head mode)
+    float* mValueHeadGradDev = nullptr;  // FP32 [hidden] accumulated dL/dw
+    long mValueHeadColumns = 0;
     float mDispatchPpLastLoss = 0.0f;         // mean loss stashed by the dispatch backward's forward
     int mDispatchPpLossValidTokens = 0;       // valid (non-pad) target tokens the loss stage counted
                                               // for the current microbatch (read back per microbatch)

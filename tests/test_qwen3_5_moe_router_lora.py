@@ -162,10 +162,10 @@ def _init_adapter(tr, model_dir, tmp):
 # ---------------------------------------------------------------- reference
 
 
-def _reference(model_dir, adapter, x, y, dtype):
+def _reference(model_dir, adapter, x, y, dtype, loss_fn=None):
     """Mean-CE gradients of every LoRA tensor, HF Qwen3.5-MoE modeling code with the adapter applied as PEFT
     defines it: y = W x + (alpha / r) B (A x), r = the pair's own rank (its lora_A rows; a rank_pattern gives the
-    routed experts their own)."""
+    routed experts their own). loss_fn(final-norm hidden states [B, T, C]) replaces the CE when given."""
     import torch.nn.functional as F
     import transformers
 
@@ -222,9 +222,15 @@ def _reference(model_dir, adapter, x, y, dtype):
     for path, lo in experts.items():
         named[path]._lora = lo
         named[path].forward = experts_forward.__get__(named[path])
+    normed = {}
+    if loss_fn is not None:
+        model.model.norm.register_forward_hook(lambda mod, inp, o: normed.__setitem__("h", o))
     logits = model(input_ids=torch.from_numpy(x).long().cuda(), use_cache=False).logits.float()
-    labels = torch.from_numpy(y).long().cuda()
-    F.cross_entropy(logits.view(-1, logits.shape[-1]), labels.view(-1), ignore_index=-100).backward()
+    if loss_fn is not None:
+        loss_fn(normed["h"]).backward()
+    else:
+        labels = torch.from_numpy(y).long().cuda()
+        F.cross_entropy(logits.view(-1, logits.shape[-1]), labels.view(-1), ignore_index=-100).backward()
     grads = {}
     for module, (a, b) in params.items():
         grads[module + ".lora_A.weight"] = a.grad.double().cpu()

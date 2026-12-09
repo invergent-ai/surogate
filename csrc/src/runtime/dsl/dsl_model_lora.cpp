@@ -124,7 +124,7 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
             nlohmann::json meta = {{"optimizer_type", "adamw"},
                                    {"total_params", mLoRAAdamWState->total_params},
                                    {"num_tensors", mLoRAAdamWState->num_tensors}};
-            if (recorded_optimizer_step() > 0) meta["optimizer_step"] = recorded_optimizer_step();
+            if (optimizer_step_known()) meta["optimizer_step"] = recorded_optimizer_step();
             std::ofstream(fs::path(checkpoint_dir) / (opt_stem + ".json")) << meta.dump(2);
         }
     } else if (mLoRAAdamW8BitState && (mLoRAAdamW8BitState->initialized || mLoRAAdamW8BitState->values_restored)) {
@@ -137,7 +137,7 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
             opt_meta["total_params"] = mLoRAAdamW8BitState->total_params;
             opt_meta["num_groups"] = mLoRAAdamW8BitState->num_groups;
             opt_meta["num_tensors"] = mLoRAAdamW8BitState->num_tensors;
-            if (recorded_optimizer_step() > 0) opt_meta["optimizer_step"] = recorded_optimizer_step();
+            if (optimizer_step_known()) opt_meta["optimizer_step"] = recorded_optimizer_step();
             std::ofstream meta_file(fs::path(checkpoint_dir) / (opt_stem + ".json"));
             meta_file << opt_meta.dump(2);
         }
@@ -156,7 +156,7 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
                 shapes.push_back({shape.first, shape.second});
             }
             opt_meta["variance_shapes"] = shapes;
-            if (recorded_optimizer_step() > 0) opt_meta["optimizer_step"] = recorded_optimizer_step();
+            if (optimizer_step_known()) opt_meta["optimizer_step"] = recorded_optimizer_step();
             std::ofstream meta_file(fs::path(checkpoint_dir) / (opt_stem + ".json"));
             meta_file << opt_meta.dump(2);
         }
@@ -185,6 +185,40 @@ void DslModel::restart_lora_optimizer(NCCLCommunicator& comm, const char* why) {
     set_loaded_optimizer_step(1);
 }
 
+void DslModel::reset_lora_optimizer() {
+    if (!lora_enabled()) {
+        throw std::runtime_error("reset_lora_optimizer: the model has no LoRA adapters");
+    }
+    if (mLoRANorMuonState && (mLoRANorMuonState->initialized || mLoRANorMuonState->values_restored)) {
+        throw std::runtime_error("reset_lora_optimizer: NorMuon state is not supported");
+    }
+    cudaStream_t stream = mRunState->MainStream;
+    // Moments already allocated are zeroed in place (the same values the first update would start from); states not
+    // allocated yet start at zero at their first update anyway.
+    if (mLoRAAdamWState && mLoRAAdamWState->state1.Data) {
+        auto& state = *mLoRAAdamWState;
+        CUDA_CHECK(cudaMemsetAsync(state.state1.Data, 0, state.total_params * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(state.state2.Data, 0, state.total_params * sizeof(float), stream));
+    }
+    if (mLoRAAdamWState) {
+        mLoRAAdamWState->values_restored = false;
+    }
+    if (mLoRAAdamW8BitState && mLoRAAdamW8BitState->state1.Data) {
+        auto& state = *mLoRAAdamW8BitState;
+        optimizers::init_flash_adamw8bit_state(reinterpret_cast<signed char*>(state.state1.Data),
+                                               reinterpret_cast<unsigned char*>(state.state2.Data),
+                                               state.scales1.template get<float>(),
+                                               state.scales2.template get<float>(),
+                                               state.total_params,
+                                               stream);
+    }
+    if (mLoRAAdamW8BitState) {
+        mLoRAAdamW8BitState->values_restored = false;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    set_loaded_optimizer_step(1);
+}
+
 void DslModel::set_loaded_optimizer_step(int next) {
     mOptStepNext = next;
     mOptStepOffset = 0;
@@ -205,6 +239,11 @@ void DslModel::note_optimizer_step(int effective_step) {
 
 int DslModel::recorded_optimizer_step() const {
     return mOptStepNext > 0 ? mOptStepNext - 1 : mOptStepLast;
+}
+
+bool DslModel::optimizer_step_known() const {
+    // A pending count (after a load, a restart or a reset; 0 = the next update is step 1) or an update that ran.
+    return mOptStepNext > 0 || mOptStepLast > 0;
 }
 
 namespace {

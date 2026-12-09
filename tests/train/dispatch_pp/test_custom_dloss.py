@@ -115,9 +115,15 @@ def _ones_like_batch():
 
 
 def test_unit_custom_dloss_matches_cross_entropy():
-    """d_loss = 1.0 is exactly what CE seeds, so the two paths must agree."""
+    """CE seeds d_loss = 1.0 and the optimizer divides its gradient by the step's valid tokens; a custom per-token
+    gradient arrives already normalized by the caller (no token scale), so 1 / valid tokens reproduces CE."""
     ce_loss, ce_norm = _one_step(None)
-    cd_loss, cd_norm = _one_step(_ones_like_batch())
+    snapshot = resolve_model_path()
+    if snapshot is None:
+        pytest.skip("Qwen3 weights not found.")
+    vocab_size = json.loads((Path(prepare_mini_model(snapshot)) / "config.json").read_text())["vocab_size"]
+    n_valid = int((make_inputs(vocab_size)["targets"] != -100).sum())
+    cd_loss, cd_norm = _one_step(_ones_like_batch() / n_valid)
 
     assert np.isfinite([ce_norm, cd_norm]).all(), (ce_norm, cd_norm)
     assert ce_norm > 0.0, "baseline produced no gradient; test cannot discriminate"

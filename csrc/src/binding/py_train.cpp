@@ -1678,6 +1678,10 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
         if (!dsl_model) {
             throw std::runtime_error("train_step_graphed: only supported for DSL models");
         }
+        if (dsl_model->value_head_active()) {
+            throw std::runtime_error("train_step_graphed: value-head mode (set_value_head) needs use_cuda_graphs: "
+                                     "false; a captured step would keep the head of its capture");
+        }
         // Graph replay bypasses DslModel's host-side optimizer entry points.
         dsl_model->reset_decode_state();
         if (config.type != optimizers::OptimizerType::ADAMW && config.type != optimizers::OptimizerType::ADAMW_8BIT &&
@@ -4621,6 +4625,48 @@ void MultiGPUPyTrainer::set_moe_act_input_scales(const float* host, int layers, 
         }
         dsl_model->set_moe_act_input_scales(host, layers, experts);
     });
+}
+
+void MultiGPUPyTrainer::set_value_head(const float* host_w, long columns) {
+    run_work([host_w, columns](sThreadContext& ctx) {
+        auto* dsl_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
+        if (!dsl_model) {
+            throw std::runtime_error("set_value_head: model is not a DslModel");
+        }
+        dsl_model->set_value_head(host_w, columns);
+    });
+}
+
+void MultiGPUPyTrainer::reset_lora_optimizer() {
+    run_work([](sThreadContext& ctx) {
+        auto* dsl_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
+        if (!dsl_model) {
+            throw std::runtime_error("reset_lora_optimizer: model is not a DslModel");
+        }
+        dsl_model->reset_lora_optimizer();
+    });
+}
+
+std::vector<float> MultiGPUPyTrainer::take_value_head_grad(long columns) {
+    if (columns <= 0) {
+        throw std::invalid_argument("take_value_head_grad: columns must be positive");
+    }
+    std::vector<std::vector<float>> parts(mContexts.size(), std::vector<float>(static_cast<std::size_t>(columns), 0.0f));
+    const sThreadContext* base = mContexts.data();
+    run_work([&parts, base, columns](sThreadContext& ctx) {
+        auto* dsl_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
+        if (!dsl_model) {
+            throw std::runtime_error("take_value_head_grad: model is not a DslModel");
+        }
+        dsl_model->take_value_head_grad(parts[static_cast<std::size_t>(&ctx - base)].data(), columns);
+    });
+    std::vector<float> out(static_cast<std::size_t>(columns), 0.0f);
+    for (const auto& part : parts) {
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            out[i] += part[i];
+        }
+    }
+    return out;
 }
 
 void MultiGPUPyTrainer::step_with_custom_loss(const std::int32_t* inputs,

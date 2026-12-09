@@ -687,6 +687,58 @@ void DslModel::set_moe_act_input_scales(const float* host, int layers, int exper
     mRunState->moe_act_scale_experts = experts;
 }
 
+void DslModel::set_value_head(const float* host_w, long columns) {
+    if (!mRunState) {
+        throw std::logic_error("set_value_head called before allocate_run_state()");
+    }
+    if (!host_w) {
+        mRunState->value_head_w = nullptr;
+        mRunState->value_head_dw = nullptr;
+        mRunState->value_head_columns = 0;
+        return;
+    }
+    if (columns != static_cast<long>(mModelConfig.HiddenSize)) {
+        throw std::invalid_argument("set_value_head: expected " + std::to_string(mModelConfig.HiddenSize) +
+                                    " weights (the hidden size), got " + std::to_string(columns));
+    }
+    for (long i = 0; i < columns; ++i) {
+        if (!std::isfinite(host_w[i])) throw std::invalid_argument("set_value_head: weights must be finite");
+    }
+    const std::size_t bytes = static_cast<std::size_t>(columns) * sizeof(float);
+    if (mValueHeadColumns != columns) {
+        if (mValueHeadDev) CUDA_CHECK(cudaFree(mValueHeadDev));
+        if (mValueHeadGradDev) CUDA_CHECK(cudaFree(mValueHeadGradDev));
+        mValueHeadDev = nullptr;
+        mValueHeadGradDev = nullptr;
+        CUDA_CHECK(cudaMalloc(&mValueHeadDev, bytes));
+        CUDA_CHECK(cudaMalloc(&mValueHeadGradDev, bytes));
+        mValueHeadColumns = columns;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(mRunState->MainStream));
+    CUDA_CHECK(cudaMemcpy(mValueHeadDev, host_w, bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(mValueHeadGradDev, 0, bytes));
+    mRunState->value_head_w = mValueHeadDev;
+    mRunState->value_head_dw = mValueHeadGradDev;
+    mRunState->value_head_columns = columns;
+}
+
+void DslModel::take_value_head_grad(float* host_out, long columns) {
+    if (!mRunState || !mRunState->value_head_w) {
+        throw std::logic_error("take_value_head_grad: value-head mode is off");
+    }
+    if (columns != mValueHeadColumns) {
+        throw std::invalid_argument("take_value_head_grad: expected " + std::to_string(mValueHeadColumns) + " values");
+    }
+    const std::size_t bytes = static_cast<std::size_t>(columns) * sizeof(float);
+    CUDA_CHECK(cudaStreamSynchronize(mRunState->MainStream));
+    CUDA_CHECK(cudaMemcpy(host_out, mValueHeadGradDev, bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemset(mValueHeadGradDev, 0, bytes));
+}
+
+bool DslModel::value_head_active() const noexcept {
+    return mRunState && mRunState->value_head_w;
+}
+
 std::vector<float> DslModel::compute_logprobs(const std::int32_t* input_ids,
                                               const std::int32_t* targets,
                                               int B,

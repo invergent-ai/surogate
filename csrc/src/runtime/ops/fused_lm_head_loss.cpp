@@ -21,6 +21,7 @@
 #include "runtime/executor/graph_executor_utils.h"
 #include "kernels/kernels.h"
 #include "kernels/decode.h"
+#include "kernels/value_head.h"
 #include "recipes/recipe.h"
 #include "utilities/comm.h"
 #include "utilities/dtype.h"
@@ -258,6 +259,35 @@ void CompiledExecutor::dispatch_fused_lm_head_loss(const CompiledOp& op) {
     const int V = static_cast<int>(weight.Sizes[0]);
     const int C = static_cast<int>(weight.Sizes[1]);
     const int P = V;
+
+    if (mRunState.value_head_w) {
+        // Value-head mode (PPO critic): v[t] = xF[t] . w replaces the logits. Scoring returns v in the log-prob
+        // buffer. The forward has no loss of its own (the caller supplies dL/dv); the per-token loss slots hold -v,
+        // so every read that turns losses into log-probs (-loss: the dispatch-PP forward that keeps its boundaries,
+        // forward_for_grpo) returns v as well. A reported step loss is then -sum(v), not a loss.
+        if (mExecutionRequest && mExecutionRequest->generation_positions_cpu) {
+            throw std::runtime_error("value-head mode: generation is not supported");
+        }
+        if (mRunState.value_head_columns != C) {
+            throw std::runtime_error("value-head mode: head width differs from the hidden size");
+        }
+        if (mLogprobsGpu) {
+            value_head_forward(mLogprobsGpu, xF_flat, mRunState.value_head_w, BT, C, mRunState.MainStream);
+            if (mArgmaxGpu) {
+                CUDA_CHECK(cudaMemsetAsync(mArgmaxGpu, 0xff, static_cast<std::size_t>(BT) * sizeof(std::int32_t),
+                                           mRunState.MainStream));
+            }
+        }
+        if (loss.Data) {
+            if (loss.DType == ETensorDType::FP32 && static_cast<long>(loss.nelem()) == BT) {
+                value_head_forward(loss.get<float>(), xF_flat, mRunState.value_head_w, BT, C, mRunState.MainStream,
+                                   -1.0f);
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(loss.Data, 0, loss.bytes(), mRunState.MainStream));
+            }
+        }
+        return;
+    }
 
     if (mExecutionRequest && mExecutionRequest->generation_positions_cpu) {
         const auto& request = *mExecutionRequest;
@@ -521,6 +551,31 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
     Tensor& xF_flat = resolve_tensor(op.inputs[1]);
     Tensor& weight = resolve_tensor(op.inputs[2]);
     Tensor& targets = resolve_tensor(op.inputs[3]);
+
+    if (mRunState.value_head_w) {
+        // Value-head mode: dL/dv[t] comes from the caller's per-token gradient (the custom d_loss). dL/dxF[t] =
+        // dL/dv[t] w; dL/dw += sum_t dL/dv[t] xF[t]. The LM head takes no gradient here.
+        if (!mCustomDLossGpu) {
+            throw std::runtime_error("value-head mode: the backward needs per-token gradients dL/dv (custom_dloss)");
+        }
+        const long BT = xF_flat.Sizes[0];
+        const long C = weight.Sizes[1];
+        if (mRunState.value_head_columns != C) {
+            throw std::runtime_error("value-head mode: head width differs from the hidden size");
+        }
+        if (d_loss.Data && d_loss.nelem() == BT) {
+            CUDA_CHECK(cudaMemcpyAsync(d_loss.Data, mCustomDLossGpu, static_cast<std::size_t>(BT) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, mRunState.MainStream));
+        }
+        Tensor* d_xF_ptr = nullptr;
+        if (!op.outputs.empty() && !op.outputs[0].name.empty()) {
+            d_xF_ptr = &ensure_output_tensor(op.outputs[0]);
+        }
+        value_head_backward(d_xF_ptr, mRunState.value_head_dw, mCustomDLossGpu, xF_flat, mRunState.value_head_w, BT, C,
+                            mRunState.MainStream);
+        (void)targets;
+        return;
+    }
 
     // Dispatch to the compact backward only if the matching forward also took
     // that path (signalled by mLmheadCompactNValid >= 0). Forward and backward
