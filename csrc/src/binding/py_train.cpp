@@ -2324,6 +2324,7 @@ void MultiGPUPyTrainer::main_loop(NCCLCommunicator& comm) {
         // Convert LoRAAdapterConfig -> modular LoRA config
         modules::ModularLoRAConfig mod_lora;
         mod_lora.rank = mLoRAConfig->Rank;
+        mod_lora.expert_rank = mLoRAConfig->ExpertRank;
         mod_lora.alpha = mLoRAConfig->Alpha;
         mod_lora.dropout = mLoRAConfig->Dropout;
         mod_lora.dtype = mLoRAConfig->DType;
@@ -4162,6 +4163,7 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                 // Shared experts and the router, as the export writes them.
                 if (!is_nemotron) {
                     if (block.moe.shared.has_value()) {
+                        add_layer(prefix + ".mlp.shared_experts.gate_proj", block.moe.shared->gate);
                         add_layer(prefix + ".mlp.shared_experts.up_proj", block.moe.shared->up);
                         add_layer(prefix + ".mlp.shared_experts.down_proj", block.moe.shared->down);
                     }
@@ -4286,6 +4288,7 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                 // Shared experts and the router, as the export writes them.
                 if (!is_nemotron) {
                     if (block.moe.shared.has_value()) {
+                        add_layer(prefix + ".mlp.shared_experts.gate_proj", block.moe.shared->gate);
                         add_layer(prefix + ".mlp.shared_experts.up_proj", block.moe.shared->up);
                         add_layer(prefix + ".mlp.shared_experts.down_proj", block.moe.shared->down);
                     }

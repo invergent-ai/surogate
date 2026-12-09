@@ -278,6 +278,9 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
             Whether to use LoRA adapters for training.
         lora_rank (Optional[int], defaults to 16):
             Rank for LoRA adapters.
+        lora_expert_rank (Optional[int], defaults to 0):
+            Rank of the routed-expert adapters (MoE expert banks); 0 = `lora_rank`. Every other target keeps
+            `lora_rank`. The export records it as PEFT `rank_pattern`; `lora_alpha` serves both ranks.
         lora_alpha (Optional[int], defaults to 32):
             Alpha value for LoRA adapters.
         lora_dropout (Optional[float], defaults to 0):
@@ -445,6 +448,7 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
 
     lora: bool | None = True
     lora_rank: int | None = 16
+    lora_expert_rank: int | None = 0
     lora_alpha: int | None = 32
     lora_dropout: float | None = 0
     lora_dtype: Literal["bf16", "fp32"] | None = "fp32"
@@ -613,6 +617,7 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
 
         self.lora = cfg.get("lora", self.lora)
         self.lora_rank = cfg.get("lora_rank", self.lora_rank)
+        self.lora_expert_rank = int(cfg.get("lora_expert_rank", self.lora_expert_rank) or 0)
         self.lora_alpha = cfg.get("lora_alpha", self.lora_alpha)
         self.lora_dropout = float(cfg["lora_dropout"]) if "lora_dropout" in cfg else self.lora_dropout
         self.lora_dtype = cfg.get("lora_dtype", self.lora_dtype)
@@ -1291,6 +1296,7 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
             target_modules=self.lora_target_modules,
             use_rslora=False,
             train_router=self.train_router,
+            expert_rank=int(self.lora_expert_rank or 0),
         )
 
     def create_qlora_config(self):

@@ -164,6 +164,11 @@ public:
         return mConfig.lora_config.scaling();
     }
 
+    /// LoRA scaling factor of the routed-expert adapters (alpha over the routed-expert rank).
+    [[nodiscard]] float expert_scaling() const {
+        return mConfig.lora_config.expert_scaling();
+    }
+
     /**
      * @brief Check if LoRA is enabled
      */
@@ -285,7 +290,8 @@ private:
                                 LoRALayerWeights<Tensor>& work,
                                 int in_features,
                                 int out_features,
-                                const std::string& name);
+                                const std::string& name,
+                                int rank = 0);  ///< 0 = the config's rank
     void allocate_block_weights(int layer_idx);
     void allocate_grouped_moe_weights(LoRAGroupedExpertWeights<TensorShard>& master_moe,
                                       LoRAGroupedExpertWeights<Tensor>& work_moe,

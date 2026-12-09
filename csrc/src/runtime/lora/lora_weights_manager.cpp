@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -47,8 +48,9 @@ void ModularLoRAWeightsManager::allocate_layer_weights(LoRALayerWeights<TensorSh
                                                        LoRALayerWeights<Tensor>& work,
                                                        int in_features,
                                                        int out_features,
-                                                       const std::string& name) {
-    const int r = mConfig.lora_config.rank;
+                                                       const std::string& name,
+                                                       int rank) {
+    const int r = rank > 0 ? rank : mConfig.lora_config.rank;
     const ETensorDType master_dtype = mConfig.lora_config.dtype;
     const ETensorDType work_dtype = mConfig.work_dtype;
 
@@ -241,10 +243,20 @@ void ModularLoRAWeightsManager::allocate_block_weights(int layer_idx) {
         }
 
         if (use_shared_expert) {
-            const bool has_shared_lora = mConfig.lora_config.applies_to_up() || mConfig.lora_config.applies_to_down();
+            const bool has_shared_lora = mConfig.lora_config.applies_to_gate() || mConfig.lora_config.applies_to_up() ||
+                                         mConfig.lora_config.applies_to_down();
             if (has_shared_lora) {
                 master.moe.shared.emplace();
                 work.moe.shared.emplace();
+                if (mConfig.lora_config.applies_to_gate()) {
+                    master.moe.shared->gate.emplace();
+                    work.moe.shared->gate.emplace();
+                    allocate_layer_weights(*master.moe.shared->gate,
+                                           *work.moe.shared->gate,
+                                           /*in=*/C,
+                                           /*out=*/shared_D,
+                                           prefix + "_shared_gate");
+                }
                 if (mConfig.lora_config.applies_to_up()) {
                     master.moe.shared->up.emplace();
                     work.moe.shared->up.emplace();
@@ -297,7 +309,7 @@ void ModularLoRAWeightsManager::allocate_grouped_moe_weights(LoRAGroupedExpertWe
     // EP: only this rank's expert shard gets adapters (kernels accept
     // local-sized grouped LoRA tensors; grads reduce is already DP-only).
     const int num_experts = mConfig.effective_grouped_experts();
-    const int r = mConfig.lora_config.rank;
+    const int r = mConfig.lora_config.routed_expert_rank();
     const ETensorDType master_dtype = mConfig.lora_config.dtype;
     const ETensorDType work_dtype = mConfig.work_dtype;
     const std::string prefix = fmt::format("lora_layer_{}_moe", layer_idx);
@@ -348,7 +360,8 @@ void ModularLoRAWeightsManager::allocate_expert_weights(LoRAExpertWeights<Tensor
     if (mConfig.lora_config.applies_to_gate()) {
         master_expert.gate.emplace();
         work_expert.gate.emplace();
-        allocate_layer_weights(*master_expert.gate, *work_expert.gate, /*in=*/C, /*out=*/D, prefix + "_gate");
+        allocate_layer_weights(*master_expert.gate, *work_expert.gate, /*in=*/C, /*out=*/D, prefix + "_gate",
+                               mConfig.lora_config.routed_expert_rank());
     }
     if (mConfig.lora_config.applies_to_gate_up()) {
         master_expert.gate_up.emplace();
@@ -357,17 +370,20 @@ void ModularLoRAWeightsManager::allocate_expert_weights(LoRAExpertWeights<Tensor
                                *work_expert.gate_up,
                                /*in=*/C,
                                /*out=*/gate_up_out,
-                               prefix + "_gate_up");
+                               prefix + "_gate_up",
+                               mConfig.lora_config.routed_expert_rank());
     }
     if (mConfig.lora_config.applies_to_up()) {
         master_expert.up.emplace();
         work_expert.up.emplace();
-        allocate_layer_weights(*master_expert.up, *work_expert.up, /*in=*/C, /*out=*/D, prefix + "_up");
+        allocate_layer_weights(*master_expert.up, *work_expert.up, /*in=*/C, /*out=*/D, prefix + "_up",
+                               mConfig.lora_config.routed_expert_rank());
     }
     if (mConfig.lora_config.applies_to_down()) {
         master_expert.down.emplace();
         work_expert.down.emplace();
-        allocate_layer_weights(*master_expert.down, *work_expert.down, /*in=*/D, /*out=*/C, prefix + "_down");
+        allocate_layer_weights(*master_expert.down, *work_expert.down, /*in=*/D, /*out=*/C, prefix + "_down",
+                               mConfig.lora_config.routed_expert_rank());
     }
 }
 
@@ -451,6 +467,8 @@ void ModularLoRAWeightsManager::random_init(int seed, NCCLCommunicator& comm) {
         if (b.moe.shared.has_value()) {
             init_layer(b.moe.shared->up, C, base + 100);
             init_layer(b.moe.shared->down, shared_D, base + 101);
+            // Shared gate: its own range above the router's (1 << 41) so no other slot's stream is reused.
+            init_layer(b.moe.shared->gate, C, (1ULL << 42) + static_cast<unsigned long long>(l));
         }
 
         // Router LoRA (train_router): A like every other target, B = 0. Left out, A kept its allocation's
@@ -486,6 +504,29 @@ void ModularLoRAWeightsManager::import_from_file(const std::string& file_name, N
             ++allocated;
             if (!present.contains(name)) missing.push_back(std::move(name));
         });
+        // Adapters exported before the shared expert's gate_proj took an adapter carry its up / down only. Such an
+        // adapter keeps its function exactly: the missing shared gate starts as a fresh one (A as random_init,
+        // B = 0, so its delta is zero), and only these names may be absent.
+        const bool only_shared_gate =
+            !missing.empty() && std::all_of(missing.begin(), missing.end(), [](const std::string& n) {
+                return n.find(".mlp.shared_experts.gate_proj.lora_") != std::string::npos;
+            });
+        if (only_shared_gate) {
+            std::fprintf(stderr,
+                         "[LoRA] adapter '%s' has no shared-expert gate_proj adapter (%zu tensors, exported before "
+                         "it existed): starting it fresh (B = 0, the adapter's function unchanged)\n",
+                         file_name.c_str(), missing.size());
+            const int C = mConfig.hidden_size;
+            const float std_a = 1.0f / std::sqrt(3.0f * static_cast<float>(C));
+            for (int l = 0; l < static_cast<int>(mMaster.blocks.size()); ++l) {
+                auto& b = mMaster.blocks[static_cast<std::size_t>(l)];
+                if (!b.moe.shared.has_value() || !b.moe.shared->gate.has_value()) continue;
+                fill_normal(b.moe.shared->gate->A, b.moe.shared->gate->A.nelem(), 0.0f, std_a, /*seed=*/0,
+                            (1ULL << 42) + static_cast<unsigned long long>(l), nullptr);
+                fill_zero(b.moe.shared->gate->B, nullptr);
+            }
+            missing.clear();
+        }
         if (!missing.empty()) {
             std::string examples;
             for (std::size_t i = 0; i < missing.size() && i < 4; ++i) examples += (i ? ", " : "") + missing[i];
@@ -803,6 +844,7 @@ LoRABlockWeights<Tensor>& ModularLoRAWeightsManager::get_block(int layer_idx, cu
     }
 
     if (work.moe.shared.has_value() && master.moe.shared.has_value()) {
+        sync_layer(work.moe.shared->gate, master.moe.shared->gate, "moe_shared_gate");
         sync_layer(work.moe.shared->up, master.moe.shared->up, "moe_shared_up");
         sync_layer(work.moe.shared->down, master.moe.shared->down, "moe_shared_down");
     }
@@ -848,15 +890,17 @@ std::size_t ModularLoRAWeightsManager::num_parameters() const {
 
     // MLP LoRA parameters (dense or MoE)
     if (mConfig.is_moe && E > 0) {
-        // Per-expert LoRA for MoE models
+        // Per-expert LoRA for MoE models (at the routed-expert rank)
+        const std::size_t re = static_cast<std::size_t>(mConfig.lora_config.routed_expert_rank());
         std::size_t per_expert = 0;
-        if (mConfig.lora_config.applies_to_gate()) per_expert += r * C + D_moe * r;
-        if (mConfig.lora_config.applies_to_gate_up()) per_expert += r * C + (2 * D_moe) * r;
-        if (mConfig.lora_config.applies_to_up()) per_expert += r * C + D_moe * r;
-        if (mConfig.lora_config.applies_to_down()) per_expert += r * D_moe + C * r;
+        if (mConfig.lora_config.applies_to_gate()) per_expert += re * C + D_moe * re;
+        if (mConfig.lora_config.applies_to_gate_up()) per_expert += re * C + (2 * D_moe) * re;
+        if (mConfig.lora_config.applies_to_up()) per_expert += re * C + D_moe * re;
+        if (mConfig.lora_config.applies_to_down()) per_expert += re * D_moe + C * re;
         per_layer += per_expert * E;
 
         if (use_shared_expert) {
+            if (mConfig.lora_config.applies_to_gate()) per_layer += r * C + shared_D * r;
             if (mConfig.lora_config.applies_to_up()) per_layer += r * C + shared_D * r;
             if (mConfig.lora_config.applies_to_down()) per_layer += r * shared_D + C * r;
         }
@@ -1226,6 +1270,10 @@ void ModularLoRAWeightsManager::iterate_tensors(const std::function<void(std::st
 
         if (block.moe.shared.has_value()) {
             std::string shared_prefix = fmt::format("{}.mlp.shared_experts", prefix);
+            if (block.moe.shared->gate.has_value()) {
+                callback(shared_prefix + ".gate_proj.lora_A.weight", block.moe.shared->gate->A);
+                callback(shared_prefix + ".gate_proj.lora_B.weight", block.moe.shared->gate->B);
+            }
             if (block.moe.shared->up.has_value()) {
                 callback(shared_prefix + ".up_proj.lora_A.weight", block.moe.shared->up->A);
                 callback(shared_prefix + ".up_proj.lora_B.weight", block.moe.shared->up->B);

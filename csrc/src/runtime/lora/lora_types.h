@@ -370,9 +370,11 @@ inline constexpr std::array<LoRATargetId, 4> kExpertLoRALayerTargets = {
     LoRATargetId::ExpertDown,
 };
 
-inline constexpr std::array<LoRATargetId, 2> kSharedLoRALayerTargets = {
+// SharedGate last: every visit order (and offset) of adapters without a shared gate is unchanged.
+inline constexpr std::array<LoRATargetId, 3> kSharedLoRALayerTargets = {
     LoRATargetId::SharedUp,
     LoRATargetId::SharedDown,
+    LoRATargetId::SharedGate,
 };
 
 inline constexpr bool lora_target_is_expert(LoRATargetId id) {

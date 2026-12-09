@@ -53,6 +53,13 @@ AdapterMerger::AdapterMerger(const std::string& adapter_dir,
     } else {
         mScaling = alpha / static_cast<float>(mRank);
     }
+    // A PEFT rank_pattern gives some modules their own rank (one lora_alpha): their scale is alpha over the
+    // module's own rank, read from its lora_A rows at merge time. An alpha_pattern is not supported.
+    mAlpha = alpha;
+    mUseRSLoRA = use_rslora;
+    if (cfg.contains("alpha_pattern") && cfg.at("alpha_pattern").is_object() && !cfg.at("alpha_pattern").empty()) {
+        throw std::runtime_error("AdapterMerger: adapter_config alpha_pattern is not supported");
+    }
 
     // ---- Build adapter target index from safetensors entries ----
     // PEFT naming: base_model.model.{hf_base_name}.lora_A.weight
@@ -250,7 +257,10 @@ void AdapterMerger::merge_component(const std::string& hf_base_name,
 
     cublasSetStream(mCublasHandle, stream);
 
-    const float alpha_val = mScaling;
+    // alpha over this module's own rank (== mScaling unless a rank_pattern gave it another rank).
+    const float alpha_val = R == mRank ? mScaling
+                                       : (mUseRSLoRA ? mAlpha / std::sqrt(static_cast<float>(R))
+                                                     : mAlpha / static_cast<float>(R));
     const float beta_val = 1.0f;
 
     const long lda_W = bf16_weight.Rank >= 2 ? bf16_weight.Sizes[bf16_weight.Rank - 1] : 1;

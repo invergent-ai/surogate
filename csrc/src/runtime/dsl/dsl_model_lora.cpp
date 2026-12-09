@@ -61,6 +61,12 @@ void DslModel::export_adapter(const std::string& directory,
         adapter_config["bias"] = "none";
         adapter_config["use_rslora"] = mLoRAConfig->use_rs_lora;
         adapter_config["target_modules"] = modules::detail::targets_to_peft_names(*mLoRAConfig);
+        if (mLoRAConfig->routed_expert_rank() != mLoRAConfig->rank) {
+            // PEFT matches rank_pattern keys as `(.*\.)?(key)$` against each module's full name: the routed
+            // experts' `experts.<e>.<proj>` (not the shared expert's `shared_experts.<proj>`). One lora_alpha.
+            adapter_config["rank_pattern"] = {
+                {R"(experts\.\d+\.(gate_proj|up_proj|down_proj|gate_up_proj))", mLoRAConfig->routed_expert_rank()}};
+        }
         if (mModelConfig.ModelTypeName == "glm5_next") {
             std::set<std::string> targets;
             mLoRAWeights->iterate_tensors([&](const std::string& name, const TensorShard&) {
@@ -414,7 +420,7 @@ void DslModel::allocate_lora_run_state(NCCLCommunicator& comm, int B, int T) {
         mLoRARunState->moe_lora_intermediate1 = mAllocator->allocate(work_dtype,
                                                                      "moe_lora_intermediate1",
                                                                      EAllocationType::ON_DEVICE,
-                                                                     {total_tokens, rank});
+                                                                     {total_tokens, mLoRAConfig->routed_expert_rank()});
         mLoRARunState->moe_lora_gate =
             mAllocator->allocate(work_dtype, "moe_lora_gate", EAllocationType::ON_DEVICE, {total_tokens, expert_D});
         mLoRARunState->moe_lora_up =

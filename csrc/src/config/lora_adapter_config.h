@@ -15,6 +15,7 @@
 //! This is the user-facing configuration (CLI/python) for adapter training.
 struct LoRAAdapterConfig {
     int Rank = 8;
+    int ExpertRank = 0;  ///< Rank of the routed-expert adapters; 0 = Rank (PEFT rank_pattern on export)
     float Alpha = 16.0f;
     float Dropout = 0.0f;
     std::set<std::string> TargetModules = {"q_proj", "k_proj", "v_proj", "o_proj"};

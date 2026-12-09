@@ -5,6 +5,7 @@
 #ifndef SUROGATE_SRC_MODULES_LORA_LORA_CONFIG_H
 #define SUROGATE_SRC_MODULES_LORA_LORA_CONFIG_H
 
+#include <algorithm>
 #include <cmath>
 #include <set>
 #include <string>
@@ -44,6 +45,11 @@ enum class LoRATarget {
 struct ModularLoRAConfig {
     /// Rank of the low-rank decomposition
     int rank = 8;
+
+    /// Rank of the routed-expert adapters (the grouped MoE expert banks). 0 = `rank`. Every other target (attention,
+    /// linear attention, shared expert, dense MLP, router) keeps `rank`. Exported as PEFT `rank_pattern` over the
+    /// routed-expert modules; one `alpha` serves both, so each target's scale is alpha over its own rank.
+    int expert_rank = 0;
 
     /// Scaling factor: output is multiplied by alpha/rank
     float alpha = 16.0f;
@@ -92,6 +98,22 @@ struct ModularLoRAConfig {
             return alpha / std::sqrt(static_cast<float>(rank));
         }
         return alpha / static_cast<float>(rank);
+    }
+
+    /// Rank of the routed-expert adapters (`expert_rank`, or `rank` when it is 0).
+    [[nodiscard]] int routed_expert_rank() const {
+        return expert_rank > 0 ? expert_rank : rank;
+    }
+
+    /// Scaling factor of the routed-expert adapters: alpha over their own rank.
+    [[nodiscard]] float expert_scaling() const {
+        const float r = static_cast<float>(routed_expert_rank());
+        return use_rs_lora ? alpha / std::sqrt(r) : alpha / r;
+    }
+
+    /// Largest rank any target uses (sizes shared low-rank scratch).
+    [[nodiscard]] int max_rank() const {
+        return std::max(rank, routed_expert_rank());
     }
 
     /**

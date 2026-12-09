@@ -57,6 +57,7 @@ std::size_t lora_num_parameters(const ModelConfig& model_config, const ModularLo
     if (lora_config.applies_to_down()) per_layer += r * D + C * r;
 
     if (use_shared_expert) {
+        if (lora_config.applies_to_gate()) per_layer += r * C + shared_D * r;
         if (lora_config.applies_to_up()) per_layer += r * C + shared_D * r;
         if (lora_config.applies_to_down()) per_layer += r * shared_D + C * r;
     }

@@ -827,8 +827,11 @@ NB_MODULE(_surogate, m) {
                const std::vector<std::string>& target_modules,
                const std::string& dtype,
                bool use_rslora,
-               bool train_router) {
+               bool train_router,
+               int expert_rank) {
+                if (expert_rank < 0) throw std::invalid_argument("LoRAAdapterConfig: expert_rank must not be negative");
                 new (t) LoRAAdapterConfig{.Rank = rank,
+                                          .ExpertRank = expert_rank,
                                           .Alpha = alpha,
                                           .Dropout = dropout,
                                           .TargetModules =
@@ -845,6 +848,7 @@ NB_MODULE(_surogate, m) {
             nb::arg("dtype") = "bf16",
             nb::arg("use_rslora") = false,
             nb::arg("train_router") = false,
+            nb::arg("expert_rank") = 0,
             "Create a LoRA configuration.\n\n"
             "Parameters:\n"
             "- rank: LoRA rank.\n"
@@ -853,8 +857,10 @@ NB_MODULE(_surogate, m) {
             "- target_modules: Module name suffixes to apply LoRA to.\n"
             "- dtype: Adapter dtype.\n"
             "- use_rslora: Enable RS-LoRA scaling variant.\n"
-            "- train_router: Train MoE router gate during LoRA fine-tuning.")
+            "- train_router: Train MoE router gate during LoRA fine-tuning.\n"
+            "- expert_rank: Rank of the routed-expert adapters (0 = rank); exported as PEFT rank_pattern.")
         .def_rw("rank", &LoRAAdapterConfig::Rank, "LoRA rank.")
+        .def_rw("expert_rank", &LoRAAdapterConfig::ExpertRank, "Routed-expert LoRA rank (0 = rank).")
         .def_rw("alpha", &LoRAAdapterConfig::Alpha, "LoRA alpha.")
         .def_rw("dropout", &LoRAAdapterConfig::Dropout, "LoRA dropout probability.")
         .def_rw("use_rslora", &LoRAAdapterConfig::UseRSLoRA, "Whether to use RS-LoRA variant.")
@@ -886,9 +892,10 @@ NB_MODULE(_surogate, m) {
                     if (!modules.empty()) modules += ", ";
                     modules += "'" + m + "'";
                 }
-                return fmt::format("LoRAAdapterConfig(rank={}, alpha={}, dropout={}, target_modules=[{}], dtype='{}', "
-                                   "use_rslora={}, train_router={})",
+                return fmt::format("LoRAAdapterConfig(rank={}, expert_rank={}, alpha={}, dropout={}, "
+                                   "target_modules=[{}], dtype='{}', use_rslora={}, train_router={})",
                                    cfg.Rank,
+                                   cfg.ExpertRank,
                                    cfg.Alpha,
                                    cfg.Dropout,
                                    modules,

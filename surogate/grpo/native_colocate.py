@@ -63,6 +63,8 @@ def validate_configs(train, infer, orch):
                          "(surogate grpo, or grpo-infer + grpo-train + grpo-orch)")
     if getattr(train, "lora_dropout", 0):
         raise ValueError("native GRPO colocate requires lora_dropout: 0 for policy scoring")
+    if int(getattr(train, "lora_expert_rank", 0) or 0) not in (0, int(train.lora_rank)):
+        raise ValueError("native GRPO colocate shares one adapter scale with its server; leave lora_expert_rank at 0")
     config = json.loads((Path(train.model_dir) / "config.json").read_text())
     shared_execution(config, train.lora_target_modules)
     text = config.get("text_config", config)
