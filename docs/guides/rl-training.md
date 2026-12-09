@@ -1015,20 +1015,21 @@ gradients are pending.
 
 `surogate.grpo.ppo` works in NumPy on the host, on per-token arrays aligned with the trainer's targets: position
 `t` holds the log-prob or value of the token `targets[t]` names, and a mask marks the trained (action) tokens.
-The two losses return a `TokenLoss` with `.loss`, `.grad` (the per-token gradient, already multiplied by
-`weights`) and `.clipfrac`. Mind the sign when you pass `.grad` to the trainer:
+The two losses return a `TokenLoss` with `.loss`, `.grad`, `.dloss` and `.clipfrac`. `.grad` is the derivative
+of the reduced loss with respect to the function's input (`dL/dlogp` or `dL/dv`, already multiplied by `weights`).
+`.dloss` is the per-token gradient the trainer takes: pass `.dloss`, not `.grad`.
 
-- **Actor.** The trainer's per-token gradient is the gradient with respect to `-logp` (the cross-entropy
-  convention), so the actor step takes `-ppo_policy_loss(...).grad`.
-- **Critic.** In value-head mode the per-token gradient is `dL/dv`, so the critic step takes
-  `value_loss(...).grad` as it is.
+- **Actor.** With the LM head (cross-entropy mode, the default) the trainer's per-token gradient is taken with
+  respect to each token's loss, `-log p`, so `ppo_policy_loss(...).dloss` is `-grad`: a positive advantage gives
+  a positive value (zero where the clip is active or the weight is 0), and the step raises that token's log-prob.
+- **Critic.** In value-head mode the per-token gradient is `dL/dv`, so `value_loss(...).dloss` equals `.grad`.
 
 | Function | What it computes |
 | --- | --- |
 | `token_weights(masks, group_ids)` | Per-token loss weights: a token mean within each rollout group (over all its samples' trained tokens), then a mean over the step's groups. A fully masked group still counts in the mean over groups. |
 | `tb_gae(values, rewards, action_mask, turn_end_mask, is_real_done, gamma_turn=1.0, lambda_turn=1.0, bootstrap_value=None, continuation_advantage=None)` | Turn-based GAE over one sample's tokens: `(advantages, returns)`, zero off the action tokens. The recursion runs over the action tokens only. Its discount and lambda are 1 inside a turn and `gamma_turn` / `lambda_turn` at a turn end, and a real episode end cuts it. A last action token that does not end the episode needs `bootstrap_value` and `continuation_advantage`. Rewards must sit on action tokens, and `is_real_done <= turn_end_mask <= action_mask`. |
-| `ppo_policy_loss(logp, old_logp, advantages, weights, eps_clip, eps_clip_high)` | The clipped surrogate with an asymmetric clip range `[1 - eps_clip, 1 + eps_clip_high]`, no dual clip, reduced as `sum(weights * l)`. `.grad` is `dL/dlogp` per token: negate it for the trainer. |
-| `value_loss(values, old_values, returns, weights, value_clip)` | `max((v_clipped - R)^2, (v - R)^2)` with `v_clipped = old + clamp(v - old, -value_clip, value_clip)`, no 1/2 factor, reduced as `sum(weights * l)`. `.grad` is `dL/dv` per token. |
+| `ppo_policy_loss(logp, old_logp, advantages, weights, eps_clip, eps_clip_high)` | The clipped surrogate with an asymmetric clip range `[1 - eps_clip, 1 + eps_clip_high]`, no dual clip, reduced as `sum(weights * l)`. `.grad` is `dL/dlogp` per token; `.dloss` is `-grad`. |
+| `value_loss(values, old_values, returns, weights, value_clip)` | `max((v_clipped - R)^2, (v - R)^2)` with `v_clipped = old + clamp(v - old, -value_clip, value_clip)`, no 1/2 factor, reduced as `sum(weights * l)`. `.grad` and `.dloss` are `dL/dv` per token. |
 | `explained_variance(values, returns, mask)` | `1 - Var(R - V) / Var(R)` over the masked tokens (`nan` when `Var(R)` is 0). |
 | `ValueHead(hidden, init_std=0.02, seed=0)` | The head's FP32 weight (drawn from N(0, `init_std`²)) and bias (0), with their own AdamW: `update(grad_w, grad_b, lr, betas=(0.9, 0.98), eps=1e-8, weight_decay=0.1, clip_scale=1.0)` scales the gradients by `clip_scale` and decays the weight only. `save(path)` writes a NumPy `.npz` (name `path` with the `.npz` suffix, which `ValueHead.load(path)` needs); `load(path, weights_only=True)` takes the weight and bias with a fresh optimizer. |
 

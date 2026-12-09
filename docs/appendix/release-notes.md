@@ -28,6 +28,7 @@ Merged on `main` after 1.5.18; they ship in the next release.
 ### RL
 
 - **PPO critic pieces for the native trainer.** Value-head mode (`set_value_head`), `reset_lora_optimizer()` for two adapters in one process, PPO policy and value losses and turn-based GAE (`surogate.grpo.ppo`), and progress rewards from CTRF test reports (`surogate.grpo.ctrf_reward`). See [PPO actor-critic](../guides/rl-training.md#ppo-actor-critic-native-api). ([#412](https://github.com/invergent-ai/surogate/pull/412))
+- **PPO losses return the trainer's per-token gradient as `.dloss`.** Pass `TokenLoss.dloss` to the trainer: `-grad` for the actor, whose per-token gradient is taken with respect to each token's loss `-log p`, and `grad` (`dL/dv`) for the critic. `.grad` keeps the plain derivative. The `step_with_custom_loss` docstring now gives the right sign. See [Losses and advantages](../guides/rl-training.md#losses-and-advantages). ([#418](https://github.com/invergent-ai/surogate/pull/418))
 
 ### Dispatch-PP
 
@@ -36,6 +37,7 @@ Merged on `main` after 1.5.18; they ship in the next release.
 
 ### Training fixes
 
+- **The convolution tail gradient is carried in FP32 between chunks.** Under chunked-sequence training (`sequence_chunks`, dispatch-PP windows), the gradient a GDN layer's short convolution hands back to the previous window was kept in the activation dtype (BF16) and added with stochastic rounding. It is now kept in FP32 and added with one round-to-nearest; columns without a carry are unchanged. ([#417](https://github.com/invergent-ai/surogate/pull/417))
 - **Router losses keep their weight under `sequence_chunks`.** Each chunk carried the full router aux / z-loss weight, so a step with N chunks had N times the unchunked weight; each chunk now carries 1/N. See [Chunked-sequence training](../reference/config.md#chunked-sequence-training-long-sequences). ([#403](https://github.com/invergent-ai/surogate/pull/403))
 - **Exports keep `layer_types`.** `export_model` and full-weight checkpoints of hybrid linear-attention models (Qwen3.5/3.6) wrote every layer back as `full_attention`; they now keep the names `config.json` had. ([#403](https://github.com/invergent-ai/surogate/pull/403))
 - **Chunked SFT steps replay each chunk's own routing rows.** With routing replay set and `sequence_chunks > 1`, `step` and `validate` replayed the first chunk's rows for every chunk. `train_step_graphed` and the dispatch-PP multi-GPU forward and train step now refuse replay. ([#407](https://github.com/invergent-ai/surogate/pull/407))
