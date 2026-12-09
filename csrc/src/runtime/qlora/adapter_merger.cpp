@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <utility>
 
 #include <cuda_bf16.h>
 #include <fmt/format.h>
@@ -190,7 +191,20 @@ void AdapterMerger::merge_component(const std::string& hf_base_name,
                                     long component_rows,
                                     cudaStream_t stream) {
     auto target_it = mAdapterTargets.find(hf_base_name);
-    if (target_it == mAdapterTargets.end()) return;
+    if (target_it == mAdapterTargets.end()) {
+        // The shared expert is `shared_experts` in the trainer's adapters (and in DeepSeek / GLM checkpoints) but
+        // `shared_expert` in Qwen2/3-MoE-style checkpoints (Qwen3-Next, Qwen3.5/3.6-MoE, Qwen4): try the other name.
+        for (const auto& [from, to] : {std::pair<std::string, std::string>{".shared_expert.", ".shared_experts."},
+                                       std::pair<std::string, std::string>{".shared_experts.", ".shared_expert."}}) {
+            const auto pos = hf_base_name.find(from);
+            if (pos == std::string::npos) continue;
+            std::string alias = hf_base_name;
+            alias.replace(pos, from.size(), to);
+            target_it = mAdapterTargets.find(alias);
+            if (target_it != mAdapterTargets.end()) break;
+        }
+        if (target_it == mAdapterTargets.end()) return;
+    }
 
     const auto& pair = target_it->second;
 

@@ -201,6 +201,19 @@ void DslModel::load_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
         import_adapter(adapter_file.string(), comm);
     }
 
+    if (mLoRAWeights && mLoRAWeights->shared_gate_filled()) {
+        // A checkpoint from before the shared expert's gate_proj took an adapter: its optimizer state has no moments
+        // for that adapter, so it cannot be laid onto this one. The adapter itself was restored (the new shared gate
+        // starts fresh with B = 0); Adam restarts fresh, as for EP-sharded experts below.
+        if (comm.rank() == 0) {
+            fprintf(stderr,
+                    "[lora] checkpoint '%s' predates the shared-expert gate_proj adapter: skipping optimizer state "
+                    "restore (optimizer restarts fresh)\n",
+                    checkpoint_dir.c_str());
+        }
+        return;
+    }
+
     if (mLoRAWeights && mLoRAWeights->has_ep_local_grouped()) {
         // Expert adapters (and their optimizer moments) are EP-sharded per rank,
         // but the optimizer state file holds only rank 0's flat blob — loading it

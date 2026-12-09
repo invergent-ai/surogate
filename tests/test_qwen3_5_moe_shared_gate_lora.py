@@ -260,7 +260,8 @@ def test_expert_rank_shapes_export_and_scale(fixture_dir, tmp_path):
 
 @pytest.mark.gpu
 def test_adapter_without_shared_gate_imports_unchanged(fixture_dir, tmp_path):
-    """An adapter exported before the shared gate pair existed imports; its function is unchanged (fresh gate, B = 0)."""
+    """An adapter exported before the shared gate pair existed imports with that adapter reset (fresh A, B = 0), even
+    over a trainer whose shared gate was nonzero: its function is the adapter's own, with no shared-gate delta."""
     from safetensors.torch import save_file
 
     x, y = _tokens()
@@ -268,13 +269,15 @@ def test_adapter_without_shared_gate_imports_unchanged(fixture_dir, tmp_path):
     tr = _trainer(fixture_dir)
     init, _ = _export(tr, fixture_dir, tmp_path / "init")
     g = torch.Generator().manual_seed(20261211)
-    full = {k: (torch.zeros_like(v) if SHARED_GATE.search(k) and ".lora_B." in k
-                else (torch.randn(v.shape, generator=g) * (0.05 if ".lora_A." in k else 0.02)).to(v.dtype))
+    full = {k: (torch.randn(v.shape, generator=g) * (0.05 if ".lora_A." in k else 0.02)).to(v.dtype)
             for k, v in sorted(init.items())}
+    zero_gate = {k: (torch.zeros_like(v) if SHARED_GATE.search(k) and ".lora_B." in k else v) for k, v in full.items()}
     old = {k: v for k, v in full.items() if not SHARED_GATE.search(k)}
     assert len(old) == len(full) - 2 * TEXT["num_hidden_layers"]
-    save_file(full, str(tmp_path / "full.safetensors"))
-    save_file(old, str(tmp_path / "old.safetensors"))
+    for name, tensors in (("full", full), ("zero_gate", zero_gate), ("old", old)):
+        save_file(tensors, str(tmp_path / f"{name}.safetensors"))
+    tr.import_adapter(str(tmp_path / "zero_gate.safetensors"))
+    lp_ref = tr.compute_logprobs(x, y, use_lora=True)[0][valid]
     tr.import_adapter(str(tmp_path / "full.safetensors"))
     lp_full = tr.compute_logprobs(x, y, use_lora=True)[0][valid]
     tr.import_adapter(str(tmp_path / "old.safetensors"))
@@ -282,9 +285,69 @@ def test_adapter_without_shared_gate_imports_unchanged(fixture_dir, tmp_path):
     back, _ = _export(tr, fixture_dir, tmp_path / "back")
     del tr
     torch.cuda.empty_cache()
-    assert np.array_equal(lp_full, lp_old), float(np.abs(lp_full - lp_old).max())
+    assert not np.array_equal(lp_full, lp_ref), "the nonzero shared gate must change the log-probs"
+    assert np.array_equal(lp_old, lp_ref), float(np.abs(lp_old - lp_ref).max())
     for k in back:
         if SHARED_GATE.search(k) and ".lora_B." in k:
             assert float(back[k].abs().max()) == 0.0, k
-        elif not SHARED_GATE.search(k):
+        elif SHARED_GATE.search(k):
+            assert not torch.equal(back[k], full[k]), f"{k}: the shared gate's A was not reset"
+        else:
             assert torch.equal(back[k], old[k]), k
+
+
+@pytest.mark.gpu
+def test_half_a_shared_gate_pair_is_refused(fixture_dir, tmp_path):
+    from safetensors.torch import save_file
+
+    tr = _trainer(fixture_dir)
+    init, _ = _export(tr, fixture_dir, tmp_path / "init")
+    half = {k: v for k, v in init.items() if not (SHARED_GATE.search(k) and ".lora_A." in k)}
+    save_file(half, str(tmp_path / "half.safetensors"))
+    with pytest.raises(Exception, match="lacks"):
+        tr.import_adapter(str(tmp_path / "half.safetensors"))
+    del tr
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.gpu
+def test_checkpoint_without_shared_gate_resumes(fixture_dir, tmp_path, capfd):
+    """A checkpoint from before the shared gate adapter: its adapter has no shared gate pair and its optimizer state
+    covers fewer parameters. It resumes: the adapter loads (fresh shared gate), the optimizer state is skipped."""
+    from safetensors.torch import load_file, save_file
+    from surogate import _surogate as sg
+
+    x, y = _tokens()
+    opt = sg.OptimizerConfig(optimizer="adamw_8bit", learning_rate=1e-4)
+    tr = _trainer(fixture_dir)
+    tr.step(x, y)
+    tr.update_with_config(opt, 0)
+    ckpt = tmp_path / "ckpt"
+    tr.save_checkpoint(str(ckpt), 1)
+    del tr
+    torch.cuda.empty_cache()
+    step_dir = next(p for p in ckpt.rglob("adapter_model.safetensors")).parent
+    adapter = load_file(str(step_dir / "adapter_model.safetensors"))
+    gate = {k: v for k, v in adapter.items() if SHARED_GATE.search(k)}
+    assert len(gate) == 2 * TEXT["num_hidden_layers"]
+    save_file({k: v for k, v in adapter.items() if k not in gate}, str(step_dir / "adapter_model.safetensors"))
+    meta_path = step_dir / "lora_optimizer.json"
+    meta = json.loads(meta_path.read_text())
+    meta["total_params"] -= sum(v.numel() for v in gate.values())
+    meta["num_tensors"] -= len(gate)
+    meta_path.write_text(json.dumps(meta))
+    capfd.readouterr()
+    tr = _trainer(fixture_dir)
+    tr.load_checkpoint(str(ckpt), 1)
+    err = capfd.readouterr().err
+    assert "predates the shared-expert gate_proj adapter" in err, err[-2000:]
+    back, _ = _export(tr, fixture_dir, tmp_path / "back")
+    tr.step(x, y)
+    tr.update_with_config(opt, 1)
+    del tr
+    torch.cuda.empty_cache()
+    for k, v in back.items():
+        if SHARED_GATE.search(k) and ".lora_B." in k:
+            assert float(v.abs().max()) == 0.0, k
+        elif not SHARED_GATE.search(k):
+            assert torch.equal(v, adapter[k]), k

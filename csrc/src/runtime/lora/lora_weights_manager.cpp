@@ -506,17 +506,27 @@ void ModularLoRAWeightsManager::import_from_file(const std::string& file_name, N
             if (!present.contains(name)) missing.push_back(std::move(name));
         });
         // Adapters exported before the shared expert's gate_proj took an adapter carry its up / down only. Such an
-        // adapter keeps its function exactly: the missing shared gate starts as a fresh one (A as random_init,
-        // B = 0, so its delta is zero), and only these names may be absent.
+        // adapter keeps its function exactly: the missing shared gate starts as a fresh one (A ~ N(0, 1/(3C)) from
+        // seed 0, the same on every rank; B = 0, so its delta is zero). Only these names may be absent, and only as
+        // whole pairs: a file with one half of a pair is refused below like any other missing tensor.
         const bool only_shared_gate =
-            !missing.empty() && std::all_of(missing.begin(), missing.end(), [](const std::string& n) {
-                return n.find(".mlp.shared_experts.gate_proj.lora_") != std::string::npos;
+            !missing.empty() && std::all_of(missing.begin(), missing.end(), [&](const std::string& n) {
+                if (n.find(".mlp.shared_experts.gate_proj.lora_") == std::string::npos) return false;
+                std::string other = n;
+                const auto a = other.find(".lora_A.");
+                const auto b = other.find(".lora_B.");
+                if (a != std::string::npos) other.replace(a, 8, ".lora_B.");
+                else if (b != std::string::npos) other.replace(b, 8, ".lora_A.");
+                else return false;
+                return !present.contains(other);
             });
+        mSharedGateFilled = only_shared_gate;
         if (only_shared_gate) {
-            std::fprintf(stderr,
-                         "[LoRA] adapter '%s' has no shared-expert gate_proj adapter (%zu tensors, exported before "
-                         "it existed): starting it fresh (B = 0, the adapter's function unchanged)\n",
-                         file_name.c_str(), missing.size());
+            if (mConfig.shard_idx == 0)
+                std::fprintf(stderr,
+                             "[LoRA] adapter '%s' has no shared-expert gate_proj adapter (%zu tensors, exported before "
+                             "it existed): starting it fresh (B = 0, the adapter's function unchanged)\n",
+                             file_name.c_str(), missing.size());
             const int C = mConfig.hidden_size;
             const float std_a = 1.0f / std::sqrt(3.0f * static_cast<float>(C));
             for (int l = 0; l < static_cast<int>(mMaster.blocks.size()); ++l) {

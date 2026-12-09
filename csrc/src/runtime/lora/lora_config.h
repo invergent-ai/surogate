@@ -5,7 +5,6 @@
 #ifndef SUROGATE_SRC_MODULES_LORA_LORA_CONFIG_H
 #define SUROGATE_SRC_MODULES_LORA_LORA_CONFIG_H
 
-#include <algorithm>
 #include <cmath>
 #include <set>
 #include <string>
@@ -109,11 +108,6 @@ struct ModularLoRAConfig {
     [[nodiscard]] float expert_scaling() const {
         const float r = static_cast<float>(routed_expert_rank());
         return use_rs_lora ? alpha / std::sqrt(r) : alpha / r;
-    }
-
-    /// Largest rank any target uses (sizes shared low-rank scratch).
-    [[nodiscard]] int max_rank() const {
-        return std::max(rank, routed_expert_rank());
     }
 
     /**

@@ -169,6 +169,10 @@ public:
     }
 
     /// LoRA scaling factor of the routed-expert adapters (alpha over the routed-expert rank).
+    /// The last import_from_file found no shared-expert gate_proj adapter (an adapter exported before it existed) and
+    /// started that adapter fresh.
+    [[nodiscard]] bool shared_gate_filled() const { return mSharedGateFilled; }
+
     [[nodiscard]] float expert_scaling() const {
         return mConfig.lora_config.expert_scaling();
     }
@@ -243,6 +247,7 @@ public:
 private:
     Config mConfig;
     TensorAllocator* mAllocator;
+    bool mSharedGateFilled = false;
 
     // EP export staging: grouped adapters all-gathered across ranks and staged
     // into HOST buffers (device temps are per-layer and freed immediately).

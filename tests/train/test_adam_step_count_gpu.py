@@ -73,7 +73,7 @@ def make_model(root):
                 prefix = f"base_model.model.model.layers.{l}.mlp.experts.{e}.{name}"
                 tensors[f"{prefix}.lora_A.weight"] = rng.normal(0, 0.02, (RANK, ain)).astype(np.float32)
                 tensors[f"{prefix}.lora_B.weight"] = rng.normal(0, 0.002, (bout, RANK)).astype(np.float32)
-        for name, ain, bout in (("up_proj", C, M), ("down_proj", M, C)):
+        for name, ain, bout in (("gate_proj", C, M), ("up_proj", C, M), ("down_proj", M, C)):
             prefix = f"base_model.model.model.layers.{l}.mlp.shared_experts.{name}"
             tensors[f"{prefix}.lora_A.weight"] = rng.normal(0, 0.02, (RANK, ain)).astype(np.float32)
             tensors[f"{prefix}.lora_B.weight"] = rng.normal(0, 0.002, (bout, RANK)).astype(np.float32)
