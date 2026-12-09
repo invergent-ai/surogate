@@ -256,13 +256,14 @@ def setup(trainer, rank: int, size: int, host: str, port: int, *, config_fingerp
 
 
 def _build_digest() -> str:
-    """sha256 (16 hex) of the native modules of this surogate package (the binding and its common library)."""
+    """sha256 (16 hex) of this module and of the native modules of this surogate package (the binding and its common
+    library)."""
     import glob
 
     from surogate import _surogate
 
     here = os.path.dirname(os.path.realpath(_surogate.__file__))
-    files = {os.path.realpath(_surogate.__file__)}
+    files = {os.path.realpath(_surogate.__file__), os.path.realpath(__file__)}
     pkg = os.path.dirname(os.path.abspath(_surogate.__file__))
     for d in {here, pkg}:
         files.update(os.path.realpath(f) for f in glob.glob(os.path.join(d, "libsurogate-common.so*")))

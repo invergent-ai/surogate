@@ -12,8 +12,8 @@ while both trainers stay usable, and a stalled pipeline makes the other time out
 Four shapes: one GPU per pipeline (replicated adapters: the master GPU's gradients are summed), two GPUs per pipeline
 with stage-local adapters (every GPU sums its own stage's gradients with its pair), two GPUs per pipeline with
 replicated adapters (GPU 0 collects every stage's gradients, sums them with its pair and broadcasts the update), and
-four GPUs per pipeline with stage-local adapters (the pipelines sit on different PCIe placements, so a reduction whose
-order followed the topology would show up as pipelines that are not bitwise equal).
+four GPUs per pipeline with stage-local adapters (more than two terms in the clip norm's sum; on one host the two
+pipelines may still get the same ring order, so the cross-host case is covered by the two-host run, not here).
 """
 
 import json
@@ -52,10 +52,15 @@ def _ports(n):
     import random
 
     lo, _ = (int(x) for x in Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    top = min(lo, 32768)
+    if top - 20000 < 1000:
+        pytest.skip(f"no room below the ephemeral port range (it starts at {lo}) for this test's rendezvous ports")
     rng = random.Random()
     out = []
-    while len(out) < n:
-        p = rng.randrange(20000, max(20001, min(lo, 32768)))
+    for _ in range(100 * n):
+        if len(out) == n:
+            break
+        p = rng.randrange(20000, top)
         if p in out:
             continue
         with socket.socket() as s:
@@ -64,6 +69,7 @@ def _ports(n):
             except OSError:
                 continue
         out.append(p)
+    assert len(out) == n, f"no {n} free ports in 20000..{top}"
     return out
 
 

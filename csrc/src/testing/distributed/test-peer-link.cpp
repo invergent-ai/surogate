@@ -99,6 +99,13 @@ TEST_CASE("PeerLink descriptors are not kept by a forked child", "[dpp_dp][peer_
     ::close(a[1]);
 }
 
+TEST_CASE("PeerLink closes the valid descriptors when one is invalid", "[dpp_dp][peer_link]") {
+    auto a = socket_pair();
+    CHECK_THROWS(PeerLink({a[0], -1}));
+    PeerLink other_end({a[1]});
+    CHECK_FALSE(other_end.alive());  // a[0] was closed: the peer is not left waiting on it
+}
+
 TEST_CASE("PeerLink without connections is always alive", "[dpp_dp][peer_link]") {
     PeerLink none({});
     CHECK(none.alive());

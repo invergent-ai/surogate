@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -231,6 +232,10 @@ void MultiGPUPyTrainer::dispatch_pp_dp_init(const std::vector<std::string>& nccl
     mDppDpSeq = 0;
     const char* fault = std::getenv("SUROGATE_DPP_DP_TEST_FAULT");
     mDppDpTestFault = fault ? fault : "";
+    if (!mDppDpTestFault.empty()) {
+        std::fprintf(stderr, "dispatch_pp_dp_init: TEST FAULT HOOK ON (SUROGATE_DPP_DP_TEST_FAULT=%s): applies will fail\n",
+                     mDppDpTestFault.c_str());
+    }
     mDppDpRank = rank;
     mDppDpSize = size;
     mDppDpBarrierTimeoutS = barrier_timeout_s >= 0.0 ? barrier_timeout_s : 4.0 * std::max(0.0, timeout_s);

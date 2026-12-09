@@ -81,13 +81,14 @@ std::set<PeerLink*>& link_registry() {
 void register_fork_handlers_once() {
     static std::once_flag once;
     std::call_once(once, [] {
-        pthread_atfork([] { link_registry_mutex().lock(); },
+        const int rc = pthread_atfork([] { link_registry_mutex().lock(); },
                        [] { link_registry_mutex().unlock(); },
                        [] {
                            for (PeerLink* l : link_registry())
                                l->forget_in_child();
                            link_registry_mutex().unlock();
                        });
+        if (rc != 0) throw std::runtime_error("PeerLink: pthread_atfork failed");
     });
 }
 
@@ -101,9 +102,14 @@ PeerLink::PeerLink(std::vector<int> fds) : mFds(std::move(fds)) {
             throw std::invalid_argument("PeerLink: invalid socket descriptor");
         }
     }
-    register_fork_handlers_once();
-    std::lock_guard<std::mutex> lock(link_registry_mutex());
-    link_registry().insert(this);
+    try {
+        register_fork_handlers_once();
+        std::lock_guard<std::mutex> lock(link_registry_mutex());
+        link_registry().insert(this);
+    } catch (...) {
+        close_all();  // the destructor does not run for a throwing constructor
+        throw;
+    }
 }
 
 PeerLink::~PeerLink() {
