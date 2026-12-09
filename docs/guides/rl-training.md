@@ -208,33 +208,49 @@ Each training step does the following:
 
 2. **Pack and receive the batch**: the packer (on master) turns the orchestrator's `TrainingBatch` into packed `MicroBatch` sequences, which the data loader delivers as numpy arrays.
 
-3. **For each micro-batch** (gradient accumulation):
-    - `compute_logprobs()` computes log-probabilities under the current policy
-    - `compute_grpo_per_token_grads()` computes per-token gradient multipliers using the GRPO loss formula
-    - `step_with_custom_loss()` performs the forward + backward pass with GRPO gradient seeding
+3. **For each micro-batch** (gradient accumulation): `step_grpo_native()` runs the forward pass, computes each
+   token's GRPO gradient on the GPU from the forward's log-probs (the formula below), and runs the backward pass
+   seeded with it. Under [dispatch-PP](dispatch-pp.md#grpo-steps) and with `turn_diagnostics` on, the trainer scores
+   the rows first and computes the same gradients in Python (`surogate.grpo.loss.compute_grpo_per_token_grads`).
 
 4. **Optimizer step**: updates the LoRA adapter weights with the configured optimizer and learning rate schedule.
 
 ### GRPO loss formula
 
-The GRPO loss for each token is:
+For the default `variant: ipo`, every completion token `t` (a token in the loss mask) gets:
 
 ```
-loss = -(coeff * trainer_logprobs)[keep_mask].sum()
+log_ratio[t] = trainer_logprob[t] - inference_logprob[t]
+ratio[t]     = exp(log_ratio[t])
+A[t]         = adv_tau * advantage[t]
+               + teacher_tau * (teacher_logprob[t] - trainer_logprob[t])   # only with teacher log-probs
+keep[t]      = not (p_trainer[t] - p_inference[t] > ipo_mask_high
+                    or p_inference[t] - p_trainer[t] > ipo_mask_low)       # p = exp(logprob)
 
-where:
-  log_ratio = trainer_logprobs - inference_logprobs
-  importance_ratio = exp(log_ratio)
-  coeff = importance_ratio * (adv_tau * advantages - kl_tau * log_ratio)
+loss = (1 / loss_scale) * sum over t of [ -keep[t] * A[t] * ratio[t] + kl_tau * log_ratio[t]^2 ]
 ```
 
-The coefficient is treated as a constant (detached) during backpropagation, so the per-token gradient is:
+The trainer does not differentiate this loss through an autograd graph. It seeds each token's backward with its
+gradient with respect to the token's loss, `-log p`, that is `-dL/dtrainer_logprob[t]`:
 
 ```
-grad[t] = -coeff[t] * keep_mask[t] / loss_scale
+seed[t] = ( keep[t] * A[t] * min(ratio[t], ratio_clip) - 2 * kl_tau * log_ratio[t] ) / loss_scale
 ```
 
-A token is masked (left out) when the trainer's probability for it differs from the rollout engine's by more than `ipo_mask_high` (above) or `ipo_mask_low` (below). The ratio in `coeff` is capped at `ratio_clip`.
+- **Sign.** A positive seed raises the token's log-prob; a negative one lowers it.
+- **Policy term.** `A[t]` is a constant (the teacher term included). The ratio's weight is capped at `ratio_clip`
+  (e² by default): above the cap the seed stays `A[t] * ratio_clip`.
+- **KL term.** `-2 * kl_tau * log_ratio[t]` is the seed of the penalty `kl_tau * log_ratio[t]^2`. It applies to every
+  completion token, masked ones included, and is not multiplied by the ratio.
+- **Mask.** A token is masked (`keep[t] = 0`) when the trainer's probability for it differs from the rollout
+  engine's by more than `ipo_mask_high` (above) or `ipo_mask_low` (below). A masked token keeps only the KL term.
+- **`loss_scale`** is the number of completion tokens in the whole optimizer step, over all its micro-batches (at
+  least 1). Prompt and padding tokens get a seed of 0.
+
+`variant: cispo` is the same seed with masks wider than any probability difference (`ipo_mask_low` and
+`ipo_mask_high` set to 2) and `kl_tau: 0`, so every completion token gets `A[t] * min(ratio[t], ratio_clip) /
+loss_scale`. `variant: gspo` uses one ratio per sequence and divides by the step's trial count instead; see
+[GSPO](#gspo-one-ratio-per-sequence).
 
 ## Asynchronous Off-Policy training
 
@@ -268,7 +284,7 @@ waiting on that broadcast.
 
 ### Loss objective
 
-The loss is a token-level variant of the [AIPO objective](https://arxiv.org/abs/2505.24034) (introduced in Llama-RL), without the entropy and KL terms. For $N$ prompts, each with a group of $G$ rollouts:
+The policy term is a token-level variant of the [AIPO objective](https://arxiv.org/abs/2505.24034) (introduced in Llama-RL), without its entropy term. The `ipo` variant adds the `kl_tau` penalty of the [GRPO loss formula](#grpo-loss-formula). For $N$ prompts, each with a group of $G$ rollouts:
 
 $$
 \mathcal{J}(\theta)
