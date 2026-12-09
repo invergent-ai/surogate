@@ -173,6 +173,30 @@ def test_value_loss_gradient_and_clip():
     assert r.grad[0] == pytest.approx(2.0) and r.loss == pytest.approx(1.0)
 
 
+def test_policy_dloss_is_the_cross_entropy_seed():
+    # The trainer's custom_dloss in cross-entropy mode is the gradient with respect to each token's loss, -log p
+    # (surogate/grpo/loss.py seeds the same way). A positive advantage must give a positive seed (the step then raises
+    # the token's log-prob), a negative advantage a negative one; dloss is -grad everywhere, clipped tokens 0.
+    old = np.zeros(5)
+    logp = np.log(np.array([1.0, 1.0, 0.5, 7.0, 1.2]))
+    adv = np.array([1.5, -2.0, -1.0, 1.0, 0.5])
+    w = np.array([0.2, 0.2, 0.2, 0.2, 0.2])
+    res = ppo_policy_loss(logp, old, adv, w, 0.3, 5.0)
+    np.testing.assert_array_equal(res.dloss, -res.grad)
+    assert res.dloss[0] > 0 and res.dloss[4] > 0  # A > 0, inside the clip range
+    assert res.dloss[1] < 0  # A < 0, inside
+    assert res.dloss[2] == 0 and res.dloss[3] == 0  # clipped: no gradient
+    # at ratio 1 the seed is the GRPO seed of the unclipped surrogate: weight * advantage
+    assert res.dloss[0] == pytest.approx(0.2 * 1.5)
+
+
+def test_value_dloss_is_dL_dv():
+    # Value-head mode seeds dL/dv directly: a value below its return gets a negative seed (the step raises it).
+    res = value_loss(np.array([0.0, 2.0]), np.array([0.0, 2.0]), np.array([1.0, 1.0]), np.array([0.5, 0.5]), 4.0)
+    np.testing.assert_array_equal(res.dloss, res.grad)
+    assert res.dloss[0] == pytest.approx(-1.0) and res.dloss[1] == pytest.approx(1.0)
+
+
 def test_explained_variance():
     r = np.array([1.0, 2.0, 3.0, 4.0])
     assert explained_variance(r, r, np.ones(4)) == pytest.approx(1.0)

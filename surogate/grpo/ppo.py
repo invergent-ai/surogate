@@ -4,6 +4,13 @@ gradients, the per-rollout token-mean reduction, and the scalar value head's own
 The trainer computes log-probs (actor) or values (critic, `set_value_head`) per token and takes per-token gradients
 of the loss back through `custom_dloss`. Everything here is host-side numpy on those per-token arrays.
 
+What `custom_dloss` takes differs by mode, and `TokenLoss.dloss` is always that array:
+  * actor (cross-entropy mode): the gradient with respect to each token's loss, -log p. A loss written in log-probs
+    passes dloss = -dL/dlogp, so a positive advantage gives a positive dloss and the step raises that token's log-prob.
+  * critic (value-head mode): the gradient with respect to each token's value, dloss = dL/dv.
+`TokenLoss.grad` is the plain derivative of the reduced loss with respect to the function's input (dL/dlogp for
+`ppo_policy_loss`, dL/dv for `value_loss`); pass `dloss`, not `grad`, to the trainer.
+
 Conventions:
   * Arrays are per sample, aligned with the trainer's targets: position t holds the log-prob / value of the token
     that target[t] names (the value of a token is the critic's output on the hidden state that predicts it).
@@ -136,11 +143,14 @@ def tb_gae(
 
 @dataclass
 class TokenLoss:
-    """A reduced loss, its per-token gradient (what custom_dloss takes) and a clip fraction (weighted like the loss)."""
+    """A reduced loss, its per-token derivative with respect to the function's input (`grad`: dL/dlogp or dL/dv), the
+    trainer's per-token seed (`dloss`: what `custom_dloss` takes, see the module notes) and a clip fraction (weighted
+    like the loss)."""
 
     loss: float
     grad: np.ndarray
     clipfrac: float
+    dloss: np.ndarray
 
 
 def _max_grad(a: np.ndarray, b: np.ndarray, da: np.ndarray, db: np.ndarray) -> np.ndarray:
@@ -159,7 +169,8 @@ def ppo_policy_loss(
     """Clipped surrogate, asymmetric clip, no dual clip:
         ratio = exp(logp - old_logp)
         l = max(-ratio * A, -clamp(ratio, 1 - eps_clip, 1 + eps_clip_high) * A)
-    reduced as sum(weights * l). Returns dL/dlogp per token (clamp passes its gradient inside the closed range)."""
+    reduced as sum(weights * l). grad = dL/dlogp per token (clamp passes its gradient inside the closed range);
+    dloss = -grad, the cross-entropy-mode seed (the trainer differentiates the token loss -logp)."""
     logp = np.asarray(logp, dtype=np.float64)
     old = np.asarray(old_logp, dtype=np.float64)
     adv = np.asarray(advantages, dtype=np.float64)
@@ -175,7 +186,8 @@ def ppo_policy_loss(
     loss = np.maximum(l1, l2)
     g = _max_grad(l1, l2, d1, d2)
     clipfrac = (l2 > l1).astype(np.float64)
-    return TokenLoss(float((w * loss).sum()), (w * g).astype(np.float32), float((w * clipfrac).sum()))
+    grad = (w * g).astype(np.float32)
+    return TokenLoss(float((w * loss).sum()), grad, float((w * clipfrac).sum()), dloss=-grad)
 
 
 def value_loss(
@@ -188,7 +200,8 @@ def value_loss(
     """Clipped value loss, no 1/2 factor:
         v_c = old + clamp(v - old, -value_clip, value_clip)
         l = max((v_c - R)^2, (v - R)^2)
-    reduced as sum(weights * l). Returns dL/dv per token; clipfrac counts |v - old| > value_clip."""
+    reduced as sum(weights * l). grad = dL/dv per token, and dloss = grad (value-head mode seeds dL/dv); clipfrac
+    counts |v - old| > value_clip."""
     v = np.asarray(values, dtype=np.float64)
     old = np.asarray(old_values, dtype=np.float64)
     ret = np.asarray(returns, dtype=np.float64)
@@ -203,7 +216,8 @@ def value_loss(
     loss = np.maximum(s1, s2)
     g = _max_grad(s1, s2, d1, d2)
     clipfrac = (np.abs(diff) > value_clip).astype(np.float64)
-    return TokenLoss(float((w * loss).sum()), (w * g).astype(np.float32), float((w * clipfrac).sum()))
+    grad = (w * g).astype(np.float32)
+    return TokenLoss(float((w * loss).sum()), grad, float((w * clipfrac).sum()), dloss=grad)
 
 
 def explained_variance(values: np.ndarray, returns: np.ndarray, mask: np.ndarray) -> float:
