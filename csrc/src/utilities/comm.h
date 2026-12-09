@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -27,6 +28,34 @@ namespace surogate {
 /// checkpoint I/O) tick this so healthy long work is not poked.
 void tick_watchdog_heartbeat();
 std::size_t watchdog_heartbeat();
+
+/// Stall diagnostics for the worker threads (dispatch-PP and the other multi-GPU passes). Each worker publishes
+/// what it is doing: a phase, the stage / unit / window it works on, its thread id and when the phase began. A
+/// watchdog that sees no progress prints the table (dump_worker_phases) and asks every worker for a native backtrace
+/// (request_worker_backtraces, then a SIGUSR2 poke: the poke handler writes the backtrace of the thread it lands on).
+enum class WorkerPhase : int {
+    Idle = 0,
+    LogprobUnit,
+    ForwardUnit,
+    BackwardUnit,
+    BackwardReforward,
+    SnapshotSave,
+    SnapshotRestore,
+    Count
+};
+constexpr int kMaxPhaseWorkers = 64;
+const char* worker_phase_name(WorkerPhase phase);
+/// Records worker `worker`'s current phase (worker = GPU index; ignored outside [0, kMaxPhaseWorkers)).
+void set_worker_phase(int worker, WorkerPhase phase, int stage = -1, int unit = -1, int window = -1);
+/// Seconds since the oldest non-idle worker entered its phase (0 when every worker is idle).
+double oldest_worker_phase_age();
+/// Writes one line per worker that ever reported (phase, stage, unit, window, thread id, age) to `out`.
+void dump_worker_phases(std::FILE* out, const char* why);
+/// The next SIGUSR2 each poked thread receives writes that thread's backtrace to stderr (once per request).
+void request_worker_backtraces();
+/// Installs the SIGUSR2 handler the pokes use: no SA_RESTART (a blocking call returns EINTR and re-checks its
+/// condition), and the backtrace dump while a request is pending. Idempotent.
+void install_poke_handler();
 }  // namespace surogate
 
 struct Tensor;

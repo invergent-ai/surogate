@@ -696,6 +696,12 @@ private:
     // Rethrow a crashed worker's own exception (once); afterwards a generic "defunct" error.
     [[noreturn]] void rethrow_worker_crash();
     void wait_gpu(int gpu);
+    // Stall diagnostics for the waiting loops of run_work / wait_gpu (comm.h WorkerPhase): print the worker phase table
+    // and ask every worker for a native backtrace, at most once per SUROGATE_DPP_STALL_DUMP_S (default 300 s) unless
+    // `force`. Called on a 45 s no-progress window and when one worker stays in one phase longer than that interval.
+    void diagnose_stall(const char* why, bool force);
+    void check_long_phase(std::chrono::steady_clock::time_point& last_check);
+    std::chrono::steady_clock::time_point mLastStallDump{};
 
     std::function<void(sThreadContext& ctx)> fetch_work(sThreadContext& ctx);
     void run_work(std::function<void(sThreadContext& ctx)> work, int idx = -1);

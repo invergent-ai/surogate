@@ -2220,6 +2220,7 @@ void MultiGPUPyTrainer::dispatch_async(std::function<void(sThreadContext& ctx)> 
 void MultiGPUPyTrainer::wait_gpu(int gpu) {
     const auto g = static_cast<std::size_t>(gpu);
     auto last_progress = std::chrono::steady_clock::now();
+    auto last_phase_check = last_progress;
     std::size_t last_done = static_cast<std::size_t>(mCtxDone[g].load(std::memory_order_acquire)) +
                             ::surogate::watchdog_heartbeat();
     while (mCtxDone[g].load(std::memory_order_acquire) < mCtxPending[g].load(std::memory_order_acquire)) {
@@ -2255,10 +2256,45 @@ void MultiGPUPyTrainer::wait_gpu(int gpu) {
                     "(lost-wakeup recovery)\n",
                     gpu);
             fflush(stderr);
+            diagnose_stall("no progress for 45s", /*force=*/false);
             mThreads->poke_workers();
             last_progress = std::chrono::steady_clock::now();
         }
+        check_long_phase(last_phase_check);
         std::this_thread::yield();
+    }
+}
+
+void MultiGPUPyTrainer::diagnose_stall(const char* why, bool force) {
+    static const double interval = [] {
+        const char* env = std::getenv("SUROGATE_DPP_STALL_DUMP_S");
+        const double v = env ? std::atof(env) : 300.0;
+        return v > 0.0 ? v : 300.0;
+    }();
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && mLastStallDump.time_since_epoch().count() != 0 &&
+        std::chrono::duration<double>(now - mLastStallDump).count() < interval)
+        return;
+    mLastStallDump = now;
+    ::surogate::dump_worker_phases(stderr, why);
+    // The next poke makes every worker write its backtrace (comm.cpp poke handler).
+    ::surogate::request_worker_backtraces();
+}
+
+void MultiGPUPyTrainer::check_long_phase(std::chrono::steady_clock::time_point& last_check) {
+    static const double interval = [] {
+        const char* env = std::getenv("SUROGATE_DPP_STALL_DUMP_S");
+        const double v = env ? std::atof(env) : 300.0;
+        return v > 0.0 ? v : 300.0;
+    }();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_check < std::chrono::seconds(5)) return;
+    last_check = now;
+    // A worker in one phase this long while the others may still tick the heartbeat: the no-progress window above
+    // never opens, so dump here (a stuck stage-unit, a snapshot copy, a re-forward that does not end).
+    if (::surogate::oldest_worker_phase_age() > interval) {
+        diagnose_stall("a worker has been in one phase longer than SUROGATE_DPP_STALL_DUMP_S", /*force=*/false);
+        mThreads->poke_workers();
     }
 }
 
@@ -2303,6 +2339,7 @@ void MultiGPUPyTrainer::run_work(std::function<void(sThreadContext& ctx)> work, 
     }
 
     auto last_progress = std::chrono::steady_clock::now();
+    auto last_phase_check = last_progress;
     std::size_t last_done = mWorkDone.load() + ::surogate::watchdog_heartbeat();
     while (mWorkDone.load() < mContexts.size()) {
         if (mThreads->has_exception()) {
@@ -2332,9 +2369,11 @@ void MultiGPUPyTrainer::run_work(std::function<void(sThreadContext& ctx)> work, 
         } else if (std::chrono::steady_clock::now() - last_progress > std::chrono::seconds(45)) {
             fprintf(stderr, "MultiGPUPyTrainer: no worker progress for 45s; poking workers (lost-wakeup recovery)\n");
             fflush(stderr);
+            diagnose_stall("no progress for 45s", /*force=*/false);
             mThreads->poke_workers();
             last_progress = std::chrono::steady_clock::now();
         }
+        check_long_phase(last_phase_check);
         std::this_thread::yield();
     }
 }
@@ -3382,6 +3421,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                     const int u = (*orderp)[k];
                     const int m = u / C;
                     const int c = u % C;
+                    ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::LogprobUnit, s, u, c);
                     {
                         const std::size_t window =
                             static_cast<std::size_t>(m) * mb_stride + static_cast<std::size_t>(c) * T;
@@ -3430,13 +3470,20 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                         // One stage-unit done: progress for the lost-wakeup watchdog (a whole pass is one work item per GPU and
                         // can run far longer than its 45 s window; without this tick it pokes busy workers on every long pass).
                         ::surogate::tick_watchdog_heartbeat();
+                        // Waiting for the next unit's input is not a phase (the long-phase watchdog ignores idle workers).
+                        ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
                     }
                     const int chunks = (*occ)[static_cast<std::size_t>(m)];
-                    if (keep_chunk_state && chunks > 1 && c == chunks - 1)
+                    if (keep_chunk_state && chunks > 1 && c == chunks - 1) {
+                        ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::SnapshotSave, s,
+                                                     u, c);
                         ge->save_sequence_chunk_state(lo, hi, m, chunks);
+                        ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
+                    }
                 };
                 dpp_run_stages_interleaved(mine, *orderp, /*forward=*/true, ready, run);
                 if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);
+                ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
             },
             g);
     }
@@ -3640,6 +3687,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                                     std::this_thread::yield();
                                 inj = (*up_out)[static_cast<std::size_t>(u)];
                             }
+                            ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::ForwardUnit, s,
+                                                         u, c);
                             (*sin)[static_cast<std::size_t>(u)] = inj;
                             dpp_stage_window(ctx,
                                              inputs + static_cast<std::size_t>(m) * mb_stride +
@@ -3668,9 +3717,12 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                             // One stage-unit done: progress for the lost-wakeup watchdog (a whole pass is one work item per GPU and
                             // can run far longer than its 45 s window; without this tick it pokes busy workers on every long pass).
                             ::surogate::tick_watchdog_heartbeat();
+                            // Waiting for the next unit's input is not a phase (the long-phase watchdog ignores idle workers).
+                            ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
                         }
                     }
                     if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);
+                    ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
                 },
                 s % ngpu);
         }
@@ -3758,6 +3810,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                         const int c = u % C;
                         const int chunks = (*occ)[static_cast<std::size_t>(m)];
                         const std::size_t row = static_cast<std::size_t>(m) * mb_stride;
+                        const int worker = ctx.Communicator->rank();
+                        ::surogate::set_worker_phase(worker, ::surogate::WorkerPhase::BackwardUnit, s, u, c);
                         // The sweep keeps no block output for a boundary read, so no stage base is captured; the
                         // stack is reset to the step base after each window instead (the chunk state lives
                         // outside the stack).
@@ -3769,10 +3823,12 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                             // rebuild it for windows 0 .. chunks-2 (a forward of the stage's blocks only: no head,
                             // no loss). Only the stage's own layers: the GPU may be inside another stage's row.
                             ge->zero_sequence_chunk_dkv(lo, hi);
+                            ::surogate::set_worker_phase(worker, ::surogate::WorkerPhase::SnapshotRestore, s, u, c);
                             const bool restored =
                                 reused && chunks > 1 && ge->restore_sequence_chunk_state(lo, hi, m, chunks);
                             for (int w = 0; !restored && w + 1 < chunks; ++w) {
                                 const int uw = m * C + w;
+                                ::surogate::set_worker_phase(worker, ::surogate::WorkerPhase::BackwardReforward, s, u, w);
                                 // Shared bytes: the window's own backward needs them too.
                                 Boundary finj = (*sin)[static_cast<std::size_t>(uw)];
                                 dpp_stage_window(ctx, inputs + row + static_cast<std::size_t>(w) * T, nullptr, B, T,
@@ -3789,6 +3845,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                                 ge->dispatch_reset_stack();
                                 ge->retire_saved_layers(lo, hi, "sweep", s);
                             }
+                            ::surogate::set_worker_phase(worker, ::surogate::WorkerPhase::BackwardUnit, s, u, c);
                         }
                         const std::size_t window = row + static_cast<std::size_t>(c) * T;
                         Boundary ginj;
@@ -3835,9 +3892,12 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                         // One stage-unit done: progress for the lost-wakeup watchdog (a whole pass is one work item per GPU and
                         // can run far longer than its 45 s window; without this tick it pokes busy workers on every long pass).
                         ::surogate::tick_watchdog_heartbeat();
+                        // Waiting for the next unit's input is not a phase (the long-phase watchdog ignores idle workers).
+                        ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
                     };
                     dpp_run_stages_interleaved(mine, *orderp, /*forward=*/false, ready, run);
                     if (C > 1) ctx.Model->set_sequence_chunk(-1, 0);
+                    ::surogate::set_worker_phase(ctx.Communicator->rank(), ::surogate::WorkerPhase::Idle);
                 },
                 g);
         }

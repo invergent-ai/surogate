@@ -864,6 +864,7 @@ if (BUILD_TESTS OR BUILD_TESTS_INTEGRATION)
         src/testing/distributed/test-nccl.cpp
         src/testing/distributed/test-peer-link.cpp
         src/testing/runtime/test-lora-checkpoint-plan.cpp
+        src/testing/distributed/test-stall-dump.cpp
         src/testing/kernels/test-dpo-dloss.cu
         src/testing/kernels/test-grpo-dloss.cu
         src/testing/kernels/test-candidate-ce.cu

@@ -18,6 +18,9 @@
 #include <future>
 #include <thread>
 #include <barrier>
+#include <execinfo.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <nccl.h>
 #include <fmt/core.h>
@@ -1530,14 +1533,7 @@ public:
         // One-time: install a no-op SIGUSR2 handler WITHOUT SA_RESTART so a
         // poked thread's blocking syscall returns EINTR and re-checks its
         // condition (lost-wakeup recovery).
-        static std::once_flag once;
-        std::call_once(once, [] {
-            struct sigaction sa{};
-            sa.sa_handler = [](int) {};
-            sigemptyset(&sa.sa_mask);
-            sa.sa_flags = 0;  // deliberately no SA_RESTART
-            sigaction(SIGUSR2, &sa, nullptr);
-        });
+        ::surogate::install_poke_handler();
         for (auto& t : mThreads) {
             if (t.joinable()) {
                 pthread_kill(t.native_handle(), SIGUSR2);
@@ -1849,5 +1845,132 @@ void tick_watchdog_heartbeat() {
 }
 std::size_t watchdog_heartbeat() {
     return g_watchdog_heartbeat.load(std::memory_order_relaxed);
+}
+
+namespace {
+struct PhaseSlot {
+    std::atomic<int> phase{-1};  // -1: never reported
+    std::atomic<int> stage{-1};
+    std::atomic<int> unit{-1};
+    std::atomic<int> window{-1};
+    std::atomic<long> tid{0};
+    std::atomic<std::int64_t> since_ns{0};
+    std::atomic<int> answered{0};  // the last backtrace request this worker's thread answered
+};
+PhaseSlot g_phase_slots[kMaxPhaseWorkers];
+// The current backtrace request id (0: none). A worker thread found in the phase table answers each request once even
+// if it is poked repeatedly; a thread not in the table answers every poke while a request is pending.
+std::atomic<int> g_backtrace_request{0};
+
+std::int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Async-signal-safe decimal writer (no stdio, no allocation).
+void write_long(int fd, long v) {
+    char buf[24];
+    int n = 0;
+    const bool neg = v < 0;
+    unsigned long u = neg ? static_cast<unsigned long>(-v) : static_cast<unsigned long>(v);
+    do {
+        buf[n++] = static_cast<char>('0' + u % 10);
+        u /= 10;
+    } while (u != 0 && n < 22);
+    if (neg) buf[n++] = '-';
+    char out[24];
+    for (int i = 0; i < n; ++i) out[i] = buf[n - 1 - i];
+    (void)!::write(fd, out, static_cast<std::size_t>(n));
+}
+
+void poke_handler(int) {
+    // Async-signal-safe only: lock-free atomics, write(2), backtrace (warmed up in install_poke_handler).
+    const int request = g_backtrace_request.load(std::memory_order_acquire);
+    if (request == 0) return;
+    const long tid = static_cast<long>(::syscall(SYS_gettid));
+    for (auto& slot : g_phase_slots) {
+        if (slot.tid.load(std::memory_order_relaxed) == tid) {
+            if (slot.answered.exchange(request, std::memory_order_acq_rel) == request) return;
+            break;
+        }
+    }
+    static const char head[] = "[stall-dump] backtrace of thread ";
+    (void)!::write(2, head, sizeof(head) - 1);
+    write_long(2, tid);
+    (void)!::write(2, ":\n", 2);
+    void* frames[64];
+    const int n = ::backtrace(frames, 64);
+    ::backtrace_symbols_fd(frames, n, 2);
+}
+}  // namespace
+
+const char* worker_phase_name(WorkerPhase phase) {
+    switch (phase) {
+        case WorkerPhase::Idle: return "idle";
+        case WorkerPhase::LogprobUnit: return "logprob-unit";
+        case WorkerPhase::ForwardUnit: return "forward-unit";
+        case WorkerPhase::BackwardUnit: return "backward-unit";
+        case WorkerPhase::BackwardReforward: return "backward-reforward";
+        case WorkerPhase::SnapshotSave: return "chunk-snapshot-save";
+        case WorkerPhase::SnapshotRestore: return "chunk-snapshot-restore";
+        default: return "?";
+    }
+}
+
+void set_worker_phase(int worker, WorkerPhase phase, int stage, int unit, int window) {
+    if (worker < 0 || worker >= kMaxPhaseWorkers) return;
+    auto& slot = g_phase_slots[worker];
+    slot.stage.store(stage, std::memory_order_relaxed);
+    slot.unit.store(unit, std::memory_order_relaxed);
+    slot.window.store(window, std::memory_order_relaxed);
+    slot.tid.store(static_cast<long>(::syscall(SYS_gettid)), std::memory_order_relaxed);
+    slot.since_ns.store(now_ns(), std::memory_order_relaxed);
+    slot.phase.store(static_cast<int>(phase), std::memory_order_release);
+}
+
+double oldest_worker_phase_age() {
+    const std::int64_t now = now_ns();
+    std::int64_t oldest = 0;
+    for (const auto& slot : g_phase_slots) {
+        const int phase = slot.phase.load(std::memory_order_acquire);
+        if (phase <= static_cast<int>(WorkerPhase::Idle)) continue;
+        oldest = std::max(oldest, now - slot.since_ns.load(std::memory_order_relaxed));
+    }
+    return static_cast<double>(oldest) * 1e-9;
+}
+
+void dump_worker_phases(std::FILE* out, const char* why) {
+    const std::int64_t now = now_ns();
+    std::fprintf(out, "[stall-dump] %s; worker phases:\n", why ? why : "");
+    for (int w = 0; w < kMaxPhaseWorkers; ++w) {
+        const auto& slot = g_phase_slots[w];
+        const int phase = slot.phase.load(std::memory_order_acquire);
+        if (phase < 0) continue;
+        std::fprintf(out, "[stall-dump]   worker %d tid %ld: %s stage %d unit %d window %d for %.1f s\n", w,
+                     slot.tid.load(std::memory_order_relaxed), worker_phase_name(static_cast<WorkerPhase>(phase)),
+                     slot.stage.load(std::memory_order_relaxed), slot.unit.load(std::memory_order_relaxed),
+                     slot.window.load(std::memory_order_relaxed),
+                     static_cast<double>(now - slot.since_ns.load(std::memory_order_relaxed)) * 1e-9);
+    }
+    std::fflush(out);
+}
+
+void request_worker_backtraces() {
+    install_poke_handler();
+    g_backtrace_request.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void install_poke_handler() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        // backtrace() loads libgcc's unwinder on first use (it may allocate): do that here, outside any handler.
+        void* warm[4];
+        (void)::backtrace(warm, 4);
+        struct sigaction sa{};
+        sa.sa_handler = poke_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;  // deliberately no SA_RESTART
+        sigaction(SIGUSR2, &sa, nullptr);
+    });
 }
 }  // namespace surogate
