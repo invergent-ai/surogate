@@ -124,6 +124,7 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
             nlohmann::json meta = {{"optimizer_type", "adamw"},
                                    {"total_params", mLoRAAdamWState->total_params},
                                    {"num_tensors", mLoRAAdamWState->num_tensors}};
+            if (recorded_optimizer_step() > 0) meta["optimizer_step"] = recorded_optimizer_step();
             std::ofstream(fs::path(checkpoint_dir) / (opt_stem + ".json")) << meta.dump(2);
         }
     } else if (mLoRAAdamW8BitState && (mLoRAAdamW8BitState->initialized || mLoRAAdamW8BitState->values_restored)) {
@@ -136,6 +137,7 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
             opt_meta["total_params"] = mLoRAAdamW8BitState->total_params;
             opt_meta["num_groups"] = mLoRAAdamW8BitState->num_groups;
             opt_meta["num_tensors"] = mLoRAAdamW8BitState->num_tensors;
+            if (recorded_optimizer_step() > 0) opt_meta["optimizer_step"] = recorded_optimizer_step();
             std::ofstream meta_file(fs::path(checkpoint_dir) / (opt_stem + ".json"));
             meta_file << opt_meta.dump(2);
         }
@@ -154,6 +156,7 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
                 shapes.push_back({shape.first, shape.second});
             }
             opt_meta["variance_shapes"] = shapes;
+            if (recorded_optimizer_step() > 0) opt_meta["optimizer_step"] = recorded_optimizer_step();
             std::ofstream meta_file(fs::path(checkpoint_dir) / (opt_stem + ".json"));
             meta_file << opt_meta.dump(2);
         }
@@ -163,9 +166,10 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
 }
 
 void DslModel::restart_lora_optimizer(const char* why) {
-    const bool live = (mLoRAAdamWState && mLoRAAdamWState->initialized) ||
+    // Moments from this process's earlier steps or from an earlier checkpoint load.
+    const bool live = (mLoRAAdamWState && (mLoRAAdamWState->initialized || mLoRAAdamWState->values_restored)) ||
                       (mLoRAAdamW8BitState && (mLoRAAdamW8BitState->initialized || mLoRAAdamW8BitState->values_restored)) ||
-                      (mLoRANorMuonState && mLoRANorMuonState->initialized);
+                      (mLoRANorMuonState && (mLoRANorMuonState->initialized || mLoRANorMuonState->values_restored));
     if (live) {
         // The moments of this process's earlier steps would carry over into a "fresh" start.
         throw std::runtime_error(fmt::format("LoRA checkpoint load: the optimizer has to restart ({}), but this "
@@ -173,15 +177,20 @@ void DslModel::restart_lora_optimizer(const char* why) {
                                              "trainer",
                                              why));
     }
-    mOptStepRestartPending = true;
+    mOptStepNext = 1;
 }
 
 int DslModel::effective_optimizer_step(int step) {
-    if (mOptStepRestartPending) {
-        mOptStepOffset = step - 1;
-        mOptStepRestartPending = false;
+    if (mOptStepNext > 0) {
+        mOptStepOffset = step - mOptStepNext;
+        mOptStepNext = 0;
     }
-    return std::max(1, step - mOptStepOffset);
+    mOptStepLast = std::max(1, step - mOptStepOffset);
+    return mOptStepLast;
+}
+
+int DslModel::recorded_optimizer_step() const {
+    return mOptStepNext > 0 ? mOptStepNext - 1 : mOptStepLast;
 }
 
 namespace {
@@ -218,8 +227,13 @@ void DslModel::load_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
     if (!lora_enabled()) return;
     namespace fs = std::filesystem;
 
+    // This load decides the optimizer's next step (below); a count fixed by an earlier load no longer applies.
+    mOptStepNext = 0;
+    mOptStepOffset = 0;
+
     fs::path adapter_file = fs::path(checkpoint_dir) / "adapter_model.safetensors";
-    if (fs::exists(adapter_file)) {
+    const bool imported = fs::exists(adapter_file);
+    if (imported) {
         import_adapter(adapter_file.string(), comm);
     }
 
@@ -227,7 +241,7 @@ void DslModel::load_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
     // that adapter, so it cannot be laid onto this one. The adapter itself was restored (the new shared gate starts
     // fresh with B = 0); Adam restarts fresh, as for EP-sharded experts below. Decided over all GPUs together: with
     // stage-local adapters a GPU sees only its own layers.
-    const int filled_here = (mLoRAWeights && mLoRAWeights->shared_gate_filled()) ? 1 : 0;
+    const int filled_here = (imported && mLoRAWeights && mLoRAWeights->shared_gate_filled()) ? 1 : 0;
     bool filled_anywhere = false;
     for (const int f : comm.host_all_gather(filled_here)) {
         filled_anywhere = filled_anywhere || f != 0;
@@ -262,7 +276,24 @@ void DslModel::load_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
         lora_optimizer_file_stem(mLoRAWeights && mLoRAWeights->stage_local(), comm.rank());
     fs::path opt_file = fs::path(checkpoint_dir) / (opt_stem + ".safetensors");
     fs::path opt_meta_file = fs::path(checkpoint_dir) / (opt_stem + ".json");
-    if (!fs::exists(opt_file) || !fs::exists(opt_meta_file)) {
+    // A checkpoint without optimizer state (saved before the first update): Adam restarts fresh. Decided over all
+    // GPUs together, so every GPU reaches the closing barrier; with per-rank files, a partial set is refused.
+    const int missing_here = (fs::exists(opt_file) && fs::exists(opt_meta_file)) ? 0 : 1;
+    const auto missing_all = comm.host_all_gather(missing_here);
+    const auto missing = std::count(missing_all.begin(), missing_all.end(), 1);
+    if (missing > 0) {
+        if (missing != static_cast<std::ptrdiff_t>(missing_all.size())) {
+            throw std::runtime_error(fmt::format("LoRA checkpoint '{}': {} of {} GPUs have no optimizer state file",
+                                                 checkpoint_dir, missing, missing_all.size()));
+        }
+        restart_lora_optimizer("the checkpoint has no optimizer state");
+        if (comm.rank() == 0) {
+            fprintf(stderr,
+                    "[lora] checkpoint '%s' has no optimizer state: Adam restarts fresh (zero moments, bias correction "
+                    "from step 1)\n",
+                    checkpoint_dir.c_str());
+        }
+        comm.barrier();
         return;
     }
 
@@ -381,6 +412,12 @@ void DslModel::load_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
         internal::LoRANorMuonStateContainer container(&state);
         load_safetensors(opt_file.string(), container, /*allow_cast=*/false);
         state.values_restored = true;
+    }
+
+    // The moments continue: the next update is the checkpoint's recorded step + 1 whatever step the caller passes.
+    // Older checkpoints record none; the caller's step is used as is.
+    if (opt_meta.contains("optimizer_step")) {
+        mOptStepNext = opt_meta.at("optimizer_step").get<int>() + 1;
     }
 
     comm.barrier();

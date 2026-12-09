@@ -376,3 +376,50 @@ def test_checkpoint_without_shared_gate_resumes(fixture_dir, tmp_path, capfd):
     ratio = float(d_res.norm() / d_new.norm())
     cos = float(torch.nn.functional.cosine_similarity(d_res, d_new, dim=0))
     assert 0.97 <= ratio <= 1.03 and cos >= 0.99, (ratio, cos)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("optimizer", ["adamw", "adamw_8bit"])
+def test_resume_after_restart_continues_the_optimizer_step(fixture_dir, tmp_path, capfd, optimizer):
+    """The optimizer's step count survives a checkpoint whatever step the caller passes. A checkpoint saved before
+    the first update has no optimizer state: the trainer that loads it restarts Adam at step 1 while the caller's
+    steps go on (10, 11). Its next checkpoint records the optimizer's step (2), and a fresh trainer resuming it takes
+    the same update as the first trainer continuing (step 3), not a step-13 bias correction (~0.76x)."""
+    from surogate import _surogate as sg
+
+    x, y = _tokens()
+    opt = sg.OptimizerConfig(optimizer=optimizer, learning_rate=1e-4)
+    tr = _trainer(fixture_dir)
+    tr.save_checkpoint(str(tmp_path / "ckpt0"), 0)
+    del tr
+    torch.cuda.empty_cache()
+    capfd.readouterr()
+    tr = _trainer(fixture_dir)
+    tr.load_checkpoint(str(tmp_path / "ckpt0"), 0)
+    err = capfd.readouterr().err
+    assert "has no optimizer state" in err, err[-2000:]
+    for step in (10, 11):
+        tr.step(x, y)
+        tr.update_with_config(opt, step)
+    tr.save_checkpoint(str(tmp_path / "ckpt1"), 12)
+    meta = json.loads(next((tmp_path / "ckpt1").rglob("lora_optimizer.json")).read_text())
+    assert meta.get("optimizer_step") == 2, meta
+    saved, _ = _export(tr, fixture_dir, tmp_path / "saved")
+    tr.step(x, y)
+    tr.update_with_config(opt, 12)
+    cont, _ = _export(tr, fixture_dir, tmp_path / "cont")
+    del tr
+    torch.cuda.empty_cache()
+    tr = _trainer(fixture_dir)
+    tr.load_checkpoint(str(tmp_path / "ckpt1"), 12)
+    tr.step(x, y)
+    tr.update_with_config(opt, 12)
+    resumed, _ = _export(tr, fixture_dir, tmp_path / "resumed")
+    del tr
+    torch.cuda.empty_cache()
+    d_cont = torch.cat([(cont[k].float() - saved[k].float()).flatten() for k in sorted(saved)])
+    d_res = torch.cat([(resumed[k].float() - saved[k].float()).flatten() for k in sorted(saved)])
+    assert float(d_cont.norm()) > 0
+    ratio = float(d_res.norm() / d_cont.norm())
+    cos = float(torch.nn.functional.cosine_similarity(d_res, d_cont, dim=0))
+    assert 0.99 <= ratio <= 1.01 and cos >= 0.999, (ratio, cos)

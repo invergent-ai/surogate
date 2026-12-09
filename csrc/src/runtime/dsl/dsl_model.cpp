@@ -1918,11 +1918,6 @@ void DslModel::update_with_graph_params(NCCLCommunicator& comm,
     if (!opt_params || !opt_step) {
         throw std::logic_error("DslModel::update_with_graph_params: missing optimizer parameter buffers");
     }
-    if (mOptStepRestartPending || mOptStepOffset != 0) {
-        throw std::logic_error("DslModel::update_with_graph_params: the optimizer restarted after a checkpoint load "
-                               "(step offset); the graph optimizer path reads the step on the device and cannot "
-                               "apply it");
-    }
     if (config.type != optimizers::OptimizerType::ADAMW && config.type != optimizers::OptimizerType::ADAMW_8BIT &&
         config.type != optimizers::OptimizerType::NORMUON) {
         throw std::logic_error("DslModel::update_with_graph_params: unsupported optimizer type");

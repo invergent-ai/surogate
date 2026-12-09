@@ -1393,8 +1393,12 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
             }
         }
 
-        // Update optimizer parameters on device (dynamic LR/step support).
+        // Update optimizer parameters on device (dynamic LR/step support). The graph's optimizer reads the step the
+        // optimizer itself is at (a checkpoint load can shift it from the caller's); the eager fallbacks below take
+        // the caller's step and shift it themselves.
         const int opt_step_host = step + 1;
+        auto* step_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
+        const int opt_step_device = step_model ? step_model->effective_optimizer_step(opt_step_host) : opt_step_host;
         if (config.type == optimizers::OptimizerType::NORMUON) {
             // NorMuon graph params layout:
             // [0] = normuon_lr, [1] = normuon_momentum, [2] = normuon_beta2, [3] = weight_decay
@@ -1426,8 +1430,8 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                                        rs.MainStream));
         }
         CUDA_CHECK(cudaMemcpyAsync(gs.opt_step.Data,
-                                   &opt_step_host,
-                                   sizeof(opt_step_host),
+                                   &opt_step_device,
+                                   sizeof(opt_step_device),
                                    cudaMemcpyHostToDevice,
                                    rs.MainStream));
 
