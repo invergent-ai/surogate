@@ -538,8 +538,9 @@ public:
 
     /// Scalar value head (PPO critic), owned by the model; nullptr = the LM head as usual. When set, the lm-head loss
     /// op computes v[t] = x_final[t] . value_head_w (FP32 [value_head_columns]) instead of logits: the log-prob mode
-    /// returns v, the training forward writes zero losses, and the backward takes dL/dv[t] from the custom per-token
-    /// gradient, writes dL/dx_final and adds sum_t dL/dv[t] x_final[t] into value_head_dw (FP32, the caller zeroes it).
+    /// returns v (the loss slots hold -v), and the backward takes dL/dv[t] from the custom per-token gradient, writes
+    /// dL/dx_final and adds sum_t dL/dv[t] x_final[t] into value_head_dw (FP32; zeroed with the LoRA gradients, by
+    /// set_value_head and by take_value_head_grad).
     const float* value_head_w = nullptr;
     float* value_head_dw = nullptr;
     long value_head_columns = 0;

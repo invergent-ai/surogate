@@ -1872,8 +1872,9 @@ NB_MODULE(_surogate, m) {
             "take_value_head_grad",
             [](MultiGPUPyTrainer* trainer, long columns) { return trainer->take_value_head_grad(columns); },
             nb::arg("columns"),
-            "dL/dw of the value head accumulated since the last set_value_head / take (summed over GPUs, float32 "
-            "list); zeroes the accumulators.")
+            "dL/dw of the value head (summed over GPUs, float32 list), accumulated like the LoRA gradients since "
+            "they were last zeroed (micro-step 0 / zero_grads) or since the last set_value_head / take; zeroes the "
+            "accumulators.")
         .def(
             "dispatch_pp_last_grad_norm",
             [](MultiGPUPyTrainer* trainer) { return trainer->dispatch_pp_last_grad_norm(); },

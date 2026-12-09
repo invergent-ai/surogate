@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
@@ -560,6 +561,7 @@ void MultiGPUPyTrainer::export_adapter(std::string path, std::string base_model_
 }
 
 void MultiGPUPyTrainer::import_adapter(std::string path) {
+    refuse_open_dpp_step("import_adapter");
     run_work([path](sThreadContext& ctx) {
         auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
         if (!model || !model->lora_enabled()) {
@@ -568,6 +570,15 @@ void MultiGPUPyTrainer::import_adapter(std::string path) {
         model->import_adapter(path, *ctx.Communicator);
     });
     dpp_weights_replaced();
+}
+
+void MultiGPUPyTrainer::refuse_open_dpp_step(const char* where) const {
+    // Gradients of the old weights would be applied to the new ones.
+    if (!mDispatchPpPendingGrads.empty() || mDppAccumOpen) {
+        throw std::logic_error(std::string(where) +
+                               ": a dispatch-PP optimizer step is still open (stale gradients pending, or train-step "
+                               "calls without apply_update); apply it or call dispatch_pp_flush_pending first");
+    }
 }
 
 void MultiGPUPyTrainer::dpp_weights_replaced() {
@@ -602,6 +613,7 @@ void MultiGPUPyTrainer::init_weights() {
  * @param step Checkpoint step index to load.
  */
 void MultiGPUPyTrainer::load_checkpoint(std::string directory, int step, DataLoader* loader) {
+    refuse_open_dpp_step("load_checkpoint");
     run_work([directory, step, loader](sThreadContext& ctx) {
         // one DataLoader serves all local ranks: restore it from the local-rank-0 worker only
         // (chunk_index is rank-local, so every node restores from the same record)
@@ -1246,6 +1258,7 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                                                               const std::int32_t* position_ids,
                                                               const optimizers::OptimizerConfig& config,
                                                               int step) {
+    refuse_value_head("train_step_graphed");
     // One call runs every micro-step (and every chunk) while replay rows cover one micro-step.
     check_routing_replay("train_step_graphed", /*supported=*/false);
     const int local_gpus = static_cast<int>(mContexts.size());
@@ -1695,9 +1708,8 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
         if (!dsl_model) {
             throw std::runtime_error("train_step_graphed: only supported for DSL models");
         }
-        if (dsl_model->value_head_active()) {
-            throw std::runtime_error("train_step_graphed: value-head mode (set_value_head) needs use_cuda_graphs: "
-                                     "false; a captured step would keep the head of its capture");
+        if (dsl_model->value_head_active()) {  // backstop: refused on the host above
+            throw std::runtime_error("train_step_graphed: value-head mode is not supported");
         }
         // Graph replay bypasses DslModel's host-side optimizer entry points.
         dsl_model->reset_decode_state();
@@ -2861,6 +2873,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_subranges(const std::i
 
 std::vector<float> MultiGPUPyTrainer::dispatch_pp_grad_norms_whole(const std::int32_t* inputs,
                                                                    const std::int32_t* targets) {
+    refuse_value_head("dispatch_pp_grad_norms_whole");
     std::vector<float> result;
     run_work(
         [&](sThreadContext& ctx) {
@@ -2880,6 +2893,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_grad_norms_whole(const std::in
 std::vector<float> MultiGPUPyTrainer::dispatch_pp_grad_norms_subranges(const std::int32_t* inputs,
                                                                        const std::int32_t* targets,
                                                                        int split_after_block) {
+    refuse_value_head("dispatch_pp_grad_norms_subranges");
     std::vector<float> result;
     run_work(
         [&](sThreadContext& ctx) {
@@ -2961,6 +2975,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_grad_norms_multigpu(const std:
                                                                       const std::int32_t* targets,
                                                                       const std::vector<int>& los,
                                                                       const std::vector<int>& his) {
+    refuse_value_head("dispatch_pp_grad_norms_multigpu");
     if (los.size() != his.size() || los.empty()) {
         throw std::runtime_error("dispatch_pp_grad_norms_multigpu: bad stage ranges");
     }
@@ -3470,6 +3485,11 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                                                          bool zero_grads,
                                                          bool apply_update) {
     if (!custom_dloss) refuse_value_head("dispatch_pp_train_step_multigpu");
+    if (stale && mValueHeadOn) {
+        // The LoRA update would lag one step behind the head's, which take_value_head_grad hands out right away.
+        throw std::invalid_argument("dispatch_pp_train_step_multigpu: stale (one-step-lagged) updates are refused in "
+                                    "value-head mode");
+    }
     if (los.size() != his.size() || los.empty()) {
         throw std::runtime_error("dispatch_pp_train_step_multigpu: bad stage ranges");
     }
@@ -4647,6 +4667,20 @@ void MultiGPUPyTrainer::set_moe_act_input_scales(const float* host, int layers, 
 }
 
 void MultiGPUPyTrainer::set_value_head(const float* host_w, long columns) {
+    // Checked here, not in the workers: a worker exception ends the trainer.
+    if (host_w) {
+        if (!mLoRAConfig.has_value()) {
+            throw std::invalid_argument("set_value_head: value-head mode needs a LoRA trainer (the critic body is a "
+                                        "LoRA adapter; full fine-tuning would leave the LM head untrained)");
+        }
+        if (columns != static_cast<long>(mConfig->HiddenSize)) {
+            throw std::invalid_argument("set_value_head: expected " + std::to_string(mConfig->HiddenSize) +
+                                        " weights (the hidden size), got " + std::to_string(columns));
+        }
+        for (long i = 0; i < columns; ++i) {
+            if (!std::isfinite(host_w[i])) throw std::invalid_argument("set_value_head: weights must be finite");
+        }
+    }
     run_work([host_w, columns](sThreadContext& ctx) {
         auto* dsl_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
         if (!dsl_model) {
@@ -4658,10 +4692,16 @@ void MultiGPUPyTrainer::set_value_head(const float* host_w, long columns) {
 }
 
 void MultiGPUPyTrainer::reset_lora_optimizer() {
-    if (!mDispatchPpPendingGrads.empty() || mDppAccumOpen) {
-        throw std::logic_error("reset_lora_optimizer: a dispatch-PP optimizer step is still open (stale gradients "
-                               "pending, or train-step calls without apply_update); apply or flush it first");
+    for (const auto& ctx : mContexts) {
+        const auto* dsl_model = dynamic_cast<const dsl::DslModel*>(ctx.Model.get());
+        if (!dsl_model) {
+            throw std::runtime_error("reset_lora_optimizer: model is not a DslModel");
+        }
+        if (const char* why = dsl_model->lora_optimizer_reset_refusal()) {
+            throw std::invalid_argument(std::string("reset_lora_optimizer: ") + why);
+        }
     }
+    refuse_open_dpp_step("reset_lora_optimizer");
     dpp_weights_replaced();
     run_work([](sThreadContext& ctx) {
         auto* dsl_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
@@ -4673,8 +4713,12 @@ void MultiGPUPyTrainer::reset_lora_optimizer() {
 }
 
 std::vector<float> MultiGPUPyTrainer::take_value_head_grad(long columns) {
-    if (columns <= 0) {
-        throw std::invalid_argument("take_value_head_grad: columns must be positive");
+    if (!mValueHeadOn) {
+        throw std::logic_error("take_value_head_grad: value-head mode is off");
+    }
+    if (columns != static_cast<long>(mConfig->HiddenSize)) {
+        throw std::invalid_argument("take_value_head_grad: expected " + std::to_string(mConfig->HiddenSize) +
+                                    " values (the hidden size)");
     }
     std::vector<std::vector<float>> parts(mContexts.size(), std::vector<float>(static_cast<std::size_t>(columns), 0.0f));
     const sThreadContext* base = mContexts.data();

@@ -321,6 +321,8 @@ public:
     /// from the start) whatever step the caller passes. For one process that trains several adapters in turn (PPO
     /// actor / critic) and loads an adapter that is to start a fresh optimizer. AdamW and 8-bit AdamW only.
     void reset_lora_optimizer();
+    /// Why reset_lora_optimizer would refuse (nullptr = it would not); read on the host before any work.
+    [[nodiscard]] const char* lora_optimizer_reset_refusal() const noexcept;
     void update_with_graph_params(NCCLCommunicator& comm,
                                   const optimizers::OptimizerConfig& config,
                                   const float* opt_params,

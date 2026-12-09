@@ -63,7 +63,8 @@ def read_progress(trial_dir: str | Path | None) -> Progress:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return Progress("invalid_ctrf")
-    summary = ((payload.get("results") or {}).get("summary") or {}) if isinstance(payload, dict) else {}
+    results = payload.get("results") if isinstance(payload, dict) else None
+    summary = (results.get("summary") or {}) if isinstance(results, dict) else {}
     if not isinstance(summary, dict):
         summary = {}
     passed = _int_field(summary, "passed")

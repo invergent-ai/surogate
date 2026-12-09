@@ -50,11 +50,18 @@ def test_value_head_values_and_gradients_match_reference(fixture_dir, tmp_path):
 
     tr.update_with_config(sg.OptimizerConfig(optimizer="adamw", learning_rate=0.0), 1)  # closes the micro-step
     tr.set_value_head(w)
-    with pytest.raises(ValueError, match="dL/dv"):  # refused on the host, before any GPU work
+    # refused on the host, before any GPU work (a worker exception would end the trainer)
+    with pytest.raises(ValueError, match="dL/dv"):
         tr.step(x, y)
-    # the refusal left the trainer usable: the value-head scoring and, after set_value_head(None), the LM head
+    with pytest.raises(ValueError, match="hidden size"):
+        tr.set_value_head(w[:-1])
+    with pytest.raises(ValueError, match="finite"):
+        tr.set_value_head(np.full_like(w, np.nan))
+    # the refusals left the trainer usable: the value-head scoring and, after set_value_head(None), the LM head
     v_again = np.array(tr.compute_logprobs(x, y, use_lora=True)[0], np.float64)[valid]
     tr.set_value_head(None)
+    with pytest.raises(Exception, match="value-head mode is off"):
+        tr.take_value_head_grad(hidden)
     lp_again = np.array(tr.compute_logprobs(x, y, use_lora=True)[0])
     del tr
     torch.cuda.empty_cache()

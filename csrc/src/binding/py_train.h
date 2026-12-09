@@ -681,6 +681,8 @@ private:
     // New LoRA weights from outside an update (import_adapter, load_checkpoint, reset_lora_optimizer): invalidate the
     // kept dispatch-PP boundaries.
     void dpp_weights_replaced();
+    // Refuse to replace the LoRA weights / optimizer while a dispatch-PP optimizer step is open.
+    void refuse_open_dpp_step(const char* where) const;
     // Value-head mode is on (set_value_head): training needs a custom per-token gradient dL/dv.
     bool mValueHeadOn = false;
     // Refuse a train call without dL/dv in value-head mode, before any GPU work.

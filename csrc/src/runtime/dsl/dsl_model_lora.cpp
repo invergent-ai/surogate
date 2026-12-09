@@ -185,12 +185,19 @@ void DslModel::restart_lora_optimizer(NCCLCommunicator& comm, const char* why) {
     set_loaded_optimizer_step(1);
 }
 
-void DslModel::reset_lora_optimizer() {
+const char* DslModel::lora_optimizer_reset_refusal() const noexcept {
     if (!lora_enabled()) {
-        throw std::runtime_error("reset_lora_optimizer: the model has no LoRA adapters");
+        return "the model has no LoRA adapters";
     }
     if (mLoRANorMuonState && (mLoRANorMuonState->initialized || mLoRANorMuonState->values_restored)) {
-        throw std::runtime_error("reset_lora_optimizer: NorMuon state is not supported");
+        return "NorMuon state is not supported";
+    }
+    return nullptr;
+}
+
+void DslModel::reset_lora_optimizer() {
+    if (const char* why = lora_optimizer_reset_refusal()) {
+        throw std::runtime_error(std::string("reset_lora_optimizer: ") + why);
     }
     cudaStream_t stream = mRunState->MainStream;
     // Moments already allocated are zeroed in place (the same values the first update would start from); states not
