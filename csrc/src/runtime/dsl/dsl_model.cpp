@@ -1907,7 +1907,7 @@ void DslModel::update(NCCLCommunicator& comm,
 void DslModel::update_with_config(NCCLCommunicator& comm, const optimizers::OptimizerConfig& config, int step) {
     reset_decode_state();
     ensure_optimizer(mOptimizer, config.type);
-    mOptimizer->step(*this, comm, config, step);
+    mOptimizer->step(*this, comm, config, effective_optimizer_step(step));
 }
 
 void DslModel::update_with_graph_params(NCCLCommunicator& comm,
@@ -1917,6 +1917,11 @@ void DslModel::update_with_graph_params(NCCLCommunicator& comm,
     reset_decode_state();
     if (!opt_params || !opt_step) {
         throw std::logic_error("DslModel::update_with_graph_params: missing optimizer parameter buffers");
+    }
+    if (mOptStepRestartPending || mOptStepOffset != 0) {
+        throw std::logic_error("DslModel::update_with_graph_params: the optimizer restarted after a checkpoint load "
+                               "(step offset); the graph optimizer path reads the step on the device and cannot "
+                               "apply it");
     }
     if (config.type != optimizers::OptimizerType::ADAMW && config.type != optimizers::OptimizerType::ADAMW_8BIT &&
         config.type != optimizers::OptimizerType::NORMUON) {

@@ -280,7 +280,9 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
             Rank for LoRA adapters.
         lora_expert_rank (Optional[int], defaults to 0):
             Rank of the routed-expert adapters (MoE expert banks); 0 = `lora_rank`. Every other target keeps
-            `lora_rank`. The export records it as PEFT `rank_pattern`; `lora_alpha` serves both ranks.
+            `lora_rank`. The export records it as PEFT `rank_pattern`; `lora_alpha` serves both ranks, so each
+            module's scale is alpha over its own rank. Our engine and adapter mergers read `rank_pattern`; servers
+            that apply one `lora_alpha / r` to every module do not, and would scale the routed experts wrongly.
         lora_alpha (Optional[int], defaults to 32):
             Alpha value for LoRA adapters.
         lora_dropout (Optional[float], defaults to 0):

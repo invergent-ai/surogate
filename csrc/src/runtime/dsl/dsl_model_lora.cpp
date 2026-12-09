@@ -61,7 +61,7 @@ void DslModel::export_adapter(const std::string& directory,
         adapter_config["bias"] = "none";
         adapter_config["use_rslora"] = mLoRAConfig->use_rs_lora;
         adapter_config["target_modules"] = modules::detail::targets_to_peft_names(*mLoRAConfig);
-        if (mLoRAConfig->routed_expert_rank() != mLoRAConfig->rank) {
+        if (mLoRAConfig->routed_expert_rank() != mLoRAConfig->rank && mModelConfig.NumExperts > 0) {
             // PEFT matches rank_pattern keys as `(.*\.)?(key)$` against each module's full name: the routed
             // experts' `experts.<e>.<proj>` (not the shared expert's `shared_experts.<proj>`). One lora_alpha.
             adapter_config["rank_pattern"] = {
@@ -162,6 +162,28 @@ void DslModel::save_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
     comm.barrier();
 }
 
+void DslModel::restart_lora_optimizer(const char* why) {
+    const bool live = (mLoRAAdamWState && mLoRAAdamWState->initialized) ||
+                      (mLoRAAdamW8BitState && (mLoRAAdamW8BitState->initialized || mLoRAAdamW8BitState->values_restored)) ||
+                      (mLoRANorMuonState && mLoRANorMuonState->initialized);
+    if (live) {
+        // The moments of this process's earlier steps would carry over into a "fresh" start.
+        throw std::runtime_error(fmt::format("LoRA checkpoint load: the optimizer has to restart ({}), but this "
+                                             "trainer already holds optimizer state; load the checkpoint into a fresh "
+                                             "trainer",
+                                             why));
+    }
+    mOptStepRestartPending = true;
+}
+
+int DslModel::effective_optimizer_step(int step) {
+    if (mOptStepRestartPending) {
+        mOptStepOffset = step - 1;
+        mOptStepRestartPending = false;
+    }
+    return std::max(1, step - mOptStepOffset);
+}
+
 namespace {
 /// (parameters, tensors) of the adapter this trainer holds, in the optimizers' own count.
 template <typename Weights>
@@ -201,16 +223,24 @@ void DslModel::load_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
         import_adapter(adapter_file.string(), comm);
     }
 
-    if (mLoRAWeights && mLoRAWeights->shared_gate_filled()) {
-        // A checkpoint from before the shared expert's gate_proj took an adapter: its optimizer state has no moments
-        // for that adapter, so it cannot be laid onto this one. The adapter itself was restored (the new shared gate
-        // starts fresh with B = 0); Adam restarts fresh, as for EP-sharded experts below.
+    // A checkpoint from before the shared expert's gate_proj took an adapter: its optimizer state has no moments for
+    // that adapter, so it cannot be laid onto this one. The adapter itself was restored (the new shared gate starts
+    // fresh with B = 0); Adam restarts fresh, as for EP-sharded experts below. Decided over all GPUs together: with
+    // stage-local adapters a GPU sees only its own layers.
+    const int filled_here = (mLoRAWeights && mLoRAWeights->shared_gate_filled()) ? 1 : 0;
+    bool filled_anywhere = false;
+    for (const int f : comm.host_all_gather(filled_here)) {
+        filled_anywhere = filled_anywhere || f != 0;
+    }
+    if (filled_anywhere) {
+        restart_lora_optimizer("the checkpoint predates the shared-expert gate_proj adapter");
         if (comm.rank() == 0) {
             fprintf(stderr,
                     "[lora] checkpoint '%s' predates the shared-expert gate_proj adapter: skipping optimizer state "
-                    "restore (optimizer restarts fresh)\n",
+                    "restore (Adam restarts fresh: zero moments, bias correction from step 1)\n",
                     checkpoint_dir.c_str());
         }
+        comm.barrier();
         return;
     }
 
@@ -218,11 +248,13 @@ void DslModel::load_lora_checkpoint(const std::string& checkpoint_dir, NCCLCommu
         // Expert adapters (and their optimizer moments) are EP-sharded per rank,
         // but the optimizer state file holds only rank 0's flat blob — loading it
         // would corrupt the other ranks' moments. Restart the optimizer instead.
+        restart_lora_optimizer("EP-sharded expert adapters");
         if (comm.rank() == 0) {
             fprintf(stderr,
                     "[lora] EP-sharded expert adapters: skipping optimizer state restore "
-                    "(optimizer restarts fresh)\n");
+                    "(Adam restarts fresh: zero moments, bias correction from step 1)\n");
         }
+        comm.barrier();
         return;
     }
 

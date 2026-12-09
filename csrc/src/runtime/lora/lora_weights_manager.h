@@ -168,11 +168,11 @@ public:
         return mConfig.lora_config.scaling();
     }
 
-    /// LoRA scaling factor of the routed-expert adapters (alpha over the routed-expert rank).
     /// The last import_from_file found no shared-expert gate_proj adapter (an adapter exported before it existed) and
     /// started that adapter fresh.
     [[nodiscard]] bool shared_gate_filled() const { return mSharedGateFilled; }
 
+    /// LoRA scaling factor of the routed-expert adapters (alpha over the routed-expert rank).
     [[nodiscard]] float expert_scaling() const {
         return mConfig.lora_config.expert_scaling();
     }

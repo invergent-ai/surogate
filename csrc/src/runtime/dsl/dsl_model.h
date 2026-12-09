@@ -732,6 +732,11 @@ private:
     update_lora_adamw_8bit_graph(NCCLCommunicator& comm, float grad_clip, const float* opt_params, const int* opt_step);
     void update_lora_normuon(NCCLCommunicator& comm, const optimizers::OptimizerConfig& config, int step);
     void calculate_lora_gradient_norm(NCCLCommunicator& comm, float grad_clip);
+    /// A checkpoint load that cannot restore the optimizer moments: refuses if this trainer already holds optimizer
+    /// state, otherwise makes the next update step 1 of a fresh optimizer.
+    void restart_lora_optimizer(const char* why);
+    /// The step the optimizer sees: the caller's step minus the restart offset (>= 1).
+    int effective_optimizer_step(int step);
     void populate_lora_norm_pointers(NCCLCommunicator& comm, cudaStream_t stream);
     void initialize_lora_multi_tensor_state(NCCLCommunicator& comm, cudaStream_t stream);
     void initialize_lora_adamw_state(NCCLCommunicator& comm, cudaStream_t stream);
@@ -779,6 +784,10 @@ private:
     std::size_t mScoreCap = 0;
     void ensure_score_scratch(std::size_t tokens, bool with_logprobs = true);
     float* mMoeActScalesDev = nullptr;
+    // Optimizer restart after a checkpoint load that could not restore the moments: the next update runs as step 1
+    // (Adam's bias correction restarts) and later ones count from there.
+    bool mOptStepRestartPending = false;
+    int mOptStepOffset = 0;
     float mDispatchPpLastLoss = 0.0f;         // mean loss stashed by the dispatch backward's forward
     int mDispatchPpLossValidTokens = 0;       // valid (non-pad) target tokens the loss stage counted
                                               // for the current microbatch (read back per microbatch)

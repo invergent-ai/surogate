@@ -297,12 +297,13 @@ def test_adapter_without_shared_gate_imports_unchanged(fixture_dir, tmp_path):
 
 
 @pytest.mark.gpu
-def test_half_a_shared_gate_pair_is_refused(fixture_dir, tmp_path):
+@pytest.mark.parametrize("missing", [".lora_A.", ".lora_B."])
+def test_half_a_shared_gate_pair_is_refused(fixture_dir, tmp_path, missing):
     from safetensors.torch import save_file
 
     tr = _trainer(fixture_dir)
     init, _ = _export(tr, fixture_dir, tmp_path / "init")
-    half = {k: v for k, v in init.items() if not (SHARED_GATE.search(k) and ".lora_A." in k)}
+    half = {k: v for k, v in init.items() if not (SHARED_GATE.search(k) and missing in k)}
     save_file(half, str(tmp_path / "half.safetensors"))
     with pytest.raises(Exception, match="lacks"):
         tr.import_adapter(str(tmp_path / "half.safetensors"))
@@ -313,7 +314,10 @@ def test_half_a_shared_gate_pair_is_refused(fixture_dir, tmp_path):
 @pytest.mark.gpu
 def test_checkpoint_without_shared_gate_resumes(fixture_dir, tmp_path, capfd):
     """A checkpoint from before the shared gate adapter: its adapter has no shared gate pair and its optimizer state
-    covers fewer parameters. It resumes: the adapter loads (fresh shared gate), the optimizer state is skipped."""
+    covers fewer parameters. It resumes: the adapter loads (fresh shared gate), the optimizer state is skipped, and the
+    optimizer restarts as a fresh one: the first update after the resume equals a fresh trainer's first update from the
+    same adapter (zero moments AND bias correction from step 1, though the caller's step count goes on). A trainer
+    that already holds optimizer state refuses such a checkpoint."""
     from safetensors.torch import load_file, save_file
     from surogate import _surogate as sg
 
@@ -344,6 +348,11 @@ def test_checkpoint_without_shared_gate_resumes(fixture_dir, tmp_path, capfd):
     back, _ = _export(tr, fixture_dir, tmp_path / "back")
     tr.step(x, y)
     tr.update_with_config(opt, 1)
+    resumed, _ = _export(tr, fixture_dir, tmp_path / "resumed")
+    # The same checkpoint into a trainer that already took a step: its moments would leak into the restart.
+    tr.step(x, y)
+    with pytest.raises(Exception, match="fresh trainer"):
+        tr.load_checkpoint(str(ckpt), 1)
     del tr
     torch.cuda.empty_cache()
     for k, v in back.items():
@@ -351,3 +360,19 @@ def test_checkpoint_without_shared_gate_resumes(fixture_dir, tmp_path, capfd):
             assert float(v.abs().max()) == 0.0, k
         elif not SHARED_GATE.search(k):
             assert torch.equal(v, adapter[k]), k
+    # Reference: a fresh trainer from the resumed adapter (the filled shared gate included), its first update.
+    tr = _trainer(fixture_dir)
+    tr.import_adapter(str(tmp_path / "back" / "adapter_model.safetensors"))
+    tr.step(x, y)
+    tr.update_with_config(opt, 0)
+    fresh, _ = _export(tr, fixture_dir, tmp_path / "fresh")
+    del tr
+    torch.cuda.empty_cache()
+    d_res = torch.cat([(resumed[k].float() - back[k].float()).flatten() for k in sorted(back)])
+    d_new = torch.cat([(fresh[k].float() - back[k].float()).flatten() for k in sorted(back)])
+    assert float(d_new.norm()) > 0
+    # A step-2 bias correction on zero moments makes the update ~0.74x the step-1 one (norm ratio); the restart must
+    # match step 1. Norm ratio and direction, not elementwise: a near-zero gradient may flip sign between the two runs.
+    ratio = float(d_res.norm() / d_new.norm())
+    cos = float(torch.nn.functional.cosine_similarity(d_res, d_new, dim=0))
+    assert 0.97 <= ratio <= 1.03 and cos >= 0.99, (ratio, cos)
