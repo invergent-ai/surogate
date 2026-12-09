@@ -47,15 +47,24 @@ def _visible_cards():
 
 
 def _ports(n):
-    """n distinct free ports (all held open while they are picked)."""
-    socks = [socket.socket() for _ in range(n)]
-    try:
-        for s in socks:
-            s.bind(("127.0.0.1", 0))
-        return [s.getsockname()[1] for s in socks]
-    finally:
-        for s in socks:
-            s.close()
+    """n distinct free ports below the ephemeral range (NCCL's own listeners take ephemeral ports, so a port picked
+    there could be taken before the worker binds it)."""
+    import random
+
+    lo, _ = (int(x) for x in Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+    rng = random.Random()
+    out = []
+    while len(out) < n:
+        p = rng.randrange(20000, max(20001, min(lo, 32768)))
+        if p in out:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", p))
+            except OSError:
+                continue
+        out.append(p)
+    return out
 
 
 def _worker(work, gpus, cards, rank, size, port, plan, *extra, procs=None):
@@ -99,7 +108,7 @@ def test_two_pipelines_match_one(tmp_path, gpus, replicated, plan):
     try:
         ref = _worker(tmp_path / "ref", gpus, cards[:gpus], 0, 1, 0, plan, *extra, procs=procs)
         assert ref.wait(1800) == 0, (tmp_path / "ref.log").read_text()[-4000:]
-        port, *rest = _ports(4)
+        port, *rest = _ports(5)
         more = ",".join(str(p) for p in rest)
         dps = [_worker(tmp_path / f"dp{r}", gpus, cards[r * gpus:(r + 1) * gpus], r, 2, port, plan, *extra,
                        "--more-ports", more, procs=procs) for r in range(2)]

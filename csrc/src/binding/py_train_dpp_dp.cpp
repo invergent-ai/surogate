@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
@@ -228,6 +229,8 @@ void MultiGPUPyTrainer::dispatch_pp_dp_init(const std::vector<std::string>& nccl
     mDppDp = std::move(comms);
     mDppDpLink = std::move(link);
     mDppDpSeq = 0;
+    const char* fault = std::getenv("SUROGATE_DPP_DP_TEST_FAULT");
+    mDppDpTestFault = fault ? fault : "";
     mDppDpRank = rank;
     mDppDpSize = size;
     mDppDpBarrierTimeoutS = barrier_timeout_s >= 0.0 ? barrier_timeout_s : 4.0 * std::max(0.0, timeout_s);
@@ -445,6 +448,13 @@ void MultiGPUPyTrainer::dpp_dp_header_(DppDpCall kind, std::int64_t n) {
             seq, k, n, -h[5], h[2], -h[3], h[0], -h[4], h[1]);
         dispatch_pp_dp_abort();
         throw std::runtime_error(msg);
+    }
+}
+
+void MultiGPUPyTrainer::dpp_dp_test_fault_after_sum_() const {
+    if (mDppDpTestFault == "after_sum") {
+        throw std::runtime_error("dispatch-PP data parallelism: test fault after the gradient sums "
+                                 "(SUROGATE_DPP_DP_TEST_FAULT=after_sum)");
     }
 }
 

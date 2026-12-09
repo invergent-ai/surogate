@@ -759,6 +759,10 @@ private:
     int mDppDpSize = 1;
     std::shared_ptr<PeerLink> mDppDpLink;  // liveness link to the other pipelines (see dispatch_pp_dp_init)
     std::int64_t mDppDpSeq = 0;            // host-level exchanges so far (dpp_dp_header_)
+    // Tests only (env SUROGATE_DPP_DP_TEST_FAULT, read at init): "after_sum" fails this pipeline after its gradient
+    // sums, before the commit, so a test can check that no pipeline applies the update.
+    std::string mDppDpTestFault;
+    void dpp_dp_test_fault_after_sum_() const;
     double mDppDpBarrierTimeoutS = 0.0;  // the apply's first exchange (waits for the slowest pipeline)
     double mDppDpLastWaitS = 0.0;        // the step-totals exchange: waiting for the slowest pipeline
     double mDppDpLastReduceS = 0.0;      // the gradient-arena sums

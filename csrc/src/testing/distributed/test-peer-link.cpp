@@ -5,7 +5,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <thread>
@@ -74,6 +76,26 @@ TEST_CASE("PeerLink can be polled from several threads", "[dpp_dp][peer_link]") 
         t.join();
     for (int s : seen)
         CHECK(s == 1000);
+    ::close(a[1]);
+}
+
+TEST_CASE("PeerLink descriptors are not kept by a forked child", "[dpp_dp][peer_link]") {
+    // A child that outlived a killed parent would otherwise hold the connection open, and the peers would not see
+    // the parent go.
+    auto a = socket_pair();
+    PeerLink link({a[0]});
+    const int fd = a[0];
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        const bool closed = ::fcntl(fd, F_GETFD) == -1;
+        ::_exit(closed ? 0 : 1);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+    CHECK(link.alive());  // the parent's connection is untouched
     ::close(a[1]);
 }
 

@@ -33,6 +33,9 @@ public:
     /// Closes every connection (idempotent). Not concurrent with alive().
     void close_all() noexcept;
     [[nodiscard]] std::size_t size() const { return mFds.size(); }
+    /// In a forked child: drops the child's copies of the descriptors without touching the connections (fork
+    /// handler; a child would otherwise keep a dead parent's link open).
+    void forget_in_child() noexcept;
 
 private:
     std::vector<int> mFds;

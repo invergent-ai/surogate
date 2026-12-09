@@ -259,6 +259,13 @@ def test_rendezvous_needs_pipeline_0s_address_on_the_others():
         dp.rendezvous(1, 2, "0.0.0.0", 1, n_ids=1, timeout_s=1)
 
 
+def test_build_digest_names_the_native_modules():
+    pytest.importorskip("surogate._surogate")
+    d = dp._build_digest()
+    assert len(d) == 16 and int(d, 16) >= 0
+    assert d == dp._build_digest()
+
+
 def test_fingerprint_is_order_independent():
     assert dp.fingerprint(a=1, b="x") == dp.fingerprint(b="x", a=1)
     assert dp.fingerprint(a=1) != dp.fingerprint(a=2)

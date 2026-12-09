@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -696,11 +698,32 @@ void DslModel::calculate_lora_gradient_norm(NCCLCommunicator& comm, float grad_c
         CUDA_CHECK(cudaStreamSynchronize(stream));
         // Summed over the ranks on the host, in rank order: an NCCL float sum adds in the order of the topology's
         // ring or tree, which can differ between hosts, so two data-parallel pipelines (one per host) could clip by
-        // scales a bit apart and their adapters drift.
+        // scales a bit apart and their adapters drift. The values are gathered exactly (and abortably, like any NCCL
+        // collective of the step): each rank puts its float's bits in its own slot of an int32 sum (x + 0 = x).
         const float local_sq = sum_amax[1] * sum_amax[1] * sum_amax[0];
+        const int world = std::max(1, comm.world_size());
+        if (!lrs.norm_gather.Data) {
+            lrs.norm_gather = mAllocator->allocate(ETensorDType::INT32,
+                                                   "lora_norm_gather",
+                                                   EAllocationType::ON_DEVICE,
+                                                   {static_cast<long>(world)});
+        }
+        std::vector<std::int32_t> slots(static_cast<std::size_t>(world), 0);
+        static_assert(sizeof(std::int32_t) == sizeof(float));
+        std::memcpy(&slots[static_cast<std::size_t>(comm.rank())], &local_sq, sizeof(float));
+        std::int32_t* d_slots = lrs.norm_gather.template get<std::int32_t>();
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, slots.data(), slots.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
+                                   stream));
+        comm.all_reduce_sum_int(d_slots, world, stream);
+        CUDA_CHECK(cudaMemcpyAsync(slots.data(), d_slots, slots.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                   stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         double total_sq = 0.0;
-        for (const float x : comm.host_all_gather(local_sq))
+        for (const std::int32_t bits : slots) {
+            float x = 0.0f;
+            std::memcpy(&x, &bits, sizeof(float));
             total_sq += static_cast<double>(x);
+        }
         const float global_sq[2] = {static_cast<float>(total_sq), 1.0f};
         CUDA_CHECK(cudaMemcpyAsync(buf.template get<float>(), &global_sq[0], sizeof(float), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(amax_ptr, &global_sq[1], sizeof(float), cudaMemcpyHostToDevice, stream));

@@ -12,7 +12,11 @@
 #include <string>
 #include <thread>
 
+#include <mutex>
+#include <set>
+
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -63,16 +67,59 @@ private:
 // The waits poll the NCCL state every 0.5 ms; the link every this many polls (~10 ms).
 constexpr int kLinkCheckEvery = 20;
 
+// Every live PeerLink, so a fork() child drops its copies of their descriptors (a child that outlives its parent
+// would otherwise keep the link open, and the peers would wait for their timeout). The registry mutex is held across
+// fork (prepare / parent / child handlers), so the child sees a consistent set.
+std::mutex& link_registry_mutex() {
+    static std::mutex m;
+    return m;
+}
+std::set<PeerLink*>& link_registry() {
+    static std::set<PeerLink*> links;
+    return links;
+}
+void register_fork_handlers_once() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        pthread_atfork([] { link_registry_mutex().lock(); },
+                       [] { link_registry_mutex().unlock(); },
+                       [] {
+                           for (PeerLink* l : link_registry())
+                               l->forget_in_child();
+                           link_registry_mutex().unlock();
+                       });
+    });
+}
+
 }  // namespace
 
 PeerLink::PeerLink(std::vector<int> fds) : mFds(std::move(fds)) {
     for (int fd : mFds) {
-        if (fd < 0) throw std::invalid_argument("PeerLink: invalid socket descriptor");
+        if (fd < 0) {
+            // Owned from the start: the valid ones close, so the peers do not wait on a link that never starts.
+            close_all();
+            throw std::invalid_argument("PeerLink: invalid socket descriptor");
+        }
     }
+    register_fork_handlers_once();
+    std::lock_guard<std::mutex> lock(link_registry_mutex());
+    link_registry().insert(this);
 }
 
 PeerLink::~PeerLink() {
     close_all();
+    std::lock_guard<std::mutex> lock(link_registry_mutex());
+    link_registry().erase(this);
+}
+
+void PeerLink::forget_in_child() noexcept {
+    mDead.store(true, std::memory_order_release);
+    for (int& fd : mFds) {
+        if (fd >= 0) {
+            ::close(fd);  // close only: a shutdown would end the parent's connection too
+            fd = -1;
+        }
+    }
 }
 
 bool PeerLink::alive() {
@@ -108,6 +155,11 @@ bool PeerLink::alive() {
 
 void PeerLink::close_all() noexcept {
     mDead.store(true, std::memory_order_release);
+    std::unique_lock<std::mutex> lock(link_registry_mutex(), std::defer_lock);
+    try {
+        lock.lock();  // not while a fork copies the descriptor table
+    } catch (...) {
+    }
     for (int& fd : mFds) {
         if (fd >= 0) {
             ::shutdown(fd, SHUT_RDWR);
@@ -289,7 +341,9 @@ void PairCommunicator::destroy() {
         ncclResult_t state = ncclSuccess;
         ncclCommGetAsyncError(mComm, &state);
         if (state == ncclSuccess) break;
-        if (state != ncclInProgress || expired(start, mTimeout > 0.0 ? std::min(mTimeout, 120.0) : 120.0)) {
+        // A peer that left (its link closed) will not finalize with us: abort instead of waiting out the limit.
+        if (state != ncclInProgress || (mLink && !mLink->alive()) ||
+            expired(start, mTimeout > 0.0 ? std::min(mTimeout, 120.0) : 120.0)) {
             r = state == ncclInProgress ? ncclSystemError : state;
             break;
         }

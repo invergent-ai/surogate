@@ -3965,7 +3965,12 @@ void MultiGPUPyTrainer::dispatch_pp_apply_grads_(
         const auto t0 = std::chrono::steady_clock::now();
         std::atomic<std::size_t> bytes{0};
         dpp_dp_run_([&](sThreadContext& ctx) { bytes += dpp_dp_sum_lora_grads_(ctx); }, -1);
-        dpp_dp_run_([&](sThreadContext& ctx) { dpp_dp_commit_(ctx); }, 0);
+        dpp_dp_run_(
+            [&](sThreadContext& ctx) {
+                dpp_dp_test_fault_after_sum_();
+                dpp_dp_commit_(ctx);
+            },
+            0);
         mDppDpLastReduceS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         mDppDpLastBytes = bytes.load();
         timer.mark("dp_sum");
@@ -4005,6 +4010,7 @@ void MultiGPUPyTrainer::dispatch_pp_apply_grads_(
                     const auto t0 = std::chrono::steady_clock::now();
                     mDppDpLastBytes = dpp_dp_sum_lora_grads_(ctx);
                     mDppDpLastReduceS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    dpp_dp_test_fault_after_sum_();
                     dpp_dp_commit_(ctx);
                 } catch (...) {
                     dp_error = std::current_exception();

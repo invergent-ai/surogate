@@ -21,6 +21,7 @@ parallelism ``dispatch_pp_dp_check_sync`` runs after every step and every load. 
   data parallelism goes down on both;
 * F5: set up again with a 20 s timeout; pipeline 1 stalls for 60 s before its apply. Pipeline 0 must end in a
   clear timeout, pipeline 1 must then fail promptly, and neither may change its adapter;
+* F7: pipeline 1 fails after its gradient sums, before the commit (test hook): neither pipeline changes its adapter;
 * F3: pipeline 1 fails on its own (a call that continues a step none left open); pipeline 0's apply must then fail
   promptly (well inside its timeout) instead of waiting, and both trainers stay usable without data parallelism.
 
@@ -48,6 +49,9 @@ STEPS = 9
 SCHEDULE = {s: ("ce" if s <= 3 else "sample" if s <= 6 else "accum") for s in range(1, STEPS + 1)}
 CKPT_STEP = 5
 LR = 2e-3
+# Low enough that every step clips: the clip scale then carries the grad norm's last bits into the update, so a norm
+# summed in another order on one pipeline would show as pipelines that are not bitwise equal.
+GRAD_CLIP = 1e-3
 TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj", "in_proj_qkv", "in_proj_z",
            "in_proj_a", "in_proj_b", "out_proj"]
 
@@ -62,8 +66,8 @@ def parse():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=29517)
     ap.add_argument("--more-ports", default="",
-                    help="rendezvous ports of the set-ups after the close (F6, F3, F5), comma separated (default "
-                         "--port + 1, + 2, + 3)")
+                    help="rendezvous ports of the set-ups after the close (F6, F3, F5, F7), comma separated "
+                         "(default --port + 1 .. + 4)")
     ap.add_argument("--rows", type=int, default=5)
     ap.add_argument("--seq", type=int, default=1024)
     ap.add_argument("--chunks", type=int, default=2)
@@ -285,7 +289,7 @@ def main():
         dp.setup(trainer, args.rank, args.size, args.host, args.port, config_fingerprint=fp, timeout_s=DP_TIMEOUT_S)
         res["setup_s"] = round(time.time() - t0, 2)
         res["digests_start"] = [f"{d:016x}" for d in trainer.dispatch_pp_dp_check_sync()]
-    opt = _surogate.OptimizerConfig(optimizer="adamw", learning_rate=LR, weight_decay=0.0, grad_clip=1.0)
+    opt = _surogate.OptimizerConfig(optimizer="adamw", learning_rate=LR, weight_decay=0.0, grad_clip=GRAD_CLIP)
 
     def pipeline_calls(st: int, lens: list, rank: int, size: int) -> list:
         """The global rows of each call pipeline `rank` makes at step `st` (accum steps: rank + 1 calls)."""
@@ -408,7 +412,7 @@ def main():
             call(100 + args.rank, False, True)
             res["step_mismatch_refused"] = False
         except RuntimeError as e:
-            res["step_mismatch_refused"] = "different steps" in str(e)
+            res["step_mismatch_refused"] = "different steps (step index differ" in str(e)
             res["step_mismatch_error"] = str(e)[:400]
         # F2b: a critic apply (value-head mode on) on pipeline 1 against an actor apply (off) on pipeline 0, both with
         # custom seeds, is refused on both as well.
@@ -420,7 +424,7 @@ def main():
             call(100, True, True, seeds)
             res["head_mismatch_refused"] = False
         except RuntimeError as e:
-            res["head_mismatch_refused"] = "value-head mode" in str(e) and "different steps" in str(e)
+            res["head_mismatch_refused"] = "different steps (value-head mode differ" in str(e)
             res["head_mismatch_error"] = str(e)[:400]
         if args.rank == 1:
             trainer.set_value_head(None)
@@ -435,7 +439,7 @@ def main():
         trainer.dispatch_pp_dp_check_sync(extra_digest=(1 << 64) - 1)
         res["extra_digest_equal_accepted"] = True
         # The collective teardown with both pipelines up, then a new set-up (rendezvous) for each check below.
-        more = [int(p) for p in args.more_ports.split(",") if p] or [args.port + 1, args.port + 2, args.port + 3]
+        more = [int(p) for p in args.more_ports.split(",") if p] or [args.port + i for i in range(1, 5)]
         trainer.dispatch_pp_dp_close()
         res["close_ok"] = not trainer.dispatch_pp_dp_active
 
@@ -506,6 +510,26 @@ def main():
             res["f5_expected_error"] = "did not finish" in res.get("f5_error", "")
         else:
             res["f5_expected_error"] = "PairCommunicator" in res.get("f5_error", "")
+        # F7: pipeline 1 fails right after its gradient sums succeeded, before the commit (test hook, read at the
+        # set-up). Pipeline 0's sums succeed too, so only the commit keeps it from applying the update: neither
+        # pipeline may change its adapter.
+        if args.rank == 1:
+            os.environ["SUROGATE_DPP_DP_TEST_FAULT"] = "after_sum"
+        res["f7_setup"] = again(3)
+        os.environ.pop("SUROGATE_DPP_DP_TEST_FAULT", None)
+        before = export(trainer, work / "f7_before")
+        try:
+            call(104, True, True)
+            res["f7_raised"] = False
+        except RuntimeError as e:
+            res["f7_raised"] = True
+            res["f7_error"] = str(e)[:400]
+        res["f7_dp_active_after"] = bool(trainer.dispatch_pp_dp_active)
+        after = export(trainer, work / "f7_after")
+        res["f7_adapter_unchanged"] = set(before) == set(after) and all(np.array_equal(before[k], after[k])
+                                                                         for k in before)
+        res["f7_expected_error"] = ("test fault after the gradient sums" if args.rank == 1 else "PairCommunicator") \
+            in res.get("f7_error", "")
         trainer.dispatch_pp_dp_close()  # a no-op once torn down
     (work / "result.json").write_text(json.dumps(res, indent=1))
     print("DP_WORKER_DONE", flush=True)

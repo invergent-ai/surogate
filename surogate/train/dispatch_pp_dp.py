@@ -191,7 +191,13 @@ def rendezvous(rank: int, size: int, host: str, port: int, *, n_ids: int, config
                 conn.settimeout(max(60.0, deadline - time.monotonic()))
                 _send_msg(conn, hello)
                 reply = _recv_msg(conn)
-                ok = keep_links and not json.loads(reply.partition(b"\n")[0].decode()).get("error")
+                try:
+                    status = json.loads(reply.partition(b"\n")[0].decode())
+                except ValueError as e:
+                    raise ConnectionError("dispatch_pp_dp: not a rendezvous reply") from e
+                if not isinstance(status, dict) or ("error" not in status and status.get("ok") is not True):
+                    raise ConnectionError("dispatch_pp_dp: not a rendezvous reply")  # e.g. a loopback self-connect
+                ok = keep_links and "error" not in status
             finally:
                 if not ok:
                     conn.close()
@@ -202,7 +208,7 @@ def rendezvous(rank: int, size: int, host: str, port: int, *, n_ids: int, config
                                    f"({e})") from e
             time.sleep(2.0)
     head, _, blob = reply.partition(b"\n")
-    status = json.loads(head.decode())
+    status = json.loads(head.decode())  # checked in the loop above
     if "error" in status:
         raise RuntimeError(f"dispatch_pp_dp: pipeline 0 refused this pipeline: {status['error']}")
     if len(blob) != 128 * n_ids:
@@ -235,10 +241,37 @@ def setup(trainer, rank: int, size: int, host: str, port: int, *, config_fingerp
         timeout_s = float(os.environ.get("SUROGATE_DPP_DP_TIMEOUT_S", "3600"))
     if barrier_timeout_s is None:
         barrier_timeout_s = float(os.environ.get("SUROGATE_DPP_DP_BARRIER_TIMEOUT_S", "-1"))
-    ids, links = rendezvous(rank, size, host, port, n_ids=int(trainer.local_world_size),
-                            config_fingerprint=config_fingerprint, timeout_s=rendezvous_timeout_s, keep_links=True)
+    # Every pipeline must run the same build too: its native modules' bytes go into the fingerprint.
+    fp = fingerprint(caller=config_fingerprint, build=_build_digest())
+    ids, links = rendezvous(rank, size, host, port, n_ids=int(trainer.local_world_size), config_fingerprint=fp,
+                            timeout_s=rendezvous_timeout_s, keep_links=True)
     # The trainer owns the sockets from here on (it closes them on teardown, which tells the other pipelines).
-    trainer.dispatch_pp_dp_init(ids, rank, size, timeout_s, barrier_timeout_s, [s.detach() for s in links])
+    fds = [s.detach() for s in links]
+    try:
+        trainer.dispatch_pp_dp_init(ids, rank, size, timeout_s, barrier_timeout_s, fds)
+    except TypeError:
+        for fd in fds:  # the arguments never reached the trainer: close here, so the peers do not wait
+            os.close(fd)
+        raise
+
+
+def _build_digest() -> str:
+    """sha256 (16 hex) of the native modules of this surogate package (the binding and its common library)."""
+    import glob
+
+    from surogate import _surogate
+
+    here = os.path.dirname(os.path.realpath(_surogate.__file__))
+    files = {os.path.realpath(_surogate.__file__)}
+    pkg = os.path.dirname(os.path.abspath(_surogate.__file__))
+    for d in {here, pkg}:
+        files.update(os.path.realpath(f) for f in glob.glob(os.path.join(d, "libsurogate-common.so*")))
+    h = hashlib.sha256()
+    for f in sorted(files):
+        with open(f, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 24), b""):
+                h.update(chunk)
+    return h.hexdigest()[:16]
 
 
 def shard_rows(token_counts: Sequence[int], rank: int, size: int, groups: Sequence | None = None) -> list[int]:

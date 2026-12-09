@@ -35,6 +35,8 @@ STEP1_ADAPTER_REL = 1e-4
 F3_LIMIT_S = 120.0
 # F5 (dp_worker.F5_*): pipeline 0 times out after 20 s (+ its own step, a few s); pipeline 1 fails within F3_LIMIT_S.
 F5_TIMEOUT_S = 20.0
+# dp_worker.GRAD_CLIP: every step's grad norm must exceed it (the clip is active), so the norm's bits reach the update.
+GRAD_CLIP = 1e-3
 
 
 def _load(work: Path, step: int, prefix: str = ""):
@@ -123,6 +125,8 @@ def compare(shadow: Path, ref: Path, dps: list[Path], reorder: Path | None = Non
     rep["close_ok"] = [r.get("close_ok") for r in rd]
     rep["f6"] = [(r.get("f6_setup"), r.get("f6_refused"), r.get("f6_dp_active_after")) for r in rd]
     rep["f3_setup"] = [r.get("f3_setup") for r in rd]
+    rep["f7"] = [{k[3:]: r.get(k) for k in ("f7_setup", "f7_raised", "f7_dp_active_after", "f7_adapter_unchanged",
+                                           "f7_expected_error", "f7_error")} for r in rd]
     rep["f5"] = [{k[3:]: r.get(k) for k in ("f5_setup", "f5_raised", "f5_seconds", "f5_dp_active_after",
                                            "f5_adapter_unchanged", "f5_expected_error", "f5_error")} for r in rd]
     rep["setup_s"] = [r.get("setup_s") for r in rd]
@@ -141,6 +145,9 @@ def verdict(rep: dict) -> dict:
                 for n in steps[1]["grad_norm_dp"])
         and steps[1]["grad_norm_ref"] > 0 and steps[1]["traj_adapter_rel_to_drift"] <= STEP1_ADAPTER_REL,
         "S1_pipelines_bitwise": all(v["pipelines_bitwise"] and v["digests_equal"] for v in steps.values()),
+        # The clip norm is the same bits on every pipeline, and the clip is active at every step.
+        "S1b_clip_norm_bitwise": all(len(set(v["grad_norm_dp"])) == 1 and min(v["grad_norm_dp"]) > GRAD_CLIP
+                                     for v in steps.values()),
         # The replay after the checkpoint load gives the same bits as the first pass, on every pipeline.
         "S2_resume": all(all(r["dp_bitwise"]) and r["pipelines_bitwise"] for r in rep["replay"].values())
         and all(rep["replay_bitwise_equal"]["dp"]) and rep["digests_after_load_equal"],
@@ -155,6 +162,10 @@ def verdict(rep: dict) -> dict:
         and all(f["seconds"] <= F3_LIMIT_S for f in rep["f5"][1:]),
         "C1_close": all(c is True for c in rep["close_ok"]),
         "F6_out_of_step": all(s is True and r is True and a is False for s, r, a in rep["f6"]),
+        # A pipeline fails between its gradient sums and the commit: both raise, neither applies the update.
+        "F7_no_one_sided_update": len(rep["f7"]) >= 2 and all(
+            f["setup"] and f["raised"] and f["expected_error"] and f["adapter_unchanged"]
+            and f["dp_active_after"] is False for f in rep["f7"]),
         "F4_extra_digest": all(a is True and b is True for a, b in rep["extra_digest"]),
         # One pipeline fails alone: both raise, the other one well inside its timeout, both end without data
         # parallelism and stay usable.
