@@ -226,4 +226,6 @@ Covers 1.3.0 and 1.4.0.
 - **Long sequences in chunks.** Train sequences far longer than activation memory allows, with exact gradients (`sequence_chunks`). See the [configuration reference](../reference/config.md).
 - **Preference datasets** (`{prompt, chosen, rejected}`) for offline DPO. See [Datasets](../guides/datasets.md).
 
+<!-- /releases -->
+
 Next: [Installation](../getting-started/installation.md) covers installing the current wheel, and [Compatibility](compatibility.md) lists the CUDA and driver versions it needs.
