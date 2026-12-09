@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -27,6 +28,48 @@ namespace surogate {
 /// checkpoint I/O) tick this so healthy long work is not poked.
 void tick_watchdog_heartbeat();
 std::size_t watchdog_heartbeat();
+
+/// Stall diagnostics for the worker threads (dispatch-PP and the other multi-GPU passes). Each worker publishes
+/// what it is doing: a phase, the stage / unit / window it works on, its thread id and when the phase began. A
+/// watchdog that sees no progress prints the table (dump_worker_phases) and asks every worker for a native backtrace
+/// (request_worker_backtraces, then a SIGUSR2 poke: the poke handler writes the backtrace of the thread it lands on).
+enum class WorkerPhase : int {
+    Idle = 0,
+    LogprobUnit,
+    ForwardUnit,
+    BackwardUnit,
+    BackwardReforward,
+    SnapshotSave,
+    SnapshotRestore,
+    Count
+};
+constexpr int kMaxPhaseWorkers = 64;
+const char* worker_phase_name(WorkerPhase phase);
+/// Records worker `worker`'s current phase (worker = GPU index; ignored outside [0, kMaxPhaseWorkers)).
+void set_worker_phase(int worker, WorkerPhase phase, int stage = -1, int unit = -1, int window = -1);
+/// Clears the phase table (a new trainer: no phase of an earlier one, e.g. one left by an exception, is reported).
+void reset_worker_phases();
+/// Sets the worker's phase to Idle when it goes out of scope, also when the work item throws.
+struct WorkerPhaseIdleGuard {
+    int worker;
+    ~WorkerPhaseIdleGuard() { set_worker_phase(worker, WorkerPhase::Idle); }
+};
+/// SUROGATE_DPP_STALL_DUMP_S (default 300 s; values <= 0 mean the default): the shortest interval between two stall
+/// dumps, and the phase length after which a worker counts as stuck.
+double stall_dump_interval_s();
+/// Seconds since the oldest non-idle worker entered its phase (0 when every worker is idle).
+double oldest_worker_phase_age();
+/// Writes one line per worker that ever reported (phase, stage, unit, window, thread id, age) to `out`.
+void dump_worker_phases(std::FILE* out, const char* why);
+/// The next SIGUSR2 each poked thread receives writes that thread's backtrace to stderr (once per request and thread;
+/// a request is answered for 60 s after it is made).
+void request_worker_backtraces();
+/// Lets a pending request expire at once (later pokes write nothing).
+void cancel_worker_backtraces();
+/// Installs the SIGUSR2 handler the pokes use: no SA_RESTART (a blocking call returns EINTR and re-checks its
+/// condition), and the backtrace dump while a request is pending (not with SUROGATE_STALL_BACKTRACES=0). Idempotent;
+/// warms up the unwinder, so call it before any worker can stall (the trainer constructors do).
+void install_poke_handler();
 }  // namespace surogate
 
 struct Tensor;
@@ -58,8 +101,10 @@ public:
     // Deliver a no-op signal (SIGUSR2, SA_RESTART off) to every worker thread.
     // Interrupts driver/futex waits that missed their wakeup (observed rarely
     // under heavy multi-threaded CUDA load); the wait retries and sees the
-    // completed condition. Safe: the handler does nothing, EINTR-aware code
-    // (CUDA driver, NCCL, libstdc++ atomic waits) simply re-checks.
+    // completed condition. Safe: EINTR-aware code (CUDA driver, NCCL, libstdc++
+    // atomic waits) simply re-checks. The handler does nothing unless a stall dump
+    // requested backtraces (request_worker_backtraces); then it writes the poked
+    // thread's frames to stderr, async-signal-safe.
     virtual void poke_workers() = 0;
 };
 

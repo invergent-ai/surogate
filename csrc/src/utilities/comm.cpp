@@ -18,6 +18,14 @@
 #include <future>
 #include <thread>
 #include <barrier>
+#include <cerrno>
+#include <ctime>
+#include <dlfcn.h>
+#include <execinfo.h>
+#include <link.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <nccl.h>
 #include <fmt/core.h>
@@ -1527,17 +1535,11 @@ public:
     }
 
     void poke_workers() override {
-        // One-time: install a no-op SIGUSR2 handler WITHOUT SA_RESTART so a
-        // poked thread's blocking syscall returns EINTR and re-checks its
-        // condition (lost-wakeup recovery).
-        static std::once_flag once;
-        std::call_once(once, [] {
-            struct sigaction sa{};
-            sa.sa_handler = [](int) {};
-            sigemptyset(&sa.sa_mask);
-            sa.sa_flags = 0;  // deliberately no SA_RESTART
-            sigaction(SIGUSR2, &sa, nullptr);
-        });
+        // Idempotent (installed when the trainer is built): the SIGUSR2 handler
+        // WITHOUT SA_RESTART, so a poked thread's blocking syscall returns EINTR
+        // and re-checks its condition (lost-wakeup recovery). It writes the
+        // thread's frames only while a stall dump's request is pending.
+        ::surogate::install_poke_handler();
         for (auto& t : mThreads) {
             if (t.joinable()) {
                 pthread_kill(t.native_handle(), SIGUSR2);
@@ -1849,5 +1851,285 @@ void tick_watchdog_heartbeat() {
 }
 std::size_t watchdog_heartbeat() {
     return g_watchdog_heartbeat.load(std::memory_order_relaxed);
+}
+
+namespace {
+// The poke handler touches these atomics: they must be lock-free to be async-signal-safe.
+static_assert(std::atomic<int>::is_always_lock_free && std::atomic<long>::is_always_lock_free &&
+              std::atomic<std::int64_t>::is_always_lock_free);
+
+struct PhaseSlot {
+    std::atomic<int> phase{-1};  // -1: never reported
+    std::atomic<int> stage{-1};
+    std::atomic<int> unit{-1};
+    std::atomic<int> window{-1};
+    std::atomic<long> tid{0};
+    std::atomic<std::int64_t> since_ns{0};
+};
+PhaseSlot g_phase_slots[kMaxPhaseWorkers];
+// The current backtrace request id (0: none) and when it was made (CLOCK_MONOTONIC ns). A request is answered on the
+// pokes that follow it within kRequestLifetimeNs; later pokes (e.g. the next lost-wakeup poke) write nothing.
+std::atomic<int> g_backtrace_request{0};
+std::atomic<std::int64_t> g_backtrace_request_ns{0};
+constexpr std::int64_t kRequestLifetimeNs = 60LL * 1000000000LL;
+constexpr std::int64_t kRequestExpired = INT64_MIN;
+// Set once the handler's unwinder is warmed up (install_poke_handler); false also when SUROGATE_STALL_BACKTRACES=0.
+std::atomic<bool> g_backtrace_ready{false};
+// Which request each poked thread answered last, keyed by thread id: every thread (in the phase table or not) answers
+// each request once, however often it is poked. Slots are claimed by compare-exchange on tid 0 and never freed; once
+// all are taken, an unknown thread answers every poke while a request is pending.
+struct AnswerSlot {
+    std::atomic<long> tid{0};
+    std::atomic<int> answered{0};
+};
+constexpr int kMaxAnswerSlots = 256;
+AnswerSlot g_answer_slots[kMaxAnswerSlots];
+// Serialises the handlers' output: the workers are poked back to back and would interleave their writes. The holder
+// only calls write(2) and _dl_find_object (lock-free), so the wait is short; it is still bounded (kOutputLockWaitNs),
+// after which the waiter writes without the lock (its lines may interleave; nothing blocks). SIGUSR2 stays blocked
+// while its own handler runs, so a thread never waits for itself.
+std::atomic_flag g_backtrace_lock = ATOMIC_FLAG_INIT;
+constexpr long kOutputLockWaitNs = 1000000000L;
+
+// Thread id, cached per thread (set_worker_phase runs per stage-unit; never called from the handler).
+long cached_tid() {
+    thread_local const long tid = static_cast<long>(::gettid());
+    return tid;
+}
+
+std::int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Fixed-size text buffer for the poke handler (async-signal-safe: no allocation, no stdio). A full buffer drops the
+// rest of the text; the last character is then a newline.
+struct OutBuf {
+    char data[16384];
+    std::size_t n = 0;
+    void put(const char* text) {
+        while (*text != '\0' && n < sizeof(data)) data[n++] = *text++;
+    }
+    void put_dec(long v) {
+        char tmp[24];
+        int k = 0;
+        unsigned long u = v < 0 ? 0UL - static_cast<unsigned long>(v) : static_cast<unsigned long>(v);
+        do {
+            tmp[k++] = static_cast<char>('0' + u % 10);
+            u /= 10;
+        } while (u != 0 && k < 22);
+        if (v < 0) tmp[k++] = '-';
+        while (k > 0 && n < sizeof(data)) data[n++] = tmp[--k];
+    }
+    void put_hex(std::uintptr_t v) {
+        char tmp[2 * sizeof(v)];
+        int k = 0;
+        do {
+            tmp[k++] = "0123456789abcdef"[v & 0xf];
+            v >>= 4;
+        } while (v != 0 && k < static_cast<int>(sizeof(tmp)));
+        put("0x");
+        while (k > 0 && n < sizeof(data)) data[n++] = tmp[--k];
+    }
+    void write_to(int fd) {
+        if (n == sizeof(data)) data[n - 1] = '\n';
+        std::size_t off = 0;
+        while (off < n) {
+            const ssize_t w = ::write(fd, data + off, n - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) break;
+            off += static_cast<std::size_t>(w);
+        }
+    }
+};
+
+// One line per frame, "<object>(+0x<offset>)[0x<pc>]" (the offset from the object's load address, for addr2line).
+// _dl_find_object takes no lock (glibc >= 2.35); dladdr / backtrace_symbols_fd take the dynamic loader's lock, which a
+// poked thread may hold (inside dlopen) or need (a thread holding it may wait for a lock the poked thread holds).
+void put_frames(OutBuf& out, void* const* frames, int n) {
+    for (int i = 0; i < n; ++i) {
+        const auto pc = reinterpret_cast<std::uintptr_t>(frames[i]);
+        dl_find_object found{};
+        if (::_dl_find_object(frames[i], &found) == 0 && found.dlfo_link_map != nullptr) {
+            const char* name = found.dlfo_link_map->l_name;
+            out.put((name != nullptr && name[0] != '\0') ? name : "<main>");
+            out.put("(+");
+            out.put_hex(pc - static_cast<std::uintptr_t>(found.dlfo_link_map->l_addr));
+            out.put(")");
+        } else {
+            out.put("?");
+        }
+        out.put("[");
+        out.put_hex(pc);
+        out.put("]\n");
+    }
+}
+
+// True if thread `tid` already answered `request` (and records that it answers it now otherwise). Lock-free.
+bool already_answered(long tid, int request) {
+    for (auto& slot : g_answer_slots) {
+        long owner = slot.tid.load(std::memory_order_acquire);
+        if (owner == 0) {
+            if (!slot.tid.compare_exchange_strong(owner, tid, std::memory_order_acq_rel) && owner != tid) continue;
+        } else if (owner != tid) {
+            continue;
+        }
+        return slot.answered.exchange(request, std::memory_order_acq_rel) == request;
+    }
+    return false;  // table full: answer every poke
+}
+
+std::int64_t monotonic_ns() {  // clock_gettime is async-signal-safe (std::chrono is not guaranteed to be)
+    timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+void poke_handler(int) {
+    // Async-signal-safe only: lock-free atomics, clock_gettime, write(2), backtrace and _dl_find_object (both warmed up
+    // in install_poke_handler; neither takes the loader lock). Left: frames registered at run time through
+    // __register_frame (JIT code) make the unwinder take its own registration lock.
+    const int saved_errno = errno;  // the interrupted code may be about to read errno
+    const int request = g_backtrace_request.load(std::memory_order_acquire);
+    const std::int64_t made = g_backtrace_request_ns.load(std::memory_order_acquire);
+    if (request == 0 || made == kRequestExpired || monotonic_ns() - made > kRequestLifetimeNs ||
+        !g_backtrace_ready.load(std::memory_order_acquire)) {
+        errno = saved_errno;
+        return;
+    }
+    const long tid = static_cast<long>(::gettid());
+    if (already_answered(tid, request)) {
+        errno = saved_errno;
+        return;
+    }
+    void* frames[64];
+    const int n = ::backtrace(frames, 64);
+    // The whole block is formatted first (on this thread's stack) and written in one or a few write(2) calls under the
+    // output lock.
+    OutBuf out;
+    out.put("[stall-dump] backtrace of thread ");
+    out.put_dec(tid);
+    out.put(":\n");
+    put_frames(out, frames, n);
+    bool locked = true;
+    const std::int64_t start = monotonic_ns();
+    while (g_backtrace_lock.test_and_set(std::memory_order_acquire)) {
+        if (monotonic_ns() - start > kOutputLockWaitNs) {
+            locked = false;
+            break;
+        }
+        const timespec pause{0, 100000};  // 100 us; nanosleep is async-signal-safe
+        ::nanosleep(&pause, nullptr);
+    }
+    out.write_to(2);
+    if (locked) g_backtrace_lock.clear(std::memory_order_release);
+    errno = saved_errno;
+}
+}  // namespace
+
+const char* worker_phase_name(WorkerPhase phase) {
+    switch (phase) {
+        case WorkerPhase::Idle: return "idle";
+        case WorkerPhase::LogprobUnit: return "logprob-unit";
+        case WorkerPhase::ForwardUnit: return "forward-unit";
+        case WorkerPhase::BackwardUnit: return "backward-unit";
+        case WorkerPhase::BackwardReforward: return "backward-reforward";
+        case WorkerPhase::SnapshotSave: return "chunk-snapshot-save";
+        case WorkerPhase::SnapshotRestore: return "chunk-snapshot-restore";
+        default: return "?";
+    }
+}
+
+void set_worker_phase(int worker, WorkerPhase phase, int stage, int unit, int window) {
+    if (worker < 0 || worker >= kMaxPhaseWorkers) return;
+    auto& slot = g_phase_slots[worker];
+    slot.stage.store(stage, std::memory_order_relaxed);
+    slot.unit.store(unit, std::memory_order_relaxed);
+    slot.window.store(window, std::memory_order_relaxed);
+    slot.tid.store(cached_tid(), std::memory_order_relaxed);
+    slot.since_ns.store(now_ns(), std::memory_order_relaxed);
+    slot.phase.store(static_cast<int>(phase), std::memory_order_release);
+}
+
+void reset_worker_phases() {
+    for (auto& slot : g_phase_slots) {
+        slot.phase.store(-1, std::memory_order_relaxed);
+        slot.stage.store(-1, std::memory_order_relaxed);
+        slot.unit.store(-1, std::memory_order_relaxed);
+        slot.window.store(-1, std::memory_order_relaxed);
+        slot.tid.store(0, std::memory_order_relaxed);
+        slot.since_ns.store(0, std::memory_order_relaxed);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+double stall_dump_interval_s() {
+    static const double interval = [] {
+        const char* env = std::getenv("SUROGATE_DPP_STALL_DUMP_S");
+        const double v = env ? std::atof(env) : 300.0;
+        return v > 0.0 ? v : 300.0;
+    }();
+    return interval;
+}
+
+double oldest_worker_phase_age() {
+    const std::int64_t now = now_ns();
+    std::int64_t oldest = 0;
+    for (const auto& slot : g_phase_slots) {
+        const int phase = slot.phase.load(std::memory_order_acquire);
+        if (phase <= static_cast<int>(WorkerPhase::Idle)) continue;
+        const std::int64_t since = slot.since_ns.load(std::memory_order_relaxed);
+        if (since == 0) continue;  // being reset / written
+        oldest = std::max(oldest, now - since);
+    }
+    return static_cast<double>(oldest) * 1e-9;
+}
+
+void dump_worker_phases(std::FILE* out, const char* why) {
+    const std::int64_t now = now_ns();
+    std::fprintf(out, "[stall-dump] %s; worker phases:\n", why ? why : "");
+    for (int w = 0; w < kMaxPhaseWorkers; ++w) {
+        const auto& slot = g_phase_slots[w];
+        const int phase = slot.phase.load(std::memory_order_acquire);
+        if (phase < 0 || slot.since_ns.load(std::memory_order_relaxed) == 0) continue;
+        std::fprintf(out, "[stall-dump]   worker %d tid %ld: %s stage %d unit %d window %d for %.1f s\n", w,
+                     slot.tid.load(std::memory_order_relaxed), worker_phase_name(static_cast<WorkerPhase>(phase)),
+                     slot.stage.load(std::memory_order_relaxed), slot.unit.load(std::memory_order_relaxed),
+                     slot.window.load(std::memory_order_relaxed),
+                     static_cast<double>(now - slot.since_ns.load(std::memory_order_relaxed)) * 1e-9);
+    }
+    std::fflush(out);
+}
+
+void request_worker_backtraces() {
+    install_poke_handler();
+    g_backtrace_request_ns.store(monotonic_ns(), std::memory_order_release);
+    g_backtrace_request.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void cancel_worker_backtraces() {
+    g_backtrace_request_ns.store(kRequestExpired, std::memory_order_release);
+}
+
+void install_poke_handler() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        // backtrace() loads libgcc's unwinder on first use (dlopen: allocates, takes the loader lock), and the first
+        // calls bind their PLT slots: do both here, outside any handler and before any stall.
+        // SUROGATE_STALL_BACKTRACES=0 keeps the handler for the lost-wakeup pokes but writes no frames (e.g. with a
+        // libgcc_s whose unwinder still walks the objects through dl_iterate_phdr, which takes the loader's lock).
+        const char* env = std::getenv("SUROGATE_STALL_BACKTRACES");
+        const bool enabled = !(env != nullptr && env[0] == '0' && env[1] == '\0');
+        void* warm[4];
+        const int n = enabled ? ::backtrace(warm, 4) : 0;
+        dl_find_object found{};
+        if (n > 0) (void)::_dl_find_object(warm[0], &found);
+        g_backtrace_ready.store(enabled && n > 0, std::memory_order_release);
+        struct sigaction sa{};
+        sa.sa_handler = poke_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;  // deliberately no SA_RESTART
+        sigaction(SIGUSR2, &sa, nullptr);
+    });
 }
 }  // namespace surogate
