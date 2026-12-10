@@ -138,11 +138,16 @@ void CompiledExecutor::dispatch_mamba_conv1d(const CompiledOp& op) {
 }
 
 void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
-    // Inputs: d_out [B, conv_dim, T], x [B, conv_dim, T], weight [conv_dim, kernel]
+    // Inputs: d_out [B, conv_dim, T], x [B, conv_dim, T], weight [conv_dim, kernel], bias [conv_dim] (if the
+    // forward has one: the SiLU slope is taken at its output, bias included)
     // Outputs: dx [B, conv_dim, T], dweight [conv_dim, kernel], dbias [conv_dim] (optional)
     Tensor& d_out = resolve_tensor(op.inputs[0]);
     Tensor& x = resolve_tensor(op.inputs[1]);
     Tensor& weight = resolve_tensor(op.inputs[2]);
+    Tensor* bias = nullptr;
+    if (op.inputs.size() > 3 && !op.inputs[3].name.empty()) {
+        bias = &resolve_tensor(op.inputs[3]);
+    }
 
     const int B = static_cast<int>(d_out.Sizes[0]);
     const int conv_dim = static_cast<int>(d_out.Sizes[1]);
@@ -161,9 +166,11 @@ void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
     mTemps.push_back(dweight_fp32);
     fill_zero(dweight_fp32, mRunState.MainStream);
 
+    // The dense kernel sums the bias gradient whenever the convolution has a bias, a frozen one included.
+    const bool wants_dbias = op.outputs.size() > 2 && !op.outputs[2].name.empty();
     Tensor dbias_fp32;
     bool has_dbias = false;
-    if (op.outputs.size() > 2) {
+    if (bias || wants_dbias) {
         dbias_fp32 = mRunState.temp_alloc(ETensorDType::FP32, {conv_dim}, "mamba_conv1d_backward_dbias_fp32");
         mTemps.push_back(dbias_fp32);
         fill_zero(dbias_fp32, mRunState.MainStream);
@@ -206,6 +213,7 @@ void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
                                      has_dbias ? &dbias_fp32 : nullptr,
                                      x_ext,
                                      weight,
+                                     bias,
                                      dout_ext,
                                      B,
                                      T + Km1,
@@ -219,11 +227,11 @@ void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
         // chunk's last K-1 columns.
         mamba_conv1d_chunk_add_carry(dx, static_cast<const float*>(cst.d_tail), B, T, conv_dim, kernel, stream);
         // Emit the new carry AFTER consuming the old one (same stream).
-        mamba_conv1d_chunk_tail_grad(static_cast<float*>(cst.d_tail), x_ext, weight, dout_ext, B, T + Km1, conv_dim,
-                                     kernel, silu, stream);
+        mamba_conv1d_chunk_tail_grad(static_cast<float*>(cst.d_tail), x_ext, weight, bias, dout_ext, B, T + Km1,
+                                     conv_dim, kernel, silu, stream);
         store_tensor(op.outputs[0], dx);
         store_tensor(op.outputs[1], dweight_fp32);
-        if (op.outputs.size() > 2 && has_dbias) {
+        if (wants_dbias) {
             store_tensor(op.outputs[2], dbias_fp32);
         }
         return;
@@ -237,9 +245,10 @@ void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
     if (documents && !wants_dweight) dweight_arg.Data = nullptr;
     mamba_causal_conv1d_backward(dx,
                                  dweight_arg,
-                                 has_dbias ? &dbias_fp32 : nullptr,
+                                 has_dbias && (wants_dbias || !documents) ? &dbias_fp32 : nullptr,
                                  x,
                                  weight,
+                                 bias,
                                  d_out,
                                  B,
                                  T,
@@ -252,7 +261,7 @@ void CompiledExecutor::dispatch_mamba_conv1d_backward(const CompiledOp& op) {
 
     store_tensor(op.outputs[0], dx);
     store_tensor(op.outputs[1], dweight_fp32);
-    if (op.outputs.size() > 2 && has_dbias) {
+    if (wants_dbias) {
         store_tensor(op.outputs[2], dbias_fp32);
     }
 }
@@ -262,7 +271,7 @@ namespace {
 // -----------------------------------------------------------------------------
 // Mamba conv1d backward rule
 // Forward: out = mamba_conv1d(x, weight, bias)
-// Backward: dx, dweight, dbias = mamba_conv1d_backward(d_out, x, weight)
+// Backward: dx, dweight, dbias = mamba_conv1d_backward(d_out, x, weight, bias)
 // -----------------------------------------------------------------------------
 std::vector<Operation> mamba_conv1d_backward(const BackwardRuleContext& ctx) {
     std::vector<Operation> ops;
@@ -274,6 +283,10 @@ std::vector<Operation> mamba_conv1d_backward(const BackwardRuleContext& ctx) {
 
     std::string x_ref = ctx.is_param(x) ? x : saved_ref(x);
     std::string weight_ref = ctx.is_param(weight) ? weight : saved_ref(weight);
+
+    std::vector<std::string> inputs = {ctx.d_output, x_ref, weight_ref};
+    // A frozen bias too: it is part of the output the activation's slope is taken at.
+    if (!bias.empty()) inputs.push_back(ctx.is_param(bias) ? bias : saved_ref(bias));
 
     std::vector<std::string> outputs;
     outputs.push_back(ctx.needs_grad(0) ? ctx.d_inputs[0] : "");
@@ -287,7 +300,7 @@ std::vector<Operation> mamba_conv1d_backward(const BackwardRuleContext& ctx) {
     ops.push_back(make_operation("mamba_conv1d_backward_" + std::to_string(ctx.op_counter++),
                                  "mamba_conv1d_backward",
                                  "mamba_conv1d_backward",
-                                 {ctx.d_output, x_ref, weight_ref},
+                                 inputs,
                                  outputs,
                                  attrs));
 

@@ -34,6 +34,7 @@ def mamba_conv1d_backward(
     d_out: Tensor[B, D_conv, T],
     x: Tensor[B, D_conv, T],
     weight: Tensor[D_conv, K],
+    bias: Tensor[D_conv] | None = None,
 ) -> tuple[Tensor[B, D_conv, T], Tensor[D_conv, K], Tensor[D_conv] | None]:
     """Backward pass for causal 1D convolution."""
     ...
