@@ -10,6 +10,7 @@ from namer import generate as generate_unique_name
 from surogate import _surogate
 from surogate.core.config.model_config import ModelConfig
 from surogate.core.config.train_dataset_config import TrainDatasetConfig
+from surogate.train.row_packing import one_document_per_row
 from surogate.utils.dict import DictDefault
 from surogate.utils.fs import to_abspath
 from surogate.utils.logger import get_logger
@@ -721,6 +722,15 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
         """Graph sequence length: chunk size under chunked-sequence training."""
         return self.sequence_len // max(1, int(self.sequence_chunks or 1))
 
+    def model_graph(self) -> str | None:
+        """The model's graph (IR JSON), or None where it cannot be built: the trainer says why when it starts."""
+        from surogate.dsl.ir_builder import build_dsl_ir_for_model
+
+        try:
+            return build_dsl_ir_for_model(self.model_dir)
+        except Exception:
+            return None
+
     def __post_init__(self):
         logger = get_logger()
 
@@ -733,6 +743,14 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
 
         if self.sequence_len is None:
             self.sequence_len = self.model_info.max_model_len
+
+        if self.sample_packing:
+            unpacked = one_document_per_row(
+                self.model_graph(), option="sample_packing", value="false", given=self._sample_packing_given
+            )
+            if unpacked:
+                logger.warning(unpacked)
+                self.sample_packing = False
 
         if self.sample_packing and self.sequence_len == self.model_info.max_model_len:
             logger.warning(f"Setting sequence_len to model's max_model_len {self.model_info.max_model_len}.")

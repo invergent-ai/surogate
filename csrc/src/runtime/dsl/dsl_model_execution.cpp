@@ -625,6 +625,10 @@ bool DslModel::has_document_refusing_ops() const {
     return forward_has_op_type(mModule, {"qwen4_ple"});
 }
 
+bool DslModel::has_document_crossing_ops() const {
+    return forward_has_op_type(mModule, {"mamba_ssm_scan"});
+}
+
 void DslModel::prepare_bwd_cross_layer_for_capture() {
     if (mExecutor) {
         mExecutor->prepare_bwd_cross_layer_for_capture();

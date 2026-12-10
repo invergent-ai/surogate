@@ -2777,7 +2777,8 @@ NB_MODULE(_surogate, m) {
             nb::arg("loss_scale") = 1.0f,
             nb::arg("beta") = 0.1f,
             nb::arg("length_norm") = 0,
-            "Run one offline DPO training micro-step with native CUDA per-pair gradient generation.")
+            "Run one offline DPO training micro-step with native CUDA per-pair gradient generation.\n"
+            "position_ids count through the whole row, padding included: a restart is read as a new document.")
         .def(
             "get_dpo_native_metrics",
             [](MultiGPUPyTrainer* trainer) {
@@ -2820,7 +2821,8 @@ NB_MODULE(_surogate, m) {
             nb::arg("input_ids"),
             nb::arg("targets"),
             nb::arg("position_ids") = nb::none(),
-            "DPO reference per-token log-probs via the fused-loss forward (fp8/multi-GPU-safe).")
+            "DPO reference per-token log-probs via the fused-loss forward (fp8/multi-GPU-safe).\n"
+            "position_ids count through the whole row, padding included, as in step_dpo_native.")
         .def("set_grad_accumulation",
              &MultiGPUPyTrainer::set_grad_accumulation,
              nb::arg("n"),

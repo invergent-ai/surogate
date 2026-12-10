@@ -1,21 +1,25 @@
-"""The gradients of a Mamba2 block's causal convolution that has a bias (Nemotron-H: ``use_conv_bias``, on by default),
-against finite differences of the trainer's own loss.
+"""Nemotron-H's Mamba2 blocks on a tiny random model, an MLP block below two of them.
+
+The gradients of their causal convolution that has a bias (``use_conv_bias``, on by default), against finite differences
+of the trainer's own loss.
 
 The convolution's output goes through SiLU, whose slope the backward takes at the output it recomputes: without the
 bias that is another output, so the gradient of everything before the activation is wrong, and the bias itself gets
 none. The kernels are checked value by value in csrc/src/testing/kernels/test-conv-backward-fd.cu; this is the graph's
-wiring on a tiny random model, an MLP block below two Mamba2 blocks:
+wiring:
 
 * a step's gradient of the convolution's weight and bias, and of the MLP below it, along its own sign predicts how the
-  loss changes when the checkpoint is moved that way, for one document per row and for packed documents;
+  loss changes when the checkpoint is moved that way, for one document per row and for a row whose padding is a
+  document of its own (the convolution's kernels for packed documents);
 * with LoRA on the MLP, the convolutions' weight and bias are frozen, and the adapter's gradient is still the one the
   full fine-tune's gradient of that weight gives;
 * a checkpoint without the bias (``use_conv_bias: false``) trains as one whose bias is 0.
 
-The same tiny model shows that ``sequence_chunks`` is refused where Mamba2 layers are: the state of their scan is not
-carried from one chunk to the next.
+The state of their selective scan is not carried from one sequence chunk to the next, so ``sequence_chunks`` is refused;
+and it runs from one packed document into the next, so the configuration lays out one document per row, and the engine
+refuses a row of several.
 
-    pytest tests/train/test_conv_bias_gradient_gpu.py -v
+    pytest tests/train/test_nemotron_h_gpu.py -v
 """
 
 from __future__ import annotations
@@ -119,16 +123,19 @@ def make_trainer(tmp_path, monkeypatch):
     return torch, weights, tmp_path, make
 
 
-def _rows(packed: bool):
-    """Tokens, targets and, for packed documents, the positions that start again with each of them."""
+def _rows(packed: bool, supervised: int = 41):
+    """Tokens, targets and, for packed documents, the positions that start again with each of them.
+
+    Targets are up to position *supervised* of a packed row, by default the end of its first document."""
     rng = np.random.default_rng(1210)
     x = rng.integers(2, VOCAB, size=(1, SEQ), dtype=np.int32)
     y = np.concatenate([x[:, 1:], np.full((1, 1), -100, np.int32)], axis=1).astype(np.int32)
     if not packed:
         return x, y
-    cuts = [0, 21, 24, SEQ]
+    cuts = [0, 41, 44, SEQ]
     for end in cuts[1:-1]:
         y[0, end - 1] = -100
+    y[0, supervised:] = -100
     positions = np.concatenate([np.arange(b - a) for a, b in zip(cuts, cuts[1:], strict=False)])
     return x, y, positions[None].astype(np.int32)
 
@@ -221,3 +228,77 @@ def test_sequence_chunks_are_refused(make_trainer):
     *_, make = make_trainer
     with pytest.raises(ValueError, match="sequence_chunks: 2 is not supported for this model: its Mamba2 layers"):
         make(chunks=2)
+
+
+def _config(root, **given):
+    """The fine-tuning configuration of the checkpoint in *root*, as a run makes it."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    from surogate.core.config.sft_config import SFTConfig
+    from surogate.utils.dict import DictDefault
+
+    words = Tokenizer(WordLevel({"<unk>": 0, "</s>": 1, **{f"w{n}": n for n in range(2, VOCAB)}}, unk_token="<unk>"))
+    PreTrainedTokenizerFast(tokenizer_object=words, unk_token="<unk>", eos_token="</s>").save_pretrained(root)
+    config = SFTConfig(DictDefault(model=str(root), datasets=[], validation_datasets=[], sequence_len=SEQ,
+                                   output_dir=str(root / "out"), learning_rate=1e-4, **given))
+    config.__post_init__()
+    return config
+
+
+def test_the_second_of_two_documents_is_scored_as_it_is_alone(make_trainer):
+    """In the layout that the configuration of a run has by default: in one row where it packs them (the second document
+    was then up to 0.25 off), each in a row of its own where it does not."""
+    _, _, root, make = make_trainer
+    trainer, _load = make()
+    (tokens, _targets), first = _rows(False), 41
+
+    def scores(*documents):
+        x, y, positions = np.zeros((1, SEQ), np.int32), np.full((1, SEQ), -100, np.int32), []
+        for document in documents:
+            at = len(positions)
+            x[0, at:at + len(document)], y[0, at:at + len(document) - 1] = document, document[1:]
+            positions += range(len(document))
+        positions += range(SEQ - len(positions))
+        logprobs = trainer.compute_logprobs(x, y, True, np.array([positions], np.int32))
+        return np.asarray(logprobs)[0, at:at + len(document) - 1]
+
+    one, two = tokens[0, :first], tokens[0, first:]
+    rows = [(one, two)] if _config(root).sample_packing else [(one,), (two,)]
+    off = float(np.abs(scores(*rows[-1]) - scores(two)).max())
+    print(json.dumps({"rows": len(rows), "largest difference of a token's log-probability": off}))
+    assert off == 0
+
+
+def test_a_configuration_that_asks_for_packing_is_refused(make_trainer):
+    root = make_trainer[2]
+    (root / "config.json").write_text(json.dumps(CONFIG))
+    assert _config(root).sample_packing is False and _config(root, sample_packing=False).sample_packing is False
+    with pytest.raises(ValueError, match="sample_packing: this model's Mamba2 layers .* Set sample_packing: false"):
+        _config(root, sample_packing=True)
+
+
+def test_the_engine_refuses_a_row_of_several_documents(make_trainer):
+    from surogate import _surogate
+
+    _, _, _root, make = make_trainer
+    trainer, _load = make()
+    x, y, positions = _rows(True, supervised=SEQ)
+    zeros, ones, (start, end) = np.zeros(SEQ, np.float32), np.ones(SEQ, np.uint8), np.array([[0], [SEQ]], np.int32)
+    optimizer = _surogate.OptimizerConfig(optimizer="adamw", learning_rate=1e-4)
+    for call in (
+        lambda: trainer.step(x, y, positions),
+        lambda: trainer.validate(x, y, positions),
+        lambda: trainer.compute_logprobs(x, y, True, positions),
+        lambda: trainer.forward_for_grpo(x, y, positions),
+        lambda: trainer.step_with_custom_loss(x, y, zeros[None], positions),
+        lambda: trainer.step_grpo_native(x, y, zeros, zeros, ones, start, end, positions),
+        lambda: trainer.step_with_kd(x, y, np.zeros((1, SEQ, 2), np.int32), np.zeros((1, SEQ, 2), np.float32), positions,
+                                     top_k=2),
+        lambda: trainer.step_dpo_native(x, y, zeros, ones, start, end, start, start, positions),
+        lambda: trainer.compute_ref_logprobs_dpo(x, y, positions),
+        lambda: trainer.train_step_graphed(x, y, positions, optimizer, 0),
+    ):
+        with pytest.raises(ValueError, match="row 0 packs several documents .a new one starts at token 41.*one document per row"):
+            call()

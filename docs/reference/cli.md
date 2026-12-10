@@ -319,7 +319,7 @@ Subcommand options:
 - `diff --seed <int>`: seed for the synthetic tokens (default `0`)
 - `diff --rtol <float>` / `--atol <float>`: tolerances for flagging a divergence (default `1e-2` / `1e-3`)
 - `diff --ref-device-map <map>`: placement of the reference model. Default `cuda:0` when its BF16 weights fit, otherwise `auto` (sharded across visible GPUs). Other values go to `from_pretrained` as is
-- `diff --packed`: pack two documents into every row and compare each against its own reference, to catch state or attention leaking across a document boundary
+- `diff --packed`: pack two documents into every row and compare each against its own reference, to catch state or attention leaking across a document boundary. Not for models with Mamba2 layers (Nemotron-H): the trainer refuses such a row there
 - `diff --pack-split <int>`: with `--packed`, tokens in the first document (default half of `--max-tokens`)
 - `tensor-aliasing --mode static|runtime`: `static` (default) scans the compiled graphs; `runtime` runs one step with op I/O aliasing checks on
 - `tensor-resolve --name <name>` or `--tid <int>`: the tensor to resolve (e.g. `blocks[3].ln1`)

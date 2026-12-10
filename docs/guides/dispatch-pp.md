@@ -57,6 +57,7 @@ parallelism: dispatch_pp     # opt in to model-parallel mode
 offload_master: true         # stream the frozen base from pinned CPU per block (required)
 gpus: 4                       # the round-robin GPU pool
 
+sample_packing: false        # one document per row (see Constraints)
 recipe: fp8_hybrid           # or bf16
 
 lora: true                   # frozen base + trained adapters (the supported mode)
@@ -375,6 +376,8 @@ open or a one-step-stale update is pending.
   it also needs `qlora_recompute: false`.
 - One-step-stale updates (native API only) need replicated LoRA (`SUROGATE_DISPATCH_LORA_LOCAL=0`).
 - Chunked sequences need `per_device_train_batch_size: 1` and `lora_dropout: 0`.
+- A row is one sequence for every layer, attention included, in supervised training too: document starts inside a row
+  are not read. Do not pack several documents into a row (`sample_packing: false`).
 
 ## Example
 
@@ -387,6 +390,7 @@ gpus: 4
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 8     # M = gpus*GA = 32 microbatches/step
 
+sample_packing: false               # one document per row: a row is one sequence for every layer
 sequence_len: 2048
 recipe: fp8_hybrid                  # FP8 weight streaming (half the PCIe bytes)
 

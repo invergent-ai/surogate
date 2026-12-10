@@ -343,6 +343,9 @@ public:
     /// Whether the forward graph has an op that refuses packed documents outright (Qwen4's per-layer n-gram
     /// embedding, qwen4_ple). Under chunked-sequence training its own check cannot see the documents.
     [[nodiscard]] bool has_document_refusing_ops() const;
+    /// Whether the forward graph has a layer whose state runs from one packed document into the next, chunked or not
+    /// (the Mamba2 selective scan: its kernels take no document starts).
+    [[nodiscard]] bool has_document_crossing_ops() const;
     void prepare_bwd_cross_layer_for_capture();
 
     /// Enable cap-and-pad for outer-capture safety. See

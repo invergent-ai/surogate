@@ -67,10 +67,13 @@ class DPOTrainConfig(SFTConfig):
         if "gradient_dtype" not in cfg:
             cfg["gradient_dtype"] = "fp32"
 
+        if cfg.get("row_packing"):
+            raise ValueError("row_packing is an option of supervised fine-tuning; DPO lays out one response per row")
+
         # The DPO trainer tokenizes preference pairs itself (surogate/dpo/data.py)
         # and packs each (chosen, rejected) pair atomically, so the generic SFT
         # sample-packing path is bypassed.
-        cfg["sample_packing"] = "false"
+        cfg["sample_packing"] = False
 
         # Pairs are heavily masked (prompt + padding tokens carry no loss); the
         # compact lm_head path skips work on those rows.

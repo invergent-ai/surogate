@@ -40,6 +40,7 @@ class TrainDatasetConfig(ABC):
             Whether to enable sample packing to fit more data samples into a single sequence.
             Packing reduces the number of samples in the dataset; please adjust the gradient accumulation steps and
             learning rate accordingly.
+            Off by default on models with Mamba2 layers (Nemotron-H), and refused there when set to true.
         sequence_len (Optional[int], defaults to None):
             Maximum token length after tokenizer.encode for a single data sample (to prevent OOM during training).
             Samples exceeding this limit are truncated to this length.
@@ -63,6 +64,8 @@ class TrainDatasetConfig(ABC):
         self.validation_split_ratio = cfg.get("validation_split_ratio", self.validation_split_ratio)
         self.dataloader_num_workers = min(cfg.get("dataloader_num_workers", _get_default_process_count()), 8)
         self.sample_packing = cfg.get("sample_packing", self.sample_packing)
+        # Whether the configuration itself asks for it, or it is the default.
+        self._sample_packing_given = cfg.get("sample_packing") is not None
         self.sequence_len = cfg.get("sequence_len", self.sequence_len)
 
     def __post_init__(self):

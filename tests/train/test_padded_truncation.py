@@ -6,10 +6,14 @@ next token: the first of the next example's window. The writers clear that bit; 
 ignores it, for shards written before they did.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
+from surogate.train import tokenize
 from surogate.train.tokenize import TokenizeDatasets, TokenizedDataFileWriter, write_padded
+from surogate.utils.dict import DictDefault
 
 T = 16
 PAD = 0
@@ -117,3 +121,70 @@ def test_loader_keeps_the_last_target_of_a_packed_window(tmp_path):
     for x, y in rows:
         np.testing.assert_array_equal(y[: T - 1], x[1:])
         assert y[T - 1] == tokens[int(np.flatnonzero(tokens == x[0])[0]) + T]
+
+
+def config(out_dir, packing, **more):
+    return SimpleNamespace(model_dir="unused", sequence_len=T, sample_packing=packing, output_dir=str(out_dir),
+                           tokenizer=SimpleNamespace(vocab_size=512, pad_token_id=PAD), __post_init__=lambda: None, **more)
+
+
+@pytest.fixture
+def datasets(monkeypatch):
+    """The lengths of the (train, eval) documents that a tokenization finds."""
+    found = []
+    monkeypatch.setattr(tokenize, "NativeTokenizer", SimpleNamespace(
+        from_pretrained=lambda path: None, profile_report=lambda **_: ""))
+    monkeypatch.setattr(tokenize, "DEFAULT_MAX_TOKENS_PER_FILE", T)
+    monkeypatch.setattr(tokenize, "_encode_and_prepare_native", lambda _tokenizer, lengths, **_: (
+        [np.arange(3, 3 + n) for n in lengths], [np.ones(n, np.int32) for n in lengths], lengths))
+    monkeypatch.setattr(tokenize, "compute_tokenize_hash", lambda c: str(c.sample_packing))
+    monkeypatch.setattr(TokenizeDatasets, "_load_raw_datasets", lambda self: found)
+    return found
+
+
+def test_tokenizing_again_leaves_no_shard_of_the_earlier_configuration(tmp_path, datasets, monkeypatch):
+    """A run reads every ``train-*.bin`` and ``eval*.bin`` of the folder."""
+    def shards(packing, *found):
+        datasets[:] = found
+        TokenizeDatasets(config(tmp_path, packing), DictDefault({})).run()
+        return sorted(p.name for p in tmp_path.glob("*.bin"))
+
+    (tmp_path / "train-000.bin.kd").write_bytes(b"")
+    packed = shards(True, [5 * T], [T])
+    assert packed[:3] == ["eval-000.bin", "train-000.bin", "train-001.bin"]
+    assert shards(True, [T], None) == packed  # the same configuration: nothing is written
+    assert shards(False, [5 * T], None) == ["train-000.bin"]
+    with monkeypatch.context() as m:
+        m.setattr(TokenizeDatasets, "_write_packed_vectorized", lambda *_: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            shards(True, [5 * T], None)
+    assert shards(False, [2 * T], [T]) == ["eval-000.bin", "train-000.bin"]  # written again after the interruption
+    assert shards(True, [], None) == []
+    assert (tmp_path / "train-000.bin.kd").exists()
+
+
+def test_a_worker_node_keeps_its_shards_only_for_the_same_configuration(tmp_path, datasets, monkeypatch):
+    from surogate.train.distributed import NodeTrainer
+
+    datasets[:] = [5 * T], None
+
+    def shards(packing):
+        node = SimpleNamespace(node_rank=0, num_nodes=2)
+        more = dict(distributed=SimpleNamespace(worker_output_dir=str(tmp_path)))
+        train_files, eval_files = NodeTrainer._tokenize_node_data(node, config("replaced", packing, **more))
+        assert eval_files is None
+        return train_files
+
+    packed = shards(True)
+    datasets[:] = [T], None
+    assert len(packed) > 1 and shards(True) == packed
+    assert shards(False) == packed[:1]
+
+
+def test_the_hash_of_a_worker_node_holds_the_number_of_nodes():
+    def digest(**more):
+        fields = ("model max_model_len validation_split_ratio train_seed eval_seed loss_scale padding_free").split()
+        return tokenize.compute_tokenize_hash(config("out", True, datasets=[], validation_datasets=[],
+                                                     **dict.fromkeys(fields), **more))
+
+    assert digest() == digest(_num_nodes=None) != digest(_num_nodes=2) != digest(_num_nodes=4)
