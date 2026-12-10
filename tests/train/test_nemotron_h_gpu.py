@@ -248,7 +248,8 @@ def _config(root, **given):
 
 
 def test_the_second_of_two_documents_is_scored_as_it_is_alone(make_trainer):
-    """In the layout that the configuration of a run has by default."""
+    """In the layout that the configuration of a run has by default: in one row where it packs them (the second document
+    was then up to 0.25 off), each in a row of its own where it does not."""
     _, _, root, make = make_trainer
     trainer, _load = make()
     (tokens, _targets), first = _rows(False), 41

@@ -187,6 +187,8 @@ class GRPOTrainConfig(SFTConfig):
         if "gradient_dtype" not in cfg and cfg.get("lora", True):
             cfg["gradient_dtype"] = "fp32"
 
+        if cfg.get("row_packing"):
+            raise ValueError("row_packing is an option of supervised fine-tuning; GRPO fills its rows itself")
         cfg["sample_packing"] = False
         cfg["datasets"] = []
 

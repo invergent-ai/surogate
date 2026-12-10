@@ -13,7 +13,7 @@ per_device_train_batch_size: 1
 # microbatches, all accumulated into ONE optimizer step (effective batch gpus*bsz*GA).
 gradient_accumulation_steps: 8
 
-sample_packing: true
+sample_packing: false  # dispatch-PP reads a row as one sequence
 sequence_len: 2048
 
 max_steps: 100

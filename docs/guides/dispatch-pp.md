@@ -57,6 +57,7 @@ parallelism: dispatch_pp     # opt in to model-parallel mode
 offload_master: true         # stream the frozen base from pinned CPU per block (required)
 gpus: 4                       # the round-robin GPU pool
 
+sample_packing: false        # one document per row (see Constraints)
 recipe: fp8_hybrid           # or bf16
 
 lora: true                   # frozen base + trained adapters (the supported mode)
@@ -389,6 +390,7 @@ gpus: 4
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 8     # M = gpus*GA = 32 microbatches/step
 
+sample_packing: false               # one document per row: a row is one sequence for every layer
 sequence_len: 2048
 recipe: fp8_hybrid                  # FP8 weight streaming (half the PCIe bytes)
 

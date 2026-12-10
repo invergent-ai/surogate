@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildCommand, buildConfigYaml, DEFAULT_FIELDS, discoverGpus, resolveFeedPath } from "./launch.ts";
+import { buildCommand, buildConfigYaml, buildResumeYaml, DEFAULT_FIELDS, discoverGpus, resolveFeedPath } from "./launch.ts";
 
 test("buildCommand with/without gpus", () => {
   assert.equal(buildCommand([0, 1, 3], "run.yaml"), "CUDA_VISIBLE_DEVICES=0,1,3 surogate sft run.yaml");
@@ -36,6 +36,14 @@ test("buildConfigYaml writes the surogate schema field names (guards typos)", ()
   assert.match(y, /resume_from_checkpoint: false/);
   assert.doesNotMatch(y, /merge_adapter/); // only written when enabled
   assert.match(buildConfigYaml({ ...FIELDS, mergeAdapter: true }, 1), /merge_adapter: true/);
+});
+
+test("sample_packing is left to the model's default, also when an older run is resumed", () => {
+  const y = buildConfigYaml(FIELDS, 1);
+  assert.doesNotMatch(y, /sample_packing/);
+  const resumed = buildResumeYaml(y.replace("max_steps", "sample_packing: true\nmax_steps"), "feed.jsonl");
+  assert.equal(resumed, buildResumeYaml(y, "feed.jsonl"));
+  assert.match(buildResumeYaml("sample_packing: false\n", "feed.jsonl"), /sample_packing: false/);
 });
 
 test("buildConfigYaml omits lora block when disabled", () => {

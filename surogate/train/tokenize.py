@@ -1,3 +1,4 @@
+import glob
 import hashlib
 import json
 import os
@@ -745,6 +746,10 @@ class TokenizeDatasets(SurogateCommand):
             out_dir = self.config.output_dir
             name_prefix = "train" if split_name == "train" else "eval"
             non_overlapping = not packing
+
+            # Training reads every shard it finds, and this tokenization may write fewer than the one before it.
+            for stale in glob.glob(os.path.join(glob.escape(out_dir), f"{name_prefix}-[0-9]*.bin")):
+                os.remove(stale)
 
             if packing:
                 self._write_packed_vectorized(

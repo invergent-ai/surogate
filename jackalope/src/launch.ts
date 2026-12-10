@@ -235,7 +235,8 @@ export function overlayExistingSft(yamlPath: string, nGpus: number, metricsPath:
  *  output_dir already points at the run's checkpoints, so surogate continues from
  *  the latest one. */
 export function buildResumeYaml(baseConfig: string, newMetricsPath: string): string {
-  return appendYamlOverlay(baseConfig, [
+  // Earlier versions wrote this default into every config; on some models it is refused when set.
+  return appendYamlOverlay(baseConfig.replace(/^sample_packing: true\n/m, ""), [
     "# --- jackalope resume overlay ---",
     "resume_from_checkpoint: true",
     "report_to: [surogate]",

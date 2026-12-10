@@ -6,10 +6,14 @@ next token: the first of the next example's window. The writers clear that bit; 
 ignores it, for shards written before they did.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
+from surogate.train import tokenize
 from surogate.train.tokenize import TokenizeDatasets, TokenizedDataFileWriter, write_padded
+from surogate.utils.dict import DictDefault
 
 T = 16
 PAD = 0
@@ -117,3 +121,47 @@ def test_loader_keeps_the_last_target_of_a_packed_window(tmp_path):
     for x, y in rows:
         np.testing.assert_array_equal(y[: T - 1], x[1:])
         assert y[T - 1] == tokens[int(np.flatnonzero(tokens == x[0])[0]) + T]
+
+
+def config(out_dir, packing):
+    return SimpleNamespace(model_dir="unused", sequence_len=T, sample_packing=packing, output_dir=str(out_dir),
+                           tokenizer=SimpleNamespace(vocab_size=512, pad_token_id=PAD), __post_init__=lambda: None)
+
+
+def test_tokenizing_again_leaves_no_shard_of_the_earlier_configuration(tmp_path, monkeypatch):
+    """Training reads every ``train-*.bin`` of the folder."""
+    monkeypatch.setattr(tokenize, "NativeTokenizer", SimpleNamespace(
+        from_pretrained=lambda path: None, profile_report=lambda **_: ""))
+    monkeypatch.setattr(tokenize, "DEFAULT_MAX_TOKENS_PER_FILE", T)
+    monkeypatch.setattr(tokenize, "_encode_and_prepare_native",
+                        lambda *a, **k: ([np.arange(3, 3 + n) for n in lengths], [np.ones(n, np.int32) for n in lengths], lengths))
+
+    def shards(packing):
+        TokenizeDatasets(config(tmp_path, packing), DictDefault({}))._encode_and_write_native([], None)
+        return sorted(p.name for p in tmp_path.glob("*.bin"))
+
+    (tmp_path / "eval-000.bin").write_bytes(b"not of this split")
+    lengths = [5 * T]
+    assert shards(True)[:3] == ["eval-000.bin", "train-000.bin", "train-001.bin"]
+    assert shards(False) == ["eval-000.bin", "train-000.bin"]
+
+
+def test_a_worker_node_keeps_its_shards_only_for_the_same_configuration(tmp_path, monkeypatch):
+    from surogate.train.distributed import NodeTrainer
+
+    written = []
+
+    def write(self, *_):
+        written.append(self.config.sample_packing)
+        (tmp_path / "node-0" / "train-000.bin").write_bytes(b"")
+
+    monkeypatch.setattr(TokenizeDatasets, "_load_raw_datasets", lambda self: (None, None))
+    monkeypatch.setattr(TokenizeDatasets, "_encode_and_write_native", write)
+    monkeypatch.setattr(tokenize, "compute_tokenize_hash", lambda c: str(c.sample_packing))
+    node = SimpleNamespace(node_rank=0, num_nodes=1)
+    for packing in (True, True, False):
+        c = config("replaced", packing)
+        c.distributed = SimpleNamespace(worker_output_dir=str(tmp_path))
+        train_files, eval_files = NodeTrainer._tokenize_node_data(node, c)
+        assert train_files == [str(tmp_path / "node-0" / "train-000.bin")] and eval_files is None
+    assert written == [True, False]

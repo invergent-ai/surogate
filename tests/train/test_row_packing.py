@@ -8,6 +8,9 @@ sidecar rows at the same offsets, and nothing supervised outside the rows.
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -316,3 +319,48 @@ def test_cuda_graphs_and_gated_delta_rule():
     # Unpacked: graphs stay on, and the user is still told the two are incompatible.
     keep, warning = cuda_graphs_for_gated_delta_rule(gdn, use_cuda_graphs=True, packed=False)
     assert keep is True and "incompatible" in warning and "stay on" in warning
+
+
+# -- models on which a row holds one document -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ops, given, packing, warnings", [
+    (["mamba_ssm_scan"], {}, False, 1), (["mamba_ssm_scan"], {"sample_packing": False}, False, 0),
+    (["mamba_conv1d", "chunk_gated_delta_rule"], {}, True, 0), (["flash_attention"], {"sample_packing": True}, True, 0),
+    (None, {}, True, 0),
+])
+def test_the_default_of_sample_packing_follows_the_model(sft_config, ops, given, packing, warnings):
+    config, logged = sft_config(ops, **given)
+    assert config.sample_packing is packing
+    assert len([line for line in logged if line.startswith("[sample_packing]: set to false")]) == warnings
+
+
+def test_sample_packing_is_refused_where_the_model_cannot_have_it(sft_config):
+    with pytest.raises(ValueError, match="sample_packing: this model's Mamba2 layers .* Set sample_packing: false"):
+        sft_config(["mamba_ssm_scan"], sample_packing=True)
+
+
+@pytest.fixture
+def sft_config(monkeypatch):
+    """A fine-tuning configuration of a model whose graph has the given ops, without a model on disk, and its warnings."""
+    from surogate.core.config import sft_config as module
+    from surogate.utils.dict import DictDefault
+
+    logged = []
+    logger = SimpleNamespace(info=lambda *_: None, debug=lambda *_: None, warning=logged.append)
+
+    def model(self):
+        self.model_info = SimpleNamespace(max_model_len=4096, is_moe_model=False, quant_info=None)
+        self.model_dir, self.is_multimodal = "unused", False
+
+    monkeypatch.setattr(module, "get_logger", lambda: logger)
+    monkeypatch.setattr(module.ModelConfig, "__post_init__", model)
+
+    def make(ops, **given):
+        graph = ops and json.dumps({"modules": [{"forward": [{"op": op} for op in ops]}]})
+        monkeypatch.setattr(module.SFTConfig, "model_graph", lambda self: graph)
+        config = module.SFTConfig(DictDefault({"model": "unused", "datasets": [], "sequence_len": 64, "gpus": 1, **given}))
+        config.__post_init__()
+        return config, logged
+
+    return make

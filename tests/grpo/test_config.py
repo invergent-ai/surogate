@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from surogate.dpo.config import DPOTrainConfig
 from surogate.grpo.config import GRPOTrainConfig
 from surogate.utils.dict import DictDefault
 
@@ -53,10 +54,20 @@ def test_samples_share_no_row_where_the_model_would_carry_its_state_from_one_to_
     assert _config(monkeypatch, ops, **given).single_sample_bins is single
 
 
+def test_rows_are_shared_where_they_are_one_sequence_by_choice(monkeypatch):
+    assert _config(monkeypatch, ["mamba_ssm_scan"], doc_masking=False).single_sample_bins is False
+
+
 def test_asking_for_shared_rows_is_refused_there(monkeypatch):
     with pytest.raises(ValueError, match="single_sample_bins: this model's Mamba2 layers .* Set single_sample_bins: true"):
         _config(monkeypatch, ["mamba_ssm_scan"], single_sample_bins=False)
     assert _config(monkeypatch, ["flash_attention"], single_sample_bins=False).single_sample_bins is False
+
+
+@pytest.mark.parametrize("trainer", [GRPOTrainConfig, DPOTrainConfig])
+def test_row_packing_is_refused_outside_supervised_fine_tuning(trainer):
+    with pytest.raises(ValueError, match="row_packing is an option of supervised fine-tuning"):
+        trainer(DictDefault({"model": "local-test-model", "row_packing": True}))
 
 
 def _config(monkeypatch, ops, **given):

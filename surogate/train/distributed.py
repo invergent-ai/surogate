@@ -610,19 +610,11 @@ class NodeTrainer:
         config._num_nodes = self.num_nodes
         config.output_dir = node_output_dir
 
-        # Check if tokenization is needed (hash-based caching works per-node)
+        # Hash-based caching works per node: this keeps files that an earlier run made from the same configuration.
+        logger.info(f"Node {self.node_rank}: Tokenizing dataset shard ({1}/{self.num_nodes})...")
+        TokenizeDatasets(config, args=DictDefault({})).run()
         train_files = sorted(glob.glob(os.path.join(node_output_dir, "train*.bin")))
-
-        if not train_files:
-            logger.info(f"Node {self.node_rank}: Tokenizing dataset shard ({1}/{self.num_nodes})...")
-            tokenizer = TokenizeDatasets(config, args=DictDefault({}))
-            tokenizer.run()
-
-            # Get the files that were written
-            train_files = sorted(glob.glob(os.path.join(node_output_dir, "train*.bin")))
-            logger.info(f"Node {self.node_rank}: Tokenization complete. {len(train_files)} train file(s) created.")
-        else:
-            logger.info(f"Node {self.node_rank}: Using cached tokenized data ({len(train_files)} train file(s)).")
+        logger.info(f"Node {self.node_rank}: {len(train_files)} tokenized train file(s).")
 
         # Get eval files
         eval_files = sorted(glob.glob(os.path.join(node_output_dir, "eval*.bin")))
