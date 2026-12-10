@@ -74,6 +74,15 @@ public:
     // working set wider than the budget into a capture per round, and a capture costs
     // more than the eager round it replaces.
     static constexpr std::chrono::seconds kEvictionIdle{30};
+    // The largest context limit at which a QSA target replays prefill graphs by default. A captured body sizes its
+    // block selection (scores, masks, tile lists) by the context limit, the eager body by the keys it has.
+    static constexpr std::uint32_t kQsaGraphMaxContext = 262144;
+
+    /// Whether prefill graphs are built: `forced` is SUROGATE_SERVE_PREFILL_GRAPH (0 / 1, negative when unset).
+    [[nodiscard]] static constexpr bool enabled(int forced, bool qsa_indexer, std::uint32_t context_limit) noexcept {
+        if (forced >= 0) { return forced != 0; }
+        return !qsa_indexer || context_limit <= kQsaGraphMaxContext;
+    }
 
     PrefillGraphFamily(DeviceContext& device, std::uint32_t effective_prefill_chunk,
                        std::uint32_t kv_capacity, std::int32_t scratch_state_slot,

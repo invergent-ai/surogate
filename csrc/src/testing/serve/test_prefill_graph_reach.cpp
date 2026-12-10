@@ -38,6 +38,17 @@ int check(bool condition, const char* message) {
 
 int main() {
     int failures = 0;
+    // The default: a QSA target replays prefill graphs up to 262,144 tokens of context, every other target at any
+    // limit; SUROGATE_SERVE_PREFILL_GRAPH=0 / 1 wins over both.
+    for (const std::uint32_t limit : {4096U, 262144U, 262145U, 1048576U}) {
+        failures += check(PrefillGraphFamily::enabled(-1, false, limit), "a dense target lost its prefill graphs");
+        failures += check(PrefillGraphFamily::enabled(-1, true, limit) == (limit <= 262144U),
+                          "a QSA target's prefill graph default is wrong");
+        for (const bool qsa : {false, true}) {
+            failures += check(!PrefillGraphFamily::enabled(0, qsa, limit) && PrefillGraphFamily::enabled(1, qsa, limit),
+                              "SUROGATE_SERVE_PREFILL_GRAPH does not override the default");
+        }
+    }
     failures += check(PrefillGraphFamily::mixed_key(6144, 4, 0) !=
                           PrefillGraphFamily::mixed_key(2048, 4, 1),
                       "mixed captures with different chunk widths and attention bands collide");

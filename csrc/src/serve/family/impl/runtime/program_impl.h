@@ -3038,10 +3038,11 @@ void ProgramImplCore::prepare_graphs() {
         }
     }
     // surogate vendor patch (PATCHES.md #27): prefill CUDA graphs.
-    static const bool prefill_graph_vetoed = [] {
-        const char* env = std::getenv("SUROGATE_SERVE_PREFILL_GRAPH");
-        return env != nullptr && env[0] == '0';
-    }();
+    // Off by default for a QSA target above PrefillGraphFamily::kQsaGraphMaxContext; SUROGATE_SERVE_PREFILL_GRAPH=0 / 1
+    // overrides.
+    static const int prefill_graph_forced = family::environment_override("SUROGATE_SERVE_PREFILL_GRAPH");
+    const bool prefill_graph_enabled =
+        PrefillGraphFamily::enabled(prefill_graph_forced, family::selects_qsa_blocks<Variant>(), capacity);
     // DFlash engines also serve target-only decision readouts. Capture the ordinary
     // target prefill body for those requests; reasoning prefills keep their feature sink.
     // A visit-schedule target's prefill / mixed graph bodies are not wired yet.
@@ -3049,7 +3050,7 @@ void ProgramImplCore::prepare_graphs() {
     // prompt pass runs eagerly after each chunk); SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides
     // (family::mtp_prefill_graphs).
     const bool mtp_prefill_graphs = family::mtp_prefill_graphs<Variant>(cfg);
-    if (!prefill_graph_vetoed && !family::visit_schedule<Variant>() &&
+    if (prefill_graph_enabled && !family::visit_schedule<Variant>() &&
         (speculative_backend == SpeculativeBackend::None ||
          speculative_backend == SpeculativeBackend::DFlash ||
          (speculative_backend == SpeculativeBackend::Mtp && mtp_prefill_graphs))) {

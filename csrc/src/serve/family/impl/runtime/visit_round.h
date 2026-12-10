@@ -76,6 +76,16 @@ template <class Variant>
     return -1;
 }
 
+/// Whether the target's full-attention layers select blocks with the QSA indexer.
+template <class Variant>
+[[nodiscard]] constexpr bool selects_qsa_blocks() noexcept {
+    if constexpr (requires { Variant::has_qsa_indexer; }) {
+        return Variant::has_qsa_indexer;
+    } else {
+        return false;
+    }
+}
+
 /// MTP prefill graphs (SUROGATE_SERVE_MTP_PREFILL_GRAPH=0 / 1 overrides the default).
 template <class Variant>
 [[nodiscard]] bool mtp_prefill_graphs(const TextGeometry& geometry) noexcept {
