@@ -6,15 +6,17 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
-## December 9, 2026: QSA training, a PPO critic, dispatch-PP across pipelines
+## December 10, 2026: Surogate Engine 1.5.19
 
-Merged on `main` after 1.5.18; they ship in the next release.
+QSA training, a PPO critic, dispatch-PP data parallelism across pipelines, and faster long prompts on Qwen4-35B-A3B.
 
 ### Qwen4-35B-A3B
 
 - **Training attends as served.** Past 2,051 positions, the trainer's full-attention layers follow the model's frozen QSA indexer, so long rows train the sparse attention the serving engine runs instead of dense attention. This covers one unpacked row per micro-batch; other layouts warn and train dense. `SUROGATE_TRAIN_QSA=0` trains dense. See [Qwen4-35B-A3B: sparse attention as served](../guides/dispatch-pp.md#qwen4-35b-a3b-sparse-attention-as-served). ([#400](https://github.com/invergent-ai/surogate/pull/400))
 - **A DFlash 2 drafter.** Convert with `--dflash-model` and serve with `--spec dflash`. See [Qwen4-35B-A3B in NVFP4](../inference/serving-models.md#qwen4-35b-a3b-in-nvfp4). ([#398](https://github.com/invergent-ai/surogate/pull/398))
 - **Decode on smaller GPUs such as the DGX Spark (GB10)**: faster FP4 K/V cache appends, hyper-connection projections in one pass over the rows, and, on GPUs with fewer than 96 SMs, a batch-consistent kernel for W8 projections of hidden size 2048 at 5-16 columns, which speeds up batched decode, MTP included. ([#398](https://github.com/invergent-ai/surogate/pull/398))
+- **Long prompts prefill faster over the FP4 and BF16 K/V caches.** The sparse prompt attention of the QSA models read the whole history and masked it; it now reads only the blocks the indexer selected, as the FP8 cache already did. On a DGX Spark with an FP4 cache and a 262,144 context limit, the first token of a 114k-token prompt comes after 40 s instead of 64 s. `SUROGATE_SERVE_PROMPT_ATTENTION_GATHER=0` restores the earlier path. ([#425](https://github.com/invergent-ai/surogate/pull/425))
+- **A context limit above 262,144 no longer slows every prompt.** Prefill CUDA graphs size the QSA block selection by `--max-model-len`, not by the prompt, so models with the QSA indexer now prefill without them above that limit. At a 1M limit on a DGX Spark, a 114k-token prompt takes 38 s instead of 57 s. `SUROGATE_SERVE_PREFILL_GRAPH=0` or `1` overrides the choice. See [Environment](../inference/cli.md#environment). ([#426](https://github.com/invergent-ai/surogate/pull/426))
 - **`None` and `null` tool arguments are null** where the parameter's schema admits null (`"nullable": true`, or a `null` type, union branch, enum member or const), as vLLM's Qwen4 parser reads them. See [Qwen4-35B-A3B in NVFP4](../inference/serving-models.md#qwen4-35b-a3b-in-nvfp4). ([#402](https://github.com/invergent-ai/surogate/pull/402))
 
 ### LoRA
