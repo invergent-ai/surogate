@@ -141,7 +141,7 @@ If nodes can't communicate:
 
 - Use InfiniBand or other high-bandwidth networking.
 - Give all nodes identical GPU configurations.
-- Put `worker_output_dir` on a shared filesystem (NFS, Lustre) so tokenized data is cached across runs.
+- Put `worker_output_dir` on a shared filesystem (NFS, Lustre) so tokenized data is cached across runs. Runs at the same time need a folder each: a run with other data settings replaces the files.
 - Increase `gradient_accumulation_steps` to communicate less often.
 
 ### Ray cluster management

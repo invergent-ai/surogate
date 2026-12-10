@@ -76,6 +76,8 @@ def compute_tokenize_hash(config: SFTConfig) -> str:
         "validation_datasets": [_dataset_config_to_dict(ds) for ds in config.validation_datasets],
         "renderer_version": RENDERER_VERSION,
     }
+    if getattr(config, "_num_nodes", None):  # a worker node holds one of this many parts of the data
+        hash_dict["num_nodes"] = config._num_nodes
 
     # Serialize to JSON with sorted keys for deterministic output
     hash_str = json.dumps(hash_dict, sort_keys=True, default=str)
@@ -110,6 +112,14 @@ def tokenized_files_exist(output_dir: str) -> bool:
     # Also check for sharded files (train-000.bin, train-001.bin, etc.)
     train_shard_path = os.path.join(output_dir, "train-000.bin")
     return os.path.exists(train_path) or os.path.exists(train_shard_path)
+
+
+def remove_tokenized_files(output_dir: str) -> None:
+    """Remove the hash and the shards of an earlier tokenization: a run reads every shard it finds, and the next
+    tokenization may write fewer of them, or none for evaluation. The hash goes first: an interrupted one is redone."""
+    names = (TOKENIZE_HASH_FILE, "train-[0-9]*.bin", "eval-[0-9]*.bin")
+    for path in [p for name in names for p in glob.glob(os.path.join(glob.escape(output_dir), name))]:
+        os.remove(path)
 
 
 class TokenizedDataFileWriter:
@@ -685,6 +695,7 @@ class TokenizeDatasets(SurogateCommand):
 
         # Load, encode and write datasets using the native C++ tokenizer
         train_dataset, val_dataset = self._load_raw_datasets()
+        remove_tokenized_files(self.config.output_dir)
         self._encode_and_write_native(train_dataset, val_dataset)
 
         # Write the hash after successful tokenization
@@ -746,10 +757,6 @@ class TokenizeDatasets(SurogateCommand):
             out_dir = self.config.output_dir
             name_prefix = "train" if split_name == "train" else "eval"
             non_overlapping = not packing
-
-            # Training reads every shard it finds, and this tokenization may write fewer than the one before it.
-            for stale in glob.glob(os.path.join(glob.escape(out_dir), f"{name_prefix}-[0-9]*.bin")):
-                os.remove(stale)
 
             if packing:
                 self._write_packed_vectorized(
