@@ -879,6 +879,7 @@ if (BUILD_TESTS OR BUILD_TESTS_INTEGRATION)
         src/testing/kernels/test-lora-accum.cu
         src/testing/kernels/test-flash-adamw-8bit.cu
         src/testing/kernels/test-chunked-attention.cu
+        src/testing/kernels/test-conv-backward-fd.cu
         src/testing/kernels/test-conv-chunk-carry.cu
         src/testing/kernels/test-spark-numerics.cu
         src/testing/kernels/test-qwen35-shared.cu

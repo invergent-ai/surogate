@@ -974,6 +974,7 @@ void mamba_causal_conv1d_backward(Tensor& dx,
                                   Tensor* dbias_fp32,
                                   const Tensor& x,
                                   const Tensor& weight,
+                                  const Tensor* bias,
                                   const Tensor& dout,
                                   int B,
                                   int Tlen,
@@ -985,7 +986,7 @@ void mamba_causal_conv1d_backward(Tensor& dx,
         auto launch = [&]<typename D>() {
             packed_convolution<D, true><<<dim3(div_up(Tlen, 256), B, conv_dim), 256, 0, stream>>>(
                 reinterpret_cast<D*>(dx.Data), reinterpret_cast<const D*>(x.Data),
-                reinterpret_cast<const D*>(weight.Data), nullptr,
+                reinterpret_cast<const D*>(weight.Data), bias ? reinterpret_cast<const D*>(bias->Data) : nullptr,
                 reinterpret_cast<const D*>(dout.Data), reinterpret_cast<float*>(dweight_fp32.Data), dbias_fp32 ? reinterpret_cast<float*>(dbias_fp32->Data) : nullptr,
                 Tlen, conv_dim, kernel, silu, cu_seqlens, num_docs);
         };
@@ -995,6 +996,7 @@ void mamba_causal_conv1d_backward(Tensor& dx,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (bias && !dbias_fp32) throw std::logic_error("mamba_causal_conv1d_backward: a bias needs its gradient buffer");
     ConvParamsBwd params{};
     params.batch = B;
     params.dim = conv_dim;
@@ -1022,7 +1024,7 @@ void mamba_causal_conv1d_backward(Tensor& dx,
 
     params.x_ptr = x.Data;
     params.weight_ptr = weight.Data;
-    params.bias_ptr = nullptr;
+    params.bias_ptr = bias ? bias->Data : nullptr;  // in the output the SiLU slope is taken at; dbias only with it
     params.out_ptr = nullptr;
 
     params.dx_ptr = dx.Data;
@@ -1070,8 +1072,9 @@ void mamba_causal_conv1d_backward(Tensor& dx,
 namespace {
 
 template <typename T>
-__global__ void conv1d_chunk_tail_grad_kernel(float* d_tail, const T* x_ext, const T* weight, const T* dout_ext,
-                                              long rows, int Tlen, int conv_dim, int kernel, bool silu) {
+__global__ void conv1d_chunk_tail_grad_kernel(float* d_tail, const T* x_ext, const T* weight, const T* bias,
+                                              const T* dout_ext, long rows, int Tlen, int conv_dim, int kernel,
+                                              bool silu) {
     const int km1 = kernel - 1;
     const long idx = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= rows * km1) return;
@@ -1080,10 +1083,11 @@ __global__ void conv1d_chunk_tail_grad_kernel(float* d_tail, const T* x_ext, con
     const T* x = x_ext + row * Tlen;
     const T* dout = dout_ext + row * Tlen;
     const T* w = weight + (row % conv_dim) * kernel;
+    const float b = bias ? to_float(bias[row % conv_dim]) : 0.f;
     auto grad = [&](int r) {
         float value = to_float(dout[r]);
         if (silu) {
-            float y = 0.f;
+            float y = b;
             for (int j = 0; j < kernel; ++j) {
                 const int source = r - kernel + 1 + j;
                 y += to_float(w[j]) * (source >= 0 ? to_float(x[source]) : 0.f);
@@ -1117,6 +1121,7 @@ __global__ void conv1d_chunk_add_carry_kernel(T* dx, const float* carry, long ro
 void mamba_conv1d_chunk_tail_grad(float* d_tail,
                                   const Tensor& x_ext,
                                   const Tensor& weight,
+                                  const Tensor* bias,
                                   const Tensor& dout_ext,
                                   int B,
                                   int Tlen,
@@ -1134,7 +1139,8 @@ void mamba_conv1d_chunk_tail_grad(float* d_tail,
     auto launch = [&]<typename D>() {
         conv1d_chunk_tail_grad_kernel<D><<<div_up(n, 256), 256, 0, stream>>>(
             d_tail, reinterpret_cast<const D*>(x_ext.Data), reinterpret_cast<const D*>(weight.Data),
-            reinterpret_cast<const D*>(dout_ext.Data), rows, Tlen, conv_dim, kernel, silu);
+            bias ? reinterpret_cast<const D*>(bias->Data) : nullptr, reinterpret_cast<const D*>(dout_ext.Data), rows,
+            Tlen, conv_dim, kernel, silu);
     };
     if (x_ext.DType == ETensorDType::BF16) launch.template operator()<nv_bfloat16>();
     else if (x_ext.DType == ETensorDType::FP16) launch.template operator()<half>();

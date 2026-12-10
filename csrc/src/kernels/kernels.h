@@ -4770,11 +4770,15 @@ void mamba_causal_conv1d_forward(Tensor& out,
                                  cudaStream_t stream,
                                  const int* cu_seqlens = nullptr,
                                  int num_docs = 0);
+/// The backward recomputes the convolution's output for the slope of the activation, so it takes the forward's bias
+/// (nullptr only if the forward had none). The gradients of weight and bias are added to what dweight_fp32 and
+/// dbias_fp32 hold; without cu_seqlens, a bias needs dbias_fp32 too.
 void mamba_causal_conv1d_backward(Tensor& dx,
                                   Tensor& dweight_fp32,
                                   Tensor* dbias_fp32,
                                   const Tensor& x,
                                   const Tensor& weight,
+                                  const Tensor* bias,
                                   const Tensor& dout,
                                   int B,
                                   int T,
@@ -4787,11 +4791,11 @@ void mamba_causal_conv1d_backward(Tensor& dx,
 /// Chunked-sequence convolution carry (ops/mamba_conv1d.cpp): the gradient with respect to the previous window's
 /// last kernel-1 inputs, in FP32. x_ext / dout_ext are the window's extended input and output gradient
 /// [B, conv_dim, Tlen] (Tlen = window + kernel - 1; outputs of the first kernel-1 columns are not read); d_tail is
-/// [B, conv_dim, kernel-1] FP32. The arithmetic is the dense backward's (no bias in the SiLU pre-activation, as
-/// mamba_causal_conv1d_backward).
+/// [B, conv_dim, kernel-1] FP32. The arithmetic is the dense backward's, the bias (nullptr: none) included.
 void mamba_conv1d_chunk_tail_grad(float* d_tail,
                                   const Tensor& x_ext,
                                   const Tensor& weight,
+                                  const Tensor* bias,
                                   const Tensor& dout_ext,
                                   int B,
                                   int Tlen,

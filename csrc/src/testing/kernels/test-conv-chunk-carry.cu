@@ -93,17 +93,18 @@ double output_grad(double y, double dout, bool silu) {
     return dout * s * (1.0 + y * (1.0 - s));
 }
 
-template <typename T> void run_case(int B, int K, bool silu) {
+template <typename T> void run_case(int B, int K, bool silu, bool with_bias = false) {
     constexpr int C = 40, WIN = 16, CHUNKS = 4, TOTAL = WIN * CHUNKS;
     const int KM1 = K - 1;
     const long rows = static_cast<long>(B) * C;
     const auto x = values<T>(static_cast<std::size_t>(rows) * TOTAL, 11u + B, 2.0f);
     const auto w = values<T>(static_cast<std::size_t>(C) * K, 23u + K, 0.8f);
     const auto dout = values<T>(static_cast<std::size_t>(rows) * TOTAL, 37u + B, 1.0f);
+    const auto b = values<T>(static_cast<std::size_t>(C), 53u, with_bias ? 2.0f : 0.0f);
     auto X = [&](long row, int t) { return t >= 0 ? to_double(x[row * TOTAL + t]) : 0.0; };
     auto Wt = [&](long row, int j) { return to_double(w[(row % C) * K + j]); };
     auto G = [&](long row, int t) {  // act'(y[t]) * dout[t] of the whole sequence
-        double y = 0.0;
+        double y = to_double(b[row % C]);
         for (int j = 0; j < K; ++j) y += Wt(row, j) * X(row, t - K + 1 + j);
         return output_grad(y, to_double(dout[row * TOTAL + t]), silu);
     };
@@ -128,16 +129,20 @@ template <typename T> void run_case(int B, int K, bool silu) {
     const ETensorDType dt = dtype_of<T>();
     DeviceTensor<T> weight(dt, {C, K});
     weight.put(w);
-    DeviceTensor<float> dweight(ETensorDType::FP32, {C, K});
+    DeviceTensor<T> bias_gpu(dt, {C});
+    bias_gpu.put(b);
+    const Tensor* bias = with_bias ? &bias_gpu.tensor : nullptr;
+    DeviceTensor<float> dweight(ETensorDType::FP32, {C, K}), dbias(ETensorDType::FP32, {C});
 
     // Unchunked kernel.
     DeviceTensor<T> x_full(dt, {B, C, TOTAL}), dout_full(dt, {B, C, TOTAL}), dx_full(dt, {B, C, TOTAL});
     x_full.put(x);
     dout_full.put(dout);
-    mamba_causal_conv1d_backward(dx_full.tensor, dweight.tensor, nullptr, x_full.tensor, weight.tensor,
+    mamba_causal_conv1d_backward(dx_full.tensor, dweight.tensor, &dbias.tensor, x_full.tensor, weight.tensor, bias,
                                  dout_full.tensor, B, TOTAL, C, K, silu, nullptr);
     require_cuda(cudaDeviceSynchronize());
     const auto unchunked = dx_full.get();
+    const auto dweight_unchunked = dweight.get(), dbias_unchunked = dbias.get();
 
     // Chunked, last window first.
     DeviceTensor<float> carry_buf(ETensorDType::FP32, {rows, KM1}), probe_buf(ETensorDType::FP32, {rows, KM1});
@@ -157,12 +162,13 @@ template <typename T> void run_case(int B, int K, bool silu) {
         DeviceTensor<T> x_ext(dt, {B, C, L}), dout_ext(dt, {B, C, L}), dx_ext(dt, {B, C, L}), dx(dt, {B, C, WIN});
         x_ext.put(xe);
         dout_ext.put(de);
-        mamba_causal_conv1d_backward(dx_ext.tensor, dweight.tensor, nullptr, x_ext.tensor, weight.tensor,
+        mamba_causal_conv1d_backward(dx_ext.tensor, dweight.tensor, &dbias.tensor, x_ext.tensor, weight.tensor, bias,
                                      dout_ext.tensor, B, L, C, K, silu, nullptr);
         require_cuda(cudaMemcpy2D(dx.tensor.Data, WIN * sizeof(T), dx_ext.tensor.Data + KM1 * sizeof(T),
                                   L * sizeof(T), WIN * sizeof(T), rows, cudaMemcpyDeviceToDevice));
         mamba_conv1d_chunk_add_carry(dx.tensor, carry, B, WIN, C, K, nullptr);
-        mamba_conv1d_chunk_tail_grad(carry, x_ext.tensor, weight.tensor, dout_ext.tensor, B, L, C, K, silu, nullptr);
+        mamba_conv1d_chunk_tail_grad(carry, x_ext.tensor, weight.tensor, bias, dout_ext.tensor, B, L, C, K, silu,
+                                     nullptr);
         // The tail kernel ignores the previous window's output gradients: nonzero values there change nothing.
         {
             std::vector<T> dirty = de;
@@ -171,7 +177,7 @@ template <typename T> void run_case(int B, int K, bool silu) {
             DeviceTensor<T> dout_dirty(dt, {B, C, L});
             dout_dirty.put(dirty);
             mamba_conv1d_chunk_tail_grad(reinterpret_cast<float*>(probe_buf.tensor.Data), x_ext.tensor, weight.tensor,
-                                         dout_dirty.tensor, B, L, C, K, silu, nullptr);
+                                         bias, dout_dirty.tensor, B, L, C, K, silu, nullptr);
             require_cuda(cudaDeviceSynchronize());
             const auto a = carry_buf.get(), b = probe_buf.get();
             for (std::size_t i = 0; i < a.size(); ++i) REQUIRE(a[i] == b[i]);
@@ -191,6 +197,15 @@ template <typename T> void run_case(int B, int K, bool silu) {
         for (long row = 0; row < rows; ++row)
             for (int i = 0; i < WIN; ++i) chunked[row * TOTAL + p0 + i] = got[row * WIN + i];
     }
+
+    // The windows' gradients of the weight and the bias add up to the unchunked ones, which the buffers already held.
+    auto require_twice = [](const std::vector<float>& sum, const std::vector<float>& once) {
+        for (std::size_t i = 0; i < sum.size(); ++i)
+            REQUIRE(std::fabs(sum[i] - 2.0 * once[i]) <= 1e-4 * (1.0 + std::fabs(once[i])));
+    };
+    require_twice(dweight.get(), dweight_unchunked);
+    require_twice(dbias.get(), dbias_unchunked);
+    if (with_bias) REQUIRE(*std::max_element(dbias_unchunked.begin(), dbias_unchunked.end()) > 0.0f);
 
     // A column receiving a carry is round(round(in-window part) + carry): within half a step of the in-window part
     // plus half a step of the result. Every other column equals the unchunked kernel's value (the same arithmetic).
@@ -219,5 +234,6 @@ TEST_CASE("Chunked causal convolution backward carries the tail gradient in FP32
         run_case<nv_bfloat16>(1, 4, silu);
         run_case<nv_bfloat16>(2, 4, silu);
         run_case<float>(2, 3, silu);
+        run_case<nv_bfloat16>(2, 4, silu, true);
     }
 }
