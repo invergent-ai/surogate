@@ -142,6 +142,7 @@ template <typename T> void run_case(int B, int K, bool silu, bool with_bias = fa
                                  dout_full.tensor, B, TOTAL, C, K, silu, nullptr);
     require_cuda(cudaDeviceSynchronize());
     const auto unchunked = dx_full.get();
+    const auto dweight_unchunked = dweight.get(), dbias_unchunked = dbias.get();
 
     // Chunked, last window first.
     DeviceTensor<float> carry_buf(ETensorDType::FP32, {rows, KM1}), probe_buf(ETensorDType::FP32, {rows, KM1});
@@ -196,6 +197,15 @@ template <typename T> void run_case(int B, int K, bool silu, bool with_bias = fa
         for (long row = 0; row < rows; ++row)
             for (int i = 0; i < WIN; ++i) chunked[row * TOTAL + p0 + i] = got[row * WIN + i];
     }
+
+    // The windows' gradients of the weight and the bias add up to the unchunked ones, which the buffers already held.
+    auto require_twice = [](const std::vector<float>& sum, const std::vector<float>& once) {
+        for (std::size_t i = 0; i < sum.size(); ++i)
+            REQUIRE(std::fabs(sum[i] - 2.0 * once[i]) <= 1e-4 * (1.0 + std::fabs(once[i])));
+    };
+    require_twice(dweight.get(), dweight_unchunked);
+    require_twice(dbias.get(), dbias_unchunked);
+    if (with_bias) REQUIRE(*std::max_element(dbias_unchunked.begin(), dbias_unchunked.end()) > 0.0f);
 
     // A column receiving a carry is round(round(in-window part) + carry): within half a step of the in-window part
     // plus half a step of the result. Every other column equals the unchunked kernel's value (the same arithmetic).
