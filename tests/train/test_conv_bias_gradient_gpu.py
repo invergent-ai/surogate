@@ -9,7 +9,11 @@ wiring on a tiny random model, an MLP block below two Mamba2 blocks:
 * a step's gradient of the convolution's weight and bias, and of the MLP below it, along its own sign predicts how the
   loss changes when the checkpoint is moved that way, for one document per row and for packed documents;
 * with LoRA on the MLP, the convolutions' weight and bias are frozen, and the adapter's gradient is still the one the
-  full fine-tune's gradient of that weight gives.
+  full fine-tune's gradient of that weight gives;
+* a checkpoint without the bias (``use_conv_bias: false``) trains as one whose bias is 0.
+
+The same tiny model shows that ``sequence_chunks`` is refused where Mamba2 layers are: the state of their scan is not
+carried from one chunk to the next.
 
     pytest tests/train/test_conv_bias_gradient_gpu.py -v
 """
@@ -40,7 +44,7 @@ CONFIG = dict(
 )
 
 
-def _weights(torch) -> dict:
+def _weights(torch, bias: str = "far from 0") -> dict:
     g = torch.Generator().manual_seed(1210)
 
     def w(*shape, std):
@@ -62,6 +66,10 @@ def _weights(torch) -> dict:
         t[p + "mixer.conv1d.weight"] = w(CONV_DIM, 1, KERNEL, std=0.5)
         # Far from 0, so that the slope without the bias is another one.
         t[p + "mixer.conv1d.bias"] = w(CONV_DIM, std=1.5)
+        if bias == "zero":
+            t[p + "mixer.conv1d.bias"].zero_()
+        elif bias == "none":
+            del t[p + "mixer.conv1d.bias"]
         t[p + "mixer.A_log"] = torch.log(1 + 15 * torch.rand(HEADS, generator=g))
         t[p + "mixer.D"] = torch.ones(HEADS)
         dt = 0.001 + 0.099 * torch.rand(HEADS, generator=g)
@@ -83,18 +91,21 @@ def make_trainer(tmp_path, monkeypatch):
     from surogate.dsl.ir_builder import build_dsl_ir_for_model
 
     monkeypatch.setenv("SUROGATE_MIN_STACK_MB", "128")
-    (tmp_path / "config.json").write_text(json.dumps(CONFIG))
     weights = _weights(torch)
 
-    def make(lora: bool = False):
+    def make(lora: bool = False, bias: str = "far from 0", chunks: int = 1):
+        weights.clear()
+        weights.update(_weights(torch, bias))
+        (tmp_path / "config.json").write_text(json.dumps({**CONFIG, "use_conv_bias": bias != "none"}))
         opts = sg.RuntimeOptions(recipe="bf16", use_cuda_graphs=False, offload_residual=False, offload_master=False,
                                  offload_grads=False, offload_optimizer=False, shard_gradients=True,
                                  use_zero_copy=False)
         opts.dsl_ir_json = build_dsl_ir_for_model(str(tmp_path))
+        opts.sequence_chunks = chunks
         config = sg.LoRAAdapterConfig(rank=RANK, alpha=2 * RANK, dropout=0, dtype="fp32",
                                       target_modules=["up_proj", "down_proj"]) if lora else None
         tr = sg.SurogateTrainer(ngpu=1, config=sg.PretrainedConfig.from_pretrained(str(tmp_path), "bf16"),
-                                options=opts, batch_size=1, seq_len=SEQ, grad_accum=1, memcpy_all_gather=True,
+                                options=opts, batch_size=1, seq_len=SEQ // chunks, grad_accum=1, memcpy_all_gather=True,
                                 memcpy_send_recv=True, lora_config=config, qlora_config=None)
 
         def load(name="", value=None):
@@ -185,3 +196,28 @@ def test_a_frozen_bias_is_in_the_gradients_handed_below(make_trainer, packed):
         error = float((got.reshape(want.shape) - want).norm() / want.norm())
         print(json.dumps({"module": module, "packed": packed, "relative error": error}))
         assert float(want.norm()) > 0 and error < 0.05, (module, error)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["one document", "packed"])
+def test_a_checkpoint_without_the_bias_trains_as_with_a_bias_of_0(make_trainer, packed):
+    torch, _, _root, make = make_trainer
+    rows = _rows(packed)
+    losses, grads = {}, {}
+    for bias in ("zero", "none"):
+        tr, _load = make(bias=bias)
+        losses[bias] = float(tr.validate(*rows))
+        tr.step(*rows)
+        grads[bias] = _gradients(torch, tr.get_gradients(0))
+        del tr
+    assert losses["none"] == losses["zero"]
+    assert {k for k in grads["zero"] if k not in grads["none"]} == {k for k in grads["zero"] if k.endswith("conv_bias")} != set()
+    for name, grad in grads["none"].items():
+        error = float((grad - grads["zero"][name]).norm() / grad.norm())
+        print(json.dumps({"param": name, "packed": packed, "relative error": error}))
+        assert float(grad.norm()) > 0 and error < 1e-4, (name, error)  # sums on the card have no fixed order
+
+
+def test_sequence_chunks_are_refused(make_trainer):
+    *_, make = make_trainer
+    with pytest.raises(ValueError, match="sequence_chunks: 2 is not supported for this model: its Mamba2 layers"):
+        make(chunks=2)

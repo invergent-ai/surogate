@@ -1316,6 +1316,15 @@ DslModel::DslModel(const PretrainedConfig& config,
         throw std::runtime_error(error_msg);
     }
     mModule = &pick_model_module(mIr);
+    if (mOptions.SequenceChunks > 1 && graph_has_kernel(*mModule, "mamba_ssm_scan")) {
+        // flash_attention's K/V, gated-delta-rule states and causal-conv tails run from one chunk into the next; the scan's
+        // state does not, and its backward hands no gradient to the chunk before.
+        throw std::invalid_argument(fmt::format(
+            "sequence_chunks: {} is not supported for this model: its Mamba2 layers (mamba_ssm_scan) would start every "
+            "chunk from an empty state, which changes the loss and the gradients. Use sequence_chunks: 1, with a "
+            "shorter sequence_len if the step does not fit in memory.",
+            mOptions.SequenceChunks));
+    }
     if (mModule->forward.has_value()) {
         mBlockSchemaPlanRecords = collect_block_schema_plan_records(*mModule->forward);
         for (const HookTarget& target :

@@ -371,7 +371,8 @@ first chunks of every sample hold no loss token at all.
 Pair it with `single_sample_bins: true`. Under chunks, gated-delta-rule and causal-conv layers
 (Qwen3.5/3.6/Qwen4) carry their state from one packed sample into the next. The trainer refuses such a
 row on those models unless `allow_packed_chunked_gdn: true`. The dispatch-PP path does not isolate packed samples
-at all, so it needs one sample per row as well.
+at all, so it needs one sample per row as well. Models with Mamba2 layers (Nemotron-H) are refused: their scan
+state is not carried from chunk to chunk.
 
 ```yaml
 # train.yaml

@@ -477,7 +477,8 @@ class SFTConfig(ModelConfig, TrainDatasetConfig):
     ep_size: int | None = 1  # 1 = no EP (all experts replicated on every GPU)
     ep_load_balance_threshold: float | None = 1.3  # LLEP: LPT activates when max/mean GPU load exceeds this
     ep_plan_refresh_interval: int | None = 16  # LLEP sticky plans: recompute LPT every N steps (1 = every step)
-    sequence_chunks: int | None = 1  # KV-checkpointed chunked training: process sequence_len as N chunks (1 = off)
+    # KV-checkpointed chunked training: process sequence_len as N chunks (1 = off). Refused on Mamba2 models.
+    sequence_chunks: int | None = 1
     # Under sequence_chunks > 1 only attention keeps packed documents apart; gated-delta-rule / causal-conv layers
     # (Qwen3.5 / Qwen4 hybrids) carry their state across document starts, so the trainer refuses a packed row with
     # supervised tokens after a document start on such a model. True trains it anyway (one warning).

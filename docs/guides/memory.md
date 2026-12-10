@@ -47,7 +47,7 @@ long_context: true
 lora_dropout: 0
 ```
 
-For sequences far longer than activation memory allows, `sequence_chunks: N` runs the layer stack over N chunks of `sequence_len / N` tokens and carries attention KV between them, with exact gradients. It requires `per_device_train_batch_size: 1`, BF16 attention and `lora_dropout: 0`, and disables CUDA graphs. See [Chunked-Sequence Training](../reference/config.md#chunked-sequence-training-long-sequences).
+For sequences far longer than activation memory allows, `sequence_chunks: N` runs the layer stack over N chunks of `sequence_len / N` tokens and carries attention KV between them, with exact gradients. It requires `per_device_train_batch_size: 1`, BF16 attention and `lora_dropout: 0`, disables CUDA graphs, and is refused for models with Mamba2 layers (Nemotron-H). See [Chunked-Sequence Training](../reference/config.md#chunked-sequence-training-long-sequences).
 
 ```yaml
 sequence_len: 32768
