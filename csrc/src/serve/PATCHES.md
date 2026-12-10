@@ -5923,3 +5923,20 @@ report it on every reply, so a client that reads its thinking-token count from t
   kept exactly, the Inkling-2 request parse); the option. The Qwen4 encoder's call is covered end to end: a served
   model's prompt with the option equals the prompt of the client-changed request, token for token, on every chat
   route.
+
+**Sparse prompt attention over BF16 and packed FP4 K/V caches reads only the selected blocks (2026-12-10).**
+
+- **Before.** A QSA prompt chunk computes, per 64-row query tile, the union of the blocks its rows selected
+  (`qsa_tile_union`), but only the FP8 cache's kernels used the lists. Over a BF16 or FP4 cache the kernel staged and
+  multiplied every key of the history and masked the rest, so a sparse chunk cost a dense one plus its selection.
+- **Now.** Both caches launch the prompt kernel's `Gather` form when the lists are there. FP4 gathers on the raw pipeline
+  only (`kRawFp4`): each selected key's packed row lands from its own page, back to back as a contiguous block's rows do,
+  and the widening is unchanged. `SUROGATE_SERVE_PROMPT_ATTENTION_GATHER=0` keeps the earlier path. The attended keys
+  are the same; they fall into other key blocks, so the running sums round differently.
+- **Measured (DGX Spark).** One 2,048-column FP4 chunk, 512 blocks a row out of a 1,024-block pool per tile (synthetic):
+  8.9 -> 3.4 ms at 8k, 62.5 -> 4.9 ms at 65k, 124 -> 5.7 ms at 131k. Surogate3.9-35B-A3B, whole fresh prompts, FP4
+  cache: no change at 13k, about 1.6x at 62k and 1.4x at 114k tokens. The engine figures subtract pauses of a
+  temperature guard that stopped the process during the long prompts, so they are approximate.
+- **Tests.** `sinfer_gqa_attention_kv_fp4_test`: gathered FP4 gives gathered BF16's bits at every sparse prompt call of 16
+  or more columns and at 8k-131k depth (`--bench`), within 1 BF16 step of the whole-history path (limit 4).
+  `sinfer_gqa_attention_test` covers the BF16 cache's gathered form against its exact expected values.
