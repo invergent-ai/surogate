@@ -983,7 +983,7 @@ public:
     std::array<BurstEgressCopy, kChainBurstLimit> burst_copy_ctx{};
     std::uint32_t round_burst_limit = 1;
     // Prefill CUDA graphs (PATCHES.md #27); engaged in prepare_graphs when the
-    // backend is plain decode and SUROGATE_SERVE_PREFILL_GRAPH != 0.
+    // backend takes them and PrefillGraphFamily::enabled says so (SUROGATE_SERVE_PREFILL_GRAPH).
     std::optional<PrefillGraphFamily> prefill_graphs;
     DecodeGraphFlavors mtp_graphs;
     /// The wide MTP bodies with the draft-mask round, for a round with a token-constrained row.

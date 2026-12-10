@@ -5934,9 +5934,29 @@ report it on every reply, so a client that reads its thinking-token count from t
   and the widening is unchanged. `SUROGATE_SERVE_PROMPT_ATTENTION_GATHER=0` keeps the earlier path. The attended keys
   are the same; they fall into other key blocks, so the running sums round differently.
 - **Measured (DGX Spark).** One 2,048-column FP4 chunk, 512 blocks a row out of a 1,024-block pool per tile (synthetic):
-  8.9 -> 3.4 ms at 8k, 62.5 -> 4.9 ms at 65k, 124 -> 5.7 ms at 131k. Surogate3.9-35B-A3B, whole fresh prompts, FP4
-  cache: no change at 13k, about 1.6x at 62k and 1.4x at 114k tokens. The engine figures subtract pauses of a
-  temperature guard that stopped the process during the long prompts, so they are approximate.
+  8.9 -> 3.4 ms at 8k, 62.5 -> 4.9 ms at 65k, 124 -> 5.7 ms at 131k. Surogate3.9-35B-A3B, fresh prompts, FP4
+  cache, 262,144 context limit, GPU clock capped at 2,100 MHz, time to first token with the switch off and on:
+  13k tokens 3.4 / 3.3 s, 62k 25.0 / 19.6 s, 84k 39.6 / 28.3 s, 114k 64.2 / 40.3 s. (The first version of this entry gave
+  ratios from runs a temperature guard had paused; they were wrong.)
 - **Tests.** `sinfer_gqa_attention_kv_fp4_test`: gathered FP4 gives gathered BF16's bits at every sparse prompt call of 16
   or more columns and at 8k-131k depth (`--bench`), within 1 BF16 step of the whole-history path (limit 4).
   `sinfer_gqa_attention_test` covers the BF16 cache's gathered form against its exact expected values.
+
+**QSA targets above a 262,144 context limit prefill without CUDA graphs by default (2026-12-10).**
+
+- **Why.** A captured prefill body takes the context limit as its number of visible keys, so a QSA layer scores blocks,
+  writes masks and lists tiles for the whole limit on every chunk, at any prompt length. The eager body passes the keys
+  it has.
+- **Now.** `PrefillGraphFamily::enabled`: a target with the QSA indexer builds no prefill (or mixed) graphs when the
+  context limit is above 262,144. Every other target and every smaller limit is unchanged.
+  `SUROGATE_SERVE_PREFILL_GRAPH=0` / `1` overrides in either direction.
+- **Measured (DGX Spark, Surogate3.9-35B-A3B, FP4 cache, MTP 2, GPU clock capped at 2,100 MHz), graphs / eager.** Limit
+  1,048,576: 114k-token prompt 56.5 / 37.7 s to the first token, 4k 1.00 / 0.82 s, 60 tokens 89 / 82 ms, a 6,000-token
+  turn at about 60k of context 2.8 / 1.8 s; 16 requests at once 347 / 346 tok/s and 8 parallel agents 91 / 88 s (two
+  rounds each). Limit 262,144: within -7% and +3%, and -21% for that 6,000-token turn, so the default stays there; not
+  measured on other GPUs.
+- **Numerics.** The two bodies do not give the same bits (entry 27). On 36 short prompts (Surogate3.9) the first token's
+  top-5 log-probs differ on 30, the top token on 1, and one log-prob by 6.8 nats, which is more than rounding alone
+  suggests; which body is closer to a reference is not established. The eager body's bits do not depend on the limit.
+- **Tests.** `sinfer_prefill_graph_reach_test` covers the rule and the override. On the engine, the default's first-token
+  log-probs equal `SUROGATE_SERVE_PREFILL_GRAPH=0`'s at a 1,048,576 limit and `=1`'s at 262,144, 36/36 exact.
