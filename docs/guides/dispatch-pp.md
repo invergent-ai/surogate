@@ -120,7 +120,7 @@ through every stage, and each stage carries the row's chunk state from window to
 GPU: the attention K/V of the earlier windows, plus the Gated DeltaNet state (kept in FP32) and conv tails of
 hybrid models (in the activation dtype; their gradient carry is FP32). Gradients are exact. The backward walks each row's windows last to first and
 accumulates dK/dV. A row only costs the windows up to its last target; later windows are skipped in
-every stage and pass.
+every stage and pass. Models with Mamba2 layers (Nemotron-H) are refused: their scan state is not carried.
 
 ```yaml
 sequence_len: 131072

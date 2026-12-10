@@ -96,6 +96,7 @@ def to_standard_hybrid_pattern(nemotron_pattern: str) -> str:
     ssm_state_size="ssm_state_size",
     n_groups="n_groups",
     conv_kernel="conv_kernel",
+    use_conv_bias="use_conv_bias",
     chunk_size="chunk_size",
     time_step_limit="time_step_limit",
     time_step_min="time_step_min",
