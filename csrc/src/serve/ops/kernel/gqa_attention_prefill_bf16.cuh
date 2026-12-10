@@ -457,8 +457,9 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     static_assert(VWidenChunks * 8 * Threads == Bc * DOut);
     static_assert(!Gather || (Sparse && Bc % SparseBlock == 0 && SparseBlock % 2 == 0),
                   "a gathered key block holds whole selection blocks, and a key pair one block");
-    static_assert(!GqaKvIsFp4<CacheT>::value || (!Gather && !kQk8 && !kPv8),
-                  "packed FP4 rows take the BF16 cache's tiles: no gathered blocks, no e4m3 MMA");
+    static_assert(!GqaKvIsFp4<CacheT>::value || ((!Gather || kRawFp4) && !kQk8 && !kPv8),
+                  "packed FP4 rows take the BF16 cache's tiles: gathered blocks on the raw pipeline only, no "
+                  "e4m3 MMA");
 
     extern __shared__ __align__(16) __nv_bfloat16 gqa_smem[];
     __nv_bfloat16* q_s;  // [Br, D] swizzled; e4m3 codes under kQk8
@@ -694,7 +695,28 @@ __launch_bounds__(kGqaPrefillThreads, QkFp8 ? 2 : 1) __global__
     };
     // The raw pipeline's landing and widening: e4m3 codes, or packed FP4 rows.
     const auto land_raw = [&](std::uint8_t* dst, const std::uint8_t* codes, int kb, int page) {
-        if constexpr (kRawFp4) {
+        if constexpr (kRawFp4 && Gather) {
+            // A gathered block's packed rows, each from its own key's page, land back to back as
+            // gqa_prefill_stage_raw_fp4 lands a contiguous block's, so the widening reads them alike.
+            // A key past the selection or the tile's last query lands as zeros (+0 once widened).
+            constexpr int RowBytes  = kGqaPrefillFp4RowBytes<D>;
+            constexpr int VecPerRow = RowBytes / 16;
+#pragma unroll
+            for (int chunk = tid; chunk < Bc * VecPerRow; chunk += Threads) {
+                const int key_l = chunk / VecPerRow;
+                const int key   = gathered_key(kb, key_l);
+                if (key >= 0 && key <= max_query_abs) {
+                    cp_async<16, Cache::cg>(
+                        &dst[chunk * 16],
+                        codes + paged_kv_element_offset<RowBytes, Geometry::KVHeads>(
+                                    block_table[key >> kPagedKVPageShift], kv_head,
+                                    key & kPagedKVPageMask, 0) +
+                            (chunk % VecPerRow) * 16);
+                } else {
+                    store_vec(&dst[chunk * 16], make_int4(0, 0, 0, 0));
+                }
+            }
+        } else if constexpr (kRawFp4) {
             gqa_prefill_stage_raw_fp4<Geometry>(dst, codes, kv_head, kb * Bc, max_query_abs, page,
                                                 tid);
         } else {

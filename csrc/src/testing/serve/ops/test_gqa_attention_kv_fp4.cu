@@ -13,13 +13,17 @@
 //      (code byte, scale byte) pair;
 //  (3) the prompt kernel's two FP4 paths (rows landed in shared memory and widened there, the
 //      default; rows widened from global memory as each tile is staged, the earlier path) give the
-//      BF16 cache's bits on every prompt call of (2) and at long depth.
+//      BF16 cache's bits on every prompt call of (2) and at long depth;
+//  (4) a sparse prompt chunk with qsa_tile_union's per-tile block lists (the engine's form) gives the
+//      bits of the BF16 cache's gathered kernel.
 // Usage: sinfer_gqa_attention_kv_fp4_test [codec blocks, default 10485760]
 //        sinfer_gqa_attention_kv_fp4_test --bench [depth ...]   (default 8192 65536 131072 252498)
 //   times one 2,048-column prompt chunk over a history of each depth, dense and QSA-sparse, on a
-//   BF16 cache and on an FP4 cache by both paths, and compares the three outputs bit for bit.
+//   BF16 cache and on an FP4 cache by both paths, and compares the three outputs bit for bit; then a
+//   chunk whose rows select 512 blocks each, with tile lists on BF16 and FP4 and without on FP4.
 #include "api/ops/gqa_attention.h"
 #include "api/ops/kv_fp4_round_trip.h"
+#include "api/ops/qsa_indexer.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "ops/kernel/gqa_attention_kv_fp4.cuh"
@@ -241,6 +245,27 @@ struct Harness {
     }
 };
 
+// Gathering only regroups the running sums: every value within `kUlps` BF16 steps of the ungathered one, a step
+// taken at the larger of the value and the output's RMS.
+void compare_close(Harness& h, const std::string& label, const Tensor& a, const Tensor& b) {
+    constexpr double kUlps = 4.0, kStep = 1.0 / 128.0;
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto x = from_device<std::uint16_t>(a.data, a.numel());
+    const auto y = from_device<std::uint16_t>(b.data, b.numel());
+    double square = 0.0, worst = 0.0;
+    for (const std::uint16_t v : x) { square += std::pow(static_cast<double>(bf16_to_f32(v)), 2); }
+    const double rms = std::sqrt(square / static_cast<double>(x.size()));
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        const double u = bf16_to_f32(x[i]), v = bf16_to_f32(y[i]);
+        const double steps = std::abs(u - v) / (kStep * std::max(std::abs(u), rms));
+        worst = std::isfinite(steps) ? std::max(worst, steps) : INFINITY;
+    }
+    ++h.compared;
+    const bool good = rms > 0.0 && worst <= kUlps;
+    h.failures += !good;
+    (good ? std::cout : std::cerr) << (good ? "ok   " : "FAIL ") << label << ": worst " << worst << " BF16 steps\n";
+}
+
 // A selection for `rows` query rows at `positions` (host): about a quarter of the history's blocks
 // plus the query's own block and the eight before it.
 std::vector<std::uint32_t> make_selection(std::mt19937& rng, const std::vector<int>& positions,
@@ -257,6 +282,20 @@ std::vector<std::uint32_t> make_selection(std::mt19937& rng, const std::vector<i
         }
     }
     return words;
+}
+
+// `selection` with the per-tile block lists of its `rows` mask rows, as the engine's prompt chunks pass it.
+ops::GqaBlockMask with_tile_lists(DeviceArena& arena, ops::GqaBlockMask selection, int rows) {
+    const int tiles = (rows + ops::kQsaTileRows - 1) / ops::kQsaTileRows;
+    Tensor mask(const_cast<std::uint32_t*>(selection.words), DType::I32, {selection.stride, rows});
+    Tensor blocks = arena.alloc(DType::I32, {selection.stride * 32, tiles});
+    Tensor counts = arena.alloc(DType::I32, {tiles});
+    ops::qsa_tile_union(mask, blocks, counts, nullptr);
+    selection.tile_blocks = static_cast<const std::int32_t*>(blocks.data);
+    selection.tile_counts = static_cast<const std::int32_t*>(counts.data);
+    selection.tile_stride = blocks.ne[0];
+    selection.tile_rows   = ops::kQsaTileRows;
+    return selection;
 }
 
 int attention_test() {
@@ -344,6 +383,15 @@ int attention_test() {
                                   (sparse ? " sparse" : " dense");
         h.compare(label, out_a, out_b);
         h.compare(label + " (FP4 widened from global)", out_a, out_c);
+        if (sparse && width >= 16) {
+            const ops::GqaBlockMask gathered = with_tile_lists(arena, selection, width);
+            ops::gqa_attention(q, k, v, pos, Tensor{}, rows, kScale, bf16.view, envelope, scratch, out_a,
+                               nullptr, gathered);
+            ops::gqa_attention(q, k, v, pos, Tensor{}, rows, kScale, fp4.view, envelope, scratch, out_b,
+                               nullptr, gathered);
+            h.compare(label + " gathered", out_a, out_b);
+            compare_close(h, label + " gathered against the whole history", out_c, out_b);
+        }
         length[sequence] += width;
     };
 
@@ -622,9 +670,11 @@ int bench_test(const std::vector<int>& depths) {
     CUDA_CHECK(cudaEventCreate(&stop));
     std::cout << "bench: one " << kChunk << "-column prompt chunk (16 query heads over 2 KV heads of 256), "
               << "ms per call (median of 5 after a warm-up)\n"
-              << "depth\tmode\tBF16\tFP4 staged\tFP4 from global\tstaged/BF16\tglobal/BF16\n";
+              << "depth\tmode\tBF16\tFP4 staged\tFP4 from global\tstaged/BF16\tglobal/BF16\n"
+              << "(budget: 512 blocks a row; BF16 gathered, FP4 gathered, FP4 whole history)\n";
     for (const int depth : depths) {
-        for (const bool sparse : {false, true}) {
+        for (const int mode : {0, 1, 2}) {
+            const bool sparse = mode != 0, budget = mode == 2;
             auto scope = scratch.scope();
             auto arena_scope = arena.scope();
             Tensor q, k, v, pos;
@@ -634,8 +684,19 @@ int bench_test(const std::vector<int>& depths) {
                 // About a quarter of the history's 4-cell blocks, the query's own and the eight before it.
                 std::vector<std::uint32_t> words(static_cast<std::size_t>(kChunk) * stride, 0U);
                 std::mt19937 bits(static_cast<unsigned>(depth));
+                std::vector<int> pool(1024);
                 for (int r = 0; r < kChunk; ++r) {
                     const int own = (depth + r) / 4;
+                    if (budget) {
+                        // The query's own block, the eight before it and 503 draws from the tile's pool.
+                        if (r % ops::kQsaTileRows == 0) { for (int& b : pool) { b = static_cast<int>(bits() % own); } }
+                        const auto set = [&](int b) {
+                            words[static_cast<std::size_t>(r) * stride + b / 32] |= 1U << (b % 32);
+                        };
+                        for (int b = std::max(0, own - 8); b <= own; ++b) { set(b); }
+                        for (int i = 0; i < 503; ++i) { set(pool[bits() % pool.size()]); }
+                        continue;
+                    }
                     for (int w = 0; w <= own / 32; ++w) {
                         std::uint32_t word = bits() & bits();
                         for (int b = w * 32; b < w * 32 + 32; ++b) {
@@ -649,17 +710,18 @@ int bench_test(const std::vector<int>& depths) {
                                       cudaMemcpyHostToDevice));
                 selection = ops::GqaBlockMask{static_cast<const std::uint32_t*>(mask.p), stride, 4};
             }
+            const ops::GqaBlockMask lists = budget ? with_tile_lists(arena, selection, kChunk) : selection;
             Tensor outs[3];
             double ms[3];
             for (int arm = 0; arm < 3; ++arm) {
                 outs[arm] = arena.alloc(DType::BF16, {kDim, kHeads, kChunk, 1});
                 const PagedKVBatchLayerView& view = arm == 0 ? bf16.view : fp4.view;
-                ops::set_prompt_attention_fp4_staged(arm != 2);
+                ops::set_prompt_attention_fp4_staged(budget || arm != 2);
                 std::vector<float> times;
                 for (int rep = 0; rep < 6; ++rep) {
                     CUDA_CHECK(cudaEventRecord(start));
                     ops::gqa_attention(q, k, v, pos, Tensor{}, row0, kScale, view, envelope, scratch,
-                                       outs[arm], nullptr, selection);
+                                       outs[arm], nullptr, arm == 2 ? selection : lists);
                     CUDA_CHECK(cudaEventRecord(stop));
                     CUDA_CHECK(cudaEventSynchronize(stop));
                     float t = 0.0F;
@@ -670,11 +732,16 @@ int bench_test(const std::vector<int>& depths) {
                 ms[arm] = times[times.size() / 2];
             }
             ops::set_prompt_attention_fp4_staged(true);
-            std::cout << depth << "\t" << (sparse ? "sparse" : "dense") << "\t" << ms[0] << "\t" << ms[1]
+            std::cout << depth << "\t" << (budget ? "budget" : sparse ? "sparse" : "dense") << "\t" << ms[0] << "\t" << ms[1]
                       << "\t" << ms[2] << "\t" << ms[1] / ms[0] << "\t" << ms[2] / ms[0] << "\n";
-            const std::string label = "depth " + std::to_string(depth) + (sparse ? " sparse" : " dense");
-            h.compare(label + " FP4 staged", outs[0], outs[1]);
-            h.compare(label + " FP4 widened from global", outs[0], outs[2]);
+            const std::string label = "depth " + std::to_string(depth) +
+                                      (budget ? " budget" : sparse ? " sparse" : " dense");
+            h.compare(label + (budget ? " FP4 gathered" : " FP4 staged"), outs[0], outs[1]);
+            if (budget) {
+                compare_close(h, label + " FP4 gathered against the whole history", outs[2], outs[1]);
+            } else {
+                h.compare(label + " FP4 widened from global", outs[0], outs[2]);
+            }
             }
     }
     CUDA_CHECK(cudaEventDestroy(start));

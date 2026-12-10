@@ -154,6 +154,15 @@ void refuse_i8_prefill() {
                                 " bytes, which is not a cp.async transfer width)");
 }
 
+// Whether a BF16 or FP4 cache's sparse chunk reads only the blocks its query tiles selected
+// (qsa_tile_union): without the lists every key of the history is staged and multiplied, so a sparse
+// chunk costs a dense one plus its selection.
+bool gather_tile_lists(const GqaBlockMask& selection) {
+    return ::sinfer::ops::prompt_attention_gather() && selection.tile_blocks != nullptr &&
+           selection.tile_counts != nullptr && selection.tile_rows == kGqaPrefillBr &&
+           selection.image_end == 0;
+}
+
 template <typename Geometry, typename CacheView, typename Metadata>
 void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& positions,
                                                float scale, const CacheView& cache,
@@ -310,12 +319,12 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
             // Rows land in shared memory a block ahead and are widened there (kGqaPrefillFp4Raw);
             // `Direct` widens them from global memory as each tile is staged (the earlier path,
             // kept for A/B: prompt_attention_fp4_staged). Both give the BF16 cache's bits.
-            const auto launch = [&]<bool Sparse, bool Direct>() {
+            const auto launch = [&]<bool Sparse, bool Direct, bool Gather = false>() {
                 constexpr int bytes =
                     Direct ? kSmemBytes : kGqaPrefillFp4SmemBytes<Geometry::HeadDim>;
                 const auto kernel =
                     gqa_attention_prefill_bf16_kernel<Geometry, Metadata, GqaKvFp4, Sparse, 4, false,
-                                                      false, false, Direct>;
+                                                      Gather, false, Direct>;
                 CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
                     kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
                 kernel<<<attention_grid, kGqaPrefillThreads, bytes, stream>>>(
@@ -326,8 +335,13 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                     static_cast<__nv_bfloat16*>(out.data), tokens, selection);
             };
             const bool staged = ::sinfer::ops::prompt_attention_fp4_staged();
+            // The raw pipeline walks only the blocks the tile's rows selected (gather_tile_lists).
+            const bool gather =
+                kGqaPrefillFp4Raw<Geometry::HeadDim> && staged && gather_tile_lists(selection);
             if (selection.words != nullptr) {
-                if (staged) {
+                if (gather) {
+                    if constexpr (kGqaPrefillFp4Raw<Geometry::HeadDim>) { launch.template operator()<true, false, true>(); }
+                } else if (staged) {
                     launch.template operator()<true, false>();
                 } else {
                     launch.template operator()<true, true>();
@@ -343,16 +357,23 @@ void gqa_attention_prompt_attention_launch_for(const Tensor& q, const Tensor& po
                                   static_cast<unsigned>(q.ne[1]),
                                   static_cast<unsigned>(kGqaPrefillOutSplit<Geometry::HeadDim>));
         if (selection.words != nullptr) {
-            CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
-                gqa_attention_prefill_bf16_kernel<Geometry, Metadata, __nv_bfloat16, true, 4>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
-            gqa_attention_prefill_bf16_kernel<Geometry, Metadata, __nv_bfloat16, true, 4>
-                <<<attention_grid, kGqaPrefillThreads, kSmemBytes, stream>>>(
+            const auto launch = [&]<bool Gather>() {
+                const auto kernel = gqa_attention_prefill_bf16_kernel<Geometry, Metadata, __nv_bfloat16,
+                                                                      true, 4, false, Gather>;
+                CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+                    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes));
+                kernel<<<attention_grid, kGqaPrefillThreads, kSmemBytes, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
                     static_cast<const __nv_bfloat16*>(cache_k.data),
                     static_cast<const __nv_bfloat16*>(cache_v.data), metadata,
                     static_cast<const std::int32_t*>(positions.data), scale,
                     static_cast<__nv_bfloat16*>(out.data), tokens, selection);
+            };
+            if (gather_tile_lists(selection)) {
+                launch.template operator()<true>();
+            } else {
+                launch.template operator()<false>();
+            }
         } else {
             gqa_attention_prefill_bf16_kernel<Geometry, Metadata>
                 <<<attention_grid, kGqaPrefillThreads, kSmemBytes, stream>>>(
@@ -672,6 +693,14 @@ void set_prompt_attention_fp4_staged(bool enabled) noexcept {
 
 bool prompt_attention_fp4_staged() noexcept {
     return prompt_attention_fp4_staged_switch().load(std::memory_order_relaxed);
+}
+
+bool prompt_attention_gather() noexcept {
+    static const bool enabled = [] {
+        const char* text = std::getenv("SUROGATE_SERVE_PROMPT_ATTENTION_GATHER");
+        return text == nullptr || std::string_view(text) != "0";
+    }();
+    return enabled;
 }
 
 bool prompt_attention_fp8_pv() noexcept {

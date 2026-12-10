@@ -288,6 +288,11 @@ void set_prompt_attention_fp8_query(bool enabled) noexcept;
 /// rounded to e4m3 and multiplies V's codes as the cache holds them. SUROGATE_SERVE_PROMPT_ATTENTION_FP8_PV=0 keeps that product in
 /// bf16 over V widened to bf16.
 [[nodiscard]] bool prompt_attention_fp8_pv() noexcept;
+/// Whether a BF16 or packed FP4 cache's sparse prompt chunk reads only the blocks each query tile selected (on
+/// by default), as the FP8 cache's does; SUROGATE_SERVE_PROMPT_ATTENTION_GATHER=0 reads the whole history and masks
+/// it, the earlier path, at a dense chunk's cost. Both attend to the same keys; gathering groups them into other
+/// key blocks, so the running sums round differently.
+[[nodiscard]] bool prompt_attention_gather() noexcept;
 
 /**
  * Prompt attention over a packed FP4 cache lands each key block's packed rows in shared memory a
