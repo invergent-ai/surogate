@@ -671,6 +671,14 @@ private:
     /// any case). A reset after the last supervised token (padding) passes: only the router aux / z losses, which
     /// cover every token, read the state carried into it.
     void check_packed_chunked_documents(const char* where, const std::vector<SupervisedRow>& rows, long length) const;
+    /// The same refusal for an unchunked call on a model whose Mamba2 scan carries its state from one packed document
+    /// into the next; nothing to do for any other model, or with doc_masking off (a row is one sequence then).
+    void check_packed_documents(const char* where,
+                                const std::int32_t* positions,
+                                const std::int32_t* targets,
+                                const std::uint8_t* loss_mask) const;
+    [[nodiscard]] bool refuses_packed_documents() const;
+    [[noreturn]] static void refuse_packed_document(const char* where, long row, long start);
     /// The host rows of [rows, length] arrays the local ranks read in a chunked step (rank i: row block
     /// host_batch_row_for_local_rank(i)); a GRPO loss mask is the one row block every rank uploads. Empty without
     /// position ids.

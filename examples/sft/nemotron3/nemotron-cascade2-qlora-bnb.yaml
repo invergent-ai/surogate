@@ -8,7 +8,7 @@ ep_size: 1
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 4
 
-sample_packing: true
+sample_packing: false  # Mamba2 layers carry their state across packed documents
 sequence_len: 512
 
 max_steps: 100

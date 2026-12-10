@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from surogate.core.config.sft_config import SFTConfig
+from surogate.train.row_packing import one_document_per_row
 from surogate.utils.dict import DictDefault
 from surogate.utils.logger import get_logger
 
@@ -186,7 +187,7 @@ class GRPOTrainConfig(SFTConfig):
         if "gradient_dtype" not in cfg and cfg.get("lora", True):
             cfg["gradient_dtype"] = "fp32"
 
-        cfg["sample_packing"] = "false"
+        cfg["sample_packing"] = False
         cfg["datasets"] = []
 
         # GRPO packed batches are heavily masked (prompt + padding tokens are -100,
@@ -239,6 +240,15 @@ class GRPOTrainConfig(SFTConfig):
         # This controls document-level attention masking in the C++ engine
         # while still allowing position_ids (RoPE resets) to be passed.
         self.runtime_config.doc_masking = self.doc_masking
+
+        if self.doc_masking and not self.single_sample_bins:
+            unpacked = one_document_per_row(
+                self.model_graph(), option="single_sample_bins", value="true",
+                given=cfg.get("single_sample_bins") is not None,
+            )
+            if unpacked:
+                logger.warning(unpacked)
+                self.single_sample_bins = True
 
         # Disable CUDA graphs for GRPO for now. The native GRPO step removes the
         # Python logprob round trip, but graph capture needs separate wiring.

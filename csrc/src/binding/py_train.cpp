@@ -673,6 +673,7 @@ void MultiGPUPyTrainer::step(const std::int32_t* inputs,
         step_chunked(inputs, targets, position_ids, mOptions.SequenceChunks);
         return;
     }
+    check_packed_documents("step", position_ids, targets, nullptr);
     const int ep_size = std::max(1, mOptions.EPSize);
     for (int i = 0; i < mContexts.size(); ++i) {
         auto& ctx = mContexts.at(i);
@@ -863,6 +864,32 @@ void MultiGPUPyTrainer::check_packed_chunked_documents(const char* where,
                 "[surogate] warning: %s: packed documents under sequence_chunks > 1 (allow_packed_chunked_gdn): the "
                 "gated-delta-rule / causal-conv state is carried across document starts (said once)\n",
                 where);
+    }
+}
+
+bool MultiGPUPyTrainer::refuses_packed_documents() const {
+    if (!mOptions.DocMasking || mContexts.empty() || !mContexts.front().Model) return false;
+    const auto* dsl_model = dynamic_cast<const dsl::DslModel*>(mContexts.front().Model.get());
+    return dsl_model && dsl_model->has_document_crossing_ops();
+}
+
+void MultiGPUPyTrainer::refuse_packed_document(const char* where, long row, long start) {
+    throw std::invalid_argument(fmt::format(
+        "{}: row {} packs several documents (a new one starts at token {}) with supervised tokens after that start. "
+        "This model's Mamba2 layers (mamba_ssm_scan) carry their state from one document into the next, which changes "
+        "the loss and the gradients. Train one document per row (sample_packing: false; single_sample_bins: true for "
+        "GRPO).",
+        where, row, start));
+}
+
+void MultiGPUPyTrainer::check_packed_documents(const char* where,
+                                               const std::int32_t* positions,
+                                               const std::int32_t* targets,
+                                               const std::uint8_t* loss_mask) const {
+    if (!refuses_packed_documents()) return;
+    for (const SupervisedRow& row : chunked_rows(positions, targets, loss_mask, T)) {
+        const long start = supervised_document_start(row.positions, row.targets, row.loss_mask, T);
+        if (start >= 0) refuse_packed_document(where, row.host_row, start);
     }
 }
 
@@ -1102,6 +1129,7 @@ float MultiGPUPyTrainer::validate(const std::int32_t* inputs,
         refuse_chunked_position_planes("validate", position_planes);
         return validate_chunked(inputs, targets, position_ids, mOptions.SequenceChunks);
     }
+    check_packed_documents("validate", position_ids, targets, nullptr);
     const int ep_size = std::max(1, mOptions.EPSize);
     for (int i = 0; i < mContexts.size(); ++i) {
         auto& ctx = mContexts.at(i);
@@ -1285,8 +1313,9 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                                       : 1);
 
     // Packed documents under chunks (check_packed_chunked_documents): micro-step j's rank-i rows are row block
-    // j * local_gpus + host_batch_row_for_local_rank(i), as staged below.
-    if (seq_chunks > 1 && position_ids) {
+    // j * local_gpus + host_batch_row_for_local_rank(i), as staged below. The Mamba2 scan crosses documents unchunked too.
+    const bool refuses_packed = refuses_packed_documents();
+    if ((seq_chunks > 1 || refuses_packed) && position_ids) {
         std::vector<SupervisedRow> rows;
         const int ep_size = std::max(1, mOptions.EPSize);
         for (int j = 0; j < micro_steps; ++j) {
@@ -1299,7 +1328,13 @@ std::pair<float, float> MultiGPUPyTrainer::train_step_graphed(const std::int32_t
                 }
             }
         }
-        check_packed_chunked_documents("train_step_graphed", rows, T_step);
+        if (refuses_packed) {
+            for (const SupervisedRow& row : rows) {
+                const long start = supervised_document_start(row.positions, row.targets, nullptr, T_step);
+                if (start >= 0) refuse_packed_document("train_step_graphed", row.host_row, start);
+            }
+        }
+        if (seq_chunks > 1) check_packed_chunked_documents("train_step_graphed", rows, T_step);
     }
 
     // Chunked-sequence: trailing all-padding chunks are skipped exactly —
@@ -4766,6 +4801,10 @@ std::vector<float> MultiGPUPyTrainer::compute_logprobs(const std::int32_t* input
                                                        const std::int32_t* position_ids,
                                                        const float* temperatures) {
     std::vector<float> result;
+    for (long b = 0; position_ids && b < B && refuses_packed_documents(); ++b) {
+        const long start = supervised_document_start(position_ids + b * T, targets + b * T, nullptr, T);
+        if (start >= 0) refuse_packed_document("compute_logprobs", b, start);
+    }
     run_work([this, &result, input_ids, targets, B, T, use_lora, position_ids, temperatures](sThreadContext& ctx) {
         auto* dsl_model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
         if (!dsl_model) {
@@ -4874,6 +4913,7 @@ void MultiGPUPyTrainer::step_with_custom_loss(const std::int32_t* inputs,
         // take_value_head_grad (right for dispatch-PP, where only the loss stage holds it).
         throw std::invalid_argument("step_with_custom_loss: value-head mode trains on one GPU or under dispatch-PP, not data-parallel");
     }
+    check_packed_documents("step_with_custom_loss", position_ids, targets, nullptr);
     // Distribute inputs, targets, and position_ids to each GPU's CPU-side buffers.
     const int ep_size = std::max(1, mOptions.EPSize);
     for (int i = 0; i < (int)mContexts.size(); ++i) {
@@ -4978,6 +5018,7 @@ void MultiGPUPyTrainer::step_grpo_native(const std::int32_t* inputs,
                                  mOptions.SequenceChunks, position_planes);
         return;
     }
+    check_packed_documents("step_grpo_native", position_ids, nullptr, loss_mask);
     const int ep_size = std::max(1, mOptions.EPSize);
     for (int i = 0; i < (int)mContexts.size(); ++i) {
         auto& ctx = mContexts.at(i);
@@ -5332,6 +5373,7 @@ void MultiGPUPyTrainer::step_with_kd(const std::int32_t* inputs,
         validate_candidate_rows(targets, kd_ids, rows, top_k, mConfig->VocabSize, objective);
     }
 
+    check_packed_documents("step_with_kd", position_ids, targets, nullptr);
     const int ep_size = std::max(1, mOptions.EPSize);
     for (int i = 0; i < (int)mContexts.size(); ++i) {
         auto& ctx = mContexts.at(i);
@@ -5510,6 +5552,7 @@ void MultiGPUPyTrainer::step_dpo_native(const std::int32_t* inputs,
                         host_rows,
                         static_cast<long>(host_rows) * static_cast<long>(B)));
     }
+    check_packed_documents("step_dpo_native", position_ids, targets, nullptr);
     mDpoShardedRows = (layout.token_rows > 1);
     for (int i = 0; i < (int)mContexts.size(); ++i) {
         auto& ctx = mContexts.at(i);
@@ -5683,6 +5726,7 @@ std::vector<float> MultiGPUPyTrainer::compute_ref_logprobs_dpo(const std::int32_
                                                 host_rows,
                                                 engine_host_rows));
     }
+    check_packed_documents("compute_ref_logprobs_dpo", position_ids, targets, nullptr);
     const std::size_t bt = static_cast<std::size_t>(B) * static_cast<std::size_t>(T);
 
     for (int i = 0; i < (int)mContexts.size(); ++i) {
@@ -5742,6 +5786,7 @@ std::vector<float> MultiGPUPyTrainer::forward_for_grpo(const std::int32_t* input
                                                        const float* temperatures,
                                                        int position_planes,
                                                        std::size_t position_plane_stride) {
+    check_packed_documents("forward_for_grpo", position_ids, targets, nullptr);
     // Distribute inputs, targets, and position_ids to each GPU's CPU-side buffers.
     const int ep_size = std::max(1, mOptions.EPSize);
     for (int i = 0; i < (int)mContexts.size(); ++i) {

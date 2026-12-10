@@ -253,7 +253,6 @@ export function buildConfigYaml(f: LaunchFields, nGpus: number, metricsPath?: st
     `per_device_train_batch_size: ${f.perDeviceBatch}`,
     `gradient_accumulation_steps: ${f.gradAccum}`,
     `sequence_len: ${f.sequenceLen}`,
-    `sample_packing: true`,
     `max_steps: ${f.maxSteps}`,
     `eval_steps: ${f.evalSteps}`,
     `learning_rate: ${f.learningRate}`,

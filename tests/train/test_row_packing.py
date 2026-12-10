@@ -295,7 +295,9 @@ def test_row_packing_refuses_unverified_token_mixers(monkeypatch):
         problem = row_packing.document_isolation_problem(_ir("matmul", op))
         assert problem is not None and op in problem
     monkeypatch.setenv("SUROGATE_ALLOW_UNVERIFIED_ROW_PACKING", "1")
-    assert row_packing.document_isolation_problem(_ir("mamba_ssm_scan")) is None
+    assert row_packing.document_isolation_problem(_ir("glm_causal_conv1d")) is None
+    # Known to carry its state across documents: the engine refuses such a row, so there is nothing to allow.
+    assert "mamba_ssm_scan" in row_packing.document_isolation_problem(_ir("mamba_ssm_scan"))
 
 
 def test_cuda_graphs_and_gated_delta_rule():

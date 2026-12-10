@@ -58,7 +58,12 @@ DOCUMENT_AWARE_MIXERS = frozenset({"chunk_gated_delta_rule", "mamba_conv1d"})
 #: Token-mixing ops not verified to honour document boundaries: a packed row would start from the
 #: previous row's state. Row packing refuses models that use them (override:
 #: SUROGATE_ALLOW_UNVERIFIED_ROW_PACKING=1).
-DOCUMENT_UNVERIFIED_MIXERS = frozenset({"mamba_ssm_scan", "glm_causal_conv1d", "chunk_kimi_delta_rule"})
+DOCUMENT_UNVERIFIED_MIXERS = frozenset({"glm_causal_conv1d", "chunk_kimi_delta_rule"})
+
+#: Token-mixing ops known to carry their state from one packed document into the next: the kernels of the Mamba2
+#: selective scan take no document starts. The engine refuses a row with supervised tokens after a document start on
+#: such a model (``DslModel::has_document_crossing_ops``), whoever packed it.
+DOCUMENT_CROSSING_MIXERS = frozenset({"mamba_ssm_scan"})
 
 
 def linear_attention_doc_boundaries() -> bool:
@@ -126,6 +131,9 @@ def document_isolation_problem(ir_json: str | None) -> str | None:
     if not ir_json:
         return None
     ops = _ir_ops(ir_json)
+    crossing = sorted(ops & DOCUMENT_CROSSING_MIXERS)
+    if crossing:
+        return f"the model mixes tokens with {crossing}, which carry their state from one packed document into the next"
     unverified = sorted(ops & DOCUMENT_UNVERIFIED_MIXERS)
     if unverified and os.environ.get("SUROGATE_ALLOW_UNVERIFIED_ROW_PACKING") != "1":
         return (
@@ -140,6 +148,23 @@ def document_isolation_problem(ir_json: str | None) -> str | None:
             "LINEAR_ATTENTION_DOC_BOUNDARIES); upgrade surogate or train padded"
         )
     return None
+
+
+def one_document_per_row(ir_json: str | None, *, option: str, value: str, given: bool) -> str | None:
+    """What to log when a run must hold one document per row because of the model, or None for any other model.
+
+    *option* is the configuration key that packs documents and *value* what it has to be. Where the configuration asks
+    for packing itself (*given*), that is refused."""
+    crossing = sorted(_ir_ops(ir_json) & DOCUMENT_CROSSING_MIXERS) if ir_json else []
+    if not crossing:
+        return None
+    why = (
+        f"this model's Mamba2 layers ({', '.join(crossing)}) carry their state from one packed document into the next, "
+        "which changes the loss and the gradients"
+    )
+    if given:
+        raise ValueError(f"{option}: {why}. Set {option}: {value}, so that every row holds one document.")
+    return f"[{option}]: set to {value}: {why}. Every row holds one document."
 
 
 def effective_length(targets_row: np.ndarray) -> int:
