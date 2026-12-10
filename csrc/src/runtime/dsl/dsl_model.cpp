@@ -1317,7 +1317,7 @@ DslModel::DslModel(const PretrainedConfig& config,
     }
     mModule = &pick_model_module(mIr);
     if (mOptions.SequenceChunks > 1 && graph_has_kernel(*mModule, "mamba_ssm_scan")) {
-        // Attention K/V, gated-delta-rule states and causal-conv tails run from one chunk into the next; the scan's
+        // flash_attention's K/V, gated-delta-rule states and causal-conv tails run from one chunk into the next; the scan's
         // state does not, and its backward hands no gradient to the chunk before.
         throw std::invalid_argument(fmt::format(
             "sequence_chunks: {} is not supported for this model: its Mamba2 layers (mamba_ssm_scan) would start every "
