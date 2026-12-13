@@ -11,15 +11,30 @@
 // <= prompt + 127) holds exactly.
 #include "core/paged_kv_cache.h"
 #include "family/impl/runtime/prefill_graph.h"
+#include "family/impl/runtime/target_support.h"
+#include "family/impl/runtime/visit_round.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <set>
 
 namespace {
 
 using sinfer::family::detail::PrefillGraphFamily;
+
+void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
 
 // The pool's page arithmetic (paged_kv_cache.cpp), restated from the page size
 // it is derived from; the plan keeps its own copy in request_plan_impl.h.
@@ -49,6 +64,25 @@ int main() {
                               "SUROGATE_SERVE_PREFILL_GRAPH does not override the default");
         }
     }
+
+    // SUROGATE_SERVE_DECODE_GRAPH: enabled by default (unset -> -1) or when set to 1;
+    // disabled only when explicitly set to 0 (falling back to eager decode).
+    {
+        set_env_var("SUROGATE_SERVE_DECODE_GRAPH", nullptr);
+        failures += check(sinfer::family::environment_override("SUROGATE_SERVE_DECODE_GRAPH") != 0,
+                          "SUROGATE_SERVE_DECODE_GRAPH should default to enabled when unset");
+
+        set_env_var("SUROGATE_SERVE_DECODE_GRAPH", "0");
+        failures += check(!(sinfer::family::environment_override("SUROGATE_SERVE_DECODE_GRAPH") != 0),
+                          "SUROGATE_SERVE_DECODE_GRAPH=0 should disable decode graphs");
+
+        set_env_var("SUROGATE_SERVE_DECODE_GRAPH", "1");
+        failures += check(sinfer::family::environment_override("SUROGATE_SERVE_DECODE_GRAPH") != 0,
+                          "SUROGATE_SERVE_DECODE_GRAPH=1 should enable decode graphs");
+
+        set_env_var("SUROGATE_SERVE_DECODE_GRAPH", nullptr);
+    }
+
     failures += check(PrefillGraphFamily::mixed_key(6144, 4, 0) !=
                           PrefillGraphFamily::mixed_key(2048, 4, 1),
                       "mixed captures with different chunk widths and attention bands collide");
