@@ -12,7 +12,7 @@
 #include "core/paged_kv_cache.h"
 #include "family/impl/runtime/prefill_graph.h"
 #include "family/impl/runtime/target_support.h"
-#include "family/impl/visit_round.h"
+#include "family/impl/runtime/visit_round.h"
 
 #include <algorithm>
 #include <cstdint>
