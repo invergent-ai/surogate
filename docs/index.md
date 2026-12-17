@@ -46,7 +46,7 @@ For other models and methods, the [examples library](examples/index.md) has read
 |---|---|
 | Write a config and prepare data | [Configuration](guides/configuration.md), [Datasets](guides/datasets.md) |
 | Train with less memory | [LoRA and QLoRA](guides/qlora.md), [Precision](guides/precision-and-recipes.md), [Fit in memory](guides/memory.md), [Offloading](guides/offloading.md) |
-| Go faster or bigger | [Speed](guides/performance.md), [Multiple GPUs](guides/multi-gpu.md), [Multiple machines](guides/multi-node.md), [Pipeline parallelism](guides/dispatch-pp.md) |
+| Go faster or bigger | [Speed](guides/performance.md), [Multiple GPUs](guides/multi-gpu.md), [Multiple machines](guides/multi-node.md), [Shared storage](guides/storage.md), [Pipeline parallelism](guides/dispatch-pp.md) |
 | Train special models | [Mixture-of-experts](guides/moe.md), [Long context](guides/long-context.md), [MiniCPM5 and Spark-X2.5](guides/minicpm5-spark.md), [Distillation](guides/distillation.md) |
 | Do reinforcement learning | [GRPO training](guides/rl-training.md), [Environments and rewards](guides/rl-environments.md), [GRPO on one GPU](guides/rl-colocate.md) |
 | Watch a run and fix it | [Metrics](guides/metrics.md), [Debugging](guides/debugging.md) |
@@ -88,6 +88,7 @@ The full list, in reading order.
 - [Performance](guides/performance.md)
 - [Multi-GPU Training](guides/multi-gpu.md)
 - [Multi-Node Training](guides/multi-node.md)
+- [Shared Storage](guides/storage.md)
 - [Dispatch Pipeline Parallelism](guides/dispatch-pp.md)
 - [Long Context Training](guides/long-context.md)
 - [Mixture-of-Experts (MoE) Models](guides/moe.md)

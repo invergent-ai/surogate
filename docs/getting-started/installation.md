@@ -6,6 +6,7 @@ This page gets Surogate onto your machine. Most people should use the install sc
 
 - Linux x86_64
 - Linux aarch64 on a DGX Spark (GB10)
+- Ubuntu 24.04 LTS, natively. A host with an older glibc, such as RHEL 9.x or Ubuntu 22.04, runs Surogate in the container image, which needs the NVIDIA Container Toolkit. [Compatibility](../appendix/compatibility.md#operating-system-and-glibc) explains why.
 - NVIDIA GPU, SM89+ (Ada, Hopper, Blackwell) or newer. Ampere (SM80–87) and older are not supported. [GPUs, from zero](../learn/gpus.md) explains what fits on which card.
 
 ## GPU / CUDA
