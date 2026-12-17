@@ -41,6 +41,36 @@ FP8 recipes run on every architecture above. FP4 (`nvfp4`, `qlora_fp4`) needs Bl
 Wheels are built for Linux x86_64, and for Linux aarch64 on the DGX Spark (GB10, SM121). The
 aarch64 wheel contains GB10 code only, so other Arm hosts with discrete GPUs need a source build.
 
+### Operating system and glibc
+
+The wheels and the container image are built on Ubuntu 24.04, and the compiled libraries in them
+need symbols of glibc 2.38. The wheel's platform tag is `manylinux_2_39`, so `pip` installs it only
+on a host whose glibc is 2.39 or newer. Ubuntu 24.04 LTS ships glibc 2.39. Check yours with
+`ldd --version`.
+
+| Host | How to run Surogate |
+|---|---|
+| **Ubuntu 24.04 LTS** | Natively: the [install script](../getting-started/installation.md) or the wheel. This is the system the wheels are built on. |
+| **Another Linux with glibc 2.39 or newer** | The wheel's platform tag accepts it. It also needs the system's glib and X11 client libraries (`libglib2.0-0t64 libx11-6 libxext6 libxrender1` on Ubuntu and Debian), which a minimal server image may lack; the install script checks for them. Ubuntu 24.04 is the system the wheels are built on, and the one this page recommends. |
+| **RHEL 9.x** (glibc 2.34), **Ubuntu 22.04** (glibc 2.35), or any host with an older glibc | In the container image, which is built on `ubuntu:noble` (Ubuntu 24.04) and carries its own glibc. The host needs only the NVIDIA driver (580 series or newer) and the NVIDIA Container Toolkit. |
+
+On a host that is too old, the wheel does not install (`pip` finds no compatible wheel), and a
+binary copied from a newer host stops at load with an error that names the missing `GLIBC_2.38`
+version. Do not upgrade the host's glibc by hand: run the container instead.
+
+The container image is `ghcr.io/invergent-ai/surogate`, tagged `latest-cu130` and by release version.
+It reaches the GPUs through the NVIDIA Container Toolkit, so install the toolkit on the host and start
+the container with `--gpus all`:
+
+```bash
+docker run --gpus all --rm \
+  -v "$PWD:/workspace" -w /workspace \
+  ghcr.io/invergent-ai/surogate:latest-cu130 sft train.yaml
+```
+
+The paths you mount are the paths the config names inside the container. For where to keep models,
+datasets and caches, see [Shared storage](../guides/storage.md).
+
 Next: [Installation](../getting-started/installation.md) walks through installing the wheel or building from source.
 
 ---

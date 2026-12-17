@@ -399,7 +399,7 @@ Read [how training works](docs/about/how-it-works.md), the [DSL guide](docs/abou
 
 | Component | Current requirements / targets |
 |---|---|
-| **Platform** | Linux x86_64, and Linux aarch64 for DGX Spark (GB10); the published wheels target Python 3.12 and CUDA 13 (driver 580+). |
+| **Platform** | Linux x86_64, and Linux aarch64 for DGX Spark (GB10); the published wheels target Python 3.12 and CUDA 13 (driver 580+). Ubuntu 24.04 LTS runs them natively; RHEL 9.x and Ubuntu 22.04 run the container image. See [Compatibility](docs/appendix/compatibility.md#operating-system-and-glibc). |
 | **Training** | SM89+ in the current build: Ada (RTX 40 series, L4/L40), Hopper (H100/H200), and supported Blackwell targets, including GB10 (SM121, DGX Spark). |
 | **FP8 / NVFP4 training** | FP8 requires SM89+; native NVFP4 requires a supported Blackwell GPU and matching build. |
 | **Generative serving** | Default x86_64 builds target Ada (SM89: RTX 40 series, L4/L40), Hopper (SM90a: H100/H200) and RTX Blackwell (SM120a: RTX 50 series, RTX PRO); aarch64 builds target GB10 (SM121a: DGX Spark). NVFP4 checkpoints need SM120 or SM121. |
