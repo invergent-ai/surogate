@@ -39,6 +39,9 @@ class Model {
 public:
     /// Loads `dir` (config.json + safetensors) onto `device`.
     Model(const std::string& dir, const at::Device& device);
+    // Sessions hold references into the model.
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
 
     const ModelConfig& config() const { return config_; }
     const MelTables& mel_tables() const { return mel_; }
@@ -80,6 +83,8 @@ class Session {
 public:
     /// `state` must hold the context of `settings.chain.hard_reset_chunks` chunks.
     Session(const Model& model, const SessionSettings& settings, LmState& state);
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
 
     /// Caller audio: 16 kHz mono PCM16.
     void append_pcm16(const int16_t* samples, std::size_t count);
@@ -92,7 +97,8 @@ public:
     /// Session chunks ready to run.
     int64_t chunks_due() const { return int64_t(due_playing_.size()); }
     /// Runs the next engine chunk. Returns the session chunk's output, or nothing for a preroll
-    /// chunk. `trace` (tests) receives the step's intermediate tensors.
+    /// chunk. `trace` (tests) receives the step's intermediate tensors. After a step has thrown,
+    /// the session's clock and context are inconsistent, and every later step throws.
     std::optional<ChunkOutput> step(StepTrace* trace = nullptr);
 
     int64_t caller_samples() const { return caller_samples_; }
@@ -100,6 +106,7 @@ public:
     const std::deque<int>& preroll_tokens() const { return preroll_tokens_; }
 
 private:
+    std::optional<ChunkOutput> run_step(StepTrace* trace);
     const Model& model_;
     SessionSettings settings_;
     LmState& state_;
@@ -109,6 +116,7 @@ private:
     int64_t engine_chunk_ = 0, ctx_chunk_ = 0, ctx_start_chunk_ = 0, session_chunk_ = 0, chunks_final_ = 0;
     int64_t next_token_;
     bool playing_ = false;
+    bool failed_ = false;
     std::deque<bool> due_playing_;  // `playing` of each session chunk that became final
     std::deque<int> preroll_tokens_;
 };
@@ -116,8 +124,8 @@ private:
 /// Seconds of caller audio at which session chunk `chunk` is final, rounded to 3 decimals.
 double chunk_end_seconds(int64_t chunk);
 
-/// "cpu" or a CUDA ordinal ("0", "7"); a CUDA device loads the installed PyTorch's
-/// libtorch_cuda.so first.
+/// A CUDA ordinal ("0", "7"); loads the installed PyTorch's libtorch_cuda.so first. "cpu" is
+/// refused: the reference computes in FP32 there, the engine in BF16.
 at::Device select_device(const std::string& spec);
 
 /// The reference's numerics: no TF32 in cuBLAS or cuDNN, fp32 matmul at full precision.

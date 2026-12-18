@@ -5,19 +5,25 @@
 // checkpoint directory) and a CUDA device (SUROGATE_TURNS_DEVICE, default 0); exits 77 without.
 //
 // Gates (bf16-aware):
-//   static tables          LM inv_freq exact
+//   golden data            made with the torch code paths (no fla, causal_conv1d or flash_attn)
+//   static tables          LM inv_freq exact; token ids equal the reference tokenizer's
 //   encoder                4 kept rows of every chunk: rel L2 <= 1e-2, cosine >= 0.9999
+//   LM streamed            golden embeddings of every chunk: logits within 0.20, probs 0.05; final
+//                          norm and every layer at the selected chunks rel L2 <= 1e-2; KV exact;
+//                          DeltaNet conv and recurrent states at the snapshot chunk rel L2 <= 1e-2
 //   LM single step         from the KV + GDN snapshot: every layer and the final norm rel L2
 //                          <= 1e-2, logits within 0.125
-//   LM streamed            golden embeddings of every chunk: logits within 0.20, probs 0.05
 //   end to end             PCM in random pieces: raw / aggregated / decoded tokens, rules,
-//                          resets and events (type, at) exact, except listed chunks
+//                          resets and events (type, at) exact, except listed chunks. Calls with
+//                          `playing` changes are cut at chunk boundaries; the others are fed in
+//                          pieces of up to 2.5 s, so one piece can complete several chunks
 //   model fixtures         the released fixtures (examples/) at their default tolerance
 // The golden pass "sdpa" is the gate; "default" is reported. When the golden data was made with
 // the PyTorch release linked here, encoder rows, logits and probabilities must be bit-exact. Golden
 // data from another release is held to the gates above; its cuDNN can pick other algorithms for
 // the encoder's BF16 convolutions, whose rounding differences can exceed the encoder gate
-// (docs/inference/turns.md, "Parity with the reference").
+// (docs/inference/turns.md, "Parity with the reference"). Bit-exactness is a property of the
+// GPU and libraries the golden data and the test ran on: another GPU can pick other kernels.
 #include "session.h"
 #include "turns_golden.h"
 
@@ -110,7 +116,10 @@ std::vector<ChunkOutput> run_call(const Model& model, const SessionSettings& set
     LmState state = model.lm().new_state(int64_t(settings.chain.hard_reset_chunks) * kTokensPerChunk);
     Session session(model, settings, state);
     std::mt19937 rng(seed);
-    std::uniform_int_distribution<int> size(1, 6000);
+    // A call whose `playing` never changes needs no cut at chunk boundaries: its pieces of up to
+    // 2.5 s complete several chunks at once.
+    const bool cut = std::find(playing.begin(), playing.end(), true) != playing.end();
+    std::uniform_int_distribution<int> size(1, cut ? 6000 : 40000);
     std::vector<ChunkOutput> out;
     auto drain = [&]() {
         while (session.due()) {
@@ -129,7 +138,7 @@ std::vector<ChunkOutput> run_call(const Model& model, const SessionSettings& set
     while (at < pcm.size()) {
         std::size_t n = std::min<std::size_t>(size(rng), pcm.size() - at);
         const int64_t boundary = chunk_available_at_samples(next_chunk);
-        if (int64_t(at) < boundary && int64_t(at + n) >= boundary) {
+        if (cut && int64_t(at) < boundary && int64_t(at + n) >= boundary) {
             n = std::size_t(boundary - int64_t(at));  // this piece completes chunk next_chunk
             if (std::size_t(next_chunk) < playing.size()) session.set_playing(playing[next_chunk]);
             ++next_chunk;
@@ -284,6 +293,28 @@ int main() {
         const at::Tensor inv = LanguageModel::inv_freq(device).to(at::kCPU);
         gate(at::equal(inv, statics.tensor("lm_inv_freq")),
              "LM inv_freq exact (max abs " + fmt(compare(inv, statics.tensor("lm_inv_freq")).max_abs) + ")");
+        // The port follows the reference's torch code paths; optional kernel packages would replace them.
+        std::string kernels;
+        for (const char* package : {"fla", "causal_conv1d", "flash_attn", "flash_attn_interface"}) {
+            if (manifest["versions"]["packages_present"].value(package, true)) kernels += std::string(" ") + package;
+        }
+        gate(kernels.empty(), "golden data from the torch code paths" +
+                                  (kernels.empty() ? std::string() : ": the reference image had" + kernels));
+        // Token ids: the engine reads them from config.json, the reference from its tokenizer.
+        {
+            const ModelConfig& c = model.config();
+            const auto ids = [](const at::Tensor& t) {
+                const at::Tensor l = t.to(at::kLong).contiguous();
+                return std::vector<int64_t>(l.data_ptr<int64_t>(), l.data_ptr<int64_t>() + l.numel());
+            };
+            const std::vector<int64_t> turn(c.turn_ids.begin(), c.turn_ids.end());
+            const std::vector<int64_t> body = {c.audio_start, c.audio_pad, c.audio_pad, c.audio_pad, c.audio_pad,
+                                               c.audio_end};
+            const std::vector<int64_t> state = {c.idle, c.playing}, slot = {c.turn_slot};
+            gate(ids(statics.tensor("turn_ids")) == turn && ids(statics.tensor("body_ids")) == body &&
+                     ids(statics.tensor("state_ids")) == state && ids(statics.tensor("turn_slot_id")) == slot,
+                 "token ids equal the reference tokenizer's (turn, audio body, state, turn slot)");
+        }
 
         std::vector<double> step_ms;
         for (const char* pass : {"sdpa", "default"}) {
@@ -363,7 +394,8 @@ int main() {
                 {
                     LmState state = model.lm().new_state(int64_t(kMaxChunks) * kTokensPerChunk);
                     double max_logit = 0, max_prob = 0, norm_rel = 0, layer_rel = 0, kv_abs = 0;
-                    int layers_compared = 0;
+                    double gdn_rel = 0, gdn_abs = 0;
+                    int layers_compared = 0, gdn_compared = 0;
                     bool positions_ok = true;
                     int64_t ctx_start = 0;
                     for (int64_t ec = 0; ec < n; ++ec) {
@@ -394,10 +426,21 @@ int main() {
                         }
                         if (const auto snap = snapshots.find(ec); snap != snapshots.end()) {
                             const Checkpoint st(snap->second.string());
-                            for (int l = 0, att = 0; l < kLayers; ++l) {
-                                if (!is_attention_layer(l)) continue;
+                            for (int l = 0, att = 0, lin = 0; l < kLayers; ++l) {
                                 char p[16];
                                 std::snprintf(p, sizeof p, "layer%02d/", l);
+                                if (!is_attention_layer(l)) {
+                                    for (const char* part : {"conv", "rec"}) {
+                                        if (!st.has(std::string(p) + part)) continue;
+                                        const at::Tensor& mine = std::string(part) == "conv" ? state.conv[lin] : state.rec[lin];
+                                        const Stat s = compare(mine, st.tensor(std::string(p) + part));
+                                        gdn_rel = std::max(gdn_rel, s.rel_l2);
+                                        gdn_abs = std::max(gdn_abs, s.max_abs);
+                                        ++gdn_compared;
+                                    }
+                                    ++lin;
+                                    continue;
+                                }
                                 const at::Tensor k = st.tensor(std::string(p) + "k");
                                 kv_abs = std::max(kv_abs, compare(state.k[att].slice(2, 0, state.length), k).max_abs);
                                 kv_abs = std::max(kv_abs, compare(state.v[att].slice(2, 0, state.length),
@@ -413,14 +456,20 @@ int main() {
                         }
                     }
                     gate(positions_ok, "LM positions " + name + " follow pos0 (" + std::to_string(n) + " chunks)");
-                    gate(max_logit <= kStreamLogit && max_prob <= kStreamProb && (!same_torch || max_logit == 0),
+                    gate(max_logit <= kStreamLogit && max_prob <= kStreamProb && norm_rel <= kStepRelL2 &&
+                             (!same_torch || (max_logit == 0 && max_prob == 0 && norm_rel == 0)),
                          "LM streamed " + name + ": logits max " + fmt(max_logit) + ", probs max " + fmt(max_prob) +
                              ", final norm rel L2 max " + fmt(norm_rel));
-                    gate(layers_compared > 0 && layer_rel <= kStepRelL2,
+                    gate(layers_compared > 0 && layer_rel <= kStepRelL2 && (!same_torch || layer_rel == 0),
                          "LM layers " + name + ": " + std::to_string(layers_compared) +
                              " layer outputs at the selected chunks, rel L2 max " + fmt(layer_rel));
                     if (!snapshots.empty()) {
                         gate(kv_abs <= 0.0, "LM KV " + name + " at the snapshot chunks: max abs " + fmt(kv_abs));
+                    }
+                    if (gdn_compared > 0) {
+                        gate(gdn_rel <= kStepRelL2 && (!same_torch || gdn_abs == 0),
+                             "LM DeltaNet states " + name + " at the snapshot chunks: " + std::to_string(gdn_compared) +
+                                 " tensors, rel L2 max " + fmt(gdn_rel) + ", max abs " + fmt(gdn_abs));
                     }
                 }
 
@@ -470,7 +519,8 @@ int main() {
                         if (rel >= worst) worst = rel, worst_name = stage;
                     }
                     const double logit = compare(logits, tensors.tensor("turn_logits")[ec]).max_abs;
-                    gate(compared == kLayers + 1 && worst <= kStepRelL2 && logit <= kStepLogit,
+                    gate(compared == kLayers + 1 && worst <= kStepRelL2 && logit <= kStepLogit &&
+                             (!same_torch || (worst == 0 && logit == 0)),
                          "LM single step " + name + " chunk " + std::to_string(ec) + " (GDN state " +
                              (golden_gdn ? "from the snapshot" : "from the streamed run") + "): " +
                              std::to_string(compared) + " outputs, rel L2 max " + fmt(worst) + " (" + worst_name +

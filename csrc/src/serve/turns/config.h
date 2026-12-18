@@ -22,7 +22,7 @@ inline constexpr int kChunkSamples = kChunkFrames * kHop;  // 5120 = 320 ms
 inline constexpr int kOverhang = kFft - kHop;              // 240
 inline constexpr int kChunkWindowSamples = kChunkSamples + kOverhang;  // 5360: one chunk's 32 frames
 inline constexpr int kWindowFrames = 300;                  // encoder input per chunk
-inline constexpr int kWindowChunks = (kWindowFrames + kChunkFrames - 1) / kChunkFrames + 1;  // 10
+inline constexpr int kWindowChunks = (kWindowFrames + kChunkFrames - 1) / kChunkFrames + 1;  // 11
 
 // Audio encoder.
 inline constexpr int kEncBlocks = 3;        // 300 frames = 3 blocks of 100

@@ -4,11 +4,14 @@
 // the static tables (filterbank, Hann window, encoder RoPE table) and every encoder window of
 // every golden call, streamed in PCM pieces of 1, 997 and 5120 samples, including the blanking
 // after context resets. SUROGATE_TURNS_MODEL adds the calls built from the model's examples/.
+// With golden data from the PyTorch release linked here, the filterbank and every window must be
+// bit-exact; the tolerances below apply to golden data from another release.
 #include "encoder.h"
 #include "mel.h"
 #include "turns_golden.h"
 
 #include <ATen/Parallel.h>
+#include <torch/version.h>
 
 #include <cstdlib>
 
@@ -73,12 +76,17 @@ int main() {
     try {
         at::set_num_threads(2);
         const json manifest = read_json(golden / "manifest.json");
+        const std::string golden_torch = manifest.at("versions").at("torch").get<std::string>();
+        const bool same_torch =
+            golden_torch.rfind(std::string(TORCH_VERSION) + "+", 0) == 0 || golden_torch == TORCH_VERSION;
+        std::cout << "golden data: torch " << golden_torch << "; this build: torch " << TORCH_VERSION
+                  << (same_torch ? " (bit-exact gates)" : " (tolerance gates)") << "\n";
         const ModelConfig config = model.empty() ? ModelConfig{} : ModelConfig::load(model.string());
         const MelTables tables = MelTables::build();
 
         const Checkpoint statics((golden / "static.safetensors").string());
         const double fb = compare(tables.fb, statics.tensor("mel_fb")).max_abs;
-        gate(fb <= kFilterbankTolerance, "filterbank max abs " + std::to_string(fb));
+        gate(fb <= kFilterbankTolerance && (!same_torch || fb == 0), "filterbank max abs " + std::to_string(fb));
         gate(at::equal(tables.window, statics.tensor("hann_window")), "Hann window exact");
         const at::Tensor rope = Encoder::rope_table().slice(0, 0, kEncRows).contiguous();
         const at::Tensor want_rope = statics.tensor("enc_freqs_cis_39");
@@ -106,7 +114,7 @@ int main() {
             const json chunks = read_json(dir / "chunks.json");
             for (std::size_t piece : {std::size_t(1), std::size_t(997), std::size_t(5120)}) {
                 const double worst = check_call(tables, config, pcm, input, chunks, golden_mel, piece);
-                gate(worst <= kMelTolerance, "mel " + name + " pieces of " + std::to_string(piece) + ": " +
+                gate(worst <= kMelTolerance && (!same_torch || worst == 0), "mel " + name + " pieces of " + std::to_string(piece) + ": " +
                                                  std::to_string(golden_mel.size(0)) + " windows, max abs " +
                                                  std::to_string(worst));
             }

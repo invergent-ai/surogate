@@ -30,7 +30,7 @@ public:
     /// Appends float samples (PCM16 / 32768) to the clock.
     void append(const float* samples, std::size_t count);
     int64_t samples_seen() const { return samples_seen_; }
-    /// Chunks whose frames are final but not yet computed.
+    /// The next chunk's frames are final and its window not yet taken.
     bool chunk_ready() const { return samples_seen_ >= chunk_available_at_samples(chunks_done_); }
     int64_t chunks_done() const { return chunks_done_; }
 

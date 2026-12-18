@@ -89,7 +89,7 @@ ModelConfig ModelConfig::load(const std::string& dir) {
     expect(enc, "first_layer_attention_window_size", nullptr, e);
     // [left, 0] with left >= 38 is plain causal attention over the 39 rows of a window.
     const json& win = field(enc, "attention_window_size", e);
-    if (!win.is_array() || win.size() != 2 || win[1] != 0 ||
+    if (!win.is_array() || win.size() != 2 || !win[0].is_number_integer() || win[1] != 0 ||
         !(win[0].get<int>() < 0 || win[0].get<int>() >= kEncRows - 1)) {
         throw std::runtime_error("config.json: audio_encoder_config.attention_window_size " + win.dump() +
                                  " is not causal over a 39-row window");

@@ -20,9 +20,12 @@ double chunk_end_seconds(int64_t chunk) {
 }
 
 at::Device select_device(const std::string& spec) {
-    if (spec == "cpu") return at::Device(at::kCPU);
+    // The reference computes in BF16 on CUDA and in FP32 on a CPU; the engine has the CUDA
+    // arithmetic only.
+    if (spec == "cpu") throw std::invalid_argument("turn detection needs a CUDA device; --device cpu is not supported");
+    if (spec.empty()) throw std::invalid_argument("--device takes a CUDA ordinal");
     for (char ch : spec) {
-        if (ch < '0' || ch > '9') throw std::invalid_argument("--device takes cpu or a CUDA ordinal, not " + spec);
+        if (ch < '0' || ch > '9') throw std::invalid_argument("--device takes a CUDA ordinal, not " + spec);
     }
     // Kept for the process lifetime: its registered kernels must stay resident.
     static void* cuda = dlopen("libtorch_cuda.so", RTLD_NOW | RTLD_GLOBAL);
@@ -37,7 +40,7 @@ void pin_numerics() {
     // cuDNN picks convolution algorithms by its heuristics, not by timing: the choice is then the
     // same in every process (the autotuner's is not), and the PyTorch the reference ran on picks
     // the same ones. Another PyTorch release may pick others; their last-bit differences grow
-    // through the 32 encoder layers (docs/inference/turns.md, "Parity").
+    // through the 32 encoder layers (docs/inference/turns.md, "Parity with the reference").
     at::globalContext().setBenchmarkCuDNN(false);
 }
 
@@ -112,7 +115,17 @@ bool Session::due() const {
 }
 
 std::optional<ChunkOutput> Session::step(StepTrace* trace) {
+    if (failed_) throw std::logic_error("turns: the session failed in an earlier step");
     if (!due()) throw std::logic_error("turns: step() without a due chunk");
+    try {
+        return run_step(trace);
+    } catch (...) {
+        failed_ = true;
+        throw;
+    }
+}
+
+std::optional<ChunkOutput> Session::run_step(StepTrace* trace) {
     const ModelConfig& c = model_.config();
     const bool preroll = engine_chunk_ < settings_.preroll_chunks;
     const bool playing = preroll ? false : due_playing_.front();

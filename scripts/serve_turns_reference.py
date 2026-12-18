@@ -9,8 +9,10 @@ from --model-dir and runs it. Run it ONLY inside a container without network, fo
     -v MODEL_DIR:/atd:ro -v SCRIPTS:/dump:ro -v INPUTS:/in:ro -v OUT:/out \
     --entrypoint python3 IMAGE /dump/serve_turns_reference.py --model-dir /atd --in /in --out /out
 
-IMAGE needs torch, transformers, torchaudio, soundfile and safetensors. The script refuses to run
-outside a container or with a network interface other than loopback. The serving engine never
+IMAGE needs torch, transformers, soundfile and safetensors (torchaudio is optional: without it the
+model's mel front end uses its own filterbank). The script refuses to run outside a container, with
+a network interface other than loopback, or with fla, causal_conv1d or flash_attn installed (they
+replace the torch code paths the engine follows). The serving engine never
 imports or runs this code; the engine's tests only read what it writes.
 
 Inputs: the model's examples/ WAVs, and FLEURS dev clips read from --in/fleurs_ro/dev.tar.gz and
@@ -280,6 +282,14 @@ def main() -> int:
 
     events = {dc.EV_TAKEN: "taken", dc.EV_BACKCHANNEL: "backchannel", dc.EV_EAGER: "eager",
               dc.EV_RESUMED: "resumed", dc.EV_TURN_END: "end"}
+
+    # The engine follows the reference's torch code paths; these packages replace them (the GDN
+    # kernels, the causal convolution, flash attention), and golden data made with them is not
+    # comparable op for op.
+    kernel_packages = [n for n in ("fla", "causal_conv1d", "flash_attn", "flash_attn_interface")
+                       if importlib.util.find_spec(n) is not None]
+    if kernel_packages:
+        raise SystemExit(f"refusing to run: the image has {', '.join(kernel_packages)}; use an image without them")
 
     t0 = time.perf_counter()
     base = se.AtdStreamingEngine(str(model_dir), device="cuda", preroll_chunks=4)
