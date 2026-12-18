@@ -33,6 +33,10 @@ public:
     /// every call's rows.
     at::Tensor forward_batch(const at::Tensor& windows, EncoderTrace* trace = nullptr) const;
 
+    /// forward_batch() from the windows in bf16 on the device [B, 128, 300]: the part without a
+    /// host transfer, which StepGraphs captures.
+    at::Tensor forward_features(const at::Tensor& features, EncoderTrace* trace = nullptr) const;
+
     /// The transformer and head from layer `first_layer` on: `rows` [39, 1280] bf16 on the device
     /// is the input of that layer (the conv front's output for layer 0). Returns [39, 2560].
     at::Tensor transformer(const at::Tensor& rows, int first_layer, EncoderTrace* trace = nullptr) const;

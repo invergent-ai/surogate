@@ -66,6 +66,11 @@ public:
     /// The chunks' input embeddings [B, 8, 2560] bf16: `audio` [B, 4, 2560] in the pad rows.
     at::Tensor embed(const std::vector<std::array<int64_t, kTokensPerChunk>>& ids, const at::Tensor& audio) const;
 
+    /// embed() in two halves: the rows of the kept embedding table that `ids` look up [B x 8]
+    /// int64 on the CPU, and the embeddings from those rows (on the device).
+    at::Tensor embed_rows(const std::vector<std::array<int64_t, kTokensPerChunk>>& ids) const;
+    at::Tensor embed_from_rows(const at::Tensor& rows, const at::Tensor& audio) const;
+
     /// One chunk: runs the 8 positions after state.length, appends them to the state and
     /// returns the 8 turn logits of the last position, fp32 [8] on the device (bf16 values).
     at::Tensor step(const at::Tensor& embeds, LmState& state, LmTrace* trace = nullptr) const;
@@ -101,10 +106,49 @@ private:
     std::map<int64_t, int64_t> table_row_;
     at::Tensor inv_freq_;
 
-    struct Batch;  // the per-step view of the calls' states
+    // A step runs in kAttentionLayers + 1 segments with an attention core between each two: the
+    // segments have fixed shapes for a batch size and no host synchronisation, so StepGraphs
+    // captures them as CUDA graphs; the cores' shapes follow the calls' context lengths.
+    friend class StepGraphs;
+    // The calls of one step: their states, and the slot indices to gather and scatter their GDN
+    // states by.
+    struct Batch {
+        const std::vector<LmState*>& states;
+        int64_t size = 0;
+        bool all_fresh = true, any_fresh = false;
+        bool by_index = false;          // the GDN states through the pool by `index` (else the one call's views)
+        const LmPool* pool = nullptr;
+        at::Tensor index;               // [B] slots (by_index)
+        at::Tensor fresh_rows;          // rows whose context is fresh, when only some are
+        std::vector<at::Tensor> masks;  // one call: the causal mask over its cache (continuing)
+        at::Tensor tail;                // B > 1: -inf above the diagonal of the last seq x seq scores
+        std::vector<int64_t> lengths;   // the rows' context lengths before the step
+    };
+    // The tensors a segment hands to the next attention core and segment.
+    struct Flow {
+        at::Tensor h;              // the residual stream [B, 8, 2560] bf16 (the step's input embeddings)
+        at::Tensor cos, sin;       // the rows' rotary tables [B, 8, 64] bf16
+        at::Tensor residual;       // the residual stream before the attention layer whose core runs next
+        at::Tensor q, k, v, gate;  // its projections after RoPE: q [B, 16, 8, 256], k and v [B, 4, 8, 256];
+                                   // the output gate [B, 8, 4096]
+        at::Tensor scaled;         // several calls: q / 16
+        at::Tensor attn;           // the core's output [B, 16, 8, 256]
+        at::Tensor logits;         // after the last segment: [B, 8] fp32
+    };
+    /// The calls' states for one step. Several calls gather and scatter their GDN states through
+    /// the pool by slot index; one call through its own views, unless `index` (the calls' slots
+    /// [B] int64 on the device, StepGraphs') is given.
+    Batch batch(const std::vector<LmState*>& states, int64_t seq, const at::Tensor& index = {}) const;
+    /// FishAtdRotaryEmbedding of the positions lengths .. lengths + 7 of each row: one call's
+    /// from its length, several calls' (or a graph's) from `lengths` [B] int64 on the device.
+    void rotary(Flow& f, int64_t batch, int64_t seq, int64_t length, const at::Tensor& lengths) const;
+    /// Segment s: after attention layer s - 1's core (s > 0), its output projection and MLP; the
+    /// GDN layers up to attention layer s; then its projections (s < kAttentionLayers) or the
+    /// final norm and head (the last segment).
+    void segment(int s, Flow& f, Batch& calls, LmTrace* trace) const;
+    /// Attention layer s's core: each call's new K/V into its cache, and its attention over it.
+    void core(int s, Flow& f, Batch& calls) const;
     at::Tensor gdn(const at::Tensor& x, const Linear& w, Batch& batch, int slot) const;
-    at::Tensor attend(const at::Tensor& x, const Attention& w, Batch& batch, int slot, const at::Tensor& cos,
-                      const at::Tensor& sin) const;
 };
 
 /// transformers' torch_chunk_gated_delta_rule (chunk 64, use_qk_l2norm_in_kernel=True), op for

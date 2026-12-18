@@ -83,13 +83,16 @@ at::Tensor Encoder::forward(const at::Tensor& window, EncoderTrace* trace) const
 }
 
 at::Tensor Encoder::forward_batch(const at::Tensor& windows, EncoderTrace* trace) const {
+    return forward_features(windows.to(at::TensorOptions().device(device_).dtype(at::kBFloat16)), trace);
+}
+
+at::Tensor Encoder::forward_features(const at::Tensor& feats, EncoderTrace* trace) const {
     auto keep = [&](const char* name, const at::Tensor& t) {
         if (trace != nullptr) trace->tensors[name] = t.detach().clone();
     };
     // pack_audio_blocks: [128, 300] -> 3 blocks [3, 1, 128, 100] (a transposed view, as there),
     // the calls' blocks one after the other.
-    const int64_t batch = windows.size(0);
-    const at::Tensor feats = windows.to(at::TensorOptions().device(device_).dtype(at::kBFloat16));
+    const int64_t batch = feats.size(0);
     at::Tensor x =
         feats.transpose(1, 2).reshape({batch * kEncBlocks, kEncBlockFrames, kMels}).transpose(1, 2).unsqueeze(1);
     x = at::gelu(at::conv2d(x, conv1_w_, conv1_b_, {2, 2}, {1, 1}));

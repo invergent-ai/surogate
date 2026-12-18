@@ -48,10 +48,17 @@ Later starts reuse the prepared directory. Set `SUROGATE_SERVE_CACHE` to move th
 the same files works in place of the repo id.
 
 The server needs a CUDA GPU with about 9 GB for the weights, plus the calls' context (see
-[Capacity](#capacity)). Before it accepts calls, it loads the weights, prepares every call slot, and warms up each
-step thread: its largest step at the longest context (`--max-batch` calls, at most `--max-num-seqs`), then steps
-on silence of every size down to one call. The first calls are then no slower than later ones, and the working
-memory of the steps is already reserved.
+[Capacity](#capacity)). Before it accepts calls, it loads the weights, computes the start of a call (below),
+prepares every call slot, captures the CUDA graphs of each step thread (see [Capacity](#capacity)), and warms up
+each step thread: its largest step at the longest context (`--max-batch` calls, at most `--max-num-seqs`), then
+steps on silence of every size down to one call. The first calls are then no slower than later ones, and the
+working memory of the steps is already reserved.
+
+Each call begins with the model's preroll: `--preroll-chunks` chunks of silence (four, 1.28 s) before the caller's
+audio. The preroll is the same for every call, so the server runs it once at startup and copies its state into
+each new call's slot: the language model's caches, and the audio front end's and the decoder's state. A call started this way computes what
+it would compute after its own preroll, bit for bit. Only the last preroll chunk still runs per call: its
+window reaches 15 ms into the caller's audio.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -71,6 +78,7 @@ memory of the steps is already reserved.
 | `--threads N` | 2 | CPU threads for the log-mel front end |
 | `--max-batch N` | 32 | Calls one model step runs together, 1 to 256 and at most `--max-num-seqs`; see [Capacity](#capacity) |
 | `--step-threads N` | 1 | Model steps that run at once, 1 to 8 and at most `--max-num-seqs`, each on its own CUDA stream; see [Capacity](#capacity) |
+| `--cuda-graphs on\|off` | `on` | Replay each step's fixed-shape parts from CUDA graphs captured at startup; the results are the same either way. See [Capacity](#capacity) |
 
 Keep the model's reset and preroll values unless you are reproducing a reference run: the model was trained with
 them.
@@ -198,37 +206,54 @@ With an API key set, every endpoint needs it.
 Each call holds a context slot on the GPU for the whole connection: up to 16,000 tokens of attention cache
 (500 MiB) and 49.5 MiB of DeltaNet state, 550 MiB in all. All slots are allocated at startup, so `--max-num-seqs`
 decides the GPU memory. The warm-up also reserves the working memory of the largest step at the longest context,
-so an accepted call doesn't need more GPU memory later: about 1.3 GiB for steps of 32 calls, which the default
-`--max-batch 32` allows once `--max-num-seqs` is 32 or more. With 32
-slots, the server holds about 27.1 GiB of an RTX 5090 in all.
+so an accepted call doesn't need more GPU memory later: about 1.5 GiB for steps of 32 calls, which the default
+`--max-batch 32` allows once `--max-num-seqs` is 32 or more. With 32 slots, the server holds about 27.4 GiB of an
+RTX 5090 in all.
 
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. The server
 runs the due chunks together: a step takes every call with a chunk waiting, up to `--max-batch` calls in the order
-their chunks completed, and runs their encoder and language model as one batch. A step of one call takes about 27 ms
+their chunks completed, and runs their encoder and language model as one batch. A step of one call takes about 18 ms
 on an RTX 5090, and a step of a few calls takes little more. In a step of several calls, each call's attention over
 its cache runs as two matrix products, which cost about a tenth of the reference's attention kernel at 8,000 cached
 tokens, so a long call adds little to a step. As the load grows, each step runs more calls. `--step-threads` runs
-several steps at once, each on its own CUDA stream; on an RTX 5090 one thread is fastest, because steps that run at
-once slow each other down.
+several steps at once, each on its own CUDA stream; on an RTX 5090, without CUDA graphs, one thread was fastest,
+because steps that run at once slow each other down.
+
+### CUDA graphs
+
+A step runs about 2,000 GPU kernels, and launching them from the CPU takes longer than the GPU needs for a step of
+a few calls. So at startup each step thread captures CUDA graphs of a step's parts whose shapes don't change: the
+audio encoder, and the language model's layers between its 8 attention layers, for every step size from one call
+to its largest step. A step whose calls all continue their context replays these graphs, and runs each call's
+attention over its cache between them. A step with a call's first chunk replays the encoder's graph and runs the
+language model without graphs. Either way, the step computes the same operations on the same data as without
+graphs, and the results are the same, bit for bit. A step of one call then takes 18 ms instead of 30 ms on an
+RTX 5090.
+
+The capture and its measurement add about 10 seconds to the startup: 22 s instead of 10.5 s with
+`--max-num-seqs auto` on an RTX 5090. The steps' working memory and the graphs share one memory pool per step
+thread, since a step runs either its graphs or its other work at any one time, so the graphs add about 0.3 GiB
+to what the server holds for steps of 26 to 32 calls, and less for smaller steps: `auto` starts as many slots as
+without graphs on an RTX 5090, alone or beside the speech servers. `--cuda-graphs off` runs every step without
+graphs.
 
 Measured on one RTX 5090 with 6 CPU cores and [`surogate-turns-bench`](#measure-a-server): calls of continuous
 speech that send audio in real time in 40 ms pieces, each starting at a random point of a chunk, from the piece
 that completes a chunk to that chunk's answer. GPU busy is the share of time the GPU ran a kernel, as `nvidia-smi`
-reports it, while all the calls stream.
+reports it, while all the calls stream. One step thread, the default:
 
-| Step threads | Calls | Latency, 99th percentile | GPU busy |
-|---:|---:|---:|---:|
-| 1 (default) | 1 | 36 ms | 7 % |
-| 1 (default) | 8 | 59 ms | 44 % |
-| 1 (default) | 16 | 57 ms | 70 % |
-| 1 (default) | 24 | 60 ms | 75 % |
-| 1 (default) | 32 | 61 ms | 77 % |
-| 2 | 32 | 78 ms | 82 % |
-| 4 | 32 | 101 ms | 84 % |
+| Calls | Latency, 99th percentile | Median | GPU busy | Without CUDA graphs: 99th percentile, median |
+|---:|---:|---:|---:|---:|
+| 1 | 20 ms | 19 ms | 6 % | 34 ms, 32 ms |
+| 8 | 34 ms | 20 ms | 43 % | 67 ms, 33 ms |
+| 32 | 39 ms | 28 ms | 95 % | 63 ms, 45 ms |
 
 These calls lasted 20 seconds, so their context stayed short. Over whole 11-minute calls, whose context grows to
-the 16,000 tokens of the hard reset, 32 calls had a 99th percentile of 63 ms (median 45 ms, largest 96 ms), with
-the GPU 81 % busy. So one RTX 5090 serves 32 calls. Each step thread keeps a CPU core busy while the server is loaded.
+the 16,000 tokens of the hard reset, 32 calls had a 99th percentile of 45 ms (median 32 ms, largest
+58 ms), with the GPU 96 % busy; without CUDA graphs, 64 ms (median 44 ms, largest 103 ms) with the GPU 79 %
+busy. So one RTX 5090 serves 32 calls. With graphs the GPU is busier at the same load: each step takes less
+time, so steps run fewer calls each (2.2 on average over the whole calls, against 3.0 without graphs), and more
+of them. Each step thread keeps a CPU core busy while the server is loaded.
 
 ### Measure a server
 
@@ -254,11 +279,11 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 |---|---|
 | Weights | 7.9 GiB (8,046 MiB) |
 | CUDA context and GPU libraries | about 0.9 GiB |
-| Each step thread's working memory | about 0.3 GiB for steps of up to 4 calls, 0.5 GiB for 8, 1.3 GiB for 32 |
+| Each step thread's working memory | about 0.3 to 0.4 GiB for steps of up to 8 calls, 1.5 GiB for 32 |
 | Each call slot | about 0.55 GiB (550 MiB) |
 
-The smallest start, with one call slot and one step thread, holds 9.6 GiB (9,842 MiB). The defaults, 8 calls in
-steps of up to 8 calls on one step thread, hold about 13.6 GiB.
+The smallest start, with one call slot and one step thread, holds 9.7 GiB (9,904 MiB). The defaults, 8 calls in
+steps of up to 8 calls on one step thread, hold about 13.5 GiB.
 
 Two flags control the memory:
 
@@ -272,13 +297,14 @@ Two flags control the memory:
 
 The warm-up first measures the working memory of steps of `--max-batch` calls, and halves the steps until that
 fits. If fewer slots fit than a step would hold, the server measures the working memory of steps as large as the
-slots that fit, which is smaller, and fits the slots again. Steps then hold at most that many calls; the startup
-line gives the size.
+slots that fit, which is smaller, and fits the slots again. With [CUDA graphs](#cuda-graphs), it then captures the
+graphs for steps of that size and measures again, and if fewer slots fit, it shrinks the steps once more. Steps
+then hold at most that many calls; the startup line gives the size.
 
 At startup the server prints what it holds, for example:
 
 ```
-surogate-turns: holds 12554 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of 2000 chunks, 1 step threads of up to 4 calls (about 322 MiB of working memory); ...
+surogate-turns: holds 12568 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of 2000 chunks, 1 step threads of up to 5 calls (about 252 MiB of working memory, with CUDA graphs); ...
 ```
 
 The server measures its own usage through NVML, as the LLM server does. Inside a container that hides host
@@ -294,7 +320,7 @@ compete with the other servers' work, so turn detection serves fewer calls there
 surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 32
 ```
 
-On an RTX 5090, `auto` starts 37 call slots. The card serves 32 calls at a 99th percentile of 63 ms over whole
+On an RTX 5090, `auto` starts 37 call slots. The card serves 32 calls at a 99th percentile of 45 ms over whole
 calls (see [Capacity](#capacity)). Give `--max-num-seqs` the number of calls the card serves at the latency you
 need, so the server refuses the next call with HTTP 429 instead of falling behind.
 
@@ -306,21 +332,13 @@ server started later, or one that grows, can run out.
 
 Measured on one RTX 5090 with the Romanian speech recognition server (about 1 GiB) and the
 [text-to-speech](tts.md) server with two workers (2.4 GiB each). Turn detection, with `--max-num-seqs auto` and the
-other flags at their defaults, then held 24.1 GiB in 27 slots. 1.5 GiB of the device stayed free: the 1 GiB margin,
-and less than one more slot. The speech servers and turn detection shared 6 CPU cores. Synthesis was kept busy
-with two requests at a time, so the GPU was 89 to 92 % busy. The calls lasted 30 seconds:
-
-| Calls | Latency, 99th percentile, synthesis busy | Synthesis idle |
-|---:|---:|---:|
-| 8 | 67 ms | not measured |
-| 16 | 65 ms | 58 ms |
-| 24 | 74 ms | not measured |
-| 27 | 69 ms | 58 ms |
-
-Each synthesis request took 3.5 s on average while turn detection was loaded. Over whole 11-minute calls, whose
-context grows to 16,000 tokens, the 27 calls had a 99th percentile of 77 ms (median 52 ms, largest 126 ms), with the
-GPU 90 % busy, and each synthesis request took 4.8 s on average. So a card shared with busy speech synthesis serves
-the 27 calls that fit at a 99th percentile under 80 ms.
+other flags at their defaults, then held 24.5 GiB in 27 slots, and 1.0 GiB of the device stayed free: the 1 GiB
+margin. The speech servers and turn detection shared 6 CPU cores. Synthesis was kept busy with two requests at a
+time, so the GPU was 99 % busy. Over whole 11-minute calls, whose context grows to 16,000 tokens, the 27 calls had a
+99th percentile of 58 ms (median 36 ms, largest 85 ms), and each synthesis request took 6.7 s on average. Without
+CUDA graphs, the same run had a 99th percentile of 74 ms (median 51 ms, largest 108 ms), with the GPU 89 % busy,
+and synthesis took 7.3 s. So a card shared with busy speech synthesis serves the 27 calls that fit at a 99th
+percentile under 60 ms.
 
 ### A GPU shared with an LLM
 
@@ -332,12 +350,12 @@ surogate serve MODEL --device 0 --gpu-memory-limit-mib 17500 ...
 surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --gpu-memory-limit-mib 14000 --max-num-seqs auto
 ```
 
-On an RTX 5090, this limit gives turn detection 6 calls, in steps of up to 4 calls.
+On an RTX 5090, this limit gives turn detection 6 calls, in steps of up to 5 calls.
 
 The arithmetic for an RTX 5090: the card has 31.8 GiB (32,607 MiB), and about 0.5 GiB of it is reserved, so 31.3
-GiB can be shared. Turn detection needs a limit of at least 10.6 GiB: 9.6 GiB for one call slot and one step
+GiB can be shared. Turn detection needs a limit of at least 10.7 GiB: 9.7 GiB for one call slot and one step
 thread, plus the 1 GiB the limit keeps free. Each further call adds 0.55 GiB, and each further step thread 0.3 to
-1.3 GiB. That leaves an LLM at most 20.7 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
+1.5 GiB. That leaves an LLM at most 20.6 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
 weights take about 19 GiB or more therefore leaves no room for turn detection on a 32 GB card, and one with 22 GiB
 of weights, such as a 35B mixture-of-experts model in NVFP4, does not fit beside it at all. Put such a model and
 turn detection on different cards.
@@ -381,6 +399,11 @@ calls at a time, none of 878 chunks differed. One call run to about 12,000 token
 the raw tokens of the call run alone at all but one of 1,500 chunks, a logit near-tie. `--max-batch 1` runs each
 call in steps of its own, and keeps it bit-exact.
 
+[CUDA graphs](#cuda-graphs) don't change these results: a replayed step computes the same operations on the same
+data as the step without graphs, and the tests require the same outputs from both, bit for bit, for steps of 1 to
+32 calls, and the same contexts after them. A call that starts from the server's shared preroll state holds the
+same state, bit for bit, as one that ran its own preroll.
+
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its
 docstring shows. With the golden data and the checkpoint:
@@ -392,6 +415,6 @@ SUROGATE_TURNS_MODEL=/models/realtime1-mini-atd SUROGATE_TURNS_GOLDEN=/data/turn
 
 The tests require bit-exact results when the golden data's PyTorch release equals the engine's, and the gates
 above otherwise. Calls that share steps must decide every chunk as the golden data does, except within the two
-near-tie classes above.
+near-tie classes above. The tests run the calls, alone and sharing steps, with and without CUDA graphs.
 
 See also: [Romanian speech recognition](speech.md), which streams audio over a WebSocket the same way.

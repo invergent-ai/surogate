@@ -22,6 +22,8 @@
 
 namespace sinfer::turns {
 
+class StepGraphs;
+
 struct StepTrace {
     EncoderTrace encoder;
     LmTrace lm;
@@ -65,8 +67,10 @@ public:
 
     /// One engine chunk for each of several calls in one step (LanguageModel::step's batch
     /// rules). A row whose logits are not finite has `finite` false. `trace` receives row 0's
-    /// tensors (the encoder's: every row's).
-    std::vector<StepOutput> run_batch(const std::vector<StepInput>& inputs, StepTrace* trace = nullptr) const;
+    /// tensors (the encoder's: every row's). With `graphs` (captured on the current stream), the
+    /// step replays them where they cover it, with the same arithmetic; never with a trace.
+    std::vector<StepOutput> run_batch(const std::vector<StepInput>& inputs, StepTrace* trace = nullptr,
+                                      StepGraphs* graphs = nullptr) const;
 
 private:
     at::Device device_;
@@ -82,6 +86,22 @@ struct SessionSettings {
     int preroll_chunks = 4;
 };
 
+/// A call's state after the preroll chunks whose windows hold the preroll's silence only: all
+/// but the last, whose window reaches 15 ms into the caller's audio. Computed once (one call a
+/// step) and copied into each new call's context slot in place of those chunks: bit for bit the
+/// state the call computes alone. Valid for the model and the settings' preroll and initial
+/// state it was made with; a session with others computes its preroll.
+struct PrerollStart {
+    const Model* model = nullptr;
+    int preroll_chunks = 0;
+    int64_t first_token = 0;  // the first chunk's leading id (the chain's initial state)
+    int64_t chunks = 0;       // the engine chunks it holds
+    LmState state;            // their context, in a pool of its own (chunks x 8 tokens)
+    StreamingMel mel;         // the audio clock after them, the preroll's silence appended
+    std::deque<int> tokens;   // their raw tokens
+    int64_t next_token = 0;
+};
+
 /// What one session chunk produced.
 struct ChunkOutput {
     int64_t chunk = 0;         // session chunk (the caller's clock)
@@ -95,8 +115,13 @@ struct ChunkOutput {
 
 class Session {
 public:
-    /// `state` must hold the context of `settings.chain.hard_reset_chunks` chunks.
-    Session(const Model& model, const SessionSettings& settings, LmState& state);
+    /// `state` must hold the context of `settings.chain.hard_reset_chunks` chunks. With `start`
+    /// made for the model and settings (see PrerollStart), the session begins after its chunks.
+    Session(const Model& model, const SessionSettings& settings, LmState& state, const PrerollStart* start = nullptr);
+
+    /// The preroll start for `settings` (one call a step, on the current stream); none when the
+    /// preroll has fewer than two chunks.
+    static std::shared_ptr<const PrerollStart> preroll_start(const Model& model, const SessionSettings& settings);
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
@@ -127,6 +152,9 @@ public:
     const std::deque<int>& preroll_tokens() const { return preroll_tokens_; }
 
 private:
+    struct NoCapacityCheck {};
+    Session(const Model& model, const SessionSettings& settings, LmState& state, const PrerollStart* start,
+            NoCapacityCheck);
     std::optional<ChunkOutput> complete(const StepOutput& out);
     const Model& model_;
     SessionSettings settings_;

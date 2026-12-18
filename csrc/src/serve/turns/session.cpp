@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Invergent SA. SPDX-License-Identifier: Apache-2.0
 #include "session.h"
 
+#include "graphs.h"
+
 #include <ATen/Context.h>
 #include <c10/core/InferenceMode.h>
 #include <dlfcn.h>
@@ -61,29 +63,10 @@ StepOutput Model::run(const at::Tensor& window, const std::array<int64_t, kToken
     return out;
 }
 
-std::vector<StepOutput> Model::run_batch(const std::vector<StepInput>& inputs, StepTrace* trace) const {
-    c10::InferenceMode guard;
-    const int64_t batch = int64_t(inputs.size());
-    if (batch == 0) return {};
-    std::vector<at::Tensor> windows;
-    std::vector<std::array<int64_t, kTokensPerChunk>> ids;
-    std::vector<LmState*> states;
-    for (const StepInput& in : inputs) {
-        windows.push_back(in.window);
-        ids.push_back(in.ids);
-        states.push_back(in.state);
-    }
-    const at::Tensor stacked = batch == 1 ? windows[0].unsqueeze(0) : at::stack(windows);
-    const at::Tensor rows = encoder_->forward_batch(stacked, trace != nullptr ? &trace->encoder : nullptr);
-    const at::Tensor embeds = lm_->embed(ids, rows.slice(1, kEncFirstRow, kEncFirstRow + kAudioSlots));
-    if (trace != nullptr) {
-        trace->window = windows[0].clone();
-        trace->embeds = embeds.select(0, 0).clone();
-        trace->ids = ids[0];
-    }
-    const at::Tensor logits = lm_->step(embeds, states, trace != nullptr ? &trace->lm : nullptr);  // [B, 8]
-    const at::Tensor probs = at::softmax(logits, 1);
-    const at::Tensor host = at::cat({logits, probs}, 1).to(at::kCPU);  // waits for the step
+namespace {
+
+// A step's outputs from its [B, 16] host tensor: the logits, then the probabilities.
+std::vector<StepOutput> step_outputs(const at::Tensor& host, int64_t batch) {
     const float* all = host.data_ptr<float>();
     std::vector<StepOutput> outs(static_cast<std::size_t>(batch));
     for (int64_t r = 0; r < batch; ++r) {
@@ -99,20 +82,114 @@ std::vector<StepOutput> Model::run_batch(const std::vector<StepInput>& inputs, S
     return outs;
 }
 
-Session::Session(const Model& model, const SessionSettings& settings, LmState& state)
-    : model_(model), settings_(settings), state_(state), mel_(model.mel_tables(), model.config()),
+}  // namespace
+
+std::vector<StepOutput> Model::run_batch(const std::vector<StepInput>& inputs, StepTrace* trace,
+                                         StepGraphs* graphs) const {
+    c10::InferenceMode guard;
+    const int64_t batch = int64_t(inputs.size());
+    if (batch == 0) return {};
+    if (trace != nullptr) graphs = nullptr;
+    if (graphs != nullptr && graphs->covers(inputs)) return step_outputs(graphs->run(inputs), batch);
+    at::Tensor host;  // [B, 16]: the logits, then the probabilities
+    const auto eager = [&] {
+        std::vector<at::Tensor> windows;
+        std::vector<std::array<int64_t, kTokensPerChunk>> ids;
+        std::vector<LmState*> states;
+        for (const StepInput& in : inputs) {
+            windows.push_back(in.window);
+            ids.push_back(in.ids);
+            states.push_back(in.state);
+        }
+        const at::Tensor stacked = batch == 1 ? windows[0].unsqueeze(0) : at::stack(windows);
+        // A fresh context's step runs the LM eagerly; its encoder can still replay.
+        const at::Tensor rows = graphs != nullptr && graphs->has_encoder(batch)
+                                    ? graphs->encode(stacked)
+                                    : encoder_->forward_batch(stacked, trace != nullptr ? &trace->encoder : nullptr);
+        const at::Tensor embeds = lm_->embed(ids, rows.slice(1, kEncFirstRow, kEncFirstRow + kAudioSlots));
+        if (trace != nullptr) {
+            trace->window = windows[0].clone();
+            trace->embeds = embeds.select(0, 0).clone();
+            trace->ids = ids[0];
+        }
+        const at::Tensor logits = lm_->step(embeds, states, trace != nullptr ? &trace->lm : nullptr);  // [B, 8]
+        const at::Tensor probs = at::softmax(logits, 1);
+        host = at::cat({logits, probs}, 1).to(at::kCPU);  // waits for the step
+    };
+    // With graphs, the eager step works in their memory, which is free between their replays: the
+    // encoder's replay comes before anything the step allocates, and the step ends on the host.
+    if (graphs != nullptr) graphs->with_memory(eager);
+    else eager();
+    return step_outputs(host, batch);
+}
+
+namespace {
+
+// The start was made for this model and these settings' preroll.
+bool start_fits(const PrerollStart* start, const Model& model, const SessionSettings& settings) {
+    return start != nullptr && start->model == &model && start->preroll_chunks == settings.preroll_chunks &&
+           start->first_token == model.config().turn_ids[settings.chain.initial_state] && start->chunks > 0 &&
+           start->chunks < settings.preroll_chunks;
+}
+
+}  // namespace
+
+Session::Session(const Model& model, const SessionSettings& settings, LmState& state, const PrerollStart* start)
+    : Session(model, settings, state, start, NoCapacityCheck{}) {
+    if (state_.capacity < int64_t(settings_.chain.hard_reset_chunks) * kTokensPerChunk) {
+        throw std::invalid_argument("session state is smaller than the hard reset limit");
+    }
+}
+
+Session::Session(const Model& model, const SessionSettings& settings, LmState& state, const PrerollStart* start,
+                 NoCapacityCheck)
+    : model_(model), settings_(settings), state_(state),
+      mel_(start_fits(start, model, settings) ? start->mel : StreamingMel(model.mel_tables(), model.config())),
       chain_(settings.chain), next_token_(model.config().turn_ids[settings.chain.initial_state]) {
     if (settings_.preroll_chunks < 0) throw std::invalid_argument("preroll chunks must be >= 0");
     if (settings_.preroll_chunks >= settings_.chain.hard_reset_chunks) {
         throw std::invalid_argument("the preroll must be shorter than the hard reset limit");
     }
-    if (state_.capacity < int64_t(settings_.chain.hard_reset_chunks) * kTokensPerChunk) {
-        throw std::invalid_argument("session state is smaller than the hard reset limit");
-    }
     state_.length = 0;
-    // The preroll: engine chunks 0 .. p-1 hear digital silence, then the caller's audio follows.
-    const std::vector<float> zeros(std::size_t(settings_.preroll_chunks) * kChunkSamples, 0.0f);
-    mel_.append(zeros.data(), zeros.size());
+    if (!start_fits(start, model, settings)) {
+        // The preroll: engine chunks 0 .. p-1 hear digital silence, then the caller's audio follows.
+        const std::vector<float> zeros(std::size_t(settings_.preroll_chunks) * kChunkSamples, 0.0f);
+        mel_.append(zeros.data(), zeros.size());
+        return;
+    }
+    // The preroll's silent chunks from the start state: their context into this slot (the GDN
+    // states whole, the K/V of their positions), the clock and the counters after them.
+    const int64_t tokens = start->chunks * kTokensPerChunk;
+    if (state_.capacity < tokens) throw std::invalid_argument("session state is smaller than the preroll");
+    for (std::size_t i = 0; i < state_.conv.size(); ++i) {
+        state_.conv[i].copy_(start->state.conv[i]);
+        state_.rec[i].copy_(start->state.rec[i]);
+    }
+    for (std::size_t i = 0; i < state_.k.size(); ++i) {
+        state_.k[i].slice(2, 0, tokens).copy_(start->state.k[i].slice(2, 0, tokens));
+        state_.v[i].slice(2, 0, tokens).copy_(start->state.v[i].slice(2, 0, tokens));
+    }
+    state_.length = tokens;
+    engine_chunk_ = ctx_chunk_ = start->chunks;
+    preroll_tokens_ = start->tokens;
+    next_token_ = start->next_token;
+}
+
+std::shared_ptr<const PrerollStart> Session::preroll_start(const Model& model, const SessionSettings& settings) {
+    c10::InferenceMode guard;
+    // The last preroll chunk's window ends 240 samples into the caller's audio (its last two STFT
+    // frames reach past the preroll), so the start holds the chunks before it.
+    const int64_t chunks = int64_t(settings.preroll_chunks) - 1;
+    if (chunks < 1) return nullptr;
+    LmState state = model.lm().new_state(chunks * kTokensPerChunk);
+    Session session(model, settings, state, nullptr, NoCapacityCheck{});
+    while (session.due()) (void)session.step();
+    if (session.engine_chunk_ != chunks || session.state_.length != chunks * kTokensPerChunk)
+        throw std::logic_error("preroll start: " + std::to_string(session.engine_chunk_) + " chunks ran, not " +
+                               std::to_string(chunks));
+    return std::make_shared<const PrerollStart>(
+        PrerollStart{&model, settings.preroll_chunks, model.config().turn_ids[settings.chain.initial_state], chunks,
+                     std::move(state), session.mel_, session.preroll_tokens_, session.next_token_});
 }
 
 void Session::append_pcm16(const int16_t* samples, std::size_t count) {
