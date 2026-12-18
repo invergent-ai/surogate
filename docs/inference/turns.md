@@ -211,17 +211,17 @@ stream; on an RTX 5090 one thread is fastest, because steps that run at once slo
 Measured on one RTX 5090 with 6 CPU cores and [`surogate-turns-bench`](#measure-a-server): calls of continuous
 speech that send audio in real time in 40 ms pieces, each starting at a random point of a chunk, from the piece
 that completes a chunk to that chunk's answer. GPU busy is the share of time the GPU ran a kernel, as `nvidia-smi`
-reports it.
+reports it, while all the calls stream.
 
 | Step threads | Calls | Latency, 99th percentile | GPU busy |
 |---:|---:|---:|---:|
-| 1 (default) | 1 | 34 ms | 6 % |
-| 1 (default) | 8 | 56 ms | 40 % |
-| 1 (default) | 16 | 61 ms | 66 % |
-| 1 (default) | 24 | 59 ms | 73 % |
-| 1 (default) | 32 | 61 ms | 74 % |
-| 2 | 32 | 76 ms | 77 % |
-| 4 | 31 | 87 ms | 82 % |
+| 1 (default) | 1 | 37 ms | 6 % |
+| 1 (default) | 8 | 56 ms | 49 % |
+| 1 (default) | 16 | 56 ms | 69 % |
+| 1 (default) | 24 | 63 ms | 70 % |
+| 1 (default) | 32 | 60 ms | 79 % |
+| 2 | 32 | 86 ms | 72 % |
+| 4 | 32 | 84 ms | 86 % |
 
 These calls lasted 20 seconds, so their context stayed short. Over whole 11-minute calls, whose context grows to
 the 16,000 tokens of the hard reset, 32 calls had a 99th percentile of 118 ms (median 56 ms), with the GPU 86 %
@@ -266,9 +266,10 @@ Two flags control the memory:
   device's free memory at startup, again with 1024 MiB left free. A number of calls that doesn't fit is refused,
   and the message gives the most that fit.
 
-The warm-up first measures the working memory of steps of `--max-batch` calls. If fewer slots than that fit
-under `auto`, the server measures the working memory of steps as large as the slots that fit, which is smaller,
-and fits the slots again; steps then hold at most that many calls.
+The warm-up first measures the working memory of steps of `--max-batch` calls, and halves the steps until that
+fits. If fewer slots fit than a step would hold, the server measures the working memory of steps as large as the
+slots that fit, which is smaller, and fits the slots again. Steps then hold at most that many calls; the startup
+line gives the size.
 
 At startup the server prints what it holds, for example:
 
@@ -328,11 +329,9 @@ surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --gpu-memory-limi
 On an RTX 5090, this limit gives turn detection 6 calls, in steps of up to 4 calls.
 
 The arithmetic for an RTX 5090: the card has 31.8 GiB (32,607 MiB), and about 0.5 GiB of it is reserved, so 31.3
-GiB can be shared. Turn detection needs a limit of at least 10.6 GiB with `--max-batch 1`: 9.6 GiB for one call
-slot and one step thread, plus the 1 GiB the limit keeps free. With the default `--max-batch 32` it needs about
-11.6 GiB, because the warm-up measures steps of 32 calls first. Each further call adds 0.55 GiB, and each further
-step thread 0.3 to 1.3 GiB. That leaves an LLM at most 20.7 GiB for its weights, its context, its KV cache and its
-own free 1 GiB. An LLM whose
+GiB can be shared. Turn detection needs a limit of at least 10.6 GiB: 9.6 GiB for one call slot and one step
+thread, plus the 1 GiB the limit keeps free. Each further call adds 0.55 GiB, and each further step thread 0.3 to
+1.3 GiB. That leaves an LLM at most 20.7 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
 weights take about 19 GiB or more therefore leaves no room for turn detection on a 32 GB card, and one with 22 GiB
 of weights, such as a 35B mixture-of-experts model in NVFP4, does not fit beside it at all. Put such a model and
 turn detection on different cards.
@@ -361,10 +360,9 @@ These results hold for a call whose steps run it alone. A step of several calls 
 all their rows at once, but the convolutions and matrix products then run in other kernels,
 which round differently, so a call's results depend slightly on the calls that share its steps. On the golden
 calls run 32 at a time, in steps of up to 32 calls, the turn logits differed from the call alone by up to 0.19
-and the probabilities by up to 0.054. 11 of 6,000 chunks then decided differently: each at a near-tie (the two
-top logits 0.125 or less apart, or an event's score within 0.04 of its threshold), or at the next chunk, which
-inherits the decode chain's state. With 7 calls at a time, none of 878 chunks did. `--max-batch 1` runs each
-call in steps of its own, and keeps it bit-exact.
+and the probabilities by up to 0.054. 8 of 6,000 chunks then decided differently, all the same chunk of one
+recording, whose two top logits are 0.125 apart in the reference. With 7 calls at a time, none of 878 chunks did.
+`--max-batch 1` runs each call in steps of its own, and keeps it bit-exact.
 
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its

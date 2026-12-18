@@ -18,7 +18,7 @@
 //                          `playing` changes are cut at chunk boundaries; the others are fed in
 //                          pieces of up to 2.5 s, so one piece can complete several chunks
 //   model fixtures         the released fixtures (examples/) at their default tolerance
-//   calls sharing steps    1, 7 and 32 calls streamed at once (in step, and at random phases),
+//   calls sharing steps    1, 7 and 32 calls streamed at once (in step, and staggered),
 //                          their chunks run in shared steps: the end-to-end gate per call; the
 //                          logit and probability differences from the golden data are logged
 // The golden pass "sdpa" is the gate; "default" is reported. When the golden data was made with
@@ -54,9 +54,9 @@ constexpr double kFixtureProb = 0.05, kFixtureLogit = 0.20;
 
 // Chunks allowed to differ end to end, by "<run> <pass>/<input>__<chain>" ("<pass>/..." for a
 // call run alone) and session chunk. A listed chunk must be a near-tie in the golden data (top-2
-// logit gap <= 0.25, or an event score within 0.05 of its threshold), or follow one: its raw and
-// aggregated tokens equal the golden's, and an earlier listed near-tie of the same call differed,
-// whose decode-chain state it inherits. The test checks both. Calls run alone: none listed. Calls
+// logit gap <= 0.25, or within 0.05 of an aggregator threshold; see score_margin), or follow one:
+// its raw and aggregated tokens equal the golden's, and the chunk before it differed and is
+// listed, whose decode-chain state it inherits. The test checks both. Calls run alone: none listed. Calls
 // sharing steps: their GEMMs see other calls' rows, whose kernels round differently; these runs
 // are deterministic, so their flips are too.
 constexpr double kNearTieGap = 0.25, kNearTieScore = 0.05;
@@ -64,13 +64,8 @@ const std::set<std::pair<std::string, int64_t>> kListedChunks = {
     // background_third_party / background_user_silent, top-2 gap 0.125 (no event either way).
     {"B=32 in step sdpa/ro_call__released", 26},
     {"B=32 in step sdpa/ro_call__wrapper", 26},
-    {"B=32 random phases sdpa/ro_call__released", 26},
-    {"B=32 random phases sdpa/ro_call__wrapper", 26},
-    // background_user_silent / user_turn_end tied (gap 0); the aggregator suppresses the end.
-    {"B=32 random phases sdpa/ro_call_playing__released", 88},
-    // An eager score 0.039 from its threshold (gap 0.125): no eager, and so no resumed after it.
-    {"B=32 random phases sdpa/ro_call_resets__released", 78},
-    {"B=32 random phases sdpa/ro_call_resets__released", 79},
+    {"B=32 staggered sdpa/ro_call__released", 26},
+    {"B=32 staggered sdpa/ro_call__wrapper", 26},
 };
 
 const std::map<std::string, std::string> kFixtures = {
@@ -177,13 +172,18 @@ double top2_gap(const json& logits) {
     return v.size() > 1 ? v[0] - v[1] : 1e9;
 }
 
-// Smallest |score - theta| over the events of a golden row, with the previous row's probs.
-double score_margin(const json& row, const json* prev, double theta) {
+// How close a golden row's events are to a threshold of the aggregator: the smallest |score -
+// theta| over the events, at each event's threshold, with and without the previous row's
+// probability (the aggregator forgets it at a reset), and |p - theta_ev| (an open event).
+double score_margin(const json& row, const json* prev, const AggregatorParams& agg) {
     double m = 1e9;
     for (int e = kTaken; e <= kEnd; ++e) {
-        double s = row["probs"][kTurnNames[e]].get<double>();
-        if (prev) s += (*prev)["probs"][kTurnNames[e]].get<double>();
-        m = std::min(m, std::abs(s - theta));
+        double theta = agg.theta;
+        for (const auto& [event, t] : agg.label_theta)
+            if (event == e) theta = t;
+        const double p = row["probs"][kTurnNames[e]].get<double>();
+        m = std::min({m, std::abs(p - theta), std::abs(p - agg.theta_ev)});
+        if (prev) m = std::min(m, std::abs(p + (*prev)["probs"][kTurnNames[e]].get<double>() - theta));
     }
     return m;
 }
@@ -196,9 +196,9 @@ struct RowCompare {
 // A call's outputs against its golden rows: tokens, rules, resets and events must match except
 // at listed chunks; the largest logit and probability differences.
 RowCompare compare_rows(const std::string& label, const std::vector<ChunkOutput>& out, const std::vector<json>& rows,
-                        double theta) {
+                        const AggregatorParams& agg) {
     RowCompare c;
-    bool near_tie_differed = false;
+    bool previous_listed = false;  // chunk k-1 differed, and is listed
     const std::size_t n = std::min(out.size(), rows.size());
     for (std::size_t k = 0; k < n; ++k) {
         const ChunkOutput& r = out[k];
@@ -218,13 +218,16 @@ RowCompare compare_rows(const std::string& label, const std::vector<ChunkOutput>
             rule_text(r.chain.reset ? r.chain.reset->reason : nullptr) == json_rule(g["reset_reason"]) &&
             rule_text(ev) == json_rule(g["event"]) && r.at == g["at"].get<double>() &&
             r.engine_chunk == g["engine_chunk"].get<int64_t>() && r.ctx_chunk == g["ctx_chunk"].get<int64_t>();
-        if (same) continue;
-        const double gap = top2_gap(g["logits"]), score = score_margin(g, k > 0 ? &rows[k - 1] : nullptr, theta);
+        if (same) {
+            previous_listed = false;
+            continue;
+        }
+        const double gap = top2_gap(g["logits"]), score = score_margin(g, k > 0 ? &rows[k - 1] : nullptr, agg);
         const bool near_tie = gap <= kNearTieGap || score <= kNearTieScore;
-        const bool follows = near_tie_differed && r.chain.raw == turn_index(g["raw"]) &&
+        const bool follows = previous_listed && r.chain.raw == turn_index(g["raw"]) &&
                              r.chain.aggregated == turn_index(g["aggregated"]);
         const bool is_listed = kListedChunks.count({label, int64_t(k)}) != 0 && (near_tie || follows);
-        near_tie_differed = near_tie_differed || (is_listed && near_tie);
+        previous_listed = is_listed;
         if (kListedChunks.count({label, int64_t(k)}) != 0 && !is_listed)
             std::cout << "  " << label << " chunk " << k << " is listed but neither a near-tie nor after one" << std::endl;
         (is_listed ? c.listed : c.bad) += 1;
@@ -234,7 +237,7 @@ RowCompare compare_rows(const std::string& label, const std::vector<ChunkOutput>
                       << kTurnNames[r.chain.decoded] << " rules " << rule_text(r.chain.aggregator_rule) << "/"
                       << rule_text(r.chain.state_machine_rule) << "; golden " << g["raw"] << " " << g["aggregated"]
                       << " " << g["decoded"] << " margins: top2 " << fmt(top2_gap(g["logits"])) << " score-theta "
-                      << fmt(score_margin(g, k > 0 ? &rows[k - 1] : nullptr, theta)) << std::endl;
+                      << fmt(score) << std::endl;
         }
     }
     return c;
@@ -244,7 +247,7 @@ void end_to_end(const Model& model, const std::string& label, const json& input,
                 const std::vector<int16_t>& pcm, bool wrapper, double eager, std::vector<double>* step_ms) {
     const SessionSettings settings = settings_for(model, input, wrapper, eager);
     const auto out = run_call(model, settings, pcm, playing_chunks(input), 20261218u, step_ms);
-    const RowCompare c = compare_rows(label, out, rows, wrapper ? eager : 0.6);
+    const RowCompare c = compare_rows(label, out, rows, settings.chain.aggregator);
     gate(out.size() == rows.size() && c.bad == 0 && (!same_torch || (c.max_logit == 0 && c.max_prob == 0)),
          "end to end " + label + ": " + std::to_string(out.size()) + "/" + std::to_string(rows.size()) +
              " chunks, " + std::to_string(c.bad) + " differ, " + std::to_string(c.listed) + " listed; logits max " +
@@ -258,7 +261,6 @@ struct GoldenCall {
     std::vector<int16_t> pcm;
     std::vector<bool> playing;
     std::vector<json> rows;
-    double theta = 0.6;
 };
 
 // `calls` golden calls (cycling through `golden`) streamed at once in 40 ms ticks, call c starting
@@ -285,6 +287,7 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
         l.start = phase(c);
     }
     std::vector<int> sizes;
+    int mixed = 0;  // steps with fresh and continuing contexts together
     // Runs every due chunk: each step takes at most one chunk per call, the calls in the order
     // they were found due.
     const auto drain = [&]() {
@@ -297,6 +300,9 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
                 const std::size_t end = std::min(due.size(), at + std::size_t(max_batch));
                 std::vector<StepInput> inputs;
                 for (std::size_t i = at; i < end; ++i) inputs.push_back(due[i]->session->begin());
+                int fresh = 0;
+                for (const StepInput& in : inputs) fresh += in.state->length == 0;
+                mixed += fresh > 0 && fresh < int(inputs.size());
                 const auto outs = model.run_batch(inputs);
                 sizes.push_back(int(end - at));
                 for (std::size_t i = at; i < end; ++i) {
@@ -337,7 +343,7 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
     double max_logit = 0, max_prob = 0;
     std::size_t chunks = 0;
     for (Live& l : live) {
-        const RowCompare c = compare_rows(name + " " + l.g->label, l.out, l.g->rows, l.g->theta);
+        const RowCompare c = compare_rows(name + " " + l.g->label, l.out, l.g->rows, l.g->settings.chain.aggregator);
         bad += c.bad;
         listed += c.listed;
         max_logit = std::max(max_logit, c.max_logit);
@@ -349,12 +355,16 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
     int largest = 0;
     for (int b : sizes) mean += b, largest = std::max(largest, b);
     mean /= std::max<std::size_t>(1, sizes.size());
-    gate(short_calls == 0 && bad == 0,
+    // Steps of one call are the end-to-end path: exact when the golden PyTorch is this one. A
+    // staggered run must have mixed fresh and continuing contexts in a step.
+    const bool exact = largest > 1 || !same_torch || (max_logit == 0 && max_prob == 0);
+    const bool mixes = calls == 1 || name.find("staggered") == std::string::npos || mixed > 0;
+    gate(short_calls == 0 && bad == 0 && exact && mixes,
          "batched " + name + ": " + std::to_string(calls) + " calls, " + std::to_string(chunks) + " chunks in " +
              std::to_string(sizes.size()) + " steps (mean " + fmt(mean) + ", largest " + std::to_string(largest) +
-             " calls); " + std::to_string(bad) + " differ, " + std::to_string(listed) +
-             " listed; batch invariance: logits max " + fmt(max_logit) + ", probs max " + fmt(max_prob) +
-             " from the golden data");
+             " calls, " + std::to_string(mixed) + " mixing fresh and continuing contexts); " + std::to_string(bad) +
+             " differ, " + std::to_string(listed) + " listed; batch invariance: logits max " + fmt(max_logit) +
+             ", probs max " + fmt(max_prob) + " from the golden data");
 }
 
 void fixture(const Model& model, const fs::path& model_dir, const std::string& name, const json& input,
@@ -690,26 +700,28 @@ int main() {
                     end_to_end(model, label, input, rows, pcm, wrapper, eager, gating ? &step_ms : nullptr);
                     if (gating) {
                         golden_calls.push_back(GoldenCall{label, settings_for(model, input, wrapper, eager), pcm,
-                                                          playing_chunks(input), rows, wrapper ? eager : 0.6});
+                                                          playing_chunks(input), rows});
                     }
                 }
                 if (gating) fixture(model, model_dir, name, input, pcm);
             }
             if (!gating) failures = failures_before;  // reported only
         }
-        // Calls sharing steps: B = 1, 7 and 32, all calls in step (full batches) and at random
-        // phases (batches of every size, fresh and continuing contexts together).
+        // Calls sharing steps: B = 1, 7 and 32, all calls in step (full batches of equal
+        // contexts), and staggered: each call starts 0 to 23 chunks late, plus up to one 40 ms
+        // tick, so steps join calls at other positions, with other contexts, and new calls'
+        // fresh contexts with continuing ones.
         if (!golden_calls.empty()) {
             std::mt19937 rng(20261218u);
-            std::uniform_int_distribution<int64_t> any(0, kChunkSamples - 1);
+            std::uniform_int_distribution<int64_t> chunks_late(0, 23), within_tick(0, 639);
             std::vector<int64_t> phases;
-            for (int c = 0; c < 32; ++c) phases.push_back(any(rng));
-            const auto random_phase = [&](int c) { return phases[std::size_t(c)]; };
+            for (int c = 0; c < 32; ++c) phases.push_back(chunks_late(rng) * kChunkSamples + within_tick(rng));
+            const auto staggered = [&](int c) { return phases[std::size_t(c)]; };
             const auto in_step = [](int) { return int64_t(0); };
             batched(model, golden_calls, 1, 1, in_step, "B=1");
             for (int b : {7, 32}) {
                 batched(model, golden_calls, b, b, in_step, "B=" + std::to_string(b) + " in step");
-                batched(model, golden_calls, b, b, random_phase, "B=" + std::to_string(b) + " random phases");
+                batched(model, golden_calls, b, b, staggered, "B=" + std::to_string(b) + " staggered");
             }
         }
         if (!step_ms.empty()) {

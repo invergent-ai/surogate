@@ -3,9 +3,10 @@
 // surogate-turns-bench: N synthetic calls against a running turn-detection server. Each call
 // streams a 16 kHz PCM16 file in 40 ms pieces at the pace of a live caller, starting at a random
 // phase within the first 0.32 s, and asks for every chunk's message (probs=1). The latency of a
-// chunk runs from sending the piece that completes it to receiving its message: the time from
-// "chunk final" to "event sent", plus the loopback. The GPU busy share is NVML's utilization of the
-// given GPU over the run, and the steps and their calls come from the server's /metrics.
+// chunk runs from just before sending the piece that completes it to receiving its message: the
+// time from "chunk final" to "event sent", plus the loopback. The GPU busy share is NVML's utilization of the
+// given GPU while every connected call streams, and the steps and their calls come from the
+// server's /metrics.
 //
 // No PyTorch: plain sockets, a minimal WebSocket client (RFC 6455), NVML loaded at run time.
 
@@ -269,6 +270,9 @@ struct Run {
     std::vector<std::string> errors;
     int refused = 0;
     std::mutex mutex;
+    // Calls streaming now, and calls that failed or were refused: the GPU is sampled while every
+    // call that connected streams.
+    std::atomic<int> streaming{0}, failed{0};
 };
 
 void call(const std::string& host, const std::string& port, const std::string& key, const std::vector<int16_t>& pcm,
@@ -300,24 +304,35 @@ void call(const std::string& host, const std::string& port, const std::string& k
         const auto start = Clock::now();
         int64_t fed = 0, k = 0;
         std::vector<int16_t> piece;
+        struct Streaming {
+            std::atomic<int>& count;
+            explicit Streaming(std::atomic<int>& c) : count(c) { ++count; }
+            ~Streaming() { --count; }
+        };
+        std::optional<Streaming> streaming(std::in_place, run.streaming);
         while (fed < total) {
             const int64_t n = std::min(kPiece, total - fed);
             piece.resize(std::size_t(n));
             for (int64_t i = 0; i < n; ++i) piece[std::size_t(i)] = pcm[std::size_t((fed + i) % length)];
             std::this_thread::sleep_until(start + std::chrono::duration_cast<Clock::duration>(
                                                       std::chrono::duration<double>(double(fed + n) / kSampleRate)));
+            {
+                // The chunks this piece completes start their clock before it is sent.
+                const auto now = Clock::now();
+                std::lock_guard lock(sent_mutex);
+                while (chunk_final(k) <= fed + n) sent_at[k++] = now;
+            }
             ws.send(0x2, piece.data(), piece.size() * 2);
             fed += n;
-            const auto now = Clock::now();
-            std::lock_guard lock(sent_mutex);
-            while (chunk_final(k) <= fed) sent_at[k++] = now;
         }
+        streaming.reset();
         std::this_thread::sleep_for(std::chrono::seconds(1));
         ws.close();
         reader.join();
         std::lock_guard lock(run.mutex);
         run.latency_ms.insert(run.latency_ms.end(), mine.begin(), mine.end());
     } catch (const std::exception& e) {
+        ++run.failed;
         std::lock_guard lock(run.mutex);
         if (std::string(e.what()).find(" 429") != std::string::npos) ++run.refused;
         else run.errors.push_back(e.what());
@@ -382,7 +397,9 @@ int main(int argc, char** argv) {
             std::vector<unsigned> busy;
             std::thread sampler([&] {
                 while (sampling) {
-                    if (auto b = nvml.busy()) busy.push_back(*b);
+                    const int streaming = run.streaming;
+                    if (streaming > 0 && streaming == n - run.failed)
+                        if (auto b = nvml.busy()) busy.push_back(*b);
                     std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 }
             });

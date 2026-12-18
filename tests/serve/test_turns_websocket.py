@@ -290,18 +290,28 @@ NAMES = ["<|background_user_silent|>", "<|background_user_speak|>", "<|backgroun
 EVENTS = NAMES[3:]
 
 
-def _near_tie(row, previous, theta):
-    """The golden row's decision is a near-tie: top-2 logit gap <= 0.25, or an event's score (its
-    probability plus the previous chunk's) within 0.05 of the threshold."""
+THETA, THETA_EV = 0.6, 0.2  # the model's event threshold, and the one that keeps an open event
+
+
+def _near_tie(row, previous, eager):
+    """The golden row's decision is a near-tie: top-2 logit gap <= 0.25, or within 0.05 of a
+    threshold: an event's score (its probability, plus the previous chunk's unless the aggregator
+    was just reset) against its threshold (`eager` for the eager event), or its probability against
+    THETA_EV."""
     logits = sorted(row["logits"].values(), reverse=True)
     if logits[0] - logits[1] <= 0.25:
         return True
-    return any(abs(row["probs"][e] + (previous["probs"][e] if previous else 0.0) - theta) <= 0.05 for e in EVENTS)
+    for e in EVENTS:
+        p, theta = row["probs"][e], eager if e == NAMES[5] else THETA
+        scores = [p] + ([p + previous["probs"][e]] if previous else [])
+        if any(abs(score - theta) <= 0.05 for score in scores) or abs(p - THETA_EV) <= 0.05:
+            return True
+    return False
 
 
 def _check_shared(server, manifest, name, input_, pcm, chain, rows):
     """A call whose steps other calls share: its tokens and events equal the golden ones, except at
-    near-ties and at the chunks after one whose raw and aggregated tokens still agree (the decode
+    near-ties and at the chunks right after a differing one whose raw token still agrees (the decode
     chain's state differs). Returns the chunks that differed."""
     eager = manifest["wrapper_eager_theta"]
     query = "?probs=1" if chain == "released" else f"?probs=1&eager={eager}&end=eager"
@@ -309,16 +319,16 @@ def _check_shared(server, manifest, name, input_, pcm, chain, rows):
         json.loads(connection.recv(timeout=60))
         chunks, events = _stream(connection, pcm, set(input_["playing_chunks"]), len(rows), seed=len(rows))
     assert len(chunks) == len(rows), (name, chain)
-    theta = 0.6 if chain == "released" else eager
-    differed, after_tie = [], False
+    eager_theta = THETA if chain == "released" else eager
+    differed = []
     for k, (got, want) in enumerate(zip(chunks, rows)):
         assert got["chunk"] == want["chunk"] and got["at"] == want["at"], (name, chain, got)
         assert got["playing"] == (want["state"] == "<|asst_playing|>"), (name, chain, got["chunk"])
         if got["raw"] == want["raw"] and got["decoded"] == want["decoded"] and got["reset"] == want["reset_reason"]:
             continue
-        tie = _near_tie(want, rows[k - 1] if k else None, theta)
-        assert tie or (after_tie and got["raw"] == want["raw"]), (name, chain, got, want)
-        after_tie = after_tie or tie
+        tie = _near_tie(want, rows[k - 1] if k else None, eager_theta)
+        follows = bool(differed) and differed[-1][2] == k - 1 and got["raw"] == want["raw"]
+        assert tie or follows, (name, chain, got, want)
         differed.append((name, chain, k))
     # The events of the chunks that agree are the golden ones.
     differing_at = {rows[k]["at"] for (_, _, k) in differed}
@@ -330,7 +340,7 @@ def _check_shared(server, manifest, name, input_, pcm, chain, rows):
 def test_calls_share_steps(tmp_path):
     """Calls streamed at once share model steps (--max-batch 8): each keeps its golden tokens and events
     except at near-ties, and the server's steps held several calls."""
-    model, golden = Path(os.environ["SUROGATE_TURNS_MODEL"]), Path(os.environ["SUROGATE_TURNS_GOLDEN"])
+    model, golden, _ = _paths()
     manifest = json.loads((golden / "manifest.json").read_text())
     calls = []
     for name, input_ in manifest["inputs"].items():
