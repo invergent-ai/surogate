@@ -49,7 +49,7 @@ the same files works in place of the repo id.
 
 The server needs a CUDA GPU with about 9 GB for the weights, plus the calls' context (see
 [Capacity](#capacity)). Before it accepts calls, it loads the weights, computes the start of a call (below),
-prepares every call slot, captures the CUDA graphs of each step thread (see [Capacity](#capacity)), and warms up
+prepares every call slot, captures the CUDA graphs of each step thread (see [CUDA graphs](#cuda-graphs)), and warms up
 each step thread: its largest step at the longest context (`--max-batch` calls, at most `--max-num-seqs`), then
 steps on silence of every size down to one call. The first calls are then no slower than later ones, and the
 working memory of the steps is already reserved.
@@ -79,7 +79,7 @@ into the caller's audio.
 | `--threads N` | 2 | CPU threads for the log-mel front end |
 | `--max-batch N` | 32 | Calls one model step runs together, 1 to 256 and at most `--max-num-seqs`; see [Capacity](#capacity) |
 | `--step-threads N` | 1 | Model steps that run at once, 1 to 8 and at most `--max-num-seqs`, each on its own CUDA stream; see [Capacity](#capacity) |
-| `--cuda-graphs on\|off` | `on` | Replay each step's fixed-shape parts from CUDA graphs captured at startup; the results are the same either way. See [Capacity](#capacity) |
+| `--cuda-graphs on\|off` | `on` | Replay each step's fixed-shape parts from CUDA graphs captured at startup; the results are the same either way. See [CUDA graphs](#cuda-graphs) |
 
 Keep the model's reset and preroll values unless you are reproducing a reference run: the model was trained with
 them.
@@ -231,7 +231,7 @@ language model without graphs. Either way, the step computes the same operations
 graphs, and the results are the same, bit for bit. A step of one call then takes 18 ms instead of 30 ms on an
 RTX 5090.
 
-The capture and its measurement add about 10 seconds to the startup: 22 s instead of 10.5 s with
+The capture and its measurement add about 11 seconds to the startup: 21.5 s instead of 10.5 s with
 `--max-num-seqs auto` on an RTX 5090. The steps' working memory and the graphs share one memory pool per step
 thread, since a step runs either its graphs or its other work at any one time, so the graphs add about 0.3 GiB
 to what the server holds for steps of 26 to 32 calls, and less for smaller steps: `auto` starts as many slots as

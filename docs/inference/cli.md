@@ -912,7 +912,7 @@ Serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU: a voice agent streams the 
 | `--threads N` | 2 | CPU threads for the log-mel front end |
 | `--max-batch N` | 32 | Calls one model step runs together (1-256, at most `--max-num-seqs`) |
 | `--step-threads N` | 1 | Model steps that run at once (1-8, at most `--max-num-seqs`), each on its own CUDA stream |
-| `--cuda-graphs on\|off` | `on` | Replay each step's fixed-shape parts from CUDA graphs captured at startup; the results are the same either way |
+| `--cuda-graphs on\|off` | `on` | Replay each step's fixed-shape parts from CUDA graphs captured at startup; the results are the same either way. See [CUDA graphs](turns.md#cuda-graphs) |
 
 ## Environment
 
