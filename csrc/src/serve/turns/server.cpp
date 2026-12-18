@@ -7,6 +7,7 @@
 // step; a call holds one preallocated context slot.
 #include "placement.h"
 #include "session.h"
+#include "weights.h"
 #include "../serve/api_key_file.h"
 #include "../serve/audio_http.h"
 #include "../serve/audio_metrics.h"
@@ -341,13 +342,16 @@ int main(int argc, char** argv) {
                               : "in the device's free memory";
         if (memory_limit != 0) {
             // The weights alone must fit, with the CUDA context and the free margin: refuse before
-            // loading them.
+            // loading them. Of the embedding table only a few rows are loaded.
             std::size_t weights = 0;
-            for (const auto& entry : std::filesystem::directory_iterator(model_dir))
-                if (entry.path().extension() == ".safetensors") weights += std::filesystem::file_size(entry.path());
+            {
+                const Checkpoint checkpoint(model_dir);
+                for (const auto& [tensor, entry] : checkpoint.entries())
+                    if (tensor != kEmbedTable) weights += entry.bytes;
+            }
             if (weights + kFallbackContext + kPlacementMargin > memory_limit)
                 throw std::invalid_argument("--gpu-memory-limit-mib " + std::to_string(memory_limit / kMiB) +
-                                            " is too small: the checkpoint's weight files take " + mib(weights) +
+                                            " is too small: the weights take " + mib(weights) +
                                             ", plus about 512 MiB for the CUDA context and 1024 MiB kept free");
         }
         const int64_t capacity = int64_t(hard) * kTokensPerChunk;
@@ -376,11 +380,21 @@ int main(int argc, char** argv) {
                if (budget_free(loaded.free, loaded.held, memory_limit) < kPlacementMargin)
                    throw std::invalid_argument("the weights and the CUDA context hold " + mib(loaded.held) +
                                                ", which leaves less than 1024 MiB free " + within);
-               // A slot for each step thread's warm-up.
-               for (int i = 0; i < step_threads; ++i) add_slot();
-               // The first steps load PyTorch's lazily loaded libraries, which is not safe to do from
-               // several threads at once: one warm-up runs alone first.
+               // A slot for each step thread's warm-up. The first steps load PyTorch's lazily loaded
+               // libraries, which is not safe to do from several threads at once: one warm-up runs
+               // alone first, and what its slot and working memory took is what each further step
+               // thread will take, checked before they take it.
+               add_slot();
                warm_up(*model, defaults, *states[0]);
+               const auto first = memory->sample();
+               const std::size_t per_thread = first.held > loaded.held ? first.held - loaded.held : 0;
+               if (budget_free(first.free, first.held, memory_limit) <
+                   std::size_t(step_threads - 1) * per_thread + kPlacementMargin)
+                   throw std::invalid_argument(
+                       "the weights and " + std::to_string(step_threads) + " step threads with a call slot each " +
+                       "need about " + mib(loaded.held + std::size_t(step_threads) * per_thread) +
+                       ", which leaves less than 1024 MiB free " + within + "; fewer --step-threads need less");
+               for (int i = 1; i < step_threads; ++i) add_slot();
            }).get();
         if (step_threads > 1) {
             // Then one warm-up on each step thread: a thread busy with its job cannot take another, so
@@ -420,6 +434,13 @@ int main(int argc, char** argv) {
                                             sample = memory->sample();
                                             if (sample.held > before) per_slot = std::max(per_slot, sample.held - before);
                                         }
+                                        // Only memory taken elsewhere on the device during startup can
+                                        // bring the room below the margin now.
+                                        if (budget_free(sample.free, sample.held, memory_limit) < kPlacementMargin)
+                                            throw std::runtime_error(
+                                                "after " + std::to_string(states.size()) + " call slots, less than " +
+                                                "1024 MiB stay free " + within + " (another process took device " +
+                                                "memory during startup?); start again, or give --max-num-seqs a number");
                                         return sample;
                                     }).get();
         if (int(states.size()) < limit && !auto_slots) {

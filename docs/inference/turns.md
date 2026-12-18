@@ -192,9 +192,9 @@ With an API key set, every endpoint needs it.
 
 Each call holds a context slot on the GPU for the whole connection: up to 16,000 tokens of attention cache
 (500 MiB) and 49 MiB of DeltaNet state. All slots are allocated at startup, so `--max-num-seqs` decides the GPU
-memory. The warm-up also reserves each step thread's working memory at the longest context, about 0.4 GB a thread,
-so an accepted call doesn't need more GPU memory later. With 24 slots and 4 step threads, the server uses 23.8 GB of
-an RTX 5090 in all.
+memory. The warm-up also reserves each step thread's working memory at the longest context, about 0.3 GiB a thread,
+so an accepted call doesn't need more GPU memory later. With 24 slots and 4 step threads, the server holds about
+23.3 GiB of an RTX 5090 in all.
 
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. A step
 runs one call's chunk and takes about 27 ms on an RTX 5090, most of it spent by the CPU launching kernels. The
@@ -227,7 +227,7 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 | Weights | 7.9 GiB (8,046 MiB) |
 | CUDA context and GPU libraries | about 0.9 GiB |
 | Each step thread's working memory | about 0.3 GiB |
-| Each call slot | about 0.56 GiB |
+| Each call slot | about 0.55 GiB (562 MiB) |
 
 The smallest start, with one call slot and one step thread, holds 9.6 GiB (9,842 MiB). The default of 4 step
 threads and 8 calls holds about 14.4 GiB.
@@ -302,7 +302,7 @@ On an RTX 5090, this limit gives turn detection 4 calls with the default 4 step 
 
 The arithmetic for an RTX 5090: the card has 31.8 GiB (32,607 MiB), and about 0.5 GiB of it is reserved, so 31.3
 GiB can be shared. Turn detection needs a limit of at least 10.6 GiB: 9.6 GiB for one call slot and one step thread,
-plus the 1 GiB the limit keeps free. Each further call adds 0.56 GiB, and each further step thread 0.3 GiB. That
+plus the 1 GiB the limit keeps free. Each further call adds 0.55 GiB, and each further step thread 0.3 GiB. That
 leaves an LLM at most 20.7 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
 weights take about 19 GiB or more therefore leaves no room for turn detection on a 32 GB card, and one with 22 GiB
 of weights, such as a 35B mixture-of-experts model in NVFP4, does not fit beside it at all. Put such a model and

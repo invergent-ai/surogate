@@ -60,7 +60,8 @@ inline int slots_that_fit(std::size_t free, std::size_t slot) {
 /// this process (what nvidia-smi shows: weights, caches, working buffers, CUDA context). Where
 /// NVML cannot attribute it (no driver library, or a PID namespace that hides this process), the
 /// device memory allocated since construction plus kFallbackContext; that figure also counts
-/// other processes' growth, never their frees (the safe direction).
+/// other processes' growth, never their frees (the safe direction). Free memory is the driver's
+/// figure, or on an integrated GPU what the host can still give, as for the LLM server.
 ///
 /// Construct and sample on a thread whose CUDA context is current (one that has run a CUDA
 /// operation). Loads libcuda and NVML at run time, so the build needs no CUDA toolkit.
@@ -77,7 +78,10 @@ public:
 
 private:
     std::string bus_id_, note_;
-    std::size_t baseline_free_ = 0, fallback_used_ = 0;
+    bool integrated_ = false, ever_attributed_ = false;
+    std::size_t baseline_free_ = 0, fallback_used_ = 0, attributed_used_ = 0, attributed_free_ = 0;
+    /// cuMemGetInfo; on an integrated GPU, free = MemAvailable less the host reserve.
+    bool device_free(std::size_t& free, std::size_t& total) const;
 };
 
 }  // namespace sinfer::turns

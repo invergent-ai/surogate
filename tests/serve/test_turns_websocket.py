@@ -261,13 +261,13 @@ def test_golden_calls(server):
 
 
 def _gpu_used_mib(pid):
-    """The process's GPU memory as nvidia-smi reports it (NVML), or None when it is not listed."""
+    """The process's GPU memory as nvidia-smi reports it (NVML), or None when it is not listed with a figure."""
     out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
                          capture_output=True, text=True, check=True).stdout
     for line in out.splitlines():
         listed, used = (part.strip() for part in line.split(","))
-        if int(listed) == pid:
-            return int(used)
+        if listed.isdigit() and int(listed) == pid:
+            return int(used) if used.isdigit() else None
     return None
 
 
@@ -315,4 +315,6 @@ def test_placement_within_a_memory_limit(tmp_path):
     most = int(re.search(r"--max-num-seqs 64 does not fit: at most (\d+) call slots fit", message).group(1))
     assert abs(most - int(slots)) <= 1, message
     # A limit below the weights is refused before they load.
-    assert "is too small: the checkpoint's weight files take" in _refusal("--gpu-memory-limit-mib", "4096")
+    assert "is too small: the weights take" in _refusal("--gpu-memory-limit-mib", "4096")
+    if used is None:
+        pytest.skip("nvidia-smi does not list the server's usage (PID namespace?): its usage under load is unchecked")

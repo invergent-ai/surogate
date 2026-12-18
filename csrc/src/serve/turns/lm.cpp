@@ -156,7 +156,7 @@ LanguageModel::LanguageModel(const Checkpoint& ck, const ModelConfig& config, co
         if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
     }
     for (std::size_t i = 0; i < ids.size(); ++i) table_row_[ids[i]] = int64_t(i);
-    const std::string embed = "model.language_model.embed_tokens.weight";
+    const std::string embed = kEmbedTable;
     if (ck.entry(embed).shape != std::vector<int64_t>{kVocab, kHidden}) {
         throw std::runtime_error("checkpoint tensor " + embed + " is not [252288, 2560]");
     }

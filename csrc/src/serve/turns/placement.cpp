@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <vector>
 
@@ -31,6 +33,7 @@ struct Cuda {
     CuResult (*device_get)(int*, int) = nullptr;
     CuResult (*pci_bus_id)(char*, int, int) = nullptr;
     CuResult (*mem_get_info)(std::size_t*, std::size_t*) = nullptr;
+    CuResult (*attribute)(int*, int, int) = nullptr;
     bool ready = false;
     Cuda() {
         void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
@@ -39,13 +42,44 @@ struct Cuda {
         device_get = reinterpret_cast<decltype(device_get)>(dlsym(lib, "cuDeviceGet"));
         pci_bus_id = reinterpret_cast<decltype(pci_bus_id)>(dlsym(lib, "cuDeviceGetPCIBusId"));
         mem_get_info = reinterpret_cast<decltype(mem_get_info)>(dlsym(lib, "cuMemGetInfo_v2"));
-        ready = init && device_get && pci_bus_id && mem_get_info && init(0) == 0;
+        attribute = reinterpret_cast<decltype(attribute)>(dlsym(lib, "cuDeviceGetAttribute"));
+        ready = init && device_get && pci_bus_id && mem_get_info && attribute && init(0) == 0;
     }
 };
 
 Cuda& cuda() {
     static Cuda instance;
     return instance;
+}
+
+constexpr int kCuAttributeIntegrated = 18;  // CU_DEVICE_ATTRIBUTE_INTEGRATED
+
+// MemAvailable from /proc/meminfo in bytes; 0 when it cannot be read.
+std::size_t host_available_bytes() {
+    std::FILE* meminfo = std::fopen("/proc/meminfo", "r");
+    if (meminfo == nullptr) return 0;
+    char line[256];
+    unsigned long long kib = 0;
+    bool found = false;
+    while (std::fgets(line, sizeof line, meminfo) != nullptr) {
+        if (std::sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+            found = true;
+            break;
+        }
+    }
+    std::fclose(meminfo);
+    return found ? std::size_t(kib) << 10 : 0;
+}
+
+// The system memory an integrated GPU leaves to the host, as the LLM server reserves it: 8 GiB
+// unless SUROGATE_UNIFIED_MEMORY_RESERVE_MIB says otherwise.
+std::size_t host_reserve_bytes() {
+    if (const char* raw = std::getenv("SUROGATE_UNIFIED_MEMORY_RESERVE_MIB"); raw != nullptr && *raw != '\0') {
+        char* end = nullptr;
+        const unsigned long long mib = std::strtoull(raw, &end, 10);
+        if (end != raw && *end == '\0') return std::size_t(mib) << 20;
+    }
+    return std::size_t(8) << 30;
 }
 
 // NVML's process record (nvmlProcessInfo_t of the _v2 and _v3 process lists).
@@ -135,17 +169,43 @@ GpuMemory::GpuMemory(int cuda_device) {
     if (!lib.ready || lib.device_get(&handle, cuda_device) != 0 || lib.pci_bus_id(bus, sizeof bus, handle) != 0)
         throw std::runtime_error("cannot query CUDA device " + std::to_string(cuda_device) + " through libcuda");
     bus_id_ = bus;
+    int integrated = 0;
+    integrated_ = lib.attribute(&integrated, kCuAttributeIntegrated, handle) == 0 && integrated != 0;
     std::size_t total = 0;
-    if (lib.mem_get_info(&baseline_free_, &total) != 0)
+    if (!device_free(baseline_free_, total))
         throw std::runtime_error("cuMemGetInfo failed: no current CUDA context on this thread");
+}
+
+bool GpuMemory::device_free(std::size_t& free, std::size_t& total) const {
+    if (cuda().mem_get_info(&free, &total) != 0) return false;
+    if (!integrated_) return true;
+    // An integrated GPU (GB10, Jetson) allocates from system memory, and the driver's free figure
+    // leaves out the page cache it reclaims: as the LLM server does, count MemAvailable less a
+    // reserve for the host.
+    const std::size_t available = host_available_bytes();
+    if (available == 0) return true;
+    const std::size_t reserve = host_reserve_bytes();
+    free = std::min(available > reserve ? available - reserve : 0, total);
+    return true;
 }
 
 GpuMemory::Sample GpuMemory::sample() {
     Sample s;
-    if (cuda().mem_get_info(&s.free, &s.total) != 0) throw std::runtime_error("cuMemGetInfo failed");
+    if (!device_free(s.free, s.total)) throw std::runtime_error("cuMemGetInfo failed");
     std::size_t used = 0;
     if (process_used(bus_id_, used, note_)) {
         s.held = used;
+        s.attributed = true;
+        attributed_used_ = used;
+        attributed_free_ = s.free;
+        ever_attributed_ = true;
+        return s;
+    }
+    if (ever_attributed_) {
+        // NVML attributed usage before: a failed sample keeps that figure, plus what left the
+        // device's free memory since (never crediting frees), rather than switching to the
+        // fallback's very different figure.
+        s.held = attributed_used_ + (attributed_free_ > s.free ? attributed_free_ - s.free : 0);
         s.attributed = true;
         return s;
     }
