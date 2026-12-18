@@ -902,7 +902,8 @@ Serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU: a voice agent streams the 
 | `--device N` | `0` | CUDA device |
 | `--served-model-name NAME` | model argument | Model ID that `/v1/models` lists |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` on every endpoint |
-| `--max-num-seqs N` | 8 | Concurrent calls (1-256); each holds its context on the GPU from startup |
+| `--max-num-seqs N\|auto` | 8 | Concurrent calls (1-256); each holds its context on the GPU from startup. `auto`: as many as fit; a number that doesn't fit is refused |
+| `--gpu-memory-limit-mib N` | whole card | Cap everything the server holds on its GPU, as for the LLM server (see [Sharing a GPU](#sharing-a-gpu)); 1024 MiB of it stay free |
 | `--eager-theta X` | the model's (0.6) | Default threshold of the `eager` event, in (0, 2] |
 | `--end-rule model\|eager` | `model` | Default end rule: the model's own, or an end only after an `eager` event |
 | `--soft-reset-chunks N`, `--hard-reset-chunks N` | the model's (906, 2000) | Context resets, in chunks of 0.32 s; hard at most 2000, soft below hard |

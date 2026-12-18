@@ -26,7 +26,7 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -c
 add_library(sinfer_turns_chain STATIC EXCLUDE_FROM_ALL decode_chain.cpp)
 target_include_directories(sinfer_turns_chain PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_library(sinfer_turns STATIC EXCLUDE_FROM_ALL config.cpp weights.cpp mel.cpp encoder.cpp lm.cpp session.cpp)
+add_library(sinfer_turns STATIC EXCLUDE_FROM_ALL config.cpp weights.cpp mel.cpp encoder.cpp lm.cpp session.cpp placement.cpp)
 target_include_directories(sinfer_turns PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     "${TURNS_TORCH_ROOT}/include" "${TURNS_TORCH_ROOT}/include/torch/csrc/api/include"
     ${SINFER_JSON_INCLUDE})
@@ -51,6 +51,14 @@ if(SUROGATE_SERVE_TESTS)
     set_target_properties(test_turns_decode_chain PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS test_turns_decode_chain)
     add_test(NAME turns_decode_chain COMMAND test_turns_decode_chain)
+    # Slot sizing arithmetic for --gpu-memory-limit-mib and --max-num-seqs auto. CPU only.
+    add_executable(test_turns_placement EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_placement.cpp)
+    target_link_libraries(test_turns_placement PRIVATE sinfer_turns)
+    target_compile_options(test_turns_placement PRIVATE -UNDEBUG)
+    set_target_properties(test_turns_placement PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+        INSTALL_RPATH "$ORIGIN/../../../torch/lib")
+    set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS test_turns_placement)
+    add_test(NAME turns_placement COMMAND test_turns_placement)
     # Front end against the golden windows (needs SUROGATE_TURNS_GOLDEN; exit 77 without).
     add_executable(test_turns_mel EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_mel.cpp)
     target_link_libraries(test_turns_mel PRIVATE sinfer_turns)

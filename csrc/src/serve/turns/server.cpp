@@ -5,6 +5,7 @@
 // ({"playing": bool}); the server answers each decoded turn event as {"type", "at"}. A few step
 // threads, each on its own CUDA stream, run the calls' model steps in arrival order, one call per
 // step; a call holds one preallocated context slot.
+#include "placement.h"
 #include "session.h"
 #include "../serve/api_key_file.h"
 #include "../serve/audio_http.h"
@@ -21,6 +22,7 @@
 #include <condition_variable>
 #include <deque>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -42,7 +44,10 @@ const char* usage =
     "  --served-model-name NAME   public model ID\n"
     "  --api-key KEY              authenticate requests\n"
     "  --api-key-file PATH        read the key from a file, keeping it off the command line\n"
-    "  --max-num-seqs N           concurrent calls (default 8); each holds its context on the GPU\n"
+    "  --max-num-seqs N|auto      concurrent calls, 1..256 (default 8); each holds its context on the\n"
+    "                             GPU. auto: as many as fit (in the limit, or the device's free memory)\n"
+    "  --gpu-memory-limit-mib N   cap everything this server holds on its GPU (weights, call slots,\n"
+    "                             working buffers, CUDA context); 1024 MiB of it stay free\n"
     "  --eager-theta X            default eager threshold (default: the model's theta)\n"
     "  --end-rule model|eager     default end rule: the model's end, or an end only after an eager\n"
     "  --soft-reset-chunks N      quiet context reset after N chunks (default: the model's)\n"
@@ -244,6 +249,8 @@ int main(int argc, char** argv) {
         std::optional<double> eager_flag;
         std::optional<int> soft_flag, hard_flag, preroll_flag;
         int port = 8080, limit = 8, threads = 2, step_threads = 4;
+        bool auto_slots = false;
+        std::size_t memory_limit = 0;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--help" || arg == "-h") {
@@ -260,7 +267,15 @@ int main(int argc, char** argv) {
             else if (arg == "--served-model-name") name = value();
             else if (arg == "--api-key") key_flag = value();
             else if (arg == "--api-key-file") key_file = value();
-            else if (arg == "--max-num-seqs") limit = parse_int(arg, value());
+            else if (arg == "--max-num-seqs") {
+                const std::string text = value();
+                auto_slots = text == "auto";
+                if (!auto_slots) limit = parse_int(arg, text);
+            } else if (arg == "--gpu-memory-limit-mib") {
+                const int mib = parse_int(arg, value());
+                if (mib < 1) throw std::invalid_argument("--gpu-memory-limit-mib must be positive");
+                memory_limit = std::size_t(mib) * kMiB;
+            }
             else if (arg == "--threads") threads = parse_int(arg, value());
             else if (arg == "--step-threads") step_threads = parse_int(arg, value());
             else if (arg == "--soft-reset-chunks") soft_flag = parse_int(arg, value());
@@ -275,7 +290,8 @@ int main(int argc, char** argv) {
         }
         if (model_dir.empty()) throw std::invalid_argument(usage);
         if (port < 1 || port > 65535) throw std::invalid_argument("--port must be in 1..65535");
-        if (limit < 1 || limit > 256) throw std::invalid_argument("--max-num-seqs must be in 1..256");
+        if (auto_slots) limit = 256;
+        if (limit < 1 || limit > 256) throw std::invalid_argument("--max-num-seqs must be in 1..256 or auto");
         if (threads < 1 || threads > 256) throw std::invalid_argument("--threads must be in 1..256");
         if (step_threads < 1 || step_threads > 8) throw std::invalid_argument("--step-threads must be in 1..8");
         if (end_rule != "model" && end_rule != "eager") throw std::invalid_argument("--end-rule must be model or eager");
@@ -319,20 +335,52 @@ int main(int argc, char** argv) {
         // At most one step per call is in flight, so threads beyond the number of calls would never
         // run at the same time; they would only take startup time and working memory.
         step_threads = std::min(step_threads, limit);
+        const auto mib = [](std::size_t bytes) { return std::to_string((bytes + kMiB / 2) / kMiB) + " MiB"; };
+        const std::string within =
+            memory_limit != 0 ? "within --gpu-memory-limit-mib " + std::to_string(memory_limit / kMiB)
+                              : "in the device's free memory";
+        if (memory_limit != 0) {
+            // The weights alone must fit, with the CUDA context and the free margin: refuse before
+            // loading them.
+            std::size_t weights = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(model_dir))
+                if (entry.path().extension() == ".safetensors") weights += std::filesystem::file_size(entry.path());
+            if (weights + kFallbackContext + kPlacementMargin > memory_limit)
+                throw std::invalid_argument("--gpu-memory-limit-mib " + std::to_string(memory_limit / kMiB) +
+                                            " is too small: the checkpoint's weight files take " + mib(weights) +
+                                            ", plus about 512 MiB for the CUDA context and 1024 MiB kept free");
+        }
+        const int64_t capacity = int64_t(hard) * kTokensPerChunk;
         // Declared before the step threads, so they are joined before the model and slots go.
         std::unique_ptr<Model> model;
         std::unique_ptr<Slots> slots;
+        std::unique_ptr<GpuMemory> memory;
+        std::vector<std::unique_ptr<LmState>> states;
         GpuWorker gpu(step_threads, device);
+        // Slots are allocated on the device's default stream, which no step uses: the working
+        // memory the warm-ups leave cached in each step thread's stream stays there for its steps.
+        // A slot's states are zeroed there too; the steps that read them run on other streams, so
+        // each allocation waits for its stream.
+        const auto add_slot = [&] {
+            const c10::Stream stream = c10::impl::VirtualGuardImpl(device.type()).getDefaultStream(device);
+            c10::StreamGuard on_default(stream);
+            states.push_back(std::make_unique<LmState>(model->lm().new_state(capacity)));
+            stream.synchronize();
+        };
         // The model, its slots and every step live on the step threads (inference mode).
         gpu.submit([&] {
+               (void)at::empty({1}, at::TensorOptions().device(device));  // this thread's CUDA context
+               memory = std::make_unique<GpuMemory>(device.index());
                model = std::make_unique<Model>(model_dir, device);
-               std::vector<std::unique_ptr<LmState>> states;
-               for (int i = 0; i < limit; ++i)
-                   states.push_back(std::make_unique<LmState>(model->lm().new_state(int64_t(hard) * kTokensPerChunk)));
-               slots = std::make_unique<Slots>(std::move(states));
+               const auto loaded = memory->sample();
+               if (budget_free(loaded.free, loaded.held, memory_limit) < kPlacementMargin)
+                   throw std::invalid_argument("the weights and the CUDA context hold " + mib(loaded.held) +
+                                               ", which leaves less than 1024 MiB free " + within);
+               // A slot for each step thread's warm-up.
+               for (int i = 0; i < step_threads; ++i) add_slot();
                // The first steps load PyTorch's lazily loaded libraries, which is not safe to do from
                // several threads at once: one warm-up runs alone first.
-               warm_up(*model, defaults, slots->state(0));
+               warm_up(*model, defaults, *states[0]);
            }).get();
         if (step_threads > 1) {
             // Then one warm-up on each step thread: a thread busy with its job cannot take another, so
@@ -345,18 +393,55 @@ int main(int argc, char** argv) {
                 warm.push_back(gpu.submit([&, i] {
                     started.arrive_and_wait();
                     std::lock_guard lock(one_at_a_time);
-                    warm_up(*model, defaults, slots->state(std::size_t(i)));
+                    warm_up(*model, defaults, *states[std::size_t(i)]);
                 }));
             }
             // Every warm-up ends before the latch and the lock go out of scope, also if one failed.
             for (auto& done : warm) done.wait();
             for (auto& done : warm) done.get();
         }
+        // Then as many more call slots as asked and fit, one at a time against a fresh measurement,
+        // with 1024 MiB left free after each; each slot holds its full context. A slot is counted at
+        // the most it can add, or more if one was measured to add more.
+        std::size_t per_slot = slot_bytes_bound(capacity);
+        GpuMemory::Sample held = gpu.submit([&] {
+                                        auto sample = memory->sample();
+                                        if (budget_free(sample.free, sample.held, memory_limit) < kPlacementMargin)
+                                            throw std::invalid_argument(
+                                                "the weights, " + std::to_string(step_threads) + " call slots and " +
+                                                std::to_string(step_threads) + " step threads hold " +
+                                                mib(sample.held) + ", which leaves less than 1024 MiB free " + within +
+                                                "; fewer --step-threads need less");
+                                        while (int(states.size()) < limit &&
+                                               slots_that_fit(budget_free(sample.free, sample.held, memory_limit),
+                                                              per_slot) >= 1) {
+                                            add_slot();
+                                            const auto before = sample.held;
+                                            sample = memory->sample();
+                                            if (sample.held > before) per_slot = std::max(per_slot, sample.held - before);
+                                        }
+                                        return sample;
+                                    }).get();
+        if (int(states.size()) < limit && !auto_slots) {
+            throw std::invalid_argument("--max-num-seqs " + std::to_string(limit) + " does not fit: at most " +
+                                        std::to_string(states.size()) + " call slots fit " + within +
+                                        " with " + std::to_string(step_threads) +
+                                        " step threads (each slot takes about " + mib(per_slot) +
+                                        ", and 1024 MiB stay free)");
+        }
+        limit = int(states.size());
+        slots = std::make_unique<Slots>(std::move(states));
         const CallPolicy server_policy{eager_flag.value_or(defaults.chain.aggregator.theta), end_rule == "eager", false};
-        std::cerr << "surogate-turns: " << model->weight_bytes() / (1 << 20) << " MiB of weights and " << limit
-                  << " call slots of " << defaults.chain.hard_reset_chunks << " chunks on " << device << ", "
-                  << step_threads << " step threads; eager " << server_policy.eager << ", end " << end_rule
-                  << '\n';
+        if (!held.attributed)
+            std::cerr << "surogate-turns: NVML cannot attribute this process's GPU memory (" << memory->note()
+                      << "); counting every allocation on the device since startup, plus 512 MiB for the CUDA "
+                         "context\n";
+        std::cerr << "surogate-turns: holds " << mib(held.held) << " on " << device
+                  << (memory_limit != 0 ? " of --gpu-memory-limit-mib " + std::to_string(memory_limit / kMiB)
+                                        : ", " + mib(held.free) + " of the device free")
+                  << ": " << mib(model->weight_bytes()) << " of weights, " << limit << " call slots"
+                  << (auto_slots ? " (auto)" : "") << " of " << defaults.chain.hard_reset_chunks << " chunks, "
+                  << step_threads << " step threads; eager " << server_policy.eager << ", end " << end_rule << '\n';
 
         sinfer::serve::audio::Metrics metrics(
             name, {.streams      = true,
