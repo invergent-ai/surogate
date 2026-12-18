@@ -2,9 +2,11 @@
 //
 // surogate-turns: caller turn detection with Realtime1-Mini-ATD over one WebSocket per call.
 // The client streams the caller's audio (binary PCM16) and says when the assistant is heard
-// ({"playing": bool}); the server answers each decoded turn event as {"type", "at"}. A few step
-// threads, each on its own CUDA stream, run the calls' model steps in arrival order, one call per
-// step; a call holds one preallocated context slot.
+// ({"playing": bool}); the server answers each decoded turn event as {"type", "at"}. Step
+// threads, each on its own CUDA stream, run the calls' due chunks together in model steps,
+// replaying CUDA graphs where they cover the step; a call holds one preallocated context slot,
+// which starts from the preroll's shared start state.
+#include "graphs.h"
 #include "placement.h"
 #include "session.h"
 #include "weights.h"
@@ -31,6 +33,7 @@
 #include <future>
 #include <iostream>
 #include <latch>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -61,6 +64,8 @@ const char* usage =
     "  --max-batch N              calls one model step runs together, 1..256 (default 32)\n"
     "  --step-threads N           model steps run at once, 1..8, each on its own CUDA stream and taking\n"
     "                             every call with a chunk due, up to --max-batch (default 1)\n"
+    "  --cuda-graphs on|off       replay the steps' fixed-shape parts as CUDA graphs, captured at startup\n"
+    "                             for every step size (default on); same results\n"
     "surogate serve --turns MODEL prepares a Hugging Face checkpoint and starts this server.\n";
 
 constexpr std::size_t kMaxMessageBytes = 320000;  // 10 s of PCM16
@@ -158,6 +163,49 @@ private:
     std::vector<std::thread> threads_;
 };
 
+/// Each step thread's CUDA graphs, captured on its stream and replayed only by it.
+class ThreadGraphs {
+public:
+    StepGraphs* mine() {
+        std::lock_guard lock(mutex_);
+        const auto it = graphs_.find(std::this_thread::get_id());
+        return it == graphs_.end() ? nullptr : it->second.get();
+    }
+    /// Some thread has graphs (a context of fewer than two chunks gets none).
+    bool any() {
+        std::lock_guard lock(mutex_);
+        return std::any_of(graphs_.begin(), graphs_.end(),
+                           [](const auto& entry) { return entry.second != nullptr && entry.second->max_batch() > 0; });
+    }
+    /// The calling thread's graphs (none: drops them).
+    void set_mine(std::unique_ptr<StepGraphs> graphs) {
+        std::unique_ptr<StepGraphs> old;
+        {
+            std::lock_guard lock(mutex_);
+            old = std::move(graphs_[std::this_thread::get_id()]);
+            graphs_[std::this_thread::get_id()] = std::move(graphs);
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::map<std::thread::id, std::unique_ptr<StepGraphs>> graphs_;
+};
+
+// Graphs cover steps of up to this many calls, which the default --max-batch allows; larger steps
+// run without them, in the graphs' memory. Each size's graphs take capture time and device memory.
+constexpr int kGraphCalls = 32;
+
+/// Captures this thread's CUDA graphs on `pool` for steps of 1 .. `rows` calls (at most
+/// kGraphCalls), replacing its earlier ones, and releases the cached memory of the capture's
+/// eager passes, so that the next thread's capture has it.
+void capture_graphs(const Model& model, LmPool& pool, int rows, ThreadGraphs& graphs) {
+    graphs.set_mine(nullptr);  // the old graphs' memory first
+    at::accelerator::emptyCache();
+    graphs.set_mine(std::make_unique<StepGraphs>(model, pool, std::min(rows, kGraphCalls)));
+    at::accelerator::emptyCache();
+}
+
 /// The calls' context slots: one pool, allocated once at startup.
 class Slots {
 public:
@@ -196,7 +244,8 @@ private:
 /// waiting or running.
 class StepBatcher {
 public:
-    StepBatcher(GpuWorker& gpu, const Model& model, int max_batch) : gpu_(gpu), model_(model), max_batch_(max_batch) {}
+    StepBatcher(GpuWorker& gpu, const Model& model, int max_batch, ThreadGraphs* graphs)
+        : gpu_(gpu), model_(model), max_batch_(max_batch), graphs_(graphs) {}
 
     /// Runs `input` in a step shared with the other calls' due chunks; blocks until it is done.
     StepOutput run(const StepInput& input) {
@@ -250,7 +299,8 @@ private:
         try {
             // Returns once the step's results are on the host, after every write to the calls'
             // contexts: a call's next chunk may run on another stream.
-            const std::vector<StepOutput> outs = model_.run_batch(inputs);
+            const std::vector<StepOutput> outs =
+                model_.run_batch(inputs, nullptr, graphs_ != nullptr ? graphs_->mine() : nullptr);
             count_time();
             for (std::size_t i = 0; i < batch.size(); ++i) batch[i]->done.set_value(outs[i]);
         } catch (...) {
@@ -268,6 +318,7 @@ private:
     GpuWorker& gpu_;
     const Model& model_;
     const int max_batch_;
+    ThreadGraphs* graphs_;
     std::mutex mutex_;
     std::deque<std::shared_ptr<Waiting>> queue_;
     Stats stats_;
@@ -320,9 +371,12 @@ struct CallPolicy {
 /// per thread) and library handles exist, and the working memory of every step is reserved in
 /// this thread's stream pool: `rows` calls at the longest context, a step mixing fresh and
 /// continuing calls, then a continuing and a fresh step at each batch size from `rows` down to 1
-/// with `every_size` (the convolutions' plans depend on it), else at `rows` only. Leaves the
-/// slots as allocated.
-void warm_up(const Model& model, LmPool& pool, int rows, bool every_size) {
+/// with `every_size` (the convolutions' plans depend on it), else at `rows` only. With `graphs`,
+/// the steps replay this thread's graphs where they cover them (capture_graphs), as the calls'
+/// steps will, and their eager work (the attention cores, the fresh contexts' steps) reserves its
+/// memory in the graphs' pool (StepGraphs::with_memory). Leaves the slots as allocated.
+void warm_up(const Model& model, LmPool& pool, int rows, bool every_size, ThreadGraphs* graphs) {
+    StepGraphs* mine = graphs != nullptr ? graphs->mine() : nullptr;
     const ModelConfig& c = model.config();
     std::vector<LmState> states;
     for (int r = 0; r < rows; ++r) states.push_back(pool_state(pool, pool.shared_rows ? 0 : r));
@@ -336,7 +390,7 @@ void warm_up(const Model& model, LmPool& pool, int rows, bool every_size) {
             states[std::size_t(r)].length = r == 0 ? first : rest;
             inputs.push_back(StepInput{window, ids, &states[std::size_t(r)]});
         }
-        (void)model.run_batch(inputs);
+        (void)model.run_batch(inputs, nullptr, mine);
     };
     // Largest first: the caching allocator splits the blocks a larger step freed for a smaller
     // one, while a larger step can't use a smaller one's blocks and would cache new ones.
@@ -360,7 +414,7 @@ int main(int argc, char** argv) {
         std::optional<double> eager_flag;
         std::optional<int> soft_flag, hard_flag, preroll_flag;
         int port = 8080, limit = 8, threads = 2, step_threads = 1, max_batch = 32;
-        bool auto_slots = false;
+        bool auto_slots = false, cuda_graphs = true;
         std::size_t memory_limit = 0;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -394,6 +448,11 @@ int main(int argc, char** argv) {
             else if (arg == "--hard-reset-chunks") hard_flag = parse_int(arg, value());
             else if (arg == "--preroll-chunks") preroll_flag = parse_int(arg, value());
             else if (arg == "--end-rule") end_rule = value();
+            else if (arg == "--cuda-graphs") {
+                const std::string text = value();
+                if (text != "on" && text != "off") throw std::invalid_argument("--cuda-graphs must be on or off");
+                cuda_graphs = text == "on";
+            }
             else if (arg == "--eager-theta") {
                 eager_flag = parse_theta(value());
                 if (!eager_flag) throw std::invalid_argument("--eager-theta must be a number in (0, 2]");
@@ -471,11 +530,14 @@ int main(int argc, char** argv) {
         const int64_t capacity = int64_t(hard) * kTokensPerChunk;
         // Declared before the step threads, so they are joined before the model and slots go.
         std::unique_ptr<Model> model;
+        std::shared_ptr<const PrerollStart> preroll;
         std::unique_ptr<Slots> slots;
         std::unique_ptr<GpuMemory> memory;
         std::unique_ptr<LmPool> pool;
         // Declared before the step threads too: their queued step jobs call into it until they are joined.
         std::unique_ptr<StepBatcher> batcher;
+        ThreadGraphs graphs;
+        ThreadGraphs* const use_graphs = cuda_graphs ? &graphs : nullptr;
         GpuWorker gpu(step_threads, device);
         // Context pools are allocated on the device's default stream, which no step uses: the
         // working memory the warm-ups leave cached in each step thread's stream stays there for its
@@ -488,23 +550,33 @@ int main(int argc, char** argv) {
             stream.synchronize();
             return made;
         };
-        // Every step thread warms up in turn: a thread busy with its job cannot take another, so the
-        // latch holds every job until each thread has one. The warm-ups then run one at a time, as
-        // each is its thread's first use of the GPU libraries.
-        const auto warm_every_thread = [&](int rows, bool every_size) {
+        // A job on every step thread in turn: a thread busy with its job cannot take another, so the
+        // latch holds every job until each thread has one. The jobs then run one at a time: a
+        // warm-up is its thread's first use of the GPU libraries.
+        const auto on_every_thread = [&](const std::function<void()>& job) {
             std::latch started(step_threads);
             std::mutex one_at_a_time;
-            std::vector<std::future<void>> warm;
+            std::vector<std::future<void>> done;
             for (int i = 0; i < step_threads; ++i) {
-                warm.push_back(gpu.submit([&] {
+                done.push_back(gpu.submit([&] {
                     started.arrive_and_wait();
                     std::lock_guard lock(one_at_a_time);
-                    warm_up(*model, *pool, rows, every_size);
+                    job();
                 }));
             }
-            // Every warm-up ends before the latch and the lock go out of scope, also if one failed.
-            for (auto& done : warm) done.wait();
-            for (auto& done : warm) done.get();
+            // Every job ends before the latch and the lock go out of scope, also if one failed.
+            for (auto& d : done) d.wait();
+            for (auto& d : done) d.get();
+        };
+        // With `with_graphs`: every thread captures first, so the warm-ups reserve only what the
+        // steps still need, in the graphs' pool.
+        const auto warm_every_thread = [&](int rows, bool with_graphs) {
+            if (with_graphs) on_every_thread([&] { capture_graphs(*model, *pool, rows, graphs); });
+            on_every_thread([&] { warm_up(*model, *pool, rows, true, with_graphs ? use_graphs : nullptr); });
+        };
+        // The graphs read the pool they were captured on: they go before it does.
+        const auto drop_graphs = [&] {
+            if (use_graphs != nullptr) on_every_thread([&] { graphs.set_mine(nullptr); });
         };
         const auto sample = [&] { return gpu.submit([&] { return memory->sample(); }).get(); };
 
@@ -516,19 +588,33 @@ int main(int argc, char** argv) {
                (void)at::empty({1}, at::TensorOptions().device(device));  // this thread's CUDA context
                memory = std::make_unique<GpuMemory>(device.index());
                model = std::make_unique<Model>(model_dir, device);
+               at::accelerator::emptyCache();
                loaded = memory->sample();
+               // The calls' shared start: the preroll's silent chunks, once. Its state is held as the
+               // weights are; the GPU libraries its steps set up count as working memory, as the
+               // first warm-up's do.
+               preroll = Session::preroll_start(*model, defaults);
+               at::accelerator::emptyCache();
+               std::size_t start_bytes = 0;  // none with fewer than two preroll chunks
+               if (preroll != nullptr)
+                   for (const auto* group : {&preroll->state.conv, &preroll->state.rec, &preroll->state.k, &preroll->state.v})
+                       for (const at::Tensor& t : *group) start_bytes += t.nbytes();
+               loaded.held += start_bytes;
+               loaded.free -= std::min(loaded.free, start_bytes);
                if (budget_free(loaded.free, loaded.held, memory_limit) < kPlacementMargin)
-                   throw std::invalid_argument("the weights and the CUDA context hold " + mib(loaded.held) +
-                                               ", which leaves less than 1024 MiB free " + within);
+                   throw std::invalid_argument("the weights, the CUDA context and the calls' start hold " +
+                                               mib(loaded.held) + ", which leaves less than 1024 MiB free " + within);
                pool = new_pool(1);
                pool->shared_rows = true;
                scratch = pool_bytes(1, capacity);
                // The first steps load PyTorch's lazily loaded libraries, which is not safe to do from
                // several threads at once: one warm-up runs alone first, and what it takes is what
                // each further step thread will take, checked before they take it. Steps that don't
-               // fit are halved: smaller steps need less working memory.
+               // fit are halved: smaller steps need less working memory. This search runs without
+               // graphs: device memory that larger graphs took stays held after they are destroyed,
+               // so the graphs are captured once the steps' size is settled (below).
                for (;;) {
-                   warm_up(*model, *pool, max_batch, true);
+                   warm_up(*model, *pool, max_batch, true, nullptr);
                    const auto first = memory->sample();
                    const std::size_t per_thread =
                        first.held > loaded.held + scratch ? first.held - loaded.held - scratch : 0;
@@ -545,7 +631,7 @@ int main(int argc, char** argv) {
                    at::accelerator::emptyCache();
                }
            }).get();
-        if (step_threads > 1) warm_every_thread(max_batch, true);
+        if (step_threads > 1) warm_every_thread(max_batch, false);
         warm = sample();
         std::size_t working = warm.held > loaded.held + scratch ? warm.held - loaded.held - scratch : 0;
 
@@ -555,6 +641,7 @@ int main(int argc, char** argv) {
         // keep (workspaces, loaded kernels) stays held, and the room already excludes it.
         int fit = 0;
         const auto fit_slots = [&] {
+            drop_graphs();
             gpu.submit([&] {
                    pool.reset();
                    at::accelerator::emptyCache();
@@ -564,20 +651,33 @@ int main(int argc, char** argv) {
                    fit = pool_slots_that_fit(room > cached ? room - cached : 0, capacity, limit);
                }).get();
         };
+        // Measures the step threads' working memory again, on a new scratch pool.
+        const auto measure = [&](bool with_graphs) {
+            gpu.submit([&] {
+                   pool = new_pool(1);
+                   pool->shared_rows = true;
+               }).get();
+            warm_every_thread(max_batch, with_graphs);
+            warm = sample();
+            working = warm.held > loaded.held + scratch ? warm.held - loaded.held - scratch : 0;
+            fit_slots();
+        };
         fit_slots();
         if (fit < max_batch) {
             // No step can hold more calls than there are slots. Steps of `fit` calls (or one) need
             // less working memory than the steps measured, so measure theirs: more slots may fit,
             // which then share steps of at most that many calls.
             max_batch = std::max(fit, 1);
-            gpu.submit([&] {
-                   pool = new_pool(1);
-                   pool->shared_rows = true;
-               }).get();
-            warm_every_thread(max_batch, true);
-            warm = sample();
-            working = warm.held > loaded.held + scratch ? warm.held - loaded.held - scratch : 0;
-            fit_slots();
+            measure(false);
+        }
+        if (use_graphs != nullptr) {
+            // With the graphs of steps of that size, and the steps' eager work in their pool. If
+            // fewer slots fit then, the steps shrink once more.
+            measure(true);
+            if (fit < max_batch) {
+                max_batch = std::max(fit, 1);
+                measure(true);
+            }
         }
         if (fit < 1)
             throw std::invalid_argument("no call slot fits " + within + ": the weights and " +
@@ -597,7 +697,7 @@ int main(int argc, char** argv) {
         // Every step thread stays, and is warmed up below: each takes steps.
         gpu.submit([&] { pool = new_pool(limit); }).get();
         // 3. The warm-ups again, on the calls' pool: every batch size, every thread.
-        warm_every_thread(max_batch, true);
+        warm_every_thread(max_batch, use_graphs != nullptr);
         GpuMemory::Sample held = sample();
         // Only memory taken elsewhere on the device during startup can bring the room below the
         // margin now.
@@ -606,7 +706,7 @@ int main(int argc, char** argv) {
                                      within + " (another process took device memory during startup?); start " +
                                      "again, or give --max-num-seqs a number");
         slots = std::make_unique<Slots>(std::move(pool));
-        batcher = std::make_unique<StepBatcher>(gpu, *model, max_batch);
+        batcher = std::make_unique<StepBatcher>(gpu, *model, max_batch, use_graphs);
         const CallPolicy server_policy{eager_flag.value_or(defaults.chain.aggregator.theta), end_rule == "eager", false};
         if (!held.attributed)
             std::cerr << "surogate-turns: NVML cannot attribute this process's GPU memory (" << memory->note()
@@ -618,7 +718,8 @@ int main(int argc, char** argv) {
                   << ": " << mib(model->weight_bytes()) << " of weights, " << limit << " call slots"
                   << (auto_slots ? " (auto)" : "") << " of " << defaults.chain.hard_reset_chunks << " chunks, "
                   << step_threads << " step threads of up to " << max_batch << " calls (about " << mib(working)
-                  << " of working memory); eager " << server_policy.eager << ", end " << end_rule << '\n';
+                  << " of working memory" << (use_graphs != nullptr && graphs.any() ? ", with CUDA graphs" : "") << "); eager "
+                  << server_policy.eager << ", end " << end_rule << '\n';
 
         sinfer::serve::audio::Metrics metrics(
             name, {.streams      = true,
@@ -753,9 +854,10 @@ int main(int argc, char** argv) {
                     return true;
                 };
                 try {
-                    gpu.submit([&] { session = std::make_unique<Session>(*model, settings, slots->state(slot)); })
-                        .get();
-                    (void)run_due();  // the preroll's silent chunks
+                    gpu.submit([&] {
+                           session = std::make_unique<Session>(*model, settings, slots->state(slot), preroll.get());
+                       }).get();
+                    (void)run_due();  // the preroll's silent chunks the start state does not hold
                     if (!ws::send(connection, ws::Opcode::Text,
                                   text({{"type", "ready"},
                                         {"sample_rate", kSampleRate},

@@ -21,17 +21,28 @@
 //   calls sharing steps    1, 7 and 32 calls streamed at once (in step, and staggered),
 //                          their chunks run in shared steps: the end-to-end gate per call; the
 //                          logit and probability differences from the golden data are logged
+//   preroll start          a call started from the shared preroll state: its slot state and its
+//                          first 50 chunks equal the call that ran its preroll, bit for bit; with
+//                          another preroll length or initial state, the start is not used
+//   CUDA graphs            replay equals the eager step bit for bit (outputs and contexts) at
+//                          every batch size 1..32; the calls-sharing-steps runs and the long
+//                          context again with graphs: the same gates, and outputs equal eager.
+//                          Reported: the memory of steps of up to 1..32 calls, eager and with graphs
 // The golden pass "sdpa" is the gate; "default" is reported. When the golden data was made with
 // the PyTorch release linked here, encoder rows, logits and probabilities must be bit-exact. Golden
 // data from another release is held to the gates above; its cuDNN can pick other algorithms for
 // the encoder's BF16 convolutions, whose rounding differences can exceed the encoder gate
 // (docs/inference/turns.md, "Parity with the reference"). Bit-exactness is a property of the
 // GPU and libraries the golden data and the test ran on: another GPU can pick other kernels.
+#include "graphs.h"
 #include "session.h"
 #include "turns_golden.h"
 
+#include <ATen/DeviceAccelerator.h>
 #include <ATen/Parallel.h>
 #include <c10/core/InferenceMode.h>
+#include <c10/core/StreamGuard.h>
+#include <c10/core/impl/VirtualGuardImpl.h>
 #include <torch/version.h>
 
 #include <algorithm>
@@ -41,6 +52,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <tuple>
 
 using namespace sinfer::turns;
 using namespace turns_golden;
@@ -120,6 +132,46 @@ const char* event_name(int token) {
 
 std::string rule_text(const char* r) { return r == nullptr ? "null" : r; }
 std::string json_rule(const json& v) { return v.is_null() ? "null" : v.get<std::string>(); }
+
+// Two runs' chunk outputs are the same, bit for bit.
+bool same_output(const ChunkOutput& a, const ChunkOutput& b) {
+    const auto reset = [](const ChainResult& c) {
+        return c.reset ? rule_text(c.reset->reason) + "/" + std::to_string(c.reset->prefix) : std::string("none");
+    };
+    return a.chunk == b.chunk && a.engine_chunk == b.engine_chunk && a.ctx_chunk == b.ctx_chunk && a.at == b.at &&
+           a.playing == b.playing && a.step.logits == b.step.logits && a.step.probs == b.step.probs &&
+           a.step.raw == b.step.raw && a.step.finite == b.step.finite && a.chain.raw == b.chain.raw &&
+           a.chain.aggregated == b.chain.aggregated && a.chain.decoded == b.chain.decoded &&
+           rule_text(a.chain.aggregator_rule) == rule_text(b.chain.aggregator_rule) &&
+           rule_text(a.chain.state_machine_rule) == rule_text(b.chain.state_machine_rule) && reset(a.chain) == reset(b.chain);
+}
+
+// The calls' outputs of two runs: how many chunks differ (a missing or extra chunk counts).
+int count_differ(const std::vector<std::vector<ChunkOutput>>& a, const std::vector<std::vector<ChunkOutput>>& b,
+                 std::size_t* chunks) {
+    int differ = 0;
+    *chunks = 0;
+    for (std::size_t c = 0; c < std::max(a.size(), b.size()); ++c) {
+        const std::size_t na = c < a.size() ? a[c].size() : 0, nb = c < b.size() ? b[c].size() : 0;
+        for (std::size_t k = 0; k < std::max(na, nb); ++k) {
+            ++*chunks;
+            differ += k >= na || k >= nb || !same_output(a[c][k], b[c][k]);
+        }
+    }
+    return differ;
+}
+
+// Every tensor of two contexts' states is equal (K/V over the first `tokens` positions).
+bool same_state(const LmState& a, const LmState& b, int64_t tokens) {
+    bool same = a.length == b.length;
+    for (std::size_t i = 0; i < a.conv.size(); ++i)
+        same = same && at::equal(a.conv[i], b.conv[i]) && at::equal(a.rec[i], b.rec[i]);
+    for (std::size_t i = 0; i < a.k.size(); ++i) {
+        same = same && at::equal(a.k[i].slice(2, 0, tokens), b.k[i].slice(2, 0, tokens)) &&
+               at::equal(a.v[i].slice(2, 0, tokens), b.v[i].slice(2, 0, tokens));
+    }
+    return same;
+}
 
 SessionSettings settings_for(const Model& model, const json& input, bool wrapper, double eager) {
     SessionSettings s;
@@ -328,9 +380,15 @@ struct GoldenCall {
 // (tokens, rules, resets and events exact except listed chunks); the logit and probability
 // differences from the golden data (= from the call run alone, when the golden PyTorch is this
 // one) are logged as the batch's variance.
-void batched(const Model& model, const std::vector<GoldenCall>& golden, int calls, int max_batch,
-             const std::function<int64_t(int)>& phase, const std::string& name) {
+std::vector<std::vector<ChunkOutput>> batched(const Model& model, const std::vector<GoldenCall>& golden, int calls,
+                                              int max_batch, const std::function<int64_t(int)>& phase,
+                                              const std::string& name, bool graphs) {
+    // The earlier runs' cached blocks go first: a capture cannot release them.
+    at::accelerator::emptyCache();
     LmPool pool = model.lm().new_pool(calls, int64_t(kMaxChunks) * kTokensPerChunk);
+    // Captured on this pool (leaving its slots' contents unspecified: each call starts fresh).
+    std::unique_ptr<StepGraphs> step_graphs = graphs ? std::make_unique<StepGraphs>(model, pool, max_batch) : nullptr;
+    int replayed = 0;
     struct Live {
         const GoldenCall* g = nullptr;
         LmState state;
@@ -362,7 +420,8 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
                 int fresh = 0;
                 for (const StepInput& in : inputs) fresh += in.state->length == 0;
                 mixed += fresh > 0 && fresh < int(inputs.size());
-                const auto outs = model.run_batch(inputs);
+                replayed += step_graphs != nullptr && step_graphs->covers(inputs);
+                const auto outs = model.run_batch(inputs, nullptr, step_graphs.get());
                 sizes.push_back(int(end - at));
                 for (std::size_t i = at; i < end; ++i) {
                     if (auto r = due[i]->session->finish(outs[i - at])) due[i]->out.push_back(*r);
@@ -421,13 +480,19 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
     // staggered run must have mixed fresh and continuing contexts in a step.
     const bool exact = largest > 1 || !same_torch || (max_logit == 0 && max_prob == 0);
     const bool mixes = calls == 1 || name.find("staggered") == std::string::npos || mixed > 0;
-    gate(short_calls == 0 && bad == 0 && exact && mixes,
-         "batched " + name + ": " + std::to_string(calls) + " calls, " + std::to_string(chunks) + " chunks in " +
+    // With graphs, most steps must replay them (a call's first step, a fresh context, does not).
+    const bool replays = !graphs || replayed * 2 > int(sizes.size());
+    gate(short_calls == 0 && bad == 0 && exact && mixes && replays,
+         "batched " + name + (graphs ? " (CUDA graphs: " + std::to_string(replayed) + " steps replayed)" : "") +
+             ": " + std::to_string(calls) + " calls, " + std::to_string(chunks) + " chunks in " +
              std::to_string(sizes.size()) + " steps (mean " + fmt(mean) + ", largest " + std::to_string(largest) +
              " calls, " + std::to_string(mixed) + " mixing fresh and continuing contexts); " + std::to_string(bad) +
              " differ, " + std::to_string(listed) + " listed; " + std::to_string(threshold_ties) +
              " threshold near-ties, " + std::to_string(moved) + " events moved; batch invariance: logits max " +
              fmt(max_logit) + ", probs max " + fmt(max_prob) + " from the golden data");
+    std::vector<std::vector<ChunkOutput>> outs;
+    for (Live& l : live) outs.push_back(std::move(l.out));
+    return outs;
 }
 
 // A context longer than any golden call's: one call's audio, repeated, to 1,500 chunks (12,032
@@ -440,7 +505,7 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
 // (top-2 gap <= kNearTieGap alone), and the logits and probabilities stay within the streaming
 // bounds. The LM's input does not depend on the raw tokens, so a near-tie flip leaves both contexts
 // equal.
-void long_context(const Model& model, const GoldenCall& g) {
+std::vector<std::vector<ChunkOutput>> long_context(const Model& model, const GoldenCall& g, bool graphs) {
     constexpr int64_t kChunks = 1500, kLate = 40;
     SessionSettings settings = g.settings;
     settings.chain.hard_reset_chunks = kMaxChunks;
@@ -448,7 +513,9 @@ void long_context(const Model& model, const GoldenCall& g) {
     std::vector<int16_t> pcm;
     while (int64_t(pcm.size()) < (kChunks + 8) * kChunkSamples) pcm.insert(pcm.end(), g.pcm.begin(), g.pcm.end());
     const int64_t shift = int64_t(kChunkSamples) * 5 / 2;  // the other call hears the audio 0.8 s on
+    at::accelerator::emptyCache();
     LmPool pool = model.lm().new_pool(3, int64_t(kMaxChunks) * kTokensPerChunk);
+    std::unique_ptr<StepGraphs> step_graphs = graphs ? std::make_unique<StepGraphs>(model, pool, 2) : nullptr;
     LmState alone_state = pool_state(pool, 0), paired_state = pool_state(pool, 1), other_state = pool_state(pool, 2);
     Session alone(model, settings, alone_state), paired(model, settings, paired_state);
     std::unique_ptr<Session> other;
@@ -466,7 +533,7 @@ void long_context(const Model& model, const GoldenCall& g) {
             other->append_pcm16(pcm.data() + fed + shift, kChunkSamples);
         }
         while (alone.due()) {
-            const auto out = model.run_batch({alone.begin()});
+            const auto out = model.run_batch({alone.begin()}, nullptr, step_graphs.get());
             finite = finite && out[0].finite;
             if (auto r = alone.finish(out[0])) a.push_back(*r);
         }
@@ -480,7 +547,7 @@ void long_context(const Model& model, const GoldenCall& g) {
             for (Session* s : due) inputs.push_back(s->begin());
             two += inputs.size() == 2;
             mixed += inputs.size() == 2 && (inputs[0].state->length == 0) != (inputs[1].state->length == 0);
-            const auto outs = model.run_batch(inputs);
+            const auto outs = model.run_batch(inputs, nullptr, step_graphs.get());
             for (std::size_t i = 0; i < due.size(); ++i) {
                 finite = finite && outs[i].finite;
                 auto r = due[i]->finish(outs[i]);
@@ -506,13 +573,233 @@ void long_context(const Model& model, const GoldenCall& g) {
              two >= kChunks - kLate - 8 && mixed > 0 && finite && differ == 0 && !diverged &&
              max_logit <= kStreamLogit &&
              max_prob <= kStreamProb,
-         "long context " + g.label + ": " + std::to_string(a.size()) + " chunks, contexts to " +
+         "long context " + g.label + (graphs ? " (CUDA graphs)" : "") + ": " + std::to_string(a.size()) +
+             " chunks, contexts to " +
              std::to_string(longest * kTokensPerChunk) + " tokens, alone and in steps of two calls (" +
              std::to_string(two) + " of " + std::to_string(steps) + ", " + std::to_string(mixed) +
              " mixing fresh and continuing contexts); raw tokens: " + std::to_string(differ) +
              " differ outside near-ties, " + std::to_string(near) + " at near-ties" +
              (diverged ? ", contexts DIVERGED" : "") + "; logits max " + fmt(max_logit) + ", probs max " +
              fmt(max_prob));
+    return {a, b};
+}
+
+// A call started from the shared preroll state against the same call running its preroll, both
+// alone in their steps: the slot state where the start state ends (the started slot held other
+// values before), then the first 50 session chunks and the states after them, bit for bit. A
+// session with another preroll length computes its own preroll.
+void preroll_start_check(const Model& model, const GoldenCall& g) {
+    constexpr std::size_t kCompared = 50;
+    const SessionSettings& settings = g.settings;
+    const int64_t preroll = settings.preroll_chunks, hard = settings.chain.hard_reset_chunks;
+    const auto start = Session::preroll_start(model, settings);
+    if (start == nullptr || start->chunks != preroll - 1) {
+        gate(false, "preroll start " + g.label + ": no start state of " + std::to_string(preroll - 1) + " chunks");
+        return;
+    }
+    LmPool pool = model.lm().new_pool(4, hard * kTokensPerChunk);
+    LmState alone_state = pool_state(pool, 0), started_state = pool_state(pool, 1);
+    for (auto* group : {&started_state.conv, &started_state.rec, &started_state.k, &started_state.v})
+        for (at::Tensor& t : *group) t.fill_(1.5);
+    Session alone(model, settings, alone_state), started(model, settings, started_state, start.get());
+    while (alone.due()) (void)alone.step();
+    const int64_t tokens = start->chunks * kTokensPerChunk;
+    const bool same_start = !started.due() && alone.engine_chunk() == start->chunks &&
+                            started.engine_chunk() == start->chunks && alone.preroll_tokens() == started.preroll_tokens() &&
+                            same_state(alone_state, started_state, tokens);
+    // The call's audio up to each chunk's end, `playing` sent before the piece that completes it.
+    std::vector<ChunkOutput> a, b;
+    std::size_t fed = 0;
+    for (int64_t chunk = 0; b.size() < kCompared && fed < g.pcm.size(); ++chunk) {
+        const std::size_t end = std::min<std::size_t>(g.pcm.size(), std::size_t(chunk_available_at_samples(chunk)));
+        const bool playing = std::size_t(chunk) < g.playing.size() && g.playing[std::size_t(chunk)];
+        for (Session* s : {&alone, &started}) {
+            s->set_playing(playing);
+            s->append_pcm16(g.pcm.data() + fed, end - fed);
+        }
+        fed = end;
+        while (alone.due())
+            if (auto r = alone.step()) a.push_back(*r);
+        while (started.due())
+            if (auto r = started.step()) b.push_back(*r);
+    }
+    int differ = 0;
+    for (std::size_t k = 0; k < std::min(a.size(), b.size()); ++k) differ += !same_output(a[k], b[k]);
+    const bool same_after = same_state(alone_state, started_state, alone_state.length);
+    // Settings the start does not fit (another preroll length, another initial state): a session
+    // given the start runs its own preroll, as one given none does. The two give the same outputs
+    // and states over the call's first chunks; a wrongly used start would not.
+    constexpr std::size_t kOwnChunks = 10;
+    const auto computes_own = [&](const SessionSettings& other) {
+        LmState with_state = pool_state(pool, 2), without_state = pool_state(pool, 3);
+        for (auto* group : {&with_state.conv, &with_state.rec, &with_state.k, &with_state.v})
+            for (at::Tensor& t : *group) t.fill_(1.5);
+        Session with(model, other, with_state, start.get()), without(model, other, without_state);
+        // A session that ran or copied nothing yet: a used start would show here.
+        if (with.engine_chunk() != 0 || with_state.length != 0 || !with.preroll_tokens().empty()) return false;
+        std::vector<ChunkOutput> x, y;
+        std::size_t at = 0;
+        for (int64_t chunk = 0; y.size() < kOwnChunks && at < g.pcm.size(); ++chunk) {
+            const std::size_t end = std::min<std::size_t>(g.pcm.size(), std::size_t(chunk_available_at_samples(chunk)));
+            for (Session* s : {&with, &without}) s->append_pcm16(g.pcm.data() + at, end - at);
+            at = end;
+            while (with.due())
+                if (auto r = with.step()) x.push_back(*r);
+            while (without.due())
+                if (auto r = without.step()) y.push_back(*r);
+        }
+        bool same = y.size() >= kOwnChunks && x.size() == y.size() && with.preroll_tokens() == without.preroll_tokens() &&
+                    same_state(with_state, without_state, without_state.length);
+        for (std::size_t k = 0; same && k < x.size(); ++k) same = same_output(x[k], y[k]);
+        return same;
+    };
+    const auto checked = [&](const SessionSettings& other) {
+        try {
+            return computes_own(other);
+        } catch (const std::exception& e) {
+            std::cerr << "preroll start fallback: " << e.what() << '\n';
+            return false;
+        }
+    };
+    bool fallback = true;
+    if (preroll + 1 < hard) {
+        SessionSettings longer = settings;
+        longer.preroll_chunks = int(preroll + 1);
+        fallback = checked(longer);
+    }
+    SessionSettings other_start = settings;
+    other_start.chain.initial_state = settings.chain.initial_state == kSilent ? kSpeak : kSilent;
+    fallback = fallback && checked(other_start);
+    gate(same_start && b.size() >= kCompared && a.size() == b.size() && differ == 0 && same_after && fallback,
+         "preroll start " + g.label + ": " + std::to_string(start->chunks) + " of " + std::to_string(preroll) +
+             " preroll chunks from the start state; slot state " + (same_start ? "equal" : "DIFFERS") +
+             " (GDN states, K/V of " + std::to_string(tokens) + " tokens); first " + std::to_string(b.size()) +
+             " chunks: " + std::to_string(differ) + " differ, states after them " +
+             (same_after ? "equal" : "DIFFER") + "; another preroll length and another initial state " +
+             (fallback ? "compute their own (" + std::to_string(kOwnChunks) + " chunks equal to a call without the start)"
+                       : "DIFFER from a call without the start"));
+}
+
+// Reported, not gated: the device memory that steps of up to N calls keep on one stream, as the
+// server's warm-up leaves it: continuing and fresh steps of N .. 1 calls, eagerly; and with CUDA
+// graphs, captured first, their eager pass's cache released, then the same steps through them
+// (whose eager work then takes the graphs' memory).
+void graph_memory(const Model& model) {
+    const auto reserved = [&] {
+        return int64_t(at::accelerator::getDeviceStats(model.device().index()).reserved_bytes[0].current);
+    };
+    const ModelConfig& c = model.config();
+    const std::array<int64_t, kTokensPerChunk> ids = {c.turn_slot, c.audio_start, c.audio_pad, c.audio_pad,
+                                                      c.audio_pad, c.audio_pad, c.audio_end, c.idle};
+    for (int most : {1, 2, 4, 8, 16, 32}) {
+        LmPool pool = model.lm().new_pool(most, 16 * kTokensPerChunk);
+        std::vector<LmState> states;
+        for (int r = 0; r < most; ++r) states.push_back(pool_state(pool, r));
+        const auto steps = [&](StepGraphs* graphs) {
+            for (int batch = most; batch >= 1; --batch) {
+                for (int64_t length : {int64_t(kTokensPerChunk), int64_t(0)}) {
+                    std::vector<StepInput> in;
+                    for (int r = 0; r < batch; ++r) {
+                        states[std::size_t(r)].length = length;
+                        in.push_back(StepInput{at::zeros({kMels, kWindowFrames}), ids, &states[std::size_t(r)]});
+                    }
+                    (void)model.run_batch(in, nullptr, graphs);
+                }
+            }
+        };
+        at::accelerator::emptyCache();
+        int64_t base = reserved();
+        steps(nullptr);
+        const int64_t eager = reserved() - base;
+        at::accelerator::emptyCache();
+        base = reserved();
+        int64_t graphs = 0;
+        {
+            StepGraphs g(model, pool, most);
+            at::accelerator::emptyCache();
+            steps(&g);
+            graphs = reserved() - base;
+        }
+        at::accelerator::emptyCache();
+        std::cout << "  memory, steps of up to " << most << " calls: eager " << (eager >> 20) << " MiB, with "
+                  << "CUDA graphs " << (graphs >> 20) << " MiB" << std::endl;
+    }
+}
+
+// CUDA graph replay against the eager step at every batch size 1..32: the same inputs from the
+// same contexts give the same logits, probabilities, GDN states and K/V, bit for bit. The
+// contexts hold 1 to 6 chunks, so a step's attention cores see other lengths; a step with a fresh
+// context replays the encoder only, and must match too.
+void graph_sweep(const Model& model) {
+    constexpr int kMax = 32;
+    at::accelerator::emptyCache();
+    LmPool pool = model.lm().new_pool(kMax, 64 * kTokensPerChunk);
+    const auto t0 = std::chrono::steady_clock::now();
+    StepGraphs graphs(model, pool, kMax);
+    const double capture_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::vector<LmState> states;
+    for (int r = 0; r < kMax; ++r) states.push_back(pool_state(pool, r));
+    const ModelConfig& c = model.config();
+    at::manual_seed(20261218);
+    const auto input = [&](int r) {
+        LmState& s = states[std::size_t(r)];
+        return StepInput{at::randn({kMels, kWindowFrames}),
+                         {s.length == 0 ? c.turn_ids[kSilent] : c.turn_slot, c.audio_start, c.audio_pad, c.audio_pad,
+                          c.audio_pad, c.audio_pad, c.audio_end, r % 2 ? c.playing : c.idle},
+                         &s};
+    };
+    for (int r = 0; r < kMax; ++r) {
+        states[std::size_t(r)].length = 0;
+        for (int k = 0; k <= r % 6; ++k) (void)model.run_batch({input(r)});
+    }
+    std::vector<at::Tensor*> tensors;
+    for (auto* group : {&pool.conv, &pool.rec, &pool.k, &pool.v})
+        for (at::Tensor& t : *group) tensors.push_back(&t);
+    const auto save = [&] {
+        std::vector<at::Tensor> copy;
+        for (at::Tensor* t : tensors) copy.push_back(t->clone());
+        return copy;
+    };
+    const auto restore = [&](const std::vector<at::Tensor>& copy) {
+        for (std::size_t i = 0; i < tensors.size(); ++i) tensors[i]->copy_(copy[i]);
+    };
+    // One step eagerly, then again from the same contexts with the graphs: equal outputs and states.
+    const auto same_step = [&](const std::vector<StepInput>& in) {
+        std::vector<int64_t> lengths;
+        for (const StepInput& x : in) lengths.push_back(x.state->length);
+        const auto before = save();
+        const auto eager = model.run_batch(in);
+        const auto eager_state = save();
+        std::vector<int64_t> eager_lengths;
+        for (const StepInput& x : in) eager_lengths.push_back(x.state->length);
+        restore(before);
+        for (std::size_t i = 0; i < in.size(); ++i) in[i].state->length = lengths[i];
+        const auto replay = model.run_batch(in, nullptr, &graphs);
+        bool same = eager.size() == replay.size();
+        for (std::size_t i = 0; same && i < eager.size(); ++i) {
+            same = eager[i].logits == replay[i].logits && eager[i].probs == replay[i].probs &&
+                   eager[i].raw == replay[i].raw && in[i].state->length == eager_lengths[i];
+        }
+        for (std::size_t i = 0; same && i < tensors.size(); ++i) same = at::equal(*tensors[i], eager_state[i]);
+        return same;
+    };
+    int differ = 0, uncovered = 0;
+    for (int batch = 1; batch <= kMax; ++batch) {
+        std::vector<StepInput> in;
+        for (int r = 0; r < batch; ++r) in.push_back(input(r));
+        uncovered += !graphs.covers(in);
+        differ += !same_step(in);
+    }
+    // A step with a fresh context among continuing ones.
+    std::vector<StepInput> in;
+    states[2].length = 0;
+    for (int r = 0; r < 5; ++r) in.push_back(input(r));
+    const bool fresh = !graphs.covers(in) && graphs.has_encoder(5) && same_step(in);
+    gate(differ == 0 && uncovered == 0 && fresh,
+         "CUDA graphs: replay equals the eager step at 1.." + std::to_string(kMax) + " calls (outputs, GDN states, " +
+             "K/V bit for bit): " + std::to_string(differ) + " sizes differ, " + std::to_string(uncovered) +
+             " not covered; a step with a fresh context (encoder replayed) " + (fresh ? "equal" : "DIFFERS") +
+             "; capture of 1.." + std::to_string(kMax) + " calls took " + fmt(capture_s) + " s");
 }
 
 void fixture(const Model& model, const fs::path& model_dir, const std::string& name, const json& input,
@@ -571,6 +858,9 @@ int main() {
             return 77;
         }
         at::set_num_threads(2);
+        // Every step on a stream of its own: CUDA graphs are captured on a non-default stream.
+        const c10::Stream stream = c10::impl::VirtualGuardImpl(device.type()).getStreamFromGlobalPool(device);
+        c10::StreamGuard on_stream(stream);
         // Diagnostics: SUROGATE_TURNS_CUDNN=benchmark|deterministic|off|limit<N> changes the cuDNN
         // settings after the server's own (pin_numerics); SUROGATE_TURNS_ONLY=<input> runs one input.
         const std::string cudnn = std::getenv("SUROGATE_TURNS_CUDNN") ? std::getenv("SUROGATE_TURNS_CUDNN") : "";
@@ -866,12 +1156,31 @@ int main() {
             for (int c = 0; c < 32; ++c) phases.push_back(chunks_late(rng) * kChunkSamples + within_tick(rng));
             const auto staggered = [&](int c) { return phases[std::size_t(c)]; };
             const auto in_step = [](int) { return int64_t(0); };
-            batched(model, golden_calls, 1, 1, in_step, "B=1");
-            for (int b : {7, 32}) {
-                batched(model, golden_calls, b, b, in_step, "B=" + std::to_string(b) + " in step");
-                batched(model, golden_calls, b, b, staggered, "B=" + std::to_string(b) + " staggered");
+            // Each run eagerly, then with CUDA graphs: the same gates, and the same outputs.
+            const std::vector<std::tuple<int, std::function<int64_t(int)>, std::string>> runs = {
+                {1, in_step, "B=1"},          {7, in_step, "B=7 in step"},   {7, staggered, "B=7 staggered"},
+                {32, in_step, "B=32 in step"}, {32, staggered, "B=32 staggered"}};
+            const auto same_as_eager = [&](const std::string& name, const auto& eager_out, const auto& graph_out) {
+                std::size_t chunks = 0;
+                const int differ = count_differ(eager_out, graph_out, &chunks);
+                gate(differ == 0, "CUDA graphs = eager, " + name + ": " + std::to_string(chunks) + " chunks, " +
+                                      std::to_string(differ) + " differ");
+            };
+            for (const auto& [b, phase, name] : runs) {
+                const auto eager_out = batched(model, golden_calls, b, b, phase, name, false);
+                const auto graph_out = batched(model, golden_calls, b, b, phase, name, true);
+                same_as_eager("batched " + name, eager_out, graph_out);
             }
-            long_context(model, golden_calls.front());
+            const auto long_eager = long_context(model, golden_calls.front(), false);
+            const auto long_graphs = long_context(model, golden_calls.front(), true);
+            same_as_eager("long context", long_eager, long_graphs);
+            graph_sweep(model);
+            graph_memory(model);
+            const auto with_preroll = std::find_if(golden_calls.begin(), golden_calls.end(), [](const GoldenCall& g) {
+                return g.settings.preroll_chunks >= 2 && g.rows.size() >= 50;
+            });
+            if (with_preroll != golden_calls.end()) preroll_start_check(model, *with_preroll);
+            else gate(false, "preroll start: no golden call of 50 chunks has a preroll of two chunks or more");
         }
         if (!step_ms.empty()) {
             std::sort(step_ms.begin(), step_ms.end());

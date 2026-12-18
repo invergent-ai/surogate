@@ -910,7 +910,9 @@ Serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU: a voice agent streams the 
 | `--soft-reset-chunks N`, `--hard-reset-chunks N` | the model's (906, 2000) | Context resets, in chunks of 0.32 s; hard at most 2000, soft below hard |
 | `--preroll-chunks N` | the model's (4) | Chunks of silence the model reads before the call's audio |
 | `--threads N` | 2 | CPU threads for the log-mel front end |
-| `--step-threads N` | 4 | Model steps that run at once (1-8, at most `--max-num-seqs`), each on its own CUDA stream; results don't depend on it |
+| `--max-batch N` | 32 | Calls one model step runs together (1-256, at most `--max-num-seqs`) |
+| `--step-threads N` | 1 | Model steps that run at once (1-8, at most `--max-num-seqs`), each on its own CUDA stream |
+| `--cuda-graphs on\|off` | `on` | Replay each step's fixed-shape parts from CUDA graphs captured at startup; the results are the same either way |
 
 ## Environment
 

@@ -203,25 +203,16 @@ LmState LanguageModel::new_state(int64_t capacity) const {
     return s;
 }
 
-// The calls of one step: their states, and for a batch the slot indices to gather and scatter
-// the GDN states by.
-struct LanguageModel::Batch {
-    const std::vector<LmState*>& states;
-    int64_t size = 0;
-    bool all_fresh = true, any_fresh = false;
-    const LmPool* pool = nullptr;
-    at::Tensor index;               // [B] slots (B > 1)
-    at::Tensor fresh_rows;          // rows whose context is fresh, when only some are
-    std::vector<at::Tensor> masks;  // one call: the causal mask over its cache (continuing)
-    at::Tensor tail;                // B > 1: -inf above the diagonal of the last seq x seq scores
-};
-
 at::Tensor LanguageModel::embed(const std::array<int64_t, kTokensPerChunk>& ids, const at::Tensor& audio) const {
     return embed(std::vector<std::array<int64_t, kTokensPerChunk>>{ids}, audio.unsqueeze(0));
 }
 
 at::Tensor LanguageModel::embed(const std::vector<std::array<int64_t, kTokensPerChunk>>& ids,
                                 const at::Tensor& audio) const {
+    return embed_from_rows(embed_rows(ids).to(device_), audio);
+}
+
+at::Tensor LanguageModel::embed_rows(const std::vector<std::array<int64_t, kTokensPerChunk>>& ids) const {
     std::vector<int64_t> rows;
     for (const auto& chunk : ids) {
         for (int64_t id : chunk) {
@@ -230,9 +221,12 @@ at::Tensor LanguageModel::embed(const std::vector<std::array<int64_t, kTokensPer
             rows.push_back(it->second);
         }
     }
-    const int64_t batch = int64_t(ids.size());
-    const at::Tensor index = at::tensor(rows, at::TensorOptions().dtype(at::kLong)).to(device_);
-    at::Tensor x = at::embedding(table_, index).view({batch, kTokensPerChunk, kHidden});  // [B, 8, 2560]
+    return at::tensor(rows, at::TensorOptions().dtype(at::kLong));
+}
+
+at::Tensor LanguageModel::embed_from_rows(const at::Tensor& rows, const at::Tensor& audio) const {
+    const int64_t batch = audio.size(0);
+    at::Tensor x = at::embedding(table_, rows).view({batch, kTokensPerChunk, kHidden});  // [B, 8, 2560]
     x.slice(1, 2, 2 + kAudioSlots).copy_(audio.to(x.scalar_type()));
     return x;
 }
@@ -248,13 +242,13 @@ at::Tensor LanguageModel::gdn(const at::Tensor& x, const Linear& w, Batch& calls
     // fresh rows' zeroed, which is what a fresh state holds.
     LmState& first = *calls.states[0];
     auto gather = [&](bool rec) {
-        if (batch == 1) return (rec ? first.rec : first.conv)[slot];
+        if (!calls.by_index) return (rec ? first.rec : first.conv)[slot];
         at::Tensor rows = (rec ? calls.pool->rec : calls.pool->conv)[slot].index_select(0, calls.index);
         if (calls.any_fresh) rows.index_fill_(0, calls.fresh_rows, 0);
         return rows;
     };
     auto scatter = [&](bool rec, const at::Tensor& rows) {
-        if (batch == 1) (rec ? first.rec : first.conv)[slot].copy_(rows);
+        if (!calls.by_index) (rec ? first.rec : first.conv)[slot].copy_(rows);
         else (rec ? calls.pool->rec : calls.pool->conv)[slot].index_copy_(0, calls.index, rows);
     };
 
@@ -297,38 +291,144 @@ at::Tensor LanguageModel::gdn(const at::Tensor& x, const Linear& w, Batch& calls
     return at::linear(y.reshape({batch, seq, -1}), w.out_w);
 }
 
-at::Tensor LanguageModel::attend(const at::Tensor& x, const Attention& w, Batch& calls, int slot,
-                                 const at::Tensor& cos, const at::Tensor& sin) const {
-    const int64_t batch = x.size(0), seq = x.size(1);
-    const auto chunks = at::linear(x, w.q_w).view({batch, seq, -1, kHeadDim * 2}).chunk(2, -1);
-    const at::Tensor gate = chunks[1].reshape({batch, seq, -1});
-    at::Tensor q = chunks[0].reshape({batch, seq, -1}).view({batch, seq, -1, kHeadDim});
-    at::Tensor k = at::linear(x, w.k_w).view({batch, seq, -1, kHeadDim});
-    q = rms_norm(q, w.q_norm).transpose(1, 2);
-    k = rms_norm(k, w.k_norm).transpose(1, 2);
-    const at::Tensor v = at::linear(x, w.v_w).view({batch, seq, -1, kHeadDim}).transpose(1, 2);
+LanguageModel::Batch LanguageModel::batch(const std::vector<LmState*>& states, int64_t seq,
+                                          const at::Tensor& index) const {
+    const int64_t size = int64_t(states.size());
+    Batch calls{states, size};
+    calls.by_index = index.defined() || size > 1;
+    const auto longs = at::TensorOptions().device(device_).dtype(at::kLong);
+    std::vector<int64_t> slots, fresh;
+    for (int64_t r = 0; r < size; ++r) {
+        const LmState& state = *states[std::size_t(r)];
+        calls.lengths.push_back(state.length);
+        slots.push_back(state.slot);
+        if (state.length == 0) fresh.push_back(r);
+        if (state.length + seq > state.capacity) throw std::runtime_error("turns: context longer than the KV capacity");
+    }
+    calls.all_fresh = int64_t(fresh.size()) == size;
+    calls.any_fresh = !fresh.empty();
+    if (calls.by_index) {
+        calls.pool = states[0]->pool;
+        std::vector<int64_t> sorted = slots;
+        std::sort(sorted.begin(), sorted.end());
+        for (const LmState* state : states) {
+            if (state->pool == nullptr || state->pool != calls.pool)
+                throw std::invalid_argument("turns: the calls of a batch must hold slots of one pool");
+        }
+        if (!calls.pool->shared_rows && std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
+            throw std::invalid_argument("turns: a batch holds a slot twice");
+        calls.index = index.defined() ? index : at::tensor(slots, at::TensorOptions().dtype(at::kLong)).to(device_);
+        if (calls.any_fresh && !calls.all_fresh)
+            calls.fresh_rows = at::tensor(fresh, at::TensorOptions().dtype(at::kLong)).to(device_);
+    }
+    // One continuing call: its causal mask over the cache, as the reference builds it. Several
+    // calls: row i of a call sees the cached tokens and its own first i + 1, so only the last
+    // seq x seq block of its scores is masked.
+    if (size == 1 && calls.lengths[0] > 0) {
+        const int64_t past = calls.lengths[0], kv_len = past + seq;
+        calls.masks.push_back(
+            at::le(at::arange(kv_len, longs).unsqueeze(0), at::add(at::arange(seq, longs), past).unsqueeze(1))
+                .view({1, 1, seq, kv_len}));
+    } else if (size > 1 && !calls.all_fresh) {
+        calls.tail = at::full({seq, seq}, -std::numeric_limits<float>::infinity(),
+                              at::TensorOptions().device(device_).dtype(at::kFloat))
+                         .triu(1);
+    }
+    return calls;
+}
 
-    // apply_rotary_pos_emb on the first 64 dims, in bf16.
-    const at::Tensor c = cos.unsqueeze(1), s = sin.unsqueeze(1);
-    auto rope = [&](const at::Tensor& t) {
-        const at::Tensor rot = t.slice(-1, 0, kRotaryDim), pass = t.slice(-1, kRotaryDim);
-        return at::cat({at::add(at::mul(rot, c), at::mul(rotate_half(rot), s)), pass}, -1);
+void LanguageModel::rotary(Flow& f, int64_t batch, int64_t seq, int64_t length, const at::Tensor& lengths) const {
+    const auto longs = at::TensorOptions().device(device_).dtype(at::kLong);
+    const at::Tensor positions = !lengths.defined()
+                                     ? at::add(at::arange(seq, longs), length).view({1, -1})
+                                     : at::add(at::arange(seq, longs).unsqueeze(0), lengths.unsqueeze(1));
+    const at::Tensor freqs =
+        at::matmul(inv_freq_.unsqueeze(0).unsqueeze(-1).to(at::kFloat).expand({batch, -1, 1}),
+                   positions.unsqueeze(1).to(at::kFloat))
+            .transpose(1, 2);
+    const at::Tensor emb = at::cat({freqs, freqs}, -1);
+    f.cos = emb.cos().to(at::kBFloat16);
+    f.sin = emb.sin().to(at::kBFloat16);
+}
+
+void LanguageModel::segment(int s, Flow& f, Batch& calls, LmTrace* trace) const {
+    const auto keep = [&](int layer, const at::Tensor& h) {
+        if (trace == nullptr) return;
+        char name[16];
+        std::snprintf(name, sizeof name, "lm_layer%02d", layer);
+        trace->tensors[name] = h.select(0, 0).clone();
     };
-    q = rope(q);
-    k = rope(k);
+    // The MLP half of layer i.
+    const auto mlp = [&](int i, const at::Tensor& h) {
+        const Layer& l = layers_[std::size_t(i)];
+        const at::Tensor x = rms_norm(h, l.ln_post);
+        const at::Tensor out = at::add(h, at::linear(at::mul(at::silu(at::linear(x, l.gate_w)), at::linear(x, l.up_w)),
+                                                     l.down_w));
+        keep(i, out);
+        return out;
+    };
+    at::Tensor h;
+    int first = 0;
+    if (s == 0) {
+        h = f.h;
+    } else {
+        // Attention layer s - 1 after its core: the gated output projection, the residual, the MLP.
+        const int layer = s * kFullAttentionInterval - 1;
+        const Attention& w = attention_[std::size_t(layers_[std::size_t(layer)].slot)];
+        const int64_t batch = f.residual.size(0), seq = f.residual.size(1);
+        at::Tensor out = f.attn.transpose(1, 2).contiguous().reshape({batch, seq, -1}).contiguous();
+        out = at::mul(out, at::sigmoid(f.gate));
+        h = mlp(layer, at::add(f.residual, at::linear(out, w.o_w)));
+        first = layer + 1;
+    }
+    for (int i = first; i < kLayers; ++i) {
+        const Layer& l = layers_[std::size_t(i)];
+        if (!is_attention_layer(i)) {
+            h = mlp(i, at::add(h, gdn(rms_norm(h, l.ln_in), linear_[std::size_t(l.slot)], calls, l.slot)));
+            continue;
+        }
+        // Attention layer i up to its core.
+        const Attention& w = attention_[std::size_t(l.slot)];
+        const at::Tensor x = rms_norm(h, l.ln_in);
+        const int64_t batch = x.size(0), seq = x.size(1);
+        const auto chunks = at::linear(x, w.q_w).view({batch, seq, -1, kHeadDim * 2}).chunk(2, -1);
+        f.gate = chunks[1].reshape({batch, seq, -1});
+        at::Tensor q = chunks[0].reshape({batch, seq, -1}).view({batch, seq, -1, kHeadDim});
+        at::Tensor k = at::linear(x, w.k_w).view({batch, seq, -1, kHeadDim});
+        q = rms_norm(q, w.q_norm).transpose(1, 2);
+        k = rms_norm(k, w.k_norm).transpose(1, 2);
+        f.v = at::linear(x, w.v_w).view({batch, seq, -1, kHeadDim}).transpose(1, 2);
+        // apply_rotary_pos_emb on the first 64 dims, in bf16.
+        const at::Tensor c = f.cos.unsqueeze(1), sn = f.sin.unsqueeze(1);
+        auto rope = [&](const at::Tensor& t) {
+            const at::Tensor rot = t.slice(-1, 0, kRotaryDim), pass = t.slice(-1, kRotaryDim);
+            return at::cat({at::add(at::mul(rot, c), at::mul(rotate_half(rot), sn)), pass}, -1);
+        };
+        f.q = rope(q);
+        f.k = rope(k);
+        // 1/16: scaling the bf16 queries by it is exact, so the scores equal scale * (q . k).
+        f.scaled = batch > 1 ? at::mul(f.q, std::pow(double(kHeadDim), -0.5)) : at::Tensor();
+        f.residual = h;
+        return;
+    }
+    const int64_t batch = h.size(0), seq = h.size(1);
+    h = rms_norm(h, final_norm_);
+    if (trace != nullptr) trace->tensors["lm_norm"] = h.select(0, 0).clone();
+    f.logits = at::linear(h.slice(1, seq - 1), head_).to(at::kFloat).view({batch, kTurnClasses});
+}
 
+void LanguageModel::core(int s, Flow& f, Batch& calls) const {
+    const int64_t batch = f.q.size(0), seq = f.q.size(2);
     // Each call attends over its own cache.
     const double scale = std::pow(double(kHeadDim), -0.5);
-    // 1/16: scaling the bf16 queries by it is exact, so the scores equal scale * (q . k).
-    const at::Tensor scaled = batch > 1 ? at::mul(q, scale) : at::Tensor();
     std::vector<at::Tensor> outs;
     for (int64_t r = 0; r < batch; ++r) {
         LmState& state = *calls.states[std::size_t(r)];
-        const at::Tensor qr = q.slice(0, r, r + 1), kr = k.slice(0, r, r + 1), vr = v.slice(0, r, r + 1);
+        const at::Tensor qr = f.q.slice(0, r, r + 1), kr = f.k.slice(0, r, r + 1), vr = f.v.slice(0, r, r + 1);
         const int64_t past = state.length;
         if (past + seq > state.capacity) throw std::runtime_error("turns: context longer than the KV capacity");
-        state.k[slot].slice(2, past, past + seq).copy_(kr);
-        state.v[slot].slice(2, past, past + seq).copy_(vr);
+        state.k[s].slice(2, past, past + seq).copy_(kr);
+        state.v[s].slice(2, past, past + seq).copy_(vr);
         if (past == 0) {
             // No cached tokens: no mask, is_causal, GQA inside SDPA (use_gqa_in_sdpa).
             outs.push_back(at::scaled_dot_product_attention(qr, kr.contiguous(), vr.contiguous(), {}, 0.0,
@@ -340,13 +440,13 @@ at::Tensor LanguageModel::attend(const at::Tensor& x, const Attention& w, Batch&
             // 10x more at 8,000 cached tokens; the outputs differ in their last bits, as the batched
             // GEMMs' do (docs/inference/turns.md, "Parity with the reference").
             const int64_t kv_len = past + seq, rep = kHeads / kKvHeads;
-            const at::Tensor kc = state.k[slot].select(0, 0).slice(1, 0, kv_len);  // [4, kv_len, 256]
-            const at::Tensor vc = state.v[slot].select(0, 0).slice(1, 0, kv_len);
-            const at::Tensor qg = scaled.select(0, r).reshape({kKvHeads, rep * seq, kHeadDim});
+            const at::Tensor kc = state.k[s].select(0, 0).slice(1, 0, kv_len);  // [4, kv_len, 256]
+            const at::Tensor vc = state.v[s].select(0, 0).slice(1, 0, kv_len);
+            const at::Tensor qg = f.scaled.select(0, r).reshape({kKvHeads, rep * seq, kHeadDim});
             const at::Tensor scores = at::bmm(qg, kc.transpose(1, 2), at::kFloat);  // [4, 4 x 8, kv_len]
             scores.view({kKvHeads, rep, seq, kv_len}).slice(-1, past).add_(calls.tail);
             const at::Tensor probs = at::softmax(scores, -1).to(vc.scalar_type());
-            outs.push_back(at::bmm(probs, vc, at::kFloat).to(q.scalar_type()).view({1, kHeads, seq, kHeadDim}));
+            outs.push_back(at::bmm(probs, vc, at::kFloat).to(f.q.scalar_type()).view({1, kHeads, seq, kHeadDim}));
         } else {
             // A boolean causal mask over the cache and repeat_kv to 16 heads.
             const int64_t kv_len = past + seq;
@@ -355,15 +455,12 @@ at::Tensor LanguageModel::attend(const at::Tensor& x, const Attention& w, Batch&
                 return t.slice(2, 0, kv_len).unsqueeze(2).expand({1, kKvHeads, rep, kv_len, kHeadDim})
                     .reshape({1, kHeads, kv_len, kHeadDim});
             };
-            outs.push_back(at::scaled_dot_product_attention(qr, repeat_kv(state.k[slot]), repeat_kv(state.v[slot]),
+            outs.push_back(at::scaled_dot_product_attention(qr, repeat_kv(state.k[s]), repeat_kv(state.v[s]),
                                                             calls.masks[std::size_t(r)], 0.0, /*is_causal=*/false,
                                                             scale));
         }
     }
-    at::Tensor out = batch == 1 ? outs[0] : at::cat(outs, 0);
-    out = out.transpose(1, 2).contiguous().reshape({batch, seq, -1}).contiguous();
-    out = at::mul(out, at::sigmoid(gate));
-    return at::linear(out, w.o_w);
+    f.attn = batch == 1 ? outs[0] : at::cat(outs, 0);
 }
 
 at::Tensor LanguageModel::step(const at::Tensor& embeds, LmState& state, LmTrace* trace) const {
@@ -371,82 +468,21 @@ at::Tensor LanguageModel::step(const at::Tensor& embeds, LmState& state, LmTrace
 }
 
 at::Tensor LanguageModel::step(const at::Tensor& embeds, const std::vector<LmState*>& states, LmTrace* trace) const {
-    const int64_t batch = embeds.size(0), seq = embeds.size(1);
-    if (batch < 1 || std::size_t(batch) != states.size())
+    const int64_t size = embeds.size(0), seq = embeds.size(1);
+    if (size < 1 || std::size_t(size) != states.size())
         throw std::invalid_argument("turns: a step needs one state per row of its embeddings");
-    Batch calls{states, batch};
-    const auto longs = at::TensorOptions().device(device_).dtype(at::kLong);
-    std::vector<int64_t> lengths, slots, fresh;
-    for (int64_t r = 0; r < batch; ++r) {
-        const LmState& state = *states[std::size_t(r)];
-        lengths.push_back(state.length);
-        slots.push_back(state.slot);
-        if (state.length == 0) fresh.push_back(r);
-        if (state.length + seq > state.capacity) throw std::runtime_error("turns: context longer than the KV capacity");
-    }
-    calls.all_fresh = int64_t(fresh.size()) == batch;
-    calls.any_fresh = !fresh.empty();
-    if (batch > 1) {
-        calls.pool = states[0]->pool;
-        std::vector<int64_t> sorted = slots;
-        std::sort(sorted.begin(), sorted.end());
-        for (const LmState* state : states) {
-            if (state->pool == nullptr || state->pool != calls.pool)
-                throw std::invalid_argument("turns: the calls of a batch must hold slots of one pool");
-        }
-        if (!calls.pool->shared_rows && std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end())
-            throw std::invalid_argument("turns: a batch holds a slot twice");
-        calls.index = at::tensor(slots, at::TensorOptions().dtype(at::kLong)).to(device_);
-        if (calls.any_fresh && !calls.all_fresh)
-            calls.fresh_rows = at::tensor(fresh, at::TensorOptions().dtype(at::kLong)).to(device_);
-    }
-    // One continuing call: its causal mask over the cache, as the reference builds it. Several
-    // calls: row i of a call sees the cached tokens and its own first i + 1, so only the last
-    // seq x seq block of its scores is masked.
-    if (batch == 1 && lengths[0] > 0) {
-        const int64_t past = lengths[0], kv_len = past + seq;
-        calls.masks.push_back(
-            at::le(at::arange(kv_len, longs).unsqueeze(0), at::add(at::arange(seq, longs), past).unsqueeze(1))
-                .view({1, 1, seq, kv_len}));
-    } else if (batch > 1 && !calls.all_fresh) {
-        calls.tail = at::full({seq, seq}, -std::numeric_limits<float>::infinity(),
-                              at::TensorOptions().device(device_).dtype(at::kFloat))
-                         .triu(1);
-    }
-    // FishAtdRotaryEmbedding for positions length .. length + 7 of each row.
-    const at::Tensor positions =
-        batch == 1 ? at::add(at::arange(seq, longs), lengths[0]).view({1, -1})
-                   : at::add(at::arange(seq, longs).unsqueeze(0),
-                             at::tensor(lengths, at::TensorOptions().dtype(at::kLong)).to(device_).unsqueeze(1));
-    const at::Tensor freqs =
-        at::matmul(inv_freq_.unsqueeze(0).unsqueeze(-1).to(at::kFloat).expand({batch, -1, 1}),
-                   positions.unsqueeze(1).to(at::kFloat))
-            .transpose(1, 2);
-    const at::Tensor emb = at::cat({freqs, freqs}, -1);
-    const at::Tensor cos = emb.cos().to(embeds.scalar_type()), sin = emb.sin().to(embeds.scalar_type());
-
-    at::Tensor h = embeds;
-    for (int i = 0; i < kLayers; ++i) {
-        const Layer& l = layers_[i];
-        at::Tensor residual = h;
-        at::Tensor x = rms_norm(h, l.ln_in);
-        x = is_attention_layer(i) ? attend(x, attention_[l.slot], calls, l.slot, cos, sin)
-                                  : gdn(x, linear_[l.slot], calls, l.slot);
-        h = at::add(residual, x);
-        residual = h;
-        x = rms_norm(h, l.ln_post);
-        x = at::linear(at::mul(at::silu(at::linear(x, l.gate_w)), at::linear(x, l.up_w)), l.down_w);
-        h = at::add(residual, x);
-        if (trace != nullptr) {
-            char name[16];
-            std::snprintf(name, sizeof name, "lm_layer%02d", i);
-            trace->tensors[name] = h.select(0, 0).clone();
-        }
+    Batch calls = batch(states, seq);
+    Flow f;
+    f.h = embeds;
+    rotary(f, size, seq, calls.lengths[0],
+           size == 1 ? at::Tensor()
+                     : at::tensor(calls.lengths, at::TensorOptions().dtype(at::kLong)).to(device_));
+    for (int s = 0; s <= kAttentionLayers; ++s) {
+        segment(s, f, calls, trace);
+        if (s < kAttentionLayers) core(s, f, calls);
     }
     for (LmState* state : states) state->length += seq;
-    h = rms_norm(h, final_norm_);
-    if (trace != nullptr) trace->tensors["lm_norm"] = h.select(0, 0).clone();
-    return at::linear(h.slice(1, seq - 1), head_).to(at::kFloat).view({batch, kTurnClasses});
+    return f.logits;
 }
 
 }  // namespace sinfer::turns

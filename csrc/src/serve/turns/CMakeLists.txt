@@ -1,6 +1,7 @@
-# Turn detection (Realtime1-Mini-ATD): a LibTorch-only build like the speech server. No CUDA
-# toolkit is needed: the CUDA backend is the libtorch_cuda.so of the installed PyTorch, loaded at
-# run time. The model's Python reference is a validation oracle only, never a dependency.
+# Turn detection (Realtime1-Mini-ATD): a LibTorch-only build like the speech server. The CUDA
+# backend is the installed PyTorch's (libtorch_cuda.so); the CUDA graphs (graphs.cpp) need the
+# CUDA runtime's headers too, from the CUDA toolkit or from the CUDA wheels PyTorch installs, but
+# no toolkit library. The model's Python reference is a validation oracle only, never a dependency.
 cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(SurogateTurns LANGUAGES CXX)
@@ -26,12 +27,24 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -c
 add_library(sinfer_turns_chain STATIC EXCLUDE_FROM_ALL decode_chain.cpp)
 target_include_directories(sinfer_turns_chain PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-add_library(sinfer_turns STATIC EXCLUDE_FROM_ALL config.cpp weights.cpp mel.cpp encoder.cpp lm.cpp session.cpp placement.cpp)
+# The CUDA runtime's headers (with crt/): the toolkit's when the build has one, else those of
+# PyTorch's CUDA wheels (nvidia-cuda-runtime, nvidia-cuda-crt).
+find_path(SUROGATE_TURNS_CUDA_INCLUDE crt/host_config.h
+    HINTS ${CUDAToolkit_INCLUDE_DIRS} "${TURNS_TORCH_ROOT}/../nvidia/cu13/include"
+    PATHS /usr/local/cuda/include)
+if(NOT SUROGATE_TURNS_CUDA_INCLUDE)
+    message(FATAL_ERROR "surogate-turns needs the CUDA runtime headers (cuda_runtime_api.h, crt/host_config.h): "
+                        "install the CUDA toolkit, or pip install nvidia-cuda-runtime nvidia-cuda-crt for "
+                        "PyTorch's CUDA version")
+endif()
+add_library(sinfer_turns STATIC EXCLUDE_FROM_ALL config.cpp weights.cpp mel.cpp encoder.cpp lm.cpp session.cpp
+    graphs.cpp placement.cpp)
 target_include_directories(sinfer_turns PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     "${TURNS_TORCH_ROOT}/include" "${TURNS_TORCH_ROOT}/include/torch/csrc/api/include"
     ${SINFER_JSON_INCLUDE})
+target_include_directories(sinfer_turns PRIVATE ${SUROGATE_TURNS_CUDA_INCLUDE})
 target_link_directories(sinfer_turns PUBLIC "${TURNS_TORCH_ROOT}/lib")
-target_link_libraries(sinfer_turns PUBLIC sinfer_turns_chain torch_cpu c10 ${CMAKE_DL_LIBS})
+target_link_libraries(sinfer_turns PUBLIC sinfer_turns_chain torch_cuda c10_cuda torch_cpu c10 ${CMAKE_DL_LIBS})
 
 add_executable(surogate-turns EXCLUDE_FROM_ALL server.cpp)
 target_include_directories(surogate-turns PRIVATE ${SUROGATE_VENDOR_DIR}/cpp-httplib)

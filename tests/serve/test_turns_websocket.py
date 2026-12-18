@@ -155,30 +155,30 @@ def _stream(connection, pcm: bytes, playing_chunks: set, chunks: int, seed: int)
     return [m for m in messages if m["type"] == "chunk"], [(m["type"], m["at"]) for m in messages if m["type"] != "chunk"]
 
 
-# Server settings of the golden inputs (preroll, soft and hard reset chunks), and step threads:
-# the results must not depend on how many steps run at once. Each server has SLOTS call slots and
-# runs one call per step (--max-batch 1), and the golden calls run SLOTS at a time, so up to SLOTS
-# steps run at once.
+# Server settings of the golden inputs (preroll, soft and hard reset chunks), step threads and
+# CUDA graphs: the results must not depend on how many steps run at once, nor on the graphs. Each
+# server has SLOTS call slots and runs one call per step (--max-batch 1), and the golden calls run
+# SLOTS at a time, so up to SLOTS steps run at once. A preroll of 4 chunks starts each call from
+# the shared start state; one of 0 has none.
 SLOTS = 4
 CONFIGS = {
-    "default": (4, None, None, 4),
-    "preroll0": (0, None, None, 1),
-    "soft40": (4, 40, 50, 3),
-    "soft20": (4, 20, 30, 2),
+    "default": (4, None, None, 4, "on"),
+    "default-eager": (4, None, None, 1, "off"),
+    "preroll0": (0, None, None, 1, "on"),
+    "soft40": (4, 40, 50, 3, "on"),
+    "soft20": (4, 20, 30, 2, "on"),
 }
 
 
-def _config(input_):
-    return next(name for name, (preroll, soft, hard, _) in CONFIGS.items()
-                if (preroll, soft, hard) == (input_["preroll_chunks"], input_["soft_reset_chunks"],
-                                             input_["hard_reset_chunks"]))
+def _settings(input_):
+    return input_["preroll_chunks"], input_["soft_reset_chunks"], input_["hard_reset_chunks"]
 
 
 @pytest.fixture(scope="module", params=list(CONFIGS))
 def server(request, tmp_path_factory):
-    preroll, soft, hard, step_threads = CONFIGS[request.param]
+    preroll, soft, hard, step_threads, graphs = CONFIGS[request.param]
     flags = ["--max-num-seqs", str(SLOTS), "--preroll-chunks", str(preroll), "--step-threads", str(step_threads),
-             "--max-batch", "1"]
+             "--max-batch", "1", "--cuda-graphs", graphs]
     if soft is not None:
         flags += ["--soft-reset-chunks", str(soft), "--hard-reset-chunks", str(hard)]
     instance = Server(tmp_path_factory.mktemp(f"turns-{request.param}"), *flags)
@@ -207,8 +207,9 @@ def test_golden_calls(server):
     model, golden = Path(os.environ["SUROGATE_TURNS_MODEL"]), server.golden
     manifest = json.loads((golden / "manifest.json").read_text())
     calls = []
+    assert ("with CUDA graphs" in server.log.read_text()) == (CONFIGS[server.config][4] == "on")
     for name, input_ in manifest["inputs"].items():
-        if _config(input_) != server.config:
+        if _settings(input_) != CONFIGS[server.config][:3]:
             continue
         pcm = _pcm(model, golden, name, input_["source"])
         for chain in input_["chains"]:
@@ -375,21 +376,23 @@ def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
     return differed + [(name, chain, k) for k in sorted(explained)], ties, moved
 
 
-def test_calls_share_steps(tmp_path):
-    """Calls streamed at once share model steps (--max-batch 8): each keeps its golden tokens and events
-    except at near-ties, and the server's steps held several calls."""
+@pytest.mark.parametrize("step_threads", [1, 2])
+def test_calls_share_steps(tmp_path, step_threads):
+    """Calls streamed at once share model steps (--max-batch 8), on one step thread or two, each with its
+    own CUDA graphs: each call keeps its golden tokens and events except at near-ties, and the server's
+    steps held several calls."""
     model, golden, _ = _paths()
     manifest = json.loads((golden / "manifest.json").read_text())
     calls = []
     for name, input_ in manifest["inputs"].items():
-        if _config(input_) != "default":
+        if _settings(input_) != CONFIGS["default"][:3]:
             continue
         pcm = _pcm(model, golden, name, input_["source"])
         for chain in input_["chains"]:
             rows = [json.loads(line) for line in
                     (golden / "sdpa" / f"{name}__{chain}" / "rows.jsonl").read_text().splitlines()]
             calls.append((name, input_, pcm, chain, rows))
-    server = Server(tmp_path, "--max-num-seqs", "8", "--max-batch", "8", "--step-threads", "1")
+    server = Server(tmp_path, "--max-num-seqs", "8", "--max-batch", "8", "--step-threads", str(step_threads))
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             theta = _theta(model)
@@ -404,7 +407,8 @@ def test_calls_share_steps(tmp_path):
                                  metrics).group(1))
     finally:
         server.stop()
-    print(f"{len(calls)} calls; steps held up to {most} calls, {in_steps / steps:.2f} on average; "
+    print(f"{len(calls)} calls on {step_threads} step threads; steps held up to {most} calls, "
+          f"{in_steps / steps:.2f} on average; "
           f"near-tie chunks that differed: {differed}; {ties} threshold near-ties, {moved} events moved")
     assert most > 1 and in_steps > steps
 
