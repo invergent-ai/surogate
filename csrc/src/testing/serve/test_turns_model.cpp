@@ -431,15 +431,15 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
 }
 
 // A context longer than any golden call's: one call's audio, repeated, to 1,500 chunks (12,032
-// tokens; the hard reset at kMaxChunks and no soft reset), run alone on the one-call path and, as a
-// second copy, in steps of two calls with other audio that starts kLate chunks later, so the two
-// rows hold contexts of other lengths, and the first steps mix a fresh context with a continuing
-// one. The copy takes row 0 and row 1 in turn. Steps of several calls attend through the folded
-// GEMMs, so this holds that path to the one-call path where the cache is long: the contexts must
-// reach the length and reset together, the raw tokens must agree except at near-ties (top-2 gap
-// <= kNearTieGap alone), and the logits and probabilities stay within the streaming bounds. The
-// LM's input does not depend on the raw tokens (only a reset's prefix does), so a near-tie flip
-// leaves both contexts equal.
+// tokens; the hard reset at kMaxChunks and no soft reset, so no reset), run alone on the one-call
+// path and, as a second copy, in steps of two calls with other audio that starts kLate chunks
+// later, so the two rows hold contexts of other lengths, and its first step mixes a fresh context
+// with a continuing one. The copy takes row 0 and row 1 in turn. Steps of several calls attend
+// through the folded GEMMs, so this holds that path to the one-call path where the cache is long:
+// the contexts must reach the length and stay equal, the raw tokens must agree except at near-ties
+// (top-2 gap <= kNearTieGap alone), and the logits and probabilities stay within the streaming
+// bounds. The LM's input does not depend on the raw tokens, so a near-tie flip leaves both contexts
+// equal.
 void long_context(const Model& model, const GoldenCall& g) {
     constexpr int64_t kChunks = 1500, kLate = 40;
     SessionSettings settings = g.settings;
@@ -453,7 +453,7 @@ void long_context(const Model& model, const GoldenCall& g) {
     Session alone(model, settings, alone_state), paired(model, settings, paired_state);
     std::unique_ptr<Session> other;
     std::vector<ChunkOutput> a, b;
-    int differ = 0, near = 0, two = 0, steps = 0;
+    int differ = 0, near = 0, two = 0, steps = 0, mixed = 0;
     bool diverged = false, finite = true;
     double max_logit = 0, max_prob = 0;
     int64_t longest = 0;
@@ -479,6 +479,7 @@ void long_context(const Model& model, const GoldenCall& g) {
             std::vector<StepInput> inputs;
             for (Session* s : due) inputs.push_back(s->begin());
             two += inputs.size() == 2;
+            mixed += inputs.size() == 2 && (inputs[0].state->length == 0) != (inputs[1].state->length == 0);
             const auto outs = model.run_batch(inputs);
             for (std::size_t i = 0; i < due.size(); ++i) {
                 finite = finite && outs[i].finite;
@@ -502,11 +503,13 @@ void long_context(const Model& model, const GoldenCall& g) {
         }
     }
     gate(a.size() == std::size_t(kChunks) && b.size() == a.size() && longest >= kChunks &&
-             two >= kChunks - kLate - 8 && finite && differ == 0 && !diverged && max_logit <= kStreamLogit &&
+             two >= kChunks - kLate - 8 && mixed > 0 && finite && differ == 0 && !diverged &&
+             max_logit <= kStreamLogit &&
              max_prob <= kStreamProb,
          "long context " + g.label + ": " + std::to_string(a.size()) + " chunks, contexts to " +
              std::to_string(longest * kTokensPerChunk) + " tokens, alone and in steps of two calls (" +
-             std::to_string(two) + " of " + std::to_string(steps) + "); raw tokens: " + std::to_string(differ) +
+             std::to_string(two) + " of " + std::to_string(steps) + ", " + std::to_string(mixed) +
+             " mixing fresh and continuing contexts); raw tokens: " + std::to_string(differ) +
              " differ outside near-ties, " + std::to_string(near) + " at near-ties" +
              (diverged ? ", contexts DIVERGED" : "") + "; logits max " + fmt(max_logit) + ", probs max " +
              fmt(max_prob));

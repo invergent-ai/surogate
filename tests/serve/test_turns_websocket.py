@@ -304,10 +304,9 @@ def _theta(model: Path) -> float:
 # shared steps. Every other chunk is exact; no event is added or lost. What differs from the C++
 # test is what the WebSocket shows: the steps depend on timing, so the logit near-ties are found in
 # the golden data rather than listed; the chunk messages carry no aggregated token and no rule
-# fields, so a moved event is matched by its decoded type, and the chunk after a logit near-tie,
-# which may differ only in rule fields, looks exact here.
+# fields, so a moved event's class is the golden aggregated token where the golden data fires it,
+# and the chunk after a logit near-tie, which may differ only in rule fields, looks exact here.
 LOGIT_TIE, THRESHOLD_TIE = 0.25, 0.0541
-EVENT_CLASS = {"taken": NAMES[3], "backchannel": NAMES[4], "eager": NAMES[5], "resumed": NAMES[6], "end": NAMES[7]}
 
 
 def _logit_tie(rows, k):
@@ -362,7 +361,8 @@ def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
         g, o = (want_event.get(t), want_event.get(t + 1)), (got_event.get(t), got_event.get(t + 1))
         if not ((g[0] and not g[1] and o == (None, g[0])) or (not g[0] and g[1] and o == (g[1], None))):
             continue
-        if _event_margin(rows, t, EVENT_CLASS[g[0] or g[1]], theta, eager_theta) <= THRESHOLD_TIE:
+        fired = rows[t if g[0] else t + 1]["aggregated"]
+        if fired in EVENTS and _event_margin(rows, t, fired, theta, eager_theta) <= THRESHOLD_TIE:
             explained.update((t, t + 1))
             moved += 1
     differed = []

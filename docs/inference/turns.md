@@ -377,9 +377,9 @@ which the tests allow:
 No event was added or lost over a call. Run 32 at a time, 8 of 6,000 chunks were logit near-ties that decided
 differently, all the same chunk of one recording, whose two top logits are 0.125 apart; of 116 threshold near-ties,
 3 moved their event by one chunk, all the same eager end of turn, whose score is 0.001 from its threshold. With 7
-calls at a time, none of 878 chunks differed. One call run to 12,000 tokens in steps shared with another had the raw
-tokens of the call run alone at all but one of 1,500 chunks, a logit near-tie. `--max-batch 1` runs each call in
-steps of its own, and keeps it bit-exact.
+calls at a time, none of 878 chunks differed. One call run to about 12,000 tokens in steps shared with another had
+the raw tokens of the call run alone at all but one of 1,500 chunks, a logit near-tie. `--max-batch 1` runs each
+call in steps of its own, and keeps it bit-exact.
 
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its
