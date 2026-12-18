@@ -60,7 +60,8 @@ later ones, and the working memory of the steps is already reserved.
 | `--served-model-name NAME` | model argument | Model ID that `/v1/models` lists and `ready` messages carry |
 | `--api-key KEY` | none | Require `Authorization: Bearer KEY` on every endpoint |
 | `--api-key-file PATH` | none | Read the key from a file, which keeps it off the process's command line |
-| `--max-num-seqs N` | 8 | Concurrent calls, 1 to 256; each holds its context on the GPU from startup |
+| `--max-num-seqs N\|auto` | 8 | Concurrent calls, 1 to 256; each holds its context on the GPU from startup. `auto` starts as many as fit; see [Placement](#placement) |
+| `--gpu-memory-limit-mib N` | whole card | Cap everything the server holds on its GPU; see [Placement](#placement) |
 | `--eager-theta X` | the model's (0.6) | Default threshold of the `eager` event, in (0, 2] |
 | `--end-rule model\|eager` | `model` | Default end rule; see [Two end rules](#two-end-rules) |
 | `--soft-reset-chunks N` | the model's (906) | A quiet context reset is allowed after N chunks; below the hard limit |
@@ -191,9 +192,9 @@ With an API key set, every endpoint needs it.
 
 Each call holds a context slot on the GPU for the whole connection: up to 16,000 tokens of attention cache
 (500 MiB) and 49 MiB of DeltaNet state. All slots are allocated at startup, so `--max-num-seqs` decides the GPU
-memory. The warm-up also reserves each step thread's working memory at the longest context, about 0.4 GB a thread,
-so an accepted call doesn't need more GPU memory later. With 24 slots and 4 step threads, the server uses 23.8 GB of
-an RTX 5090 in all.
+memory. The warm-up also reserves each step thread's working memory at the longest context, about 0.3 GiB a thread,
+so an accepted call doesn't need more GPU memory later. With 24 slots and 4 step threads, the server holds about
+23.3 GiB of an RTX 5090 in all.
 
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. A step
 runs one call's chunk and takes about 27 ms on an RTX 5090, most of it spent by the CPU launching kernels. The
@@ -216,6 +217,99 @@ So one RTX 5090 serves about 20 calls with the default settings. At about 70 ste
 and with more calls the answers fall further and further behind. Set `--max-num-seqs` to the number of calls the
 card keeps up with, so the server refuses the next call with HTTP 429 instead. Each step thread keeps a CPU core
 busy while the server is loaded.
+
+## Placement
+
+Turn detection can have a GPU of its own, or share one with other servers. Its memory needs are:
+
+| Part | GPU memory |
+|---|---|
+| Weights | 7.9 GiB (8,046 MiB) |
+| CUDA context and GPU libraries | about 0.9 GiB |
+| Each step thread's working memory | about 0.3 GiB |
+| Each call slot | about 0.55 GiB (562 MiB) |
+
+The smallest start, with one call slot and one step thread, holds 9.6 GiB (9,842 MiB). The default of 4 step
+threads and 8 calls holds about 14.4 GiB.
+
+Two flags control the memory:
+
+- `--gpu-memory-limit-mib N` caps everything the server holds on its GPU, as it does for the
+  [LLM server](cli.md#sharing-a-gpu): weights, call slots, working memory and the CUDA context, as `nvidia-smi`
+  reports the process. 1024 MiB of the limit stay free for working buffers that grow later. A limit below the
+  weights is refused before they load.
+- `--max-num-seqs auto` starts as many call slots as fit, up to 256: within the limit, or without one, within the
+  device's free memory at startup, again with 1024 MiB left free. A number of calls that doesn't fit is refused,
+  and the message gives the most that fit.
+
+At startup the server prints what it holds, for example:
+
+```
+surogate-turns: holds 12538 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 4 call slots (auto) of 2000 chunks, 4 step threads; ...
+```
+
+The server measures its own usage through NVML, as the LLM server does. Inside a container that hides host
+process IDs, it counts every allocation on the device since it started, plus 512 MiB for the CUDA context, and
+prints a warning. Run such containers with `--pid=host` for an exact figure.
+
+Each step thread keeps a CPU core busy while the server is loaded. Steps also take GPU time: on a shared card they
+compete with the other servers' work, so turn detection serves fewer calls there.
+
+### A GPU of its own
+
+```bash
+surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 20
+```
+
+On an RTX 5090, the GPU's speed limits the calls, not its memory. `auto` would start about 36 slots, but the card
+keeps up with about 20 calls (see [Capacity](#capacity)). Give `--max-num-seqs` the number of calls the card serves
+in time, so the server refuses the next call with HTTP 429 instead of falling behind.
+
+### A GPU shared with speech recognition and synthesis
+
+Start the [speech servers](speech.md) first, then turn detection with a limit or a fixed number of calls, so each
+server keeps the memory it started with. Without either, `auto` takes the memory that is free at startup, and a
+server started later, or one that grows, can run out.
+
+Measured on one RTX 5090 with the Romanian speech recognition server (about 1 GiB) and the
+[text-to-speech](tts.md) server with two workers (2.4 GiB each). Turn detection, with `--max-num-seqs auto` and 4
+step threads, then held 24.3 GiB in 26 slots, and 1.3 GiB of the card stayed free. The speech servers and turn
+detection shared 6 CPU cores. Synthesis was kept busy with two requests at a time, so the GPU was 96 to 98 % busy:
+
+| Calls | Latency, 99th percentile, synthesis busy | Synthesis idle |
+|---:|---:|---:|
+| 4 | 77 ms | 46 ms |
+| 8 | 78 ms | 54 ms |
+| 12 | 110 ms | 58 ms |
+| 16 | 93 ms | 114 ms |
+| 20 | 405 ms | 111 to 129 ms |
+
+So a card shared with busy speech synthesis serves about 16 calls at a 99th percentile under 150 ms, against about
+20 on a card of its own. Set `--max-num-seqs 16` there.
+
+### A GPU shared with an LLM
+
+Give both servers a limit, and keep the sum of the limits below the card's memory less what the driver reserves.
+Processes without a limit can still take memory the others counted on.
+
+```bash
+surogate serve MODEL --device 0 --gpu-memory-limit-mib 17500 ...
+surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --gpu-memory-limit-mib 14000 --max-num-seqs auto
+```
+
+On an RTX 5090, this limit gives turn detection 4 calls with the default 4 step threads, or 5 calls with
+`--step-threads 2`.
+
+The arithmetic for an RTX 5090: the card has 31.8 GiB (32,607 MiB), and about 0.5 GiB of it is reserved, so 31.3
+GiB can be shared. Turn detection needs a limit of at least 10.6 GiB: 9.6 GiB for one call slot and one step thread,
+plus the 1 GiB the limit keeps free. Each further call adds 0.55 GiB, and each further step thread 0.3 GiB. That
+leaves an LLM at most 20.7 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
+weights take about 19 GiB or more therefore leaves no room for turn detection on a 32 GB card, and one with 22 GiB
+of weights, such as a 35B mixture-of-experts model in NVFP4, does not fit beside it at all. Put such a model and
+turn detection on different cards.
+
+The LLM's steps and turn detection's steps take turns on the GPU, so each runs slower than alone. Measure the
+calls you need at the latency you need before you rely on a shared card.
 
 ## Parity with the reference
 

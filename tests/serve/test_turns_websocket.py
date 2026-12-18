@@ -17,6 +17,7 @@ import contextlib
 import json
 import os
 import random
+import re
 import socket
 import subprocess
 import time
@@ -257,3 +258,63 @@ def test_golden_calls(server):
             assert closed.value.rcvd is not None and closed.value.rcvd.code == code
     # The server is still serving after every refused message.
     assert _get(server.base, "/health")[0] == 200
+
+
+def _gpu_used_mib(pid):
+    """The process's GPU memory as nvidia-smi reports it (NVML), or None when it is not listed with a figure."""
+    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True, check=True).stdout
+    for line in out.splitlines():
+        listed, used = (part.strip() for part in line.split(","))
+        if listed.isdigit() and int(listed) == pid:
+            return int(used) if used.isdigit() else None
+    return None
+
+
+def _refusal(*flags):
+    """Runs the server with flags that must not fit; returns its message."""
+    model, _, binary = _paths()
+    run = subprocess.run([binary, str(model), "--device", os.getenv("SUROGATE_TURNS_DEVICE", "0"), *flags],
+                         capture_output=True, text=True, timeout=600)
+    assert run.returncode != 0, run.stderr
+    return run.stderr
+
+
+# A budget that holds the weights, two step threads and a few call slots.
+LIMIT_MIB = int(os.getenv("SUROGATE_TURNS_LIMIT_MIB", "14000"))
+
+
+def test_placement_within_a_memory_limit(tmp_path):
+    """--max-num-seqs auto fits the slots in --gpu-memory-limit-mib; the process stays within it."""
+    server = Server(tmp_path, "--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "auto",
+                    "--step-threads", "2")
+    try:
+        line = next(line for line in server.log.read_text().splitlines() if " holds " in line)
+        held, slots = re.search(r"holds (\d+) MiB .* (\d+) call slots \(auto\)", line).groups()
+        assert 2 <= int(slots) and int(held) + 1024 <= LIMIT_MIB, line
+        # Calls run their steps within the budget too: as many calls as slots, 20 s of speech each.
+        pcm = (server.golden / "inputs" / "ro_call.s16").read_bytes()[: 2 * 16000 * 20]
+
+        def call(_):
+            with server.connect_when_free("?probs=1") as connection:
+                json.loads(connection.recv(timeout=60))
+                for at in range(0, len(pcm), 32000):
+                    connection.send(pcm[at:at + 32000])
+                chunks = 0
+                while chunks < 60:
+                    chunks += json.loads(connection.recv(timeout=120))["type"] == "chunk"
+
+        with ThreadPoolExecutor(max_workers=int(slots)) as pool:
+            list(pool.map(call, range(int(slots))))
+        used = _gpu_used_mib(server.process.pid)
+        assert used is None or used <= LIMIT_MIB, (used, line)
+    finally:
+        server.stop()
+    # An explicit slot count that does not fit is refused, naming the count that would.
+    message = _refusal("--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "64", "--step-threads", "2")
+    most = int(re.search(r"--max-num-seqs 64 does not fit: at most (\d+) call slots fit", message).group(1))
+    assert abs(most - int(slots)) <= 1, message
+    # A limit below the weights is refused before they load.
+    assert "is too small: the weights take" in _refusal("--gpu-memory-limit-mib", "4096")
+    if used is None:
+        pytest.skip("nvidia-smi does not list the server's usage (PID namespace?): its usage under load is unchecked")

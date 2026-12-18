@@ -56,6 +56,8 @@ inline constexpr int kLinKeyHeads = 16;
 inline constexpr int kLinValueHeads = 32;
 inline constexpr int kLinKeyDim = 128;
 inline constexpr int kLinValueDim = 128;
+/// The tied embedding table: only the rows embed() can see are loaded.
+inline constexpr const char* kEmbedTable = "model.language_model.embed_tokens.weight";
 inline constexpr int kConvKernel = 4;
 inline constexpr int kConvDim = 2 * kLinKeyHeads * kLinKeyDim + kLinValueHeads * kLinValueDim;  // 8192
 inline constexpr double kRmsEps = 1e-6;

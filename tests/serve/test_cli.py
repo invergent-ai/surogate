@@ -309,6 +309,9 @@ def test_turn_detection_options_reach_the_server(monkeypatch):
     mode, model, native, reuse, frontend = serve._parse_invocation(args)
     assert (mode, model, reuse, frontend) == ("turns", "fishaudio/realtime1-mini-atd", True, None)
     assert native == args[2:]
+    # Placement: a memory budget, and as many call slots as fit in it.
+    placed = ["--turns", "fishaudio/realtime1-mini-atd", "--gpu-memory-limit-mib", "12288", "--max-num-seqs", "auto"]
+    assert serve._parse_invocation(placed)[2] == placed[2:]
     for flag in ("--lm", "--voice", "--kv-capacity", "--cpu-kernels"):
         with pytest.raises(ValueError):
             serve._parse_invocation(["--turns", "model", flag, "x"])
