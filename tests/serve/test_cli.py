@@ -20,6 +20,7 @@ def test_native_option_inventory(mode):
         "embed": "encoder/options.h",
         "stt": "speech/server.cpp",
         "tts": "tts/server.cpp",
+        "turns": "turns/server.cpp",
     }[mode]
     native = set(re.findall(r'arg == "(-[^\"]+)"', path.read_text())) - {"--help", "-h"}
     assert native == serve._VALUE_OPTIONS[mode] | serve._SWITCH_OPTIONS[mode]
@@ -105,12 +106,20 @@ def test_execution_puts_resolved_model_first(mode, monkeypatch):
     tts = Mock()
     tts.prepare_bundle.return_value.root = Path("/prepared.sinfer")
     monkeypatch.setitem(sys.modules, "surogate.serve.tts.assets", tts)
+    turns = Mock()
+    turns.ensure_turns_weights.return_value = Path("/prepared.sinfer")
+    monkeypatch.setitem(sys.modules, "surogate.serve.turns", turns)
     execute = Mock()
     monkeypatch.setattr(serve.os, "execv", execute)
     serve.maybe_exec_serve()
     identity = ["--served-model-name", "model"] if mode != "generate" else []
     execute.assert_called_once_with("/engine", ["/engine", "/prepared.sinfer", "--device", "1", *identity])
-    prepare = tts.prepare_bundle if mode == "tts" else speech.ensure_speech_weights if mode == "stt" else ingest.ensure_encoder_weights if mode == "embed" else ingest.ensure_engine_weights
+    prepare = {
+        "tts": tts.prepare_bundle,
+        "stt": speech.ensure_speech_weights,
+        "turns": turns.ensure_turns_weights,
+        "embed": ingest.ensure_encoder_weights,
+    }.get(mode, ingest.ensure_engine_weights)
     assert prepare.call_args.args == ("model",)
     assert prepare.call_args.kwargs["reuse_cache"] is False
     if mode == "tts":  # the TTS package is checked for the device it will serve on
@@ -249,7 +258,7 @@ def test_decision_temperature_is_a_server_option():
     assert serve._parse_invocation(["--decision-temperature=2.5", "model"]) == expected
     with pytest.raises(ValueError, match="needs a value"):
         serve._parse_invocation(["model", "--decision-temperature"])
-    for mode in ("generate", "embed", "stt", "tts"):
+    for mode in ("generate", "embed", "stt", "tts", "turns"):
         with pytest.raises(ValueError, match="not supported"):
             serve._parse_invocation([f"--{mode}", "model", "--decision-temperature", "2.5"])
 
@@ -261,7 +270,7 @@ def test_decision_attempts_is_a_server_option():
     assert serve._parse_invocation(["--decision-attempts=5", "model"]) == expected
     with pytest.raises(ValueError, match="needs a value"):
         serve._parse_invocation(["model", "--decision-attempts"])
-    for mode in ("generate", "embed", "stt", "tts"):
+    for mode in ("generate", "embed", "stt", "tts", "turns"):
         with pytest.raises(ValueError, match="not supported"):
             serve._parse_invocation([f"--{mode}", "model", "--decision-attempts", "5"])
 
@@ -290,3 +299,24 @@ def test_invalid_decision_temperature_fails_before_model_load(value):
                             env={**serve.os.environ, "CUDA_VISIBLE_DEVICES": ""})
     assert result.returncode != 0
     assert "invalid decision-temperature" in result.stderr
+
+
+def test_turn_detection_options_reach_the_server(monkeypatch):
+    """--turns prepares the checkpoint and passes the turn policy and limits through as typed."""
+    args = ["--turns", "fishaudio/realtime1-mini-atd", "--device", "7", "--eager-theta", "0.8", "--end-rule", "eager",
+            "--soft-reset-chunks", "906", "--hard-reset-chunks", "2000", "--preroll-chunks", "4",
+            "--max-num-seqs", "10", "--api-key-file", "/run/key", "--port", "9000"]
+    mode, model, native, reuse, frontend = serve._parse_invocation(args)
+    assert (mode, model, reuse, frontend) == ("turns", "fishaudio/realtime1-mini-atd", True, None)
+    assert native == args[2:]
+    # Placement: a memory budget, and as many call slots as fit in it.
+    placed = ["--turns", "fishaudio/realtime1-mini-atd", "--gpu-memory-limit-mib", "12288", "--max-num-seqs", "auto"]
+    assert serve._parse_invocation(placed)[2] == placed[2:]
+    # Steps shared by calls: how many calls a step runs, and how many steps run at once.
+    shared = ["--turns", "fishaudio/realtime1-mini-atd", "--max-batch", "16", "--step-threads", "2"]
+    assert serve._parse_invocation(shared)[2] == shared[2:]
+    for flag in ("--lm", "--voice", "--kv-capacity", "--cpu-kernels"):
+        with pytest.raises(ValueError):
+            serve._parse_invocation(["--turns", "model", flag, "x"])
+    with pytest.raises(ValueError, match="different modes"):
+        serve._parse_invocation(["--turns", "--stt", "model"])

@@ -24,6 +24,12 @@ public:
     struct Options {
         bool streams    = false; ///< the server has realtime streams (STT)
         bool characters = false; ///< the server bills input characters (TTS)
+        /// HELP texts of the stream gauge and the audio counter, for servers other than STT/TTS
+        /// (turn detection); nullptr keeps the STT/TTS wording.
+        const char* streams_help = nullptr;
+        const char* audio_help   = nullptr;
+        /// More series, appended to the output: called with the `model="..."` label.
+        std::function<std::string(const std::string& model_label)> extra;
     };
 
     /// `model` is the served model id, the `model` label of every series.
@@ -92,8 +98,10 @@ public:
         out += "surogate_requests{" + model + ",state=\"running\"} " + std::to_string(running()) + "\n";
         if (options_.streams) {
             help("streams_open", "gauge",
-                 "Open realtime transcription streams, from creation until finished, deleted or "
-                 "expired.");
+                 options_.streams_help != nullptr
+                     ? options_.streams_help
+                     : "Open realtime transcription streams, from creation until finished, deleted or "
+                       "expired.");
             out += "surogate_streams_open{" + model + "} " + std::to_string(streams_.load()) + "\n";
         }
         help("requests_total", "counter", "Finished requests by endpoint and outcome.");
@@ -107,7 +115,9 @@ public:
             }
         }
         help("audio_seconds_total", "counter",
-             options_.streams ? "Seconds of audio transcribed." : "Seconds of audio synthesized.");
+             options_.audio_help != nullptr ? options_.audio_help
+             : options_.streams             ? "Seconds of audio transcribed."
+                                            : "Seconds of audio synthesized.");
         out += "surogate_audio_seconds_total{" + model + "} " +
                decimal(static_cast<double>(audio_microseconds_.load()) / 1e6) + "\n";
         if (options_.characters) {
@@ -115,6 +125,7 @@ public:
             out += "surogate_characters_total{" + model + "} " + std::to_string(characters_.load()) +
                    "\n";
         }
+        if (options_.extra) { out += options_.extra(model); }
         return out;
     }
 

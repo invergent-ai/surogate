@@ -1,0 +1,452 @@
+"""Turn detection over a WebSocket (surogate-turns, Realtime1-Mini-ATD).
+
+Starts real servers on a GPU; skipped unless SUROGATE_TURNS_MODEL names the checkpoint directory
+(with its examples/), SUROGATE_TURNS_GOLDEN the golden data of scripts/serve_turns_reference.py,
+and surogate-turns is built (SUROGATE_TURNS_BIN picks the binary). SUROGATE_TURNS_DEVICE picks
+the CUDA device (default 0).
+
+Every golden call is streamed in random piece sizes. Calls whose agent plays are cut at the chunk
+boundaries, with {"playing": ...} sent before the piece that completes each chunk; the others are
+sent in pieces that may complete several chunks at once. The per-chunk messages (probs=1) and the events must equal the golden
+rows for both chains: the model's own (end=model) and end=eager with eager 0.8. Equality is exact
+for servers that run one call per step (--max-batch 1): run it against golden data made with the
+PyTorch release the server links (docs/inference/turns.md). Both sides round the probabilities to
+5 decimals, as the reference's decode chain reads them. Calls that share steps are held to the
+same tokens and events, except where the golden data is a near-tie.
+"""
+
+import contextlib
+import json
+import os
+import random
+import re
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+import wave
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+websockets_sync = pytest.importorskip("websockets.sync.client")
+from websockets.exceptions import ConnectionClosed, InvalidStatus  # noqa: E402
+
+KEY = "turns-test-key"
+CHUNK_SAMPLES, FIRST_CHUNK_SAMPLES = 5120, 5360  # chunk k is final at 5120 * (k + 1) + 240 samples
+
+
+def _binary():
+    env = os.getenv("SUROGATE_TURNS_BIN")
+    if env and Path(env).is_file():
+        return env
+    try:
+        from surogate.cli.serve import _resolve_binary
+    except ImportError:
+        return None
+    return _resolve_binary("turns")
+
+
+def _paths():
+    model, golden, binary = os.getenv("SUROGATE_TURNS_MODEL"), os.getenv("SUROGATE_TURNS_GOLDEN"), _binary()
+    if not model or not golden or binary is None or not (Path(golden) / "manifest.json").is_file():
+        pytest.skip("set SUROGATE_TURNS_MODEL and SUROGATE_TURNS_GOLDEN, and build surogate-turns")
+    return Path(model), Path(golden), binary
+
+
+def _get(base, path, key=KEY):
+    request = urllib.request.Request(f"http://{base}{path}", headers={"Authorization": f"Bearer {key}"} if key else {})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+
+
+class Server:
+    def __init__(self, tmp, *flags):
+        model, self.golden, binary = _paths()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        key_file = tmp / "key"
+        key_file.write_text(KEY + "\n")
+        key_file.chmod(0o600)
+        self.log = tmp / "turns.log"
+        with self.log.open("w") as output:
+            self.process = subprocess.Popen(
+                [binary, str(model), "--host", "127.0.0.1", "--port", str(port), "--device",
+                 os.getenv("SUROGATE_TURNS_DEVICE", "0"), "--api-key-file", str(key_file), "--threads", "2",
+                 "--served-model-name", "realtime1-mini-atd", *flags],
+                stdout=output, stderr=subprocess.STDOUT)
+        self.base = f"127.0.0.1:{port}"
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            assert self.process.poll() is None, self.log.read_text()
+            try:
+                if _get(self.base, "/health")[0] == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.5)
+        raise AssertionError("surogate-turns did not start:\n" + self.log.read_text())
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait(timeout=60)
+
+    def connect(self, query="", key=KEY):
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        return websockets_sync.connect(f"ws://{self.base}/v1/audio/turns{query}", additional_headers=headers,
+                                       max_size=None, open_timeout=60)
+
+    def connect_when_free(self, query):
+        """A slot is given back once the server has seen the previous call's close: wait for it."""
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                return self.connect(query)
+            except InvalidStatus as refused:
+                if refused.response.status_code != 429 or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
+
+
+def _pcm(model: Path, golden: Path, name: str, source: str) -> bytes:
+    if source.startswith("examples/"):
+        with wave.open(str(model / source)) as audio:
+            assert (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) == (16000, 1, 2)
+            return audio.readframes(audio.getnframes())
+    return (golden / "inputs" / f"{name}.s16").read_bytes()
+
+
+def _stream(connection, pcm: bytes, playing_chunks: set, chunks: int, seed: int):
+    """Sends the call in random pieces; returns the chunk messages and the events.
+
+    A call with `playing` changes is cut at the chunk boundaries, so the state reaches the chunk it
+    belongs to; the others are sent in pieces of up to 2.5 s, which complete several chunks at once.
+    """
+    rng = random.Random(seed)
+    samples, at, chunk, playing = len(pcm) // 2, 0, 0, False
+    cut = bool(playing_chunks)
+    while at < samples:
+        n = min(rng.randint(1, 6000 if cut else 40000), samples - at)
+        boundary = CHUNK_SAMPLES * (chunk + 1) + FIRST_CHUNK_SAMPLES - CHUNK_SAMPLES
+        if cut and at < boundary <= at + n:
+            n = boundary - at  # this piece completes `chunk`
+            wanted = chunk in playing_chunks
+            if wanted != playing:
+                connection.send(json.dumps({"playing": wanted}))
+                playing = wanted
+            chunk += 1
+        connection.send(pcm[2 * at:2 * (at + n)])
+        at += n
+    messages = []
+    while sum(m["type"] == "chunk" for m in messages) < chunks:
+        messages.append(json.loads(connection.recv(timeout=120)))
+    # The last chunk's event follows its chunk message; nothing else may follow.
+    while True:
+        try:
+            messages.append(json.loads(connection.recv(timeout=1)))
+        except TimeoutError:
+            break
+    return [m for m in messages if m["type"] == "chunk"], [(m["type"], m["at"]) for m in messages if m["type"] != "chunk"]
+
+
+# Server settings of the golden inputs (preroll, soft and hard reset chunks), and step threads:
+# the results must not depend on how many steps run at once. Each server has SLOTS call slots and
+# runs one call per step (--max-batch 1), and the golden calls run SLOTS at a time, so up to SLOTS
+# steps run at once.
+SLOTS = 4
+CONFIGS = {
+    "default": (4, None, None, 4),
+    "preroll0": (0, None, None, 1),
+    "soft40": (4, 40, 50, 3),
+    "soft20": (4, 20, 30, 2),
+}
+
+
+def _config(input_):
+    return next(name for name, (preroll, soft, hard, _) in CONFIGS.items()
+                if (preroll, soft, hard) == (input_["preroll_chunks"], input_["soft_reset_chunks"],
+                                             input_["hard_reset_chunks"]))
+
+
+@pytest.fixture(scope="module", params=list(CONFIGS))
+def server(request, tmp_path_factory):
+    preroll, soft, hard, step_threads = CONFIGS[request.param]
+    flags = ["--max-num-seqs", str(SLOTS), "--preroll-chunks", str(preroll), "--step-threads", str(step_threads),
+             "--max-batch", "1"]
+    if soft is not None:
+        flags += ["--soft-reset-chunks", str(soft), "--hard-reset-chunks", str(hard)]
+    instance = Server(tmp_path_factory.mktemp(f"turns-{request.param}"), *flags)
+    instance.config = request.param
+    yield instance
+    instance.stop()
+
+
+def _check_call(server, manifest, name, input_, pcm, chain, rows):
+    query = "?probs=1" if chain == "released" else f"?probs=1&eager={manifest['wrapper_eager_theta']}&end=eager"
+    with server.connect_when_free(query) as connection:
+        ready = json.loads(connection.recv(timeout=60))
+        assert ready["type"] == "ready" and ready["end"] == ("model" if chain == "released" else "eager")
+        chunks, events = _stream(connection, pcm, set(input_["playing_chunks"]), len(rows), seed=len(rows))
+    assert len(chunks) == len(rows), (name, chain)
+    for got, want in zip(chunks, rows):
+        assert got["chunk"] == want["chunk"] and got["at"] == want["at"], (name, chain, got)
+        assert got["raw"] == want["raw"] and got["decoded"] == want["decoded"], (name, chain, got, want)
+        assert got["probs"] == list(want["probs"].values()), (name, chain, got["chunk"])
+        assert got["reset"] == want["reset_reason"], (name, chain, got["chunk"])
+        assert got["playing"] == (want["state"] == "<|asst_playing|>"), (name, chain, got["chunk"])
+    assert events == [(r["event"], r["at"]) for r in rows if r["event"]], (name, chain)
+
+
+def test_golden_calls(server):
+    model, golden = Path(os.environ["SUROGATE_TURNS_MODEL"]), server.golden
+    manifest = json.loads((golden / "manifest.json").read_text())
+    calls = []
+    for name, input_ in manifest["inputs"].items():
+        if _config(input_) != server.config:
+            continue
+        pcm = _pcm(model, golden, name, input_["source"])
+        for chain in input_["chains"]:
+            rows_path = golden / "sdpa" / f"{name}__{chain}" / "rows.jsonl"
+            assert rows_path.is_file(), f"the golden data has no rows for {name}__{chain}"
+            rows = [json.loads(line) for line in rows_path.read_text().splitlines()]
+            calls.append((name, input_, pcm, chain, rows))
+    assert calls
+    # As many calls at a time as the server has slots, so steps of different calls run at once.
+    with ThreadPoolExecutor(max_workers=SLOTS) as pool:
+        for done in [pool.submit(_check_call, server, manifest, *call) for call in calls]:
+            done.result()
+    if server.config != "default":
+        return
+    # Endpoints and protocol errors, on the default server.
+    assert _get(server.base, "/health")[0] == 200
+    assert _get(server.base, "/v1/models", key=None)[0] == 401
+    status, body = _get(server.base, "/v1/models")
+    assert status == 200 and json.loads(body)["data"][0]["id"] == "realtime1-mini-atd"
+    with pytest.raises(InvalidStatus) as refused:
+        server.connect(key=None)
+    assert refused.value.response.status_code == 401
+    for query in ("?eager=abc", "?eager=0", "?end=never", "?probs=2"):
+        with pytest.raises(InvalidStatus) as refused:
+            server.connect(query)
+        assert refused.value.response.status_code == 400, query
+    with contextlib.ExitStack() as stack:
+        for _ in range(SLOTS):
+            connection = stack.enter_context(server.connect_when_free(""))
+            ready = json.loads(connection.recv(timeout=60))
+            assert ready == {"type": "ready", "sample_rate": 16000, "channels": 1, "encoding": "pcm_s16le",
+                             "model": "realtime1-mini-atd", "eager": 0.6, "end": "model"}
+        metrics = _get(server.base, "/metrics")[1]
+        assert f'surogate_streams_open{{model="realtime1-mini-atd"}} {SLOTS}' in metrics
+        with pytest.raises(InvalidStatus) as refused:
+            server.connect()
+        assert refused.value.response.status_code == 429
+    # An eager threshold alone keeps the model's end rule.
+    with server.connect_when_free("?eager=0.7") as connection:
+        ready = json.loads(connection.recv(timeout=60))
+        assert (ready["eager"], ready["end"]) == (0.7, "model")
+    for message, code in ((b"\x00", 1007), ("not json", 1007), (json.dumps({"playing": 1}), 1007),
+                          (b"\x00" * 320002, 1009)):
+        with server.connect_when_free("") as connection:
+            json.loads(connection.recv(timeout=60))
+            connection.send(message)
+            with pytest.raises(ConnectionClosed) as closed:
+                while True:
+                    message_in = json.loads(connection.recv(timeout=60))
+                    assert message_in["type"] == "error"
+            assert closed.value.rcvd is not None and closed.value.rcvd.code == code
+    # The server is still serving after every refused message.
+    assert _get(server.base, "/health")[0] == 200
+
+
+def _gpu_used_mib(pid):
+    """The process's GPU memory as nvidia-smi reports it (NVML), or None when it is not listed with a figure."""
+    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True, check=True).stdout
+    for line in out.splitlines():
+        listed, used = (part.strip() for part in line.split(","))
+        if listed.isdigit() and int(listed) == pid:
+            return int(used) if used.isdigit() else None
+    return None
+
+
+def _refusal(*flags):
+    """Runs the server with flags that must not fit; returns its message."""
+    model, _, binary = _paths()
+    run = subprocess.run([binary, str(model), "--device", os.getenv("SUROGATE_TURNS_DEVICE", "0"), *flags],
+                         capture_output=True, text=True, timeout=600)
+    assert run.returncode != 0, run.stderr
+    return run.stderr
+
+
+NAMES = ["<|background_user_silent|>", "<|background_user_speak|>", "<|background_third_party|>",
+         "<|user_turn_taken|>", "<|user_backchannel|>", "<|user_turn_end_eager|>", "<|user_turn_resumed|>",
+         "<|user_turn_end|>"]
+EVENTS = NAMES[3:]
+
+
+def _theta(model: Path) -> float:
+    """The model's event threshold, as the server reads it from config.json."""
+    config = json.loads((model / "config.json").read_text())
+    return config["turn_detection"].get("decode_defaults", {}).get("theta", 0.6)
+
+
+# Near-tie classes of a call that shares its steps, as the engine's C++ test defines them
+# (test_turns_model.cpp): logit near-ties, where the golden top-2 logit gap is <= 0.25 and the chunk
+# may differ in any token; and threshold near-ties, where the score of an event class is within
+# THRESHOLD_TIE of its threshold, the raw tokens stay unchanged and that event may move by exactly
+# one chunk. THRESHOLD_TIE is the largest probability difference from the call run alone measured in
+# shared steps. Every other chunk is exact; no event is added or lost. What differs from the C++
+# test is what the WebSocket shows: the steps depend on timing, so the logit near-ties are found in
+# the golden data rather than listed; the chunk messages carry no aggregated token and no rule
+# fields, so a moved event's class is the golden aggregated token where the golden data fires it,
+# and the chunk after a logit near-tie, which may differ only in rule fields, looks exact here.
+LOGIT_TIE, THRESHOLD_TIE = 0.25, 0.0541
+
+
+def _logit_tie(rows, k):
+    logits = sorted(rows[k]["logits"].values(), reverse=True)
+    return logits[0] - logits[1] <= LOGIT_TIE
+
+
+def _event_margin(rows, k, event, theta, eager):
+    """How close golden row k's score for an event class comes to its threshold (`eager` for the
+    eager event, else `theta`). The score adds the previous row's probability, except at the first
+    row; after a row with a context reset the aggregator may have forgotten it, so both scores count
+    there."""
+    row, previous = rows[k], rows[k - 1] if k else None
+    after_reset = previous is not None and previous["reset_reason"] is not None
+    p, threshold = row["probs"][event], eager if event == NAMES[5] else theta
+    scores = ([p] if previous is None or after_reset else []) + ([p + previous["probs"][event]] if previous else [])
+    return min(abs(score - threshold) for score in scores)
+
+
+def _score_margin(rows, k, theta, eager):
+    return min(_event_margin(rows, k, event, theta, eager) for event in EVENTS)
+
+
+def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
+    """A call whose steps other calls share: its tokens and events equal the golden ones except in
+    the near-tie classes above. Returns the chunks that differed, the threshold near-ties and the
+    events that moved."""
+    eager = manifest["wrapper_eager_theta"]
+    query = "?probs=1" if chain == "released" else f"?probs=1&eager={eager}&end=eager"
+    with server.connect_when_free(query) as connection:
+        json.loads(connection.recv(timeout=60))
+        chunks, events = _stream(connection, pcm, set(input_["playing_chunks"]), len(rows), seed=len(rows))
+    assert len(chunks) == len(rows), (name, chain)
+    eager_theta = theta if chain == "released" else eager
+    chunk_at = {row["at"]: k for k, row in enumerate(rows)}
+    assert all(at in chunk_at for _, at in events), (name, chain, events)
+    got_event = {chunk_at[at]: kind for kind, at in events}
+    want_event = {k: row["event"] for k, row in enumerate(rows) if row["event"]}
+    same_raw, same = [], []
+    for k, (got, want) in enumerate(zip(chunks, rows)):
+        assert got["chunk"] == want["chunk"] and got["at"] == want["at"], (name, chain, got)
+        assert got["playing"] == (want["state"] == "<|asst_playing|>"), (name, chain, got["chunk"])
+        same_raw.append(got["raw"] == want["raw"] and got["reset"] == want["reset_reason"])
+        same.append(same_raw[k] and got["decoded"] == want["decoded"] and got_event.get(k) == want_event.get(k))
+    explained, ties, moved = set(), 0, 0
+    for t in range(len(rows)):
+        if _score_margin(rows, t, theta, eager_theta) > THRESHOLD_TIE:
+            continue
+        ties += 1
+        if t + 1 >= len(rows) or t in explained or (same[t] and same[t + 1]) or not (same_raw[t] and same_raw[t + 1]):
+            continue
+        g, o = (want_event.get(t), want_event.get(t + 1)), (got_event.get(t), got_event.get(t + 1))
+        if not ((g[0] and not g[1] and o == (None, g[0])) or (not g[0] and g[1] and o == (g[1], None))):
+            continue
+        fired = rows[t if g[0] else t + 1]["aggregated"]
+        if fired in EVENTS and _event_margin(rows, t, fired, theta, eager_theta) <= THRESHOLD_TIE:
+            explained.update((t, t + 1))
+            moved += 1
+    differed = []
+    for k in range(len(rows)):
+        if same[k] or k in explained:
+            continue
+        assert _logit_tie(rows, k), (name, chain, chunks[k], rows[k])
+        differed.append((name, chain, k))
+    assert len(events) == len(want_event), (name, chain, events)
+    return differed + [(name, chain, k) for k in sorted(explained)], ties, moved
+
+
+def test_calls_share_steps(tmp_path):
+    """Calls streamed at once share model steps (--max-batch 8): each keeps its golden tokens and events
+    except at near-ties, and the server's steps held several calls."""
+    model, golden, _ = _paths()
+    manifest = json.loads((golden / "manifest.json").read_text())
+    calls = []
+    for name, input_ in manifest["inputs"].items():
+        if _config(input_) != "default":
+            continue
+        pcm = _pcm(model, golden, name, input_["source"])
+        for chain in input_["chains"]:
+            rows = [json.loads(line) for line in
+                    (golden / "sdpa" / f"{name}__{chain}" / "rows.jsonl").read_text().splitlines()]
+            calls.append((name, input_, pcm, chain, rows))
+    server = Server(tmp_path, "--max-num-seqs", "8", "--max-batch", "8", "--step-threads", "1")
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            theta = _theta(model)
+            results = [done.result() for done in [pool.submit(_check_shared, server, manifest, theta, *call)
+                                                   for call in calls]]
+        differed = [d for result in results for d in result[0]]
+        ties, moved = sum(result[1] for result in results), sum(result[2] for result in results)
+        metrics = _get(server.base, "/metrics")[1]
+        most = int(re.search(r'surogate_turns_step_calls_max\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
+        steps = int(re.search(r'surogate_turns_steps_total\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
+        in_steps = int(re.search(r'surogate_turns_step_calls_total\{model="realtime1-mini-atd"\} (\d+)',
+                                 metrics).group(1))
+    finally:
+        server.stop()
+    print(f"{len(calls)} calls; steps held up to {most} calls, {in_steps / steps:.2f} on average; "
+          f"near-tie chunks that differed: {differed}; {ties} threshold near-ties, {moved} events moved")
+    assert most > 1 and in_steps > steps
+
+
+# A budget that holds the weights, two step threads and a few call slots.
+LIMIT_MIB = int(os.getenv("SUROGATE_TURNS_LIMIT_MIB", "14000"))
+
+
+def test_placement_within_a_memory_limit(tmp_path):
+    """--max-num-seqs auto fits the slots in --gpu-memory-limit-mib; the process stays within it.
+
+    With the default --max-batch 32, fewer slots fit than a step could hold: the server measures the
+    working memory of steps as large as the slots instead, and fits the slots again."""
+    server = Server(tmp_path, "--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "auto")
+    try:
+        line = next(line for line in server.log.read_text().splitlines() if " holds " in line)
+        held, slots, batch = re.search(r"holds (\d+) MiB .* (\d+) call slots \(auto\) .* up to (\d+) calls",
+                                       line).groups()
+        assert 2 <= int(batch) <= int(slots) < 32 and int(held) + 1024 <= LIMIT_MIB, line
+        # Calls run their steps within the budget too: as many calls as slots, 20 s of speech each.
+        pcm = (server.golden / "inputs" / "ro_call.s16").read_bytes()[: 2 * 16000 * 20]
+
+        def call(_):
+            with server.connect_when_free("?probs=1") as connection:
+                json.loads(connection.recv(timeout=60))
+                for at in range(0, len(pcm), 32000):
+                    connection.send(pcm[at:at + 32000])
+                chunks = 0
+                while chunks < 60:
+                    chunks += json.loads(connection.recv(timeout=120))["type"] == "chunk"
+
+        with ThreadPoolExecutor(max_workers=int(slots)) as pool:
+            list(pool.map(call, range(int(slots))))
+        used = _gpu_used_mib(server.process.pid)
+        assert used is None or used <= LIMIT_MIB, (used, line)
+    finally:
+        server.stop()
+    # An explicit slot count that does not fit is refused, naming the count that would.
+    message = _refusal("--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "64", "--max-batch", batch)
+    most = int(re.search(r"--max-num-seqs 64 does not fit: at most (\d+) call slots fit", message).group(1))
+    assert abs(most - int(slots)) <= 1, message
+    # A limit below the weights is refused before they load.
+    assert "is too small: the weights take" in _refusal("--gpu-memory-limit-mib", "4096")
+    if used is None:
+        pytest.skip("nvidia-smi does not list the server's usage (PID namespace?): its usage under load is unchecked")
