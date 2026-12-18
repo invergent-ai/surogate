@@ -103,13 +103,14 @@ serve-tts-build:
 	cmake --build csrc/build-tts --parallel $(PARALLEL_JOBS) --target surogate-tts test_tts_frontend test_tts_input_characters
 
 # Turn-detection-only build: a C++ compiler and the active Python environment's PyTorch,
-# without the CUDA toolkit. serve-turns-test also builds the turn-detection tests and runs
-# them; the golden-data tests skip without SUROGATE_TURNS_GOLDEN (docs/inference/turns.md).
+# without the CUDA toolkit. It also builds surogate-turns-bench, the load test of a running
+# server. serve-turns-test also builds the turn-detection tests and runs them; the golden-data
+# tests skip without SUROGATE_TURNS_GOLDEN (docs/inference/turns.md).
 TURNS_PYTHON ?= $(abspath .venv/bin/python)
 serve-turns-build:
 	cmake -S csrc/src/serve/turns -B csrc/build-turns -G Ninja \
 		-DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE=$(TURNS_PYTHON)
-	cmake --build csrc/build-turns --parallel $(PARALLEL_JOBS) --target surogate-turns
+	cmake --build csrc/build-turns --parallel $(PARALLEL_JOBS) --target surogate-turns surogate-turns-bench
 
 serve-turns-test: serve-turns-build
 	cmake --build csrc/build-turns --parallel $(PARALLEL_JOBS) \

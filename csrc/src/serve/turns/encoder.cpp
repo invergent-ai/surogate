@@ -14,7 +14,7 @@ constexpr int kRopePairs = kEncHeadDim / 2;
 
 // apply_rotary_emb: interleaved pairs in fp32 against the bf16 table, back to the input dtype.
 at::Tensor rotary(const at::Tensor& x, const at::Tensor& freqs) {
-    const at::Tensor xs = x.to(at::kFloat).reshape({1, kEncRows, kEncHeads, kRopePairs, 2});
+    const at::Tensor xs = x.to(at::kFloat).reshape({x.size(0), kEncRows, kEncHeads, kRopePairs, 2});
     const at::Tensor f = freqs.view({1, kEncRows, 1, kRopePairs, 2});
     const at::Tensor x0 = xs.select(-1, 0), x1 = xs.select(-1, 1);
     const at::Tensor f0 = f.select(-1, 0), f1 = f.select(-1, 1);
@@ -79,46 +79,60 @@ Encoder::Encoder(const Checkpoint& ck, const at::Device& device) : device_(devic
 }
 
 at::Tensor Encoder::forward(const at::Tensor& window, EncoderTrace* trace) const {
+    return forward_batch(window.unsqueeze(0), trace).squeeze(0);
+}
+
+at::Tensor Encoder::forward_batch(const at::Tensor& windows, EncoderTrace* trace) const {
     auto keep = [&](const char* name, const at::Tensor& t) {
         if (trace != nullptr) trace->tensors[name] = t.detach().clone();
     };
-    // pack_audio_blocks: [128, 300] -> 3 blocks [3, 1, 128, 100] (a transposed view, as there).
-    const at::Tensor feats = window.to(at::TensorOptions().device(device_).dtype(at::kBFloat16));
-    at::Tensor x = feats.t().reshape({kEncBlocks, kEncBlockFrames, kMels}).transpose(1, 2).unsqueeze(1);
+    // pack_audio_blocks: [128, 300] -> 3 blocks [3, 1, 128, 100] (a transposed view, as there),
+    // the calls' blocks one after the other.
+    const int64_t batch = windows.size(0);
+    const at::Tensor feats = windows.to(at::TensorOptions().device(device_).dtype(at::kBFloat16));
+    at::Tensor x =
+        feats.transpose(1, 2).reshape({batch * kEncBlocks, kEncBlockFrames, kMels}).transpose(1, 2).unsqueeze(1);
     x = at::gelu(at::conv2d(x, conv1_w_, conv1_b_, {2, 2}, {1, 1}));
     x = at::gelu(at::conv2d(x, conv2_w_, conv2_b_, {2, 2}, {1, 1}));
     x = at::conv2d(x, conv3_w_, conv3_b_, {2, 2}, {1, 1});
     keep("enc_conv3_pre_gelu", x);
     x = at::gelu(x);
-    // [3, 480, 16, 13] -> [3, 13, 7680] -> conv_out -> [39, 1280]
+    // [3B, 480, 16, 13] -> [3B, 13, 7680] -> conv_out -> [B, 39, 1280]
     const int64_t f = x.size(2), t = x.size(3);
-    x = x.permute({0, 3, 1, 2}).contiguous().view({kEncBlocks, t, kEncConv * f});
+    x = x.permute({0, 3, 1, 2}).contiguous().view({batch * kEncBlocks, t, kEncConv * f});
     x = at::linear(x, conv_out_w_);
     keep("enc_conv_out", x);
-    return transformer(x.reshape({kEncRows, kEncDim}), 0, trace);
+    return transformer_batch(x.reshape({batch, kEncRows, kEncDim}), 0, trace);
 }
 
 at::Tensor Encoder::transformer(const at::Tensor& rows, int first_layer, EncoderTrace* trace) const {
+    return transformer_batch(rows.unsqueeze(0), first_layer, trace).squeeze(0);
+}
+
+at::Tensor Encoder::transformer_batch(const at::Tensor& calls, int first_layer, EncoderTrace* trace) const {
     auto keep = [&](const char* name, const at::Tensor& t) {
         if (trace != nullptr) trace->tensors[name] = t.detach().clone();
     };
-    at::Tensor h = rows;
+    // The rows of all calls [B * 39, 1280]: the GEMMs and norms see them at once, the attention
+    // one 39-row segment per call.
+    const int64_t batch = calls.size(0);
+    at::Tensor h = calls.reshape({batch * kEncRows, kEncDim});
     const double scale = 1.0 / 8.0;  // head_dim ** -0.5
     for (int i = first_layer; i < kEncLayers; ++i) {
         const Layer& l = layers_[i];
         at::Tensor residual = h;
         at::Tensor a = at::layer_norm(h, {kEncDim}, l.ln1_w, l.ln1_b, kLayerNormEps);
-        at::Tensor q = at::linear(a, l.q_w, l.q_b).reshape({kEncRows, kEncHeads, kEncHeadDim});
-        at::Tensor k = at::linear(a, l.k_w, l.k_b).reshape({kEncRows, kEncHeads, kEncHeadDim});
-        const at::Tensor v = at::linear(a, l.v_w, l.v_b).reshape({kEncRows, kEncHeads, kEncHeadDim});
-        q = rotary(q.unsqueeze(0), freqs_).squeeze(0);
-        k = rotary(k.unsqueeze(0), freqs_).squeeze(0);
-        // One 39-row segment, causal: _sdpa_varlen_attention's is_causal path.
-        at::Tensor o = at::scaled_dot_product_attention(q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
-                                                        v.transpose(0, 1).unsqueeze(0), {}, 0.0, /*is_causal=*/true,
-                                                        scale);
-        o = at::cat({o.squeeze(0).transpose(0, 1)}, 0);
-        o = o.reshape({kEncRows, -1}).contiguous();
+        at::Tensor q = at::linear(a, l.q_w, l.q_b).reshape({batch, kEncRows, kEncHeads, kEncHeadDim});
+        at::Tensor k = at::linear(a, l.k_w, l.k_b).reshape({batch, kEncRows, kEncHeads, kEncHeadDim});
+        const at::Tensor v = at::linear(a, l.v_w, l.v_b).reshape({batch, kEncRows, kEncHeads, kEncHeadDim});
+        q = rotary(q, freqs_);
+        k = rotary(k, freqs_);
+        // One 39-row segment per call, causal: _sdpa_varlen_attention's is_causal path.
+        at::Tensor o = at::scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), {},
+                                                        0.0, /*is_causal=*/true, scale);
+        // The segments' outputs, concatenated in order.
+        o = o.transpose(1, 2).contiguous();
+        o = o.reshape({batch * kEncRows, -1}).contiguous();
         h = at::add(residual, at::linear(o, l.o_w, l.o_b));
         residual = h;
         a = at::layer_norm(h, {kEncDim}, l.ln2_w, l.ln2_b, kLayerNormEps);
@@ -134,7 +148,7 @@ at::Tensor Encoder::transformer(const at::Tensor& rows, int first_layer, Encoder
     keep("enc_ln_post", h);
     h = at::linear(at::gelu(at::linear(h, proj1_w_, proj1_b_)), proj2_w_, proj2_b_);
     keep("enc_out", h);
-    return h;
+    return h.view({batch, kEncRows, kHidden});
 }
 
 }  // namespace sinfer::turns

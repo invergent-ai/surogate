@@ -56,26 +56,47 @@ Model::Model(const std::string& dir, const at::Device& device)
 
 StepOutput Model::run(const at::Tensor& window, const std::array<int64_t, kTokensPerChunk>& ids, LmState& state,
                       StepTrace* trace) const {
-    c10::InferenceMode guard;
-    const at::Tensor rows = encoder_->forward(window, trace != nullptr ? &trace->encoder : nullptr);
-    const at::Tensor embeds = lm_->embed(ids, rows.slice(0, kEncFirstRow, kEncFirstRow + kAudioSlots));
-    if (trace != nullptr) {
-        trace->window = window.clone();
-        trace->embeds = embeds.select(0, 0).clone();
-        trace->ids = ids;
-    }
-    const at::Tensor logits = lm_->step(embeds, state, trace != nullptr ? &trace->lm : nullptr);
-    const at::Tensor probs = at::softmax(logits, 0);
-    const at::Tensor host = at::cat({logits, probs}).to(at::kCPU);  // waits for the step
-    const float* v = host.data_ptr<float>();
-    StepOutput out;
-    for (int i = 0; i < kTurnClasses; ++i) {
-        if (!std::isfinite(v[i])) throw std::runtime_error("turns: non-finite logits");
-        out.logits[i] = v[i];
-        out.probs[i] = round5(double(v[kTurnClasses + i]));
-        if (v[i] > v[out.raw]) out.raw = i;  // the first maximum, as torch.argmax
-    }
+    StepOutput out = run_batch({StepInput{window, ids, &state}}, trace).front();
+    if (!out.finite) throw std::runtime_error("turns: non-finite logits");
     return out;
+}
+
+std::vector<StepOutput> Model::run_batch(const std::vector<StepInput>& inputs, StepTrace* trace) const {
+    c10::InferenceMode guard;
+    const int64_t batch = int64_t(inputs.size());
+    if (batch == 0) return {};
+    std::vector<at::Tensor> windows;
+    std::vector<std::array<int64_t, kTokensPerChunk>> ids;
+    std::vector<LmState*> states;
+    for (const StepInput& in : inputs) {
+        windows.push_back(in.window);
+        ids.push_back(in.ids);
+        states.push_back(in.state);
+    }
+    const at::Tensor stacked = batch == 1 ? windows[0].unsqueeze(0) : at::stack(windows);
+    const at::Tensor rows = encoder_->forward_batch(stacked, trace != nullptr ? &trace->encoder : nullptr);
+    const at::Tensor embeds = lm_->embed(ids, rows.slice(1, kEncFirstRow, kEncFirstRow + kAudioSlots));
+    if (trace != nullptr) {
+        trace->window = windows[0].clone();
+        trace->embeds = embeds.select(0, 0).clone();
+        trace->ids = ids[0];
+    }
+    const at::Tensor logits = lm_->step(embeds, states, trace != nullptr ? &trace->lm : nullptr);  // [B, 8]
+    const at::Tensor probs = at::softmax(logits, 1);
+    const at::Tensor host = at::cat({logits, probs}, 1).to(at::kCPU);  // waits for the step
+    const float* all = host.data_ptr<float>();
+    std::vector<StepOutput> outs(static_cast<std::size_t>(batch));
+    for (int64_t r = 0; r < batch; ++r) {
+        const float* v = all + r * 2 * kTurnClasses;
+        StepOutput& out = outs[std::size_t(r)];
+        for (int i = 0; i < kTurnClasses; ++i) {
+            out.finite = out.finite && std::isfinite(v[i]);
+            out.logits[i] = v[i];
+            out.probs[i] = round5(double(v[kTurnClasses + i]));
+            if (v[i] > v[out.raw]) out.raw = i;  // the first maximum, as torch.argmax
+        }
+    }
+    return outs;
 }
 
 Session::Session(const Model& model, const SessionSettings& settings, LmState& state)
@@ -115,28 +136,61 @@ bool Session::due() const {
 }
 
 std::optional<ChunkOutput> Session::step(StepTrace* trace) {
+    const StepInput input = begin();
+    std::vector<StepOutput> out;
+    try {
+        out = model_.run_batch({input}, trace);
+    } catch (...) {
+        abort();
+        throw;
+    }
+    return finish(out.front());
+}
+
+StepInput Session::begin() {
     if (failed_) throw std::logic_error("turns: the session failed in an earlier step");
+    if (in_step_) throw std::logic_error("turns: the session's previous step has not finished");
     if (!due()) throw std::logic_error("turns: step() without a due chunk");
     try {
-        return run_step(trace);
+        const ModelConfig& c = model_.config();
+        const bool preroll = engine_chunk_ < settings_.preroll_chunks;
+        const bool playing = preroll ? false : due_playing_.front();
+        if (ctx_chunk_ >= settings_.chain.hard_reset_chunks) {
+            throw std::logic_error("turns: context reached the hard reset limit");
+        }
+        StepInput in{mel_.next_window(ctx_start_chunk_ * kChunkFrames),
+                     {next_token_, c.audio_start, c.audio_pad, c.audio_pad, c.audio_pad, c.audio_pad, c.audio_end,
+                      playing ? c.playing : c.idle},
+                     &state_};
+        in_step_ = true;
+        return in;
     } catch (...) {
         failed_ = true;
         throw;
     }
 }
 
-std::optional<ChunkOutput> Session::run_step(StepTrace* trace) {
+void Session::abort() {
+    in_step_ = false;
+    failed_ = true;
+}
+
+std::optional<ChunkOutput> Session::finish(const StepOutput& out) {
+    if (!in_step_) throw std::logic_error("turns: finish() without begin()");
+    in_step_ = false;
+    try {
+        if (!out.finite) throw std::runtime_error("turns: non-finite logits");
+        return complete(out);
+    } catch (...) {
+        failed_ = true;
+        throw;
+    }
+}
+
+std::optional<ChunkOutput> Session::complete(const StepOutput& out) {
     const ModelConfig& c = model_.config();
     const bool preroll = engine_chunk_ < settings_.preroll_chunks;
     const bool playing = preroll ? false : due_playing_.front();
-    if (ctx_chunk_ >= settings_.chain.hard_reset_chunks) {
-        throw std::logic_error("turns: context reached the hard reset limit");
-    }
-    const at::Tensor window = mel_.next_window(ctx_start_chunk_ * kChunkFrames);
-    const std::array<int64_t, kTokensPerChunk> ids = {next_token_, c.audio_start, c.audio_pad, c.audio_pad,
-                                                      c.audio_pad, c.audio_pad, c.audio_end,
-                                                      playing ? c.playing : c.idle};
-    const StepOutput out = model_.run(window, ids, state_, trace);
     next_token_ = c.turn_slot;
     const int64_t engine_chunk = engine_chunk_++;
     const int64_t ctx_chunk = ctx_chunk_++;
