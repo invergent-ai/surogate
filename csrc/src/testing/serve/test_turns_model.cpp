@@ -635,6 +635,8 @@ void preroll_start_check(const Model& model, const GoldenCall& g) {
         for (auto* group : {&with_state.conv, &with_state.rec, &with_state.k, &with_state.v})
             for (at::Tensor& t : *group) t.fill_(1.5);
         Session with(model, other, with_state, start.get()), without(model, other, without_state);
+        // A session that ran or copied nothing yet: a used start would show here.
+        if (with.engine_chunk() != 0 || with_state.length != 0 || !with.preroll_tokens().empty()) return false;
         std::vector<ChunkOutput> x, y;
         std::size_t at = 0;
         for (int64_t chunk = 0; y.size() < kOwnChunks && at < g.pcm.size(); ++chunk) {
@@ -651,15 +653,23 @@ void preroll_start_check(const Model& model, const GoldenCall& g) {
         for (std::size_t k = 0; same && k < x.size(); ++k) same = same_output(x[k], y[k]);
         return same;
     };
+    const auto checked = [&](const SessionSettings& other) {
+        try {
+            return computes_own(other);
+        } catch (const std::exception& e) {
+            std::cerr << "preroll start fallback: " << e.what() << '\n';
+            return false;
+        }
+    };
     bool fallback = true;
     if (preroll + 1 < hard) {
         SessionSettings longer = settings;
         longer.preroll_chunks = int(preroll + 1);
-        fallback = computes_own(longer);
+        fallback = checked(longer);
     }
     SessionSettings other_start = settings;
     other_start.chain.initial_state = settings.chain.initial_state == kSilent ? kSpeak : kSilent;
-    fallback = fallback && computes_own(other_start);
+    fallback = fallback && checked(other_start);
     gate(same_start && b.size() >= kCompared && a.size() == b.size() && differ == 0 && same_after && fallback,
          "preroll start " + g.label + ": " + std::to_string(start->chunks) + " of " + std::to_string(preroll) +
              " preroll chunks from the start state; slot state " + (same_start ? "equal" : "DIFFERS") +

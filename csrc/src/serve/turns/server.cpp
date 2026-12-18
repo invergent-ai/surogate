@@ -590,13 +590,20 @@ int main(int argc, char** argv) {
                model = std::make_unique<Model>(model_dir, device);
                at::accelerator::emptyCache();
                loaded = memory->sample();
-               // The calls' shared start: the preroll's silent chunks, once. What it holds, and the
-               // GPU libraries its steps set up, count as working memory, as the first warm-up's do.
+               // The calls' shared start: the preroll's silent chunks, once. Its state is held as the
+               // weights are; the GPU libraries its steps set up count as working memory, as the
+               // first warm-up's do.
                preroll = Session::preroll_start(*model, defaults);
                at::accelerator::emptyCache();
+               std::size_t start_bytes = 0;  // none with fewer than two preroll chunks
+               if (preroll != nullptr)
+                   for (const auto* group : {&preroll->state.conv, &preroll->state.rec, &preroll->state.k, &preroll->state.v})
+                       for (const at::Tensor& t : *group) start_bytes += t.nbytes();
+               loaded.held += start_bytes;
+               loaded.free -= std::min(loaded.free, start_bytes);
                if (budget_free(loaded.free, loaded.held, memory_limit) < kPlacementMargin)
-                   throw std::invalid_argument("the weights and the CUDA context hold " + mib(loaded.held) +
-                                               ", which leaves less than 1024 MiB free " + within);
+                   throw std::invalid_argument("the weights, the CUDA context and the calls' start hold " +
+                                               mib(loaded.held) + ", which leaves less than 1024 MiB free " + within);
                pool = new_pool(1);
                pool->shared_rows = true;
                scratch = pool_bytes(1, capacity);

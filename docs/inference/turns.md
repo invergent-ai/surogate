@@ -281,7 +281,7 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 |---|---|
 | Weights | 7.9 GiB (8,046 MiB) |
 | CUDA context and GPU libraries | about 0.9 GiB |
-| Each step thread's working memory | about 0.3 to 0.5 GiB for steps of up to 8 calls, 1.5 GiB for 32 |
+| Each step thread's working memory | about 0.3 to 0.4 GiB for steps of up to 8 calls, 1.5 GiB for 32 |
 | Each call slot | about 0.55 GiB (550 MiB) |
 
 The smallest start, with one call slot and one step thread, holds 9.7 GiB (9,904 MiB). The defaults, 8 calls in
@@ -306,7 +306,7 @@ then hold at most that many calls; the startup line gives the size.
 At startup the server prints what it holds, for example:
 
 ```
-surogate-turns: holds 12568 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of 2000 chunks, 1 step threads of up to 5 calls (about 336 MiB of working memory, with CUDA graphs); ...
+surogate-turns: holds 12568 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of 2000 chunks, 1 step threads of up to 5 calls (about 286 MiB of working memory, with CUDA graphs); ...
 ```
 
 The server measures its own usage through NVML, as the LLM server does. Inside a container that hides host
