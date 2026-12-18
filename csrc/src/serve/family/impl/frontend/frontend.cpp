@@ -8,6 +8,8 @@
 #include "family/impl/frontend/inkling_render.h"
 #include "family/impl/frontend/inkling_vision.h"
 #include "family/impl/frontend/media_cache.h"
+#include "family/impl/frontend/mistral_render.h"
+#include "family/impl/frontend/pixtral_vision.h"
 #include "family/impl/frontend/processor.h"
 #include "family/impl/frontend/qwen4_render.h"
 #include "family/impl/frontend/test_access.h"
@@ -424,6 +426,23 @@ std::optional<fi::inkling::SpecialTokens> inkling_tokens(const fi::Tokenizer& to
     try {
         return fi::inkling::SpecialTokens::resolve(
             [&](std::string_view spelling) { return tokenizer.token_id(spelling); });
+    } catch (const std::invalid_argument&) { return std::nullopt; }
+}
+
+/// Mistral's (tekken v11+) control tokens, when the vocabulary spells each protocol marker as one special token. Such a
+/// checkpoint (NemoChonk-Nano) ships no chat template: mistral_common writes the prompt token by token from the request,
+/// and so does this frontend (mistral_render.h).
+std::optional<fi::mistral::SpecialTokens> mistral_tokens(const fi::Tokenizer& tokenizer) {
+    for (const std::string_view marker : fi::mistral::kProtocolMarkers) {
+        const std::optional<int> id = tokenizer.token_id(marker);
+        if (!id || !tokenizer.is_special_token(*id)) { return std::nullopt; }
+    }
+    try {
+        return fi::mistral::SpecialTokens::resolve([&](std::string_view spelling) -> std::optional<int> {
+            const std::optional<int> id = tokenizer.token_id(spelling);
+            if (!id || !tokenizer.is_special_token(*id)) { return std::nullopt; }
+            return id;
+        });
     } catch (const std::invalid_argument&) { return std::nullopt; }
 }
 
@@ -1211,6 +1230,17 @@ public:
             reasoning.close        = "<|end_message|>";
             reasoning.model_opens  = true;
         }
+        // Mistral (no template, its own control tokens): the model opens its thought itself, `[THINK]...[/THINK]`,
+        // and both markers are special tokens (kept in the decoded stream by marker_tokens below).
+        if (!inkling && !has_chat_template && options.chat_template_override.empty()) {
+            mistral = mistral_tokens(*tokenizer);
+        }
+        if (mistral) {
+            reasoning.muse_glimmer = false;
+            reasoning.open         = "[THINK]";
+            reasoning.close        = "[/THINK]";
+            reasoning.model_opens  = true;
+        }
         reasoning.marker_tokens = special_marker_tokens(*tokenizer, reasoning);
         if (const char* probe = std::getenv("SUROGATE_SERVE_TRACE_REASONING"); probe != nullptr) {
             std::fprintf(stderr,
@@ -1259,6 +1289,20 @@ public:
             capabilities.enable_thinking     = true;
             capabilities.thinking_by_default = true;
         }
+        if (mistral) {
+            // mistral_common's request model is the renderer's business (mistral_render.h): efforts low / high / max,
+            // default high (the checkpoint's model_settings_builder); there is no switch that turns thinking off, so a
+            // request for thinking off is refused (reasoning_turn). The prompt never ends inside a thought: the model
+            // opens it. Completed turns' reasoning renders whenever the client sends it back.
+            capabilities                              = PromptCapabilities{};
+            capabilities.enable_thinking              = false;
+            capabilities.reasoning_turn               = true;
+            capabilities.thinking_by_default          = true;
+            capabilities.preserve_thinking_by_default = true;
+            capabilities.mistral_tool_calls           = true;
+            capabilities.reasoning_effort             = ReasoningEffortCapabilities{
+                .low = true, .high = true, .max = true, .default_effort = ReasoningEffort::High};
+        }
         capabilities.gemma4_tool_calls = spells_gemma4_tool_calls(*tokenizer);
         capabilities.qwen3_coder_tool_calls =
             chat_template.rendered_by_tokenizer() && spells_qwen3_coder_tool_calls(*tokenizer) &&
@@ -1283,8 +1327,9 @@ public:
         // How a message's text parts reach the template. Qwen's templates -- and the hand-written
         // reproductions of them -- iterate the parts and write them back to back, which is what
         // vLLM (content format "openai") and transformers render; an artifact's own template is
-        // asked. The Gemma and LFM2 processors build their own turns and keep the newline join.
-        if (!chat_template.rendered_by_tokenizer()) {
+        // asked. The Gemma and LFM2 processors build their own turns and keep the newline join. Mistral's renderer
+        // reads the parts as written: mistral_common (V15) joins a message's text chunks with nothing.
+        if (!chat_template.rendered_by_tokenizer() || mistral) {
             capabilities.concatenates_text_parts = true;
         } else if (!processor.lfm2_vl && !(processor.gemma.version || processor.gemma.muse_glimmer)) {
             constexpr auto part_a = "surogate_text_part_probe_a";
@@ -1724,6 +1769,350 @@ public:
         return out;
     }
 
+    /// A Mistral prompt (PromptCapabilities::mistral_tool_calls): mistral_common's ids.
+    struct MistralPrompt {
+        std::vector<int> ids;
+        /// Unicode code points of the conversation's text (PromptSummary::prompt_characters), approximately: the
+        /// rendered messages' content and reasoning.
+        std::uint64_t characters = 0;
+        std::optional<RewriteCheckpointSpec> rewrite_checkpoint;
+        /// With images (vision on): one item per image in body order, each with one token span per row of its [IMG]
+        /// tokens, and its payload (pixtral_vision.h). Empty when prepared for a count.
+        std::vector<fi::VisionItem> items;
+        std::vector<std::shared_ptr<const PreparedMediaPayload>> payloads;
+        fi::MediaCacheRequestStats cache;
+        std::size_t media_bytes     = 0;
+        std::uint64_t vision_tokens = 0;  // [IMG] tokens
+        std::uint64_t raw_patches   = 0;  // 14 px patches: 4 per [IMG] token
+        std::size_t patch_bytes     = 0;
+        double media_seconds        = 0.0;
+    };
+
+    [[nodiscard]] fi::mistral::EncodeOptions mistral_encode_options(const PromptOptions& options) const {
+        fi::mistral::EncodeOptions out;
+        out.add_generation_prompt = options.add_generation_prompt;
+        if (options.reasoning_effort) {
+            out.reasoning_effort = std::string(reasoning_effort_name(*options.reasoning_effort));
+        }
+        return out;
+    }
+
+    [[nodiscard]] std::vector<int> mistral_ids(const fi::inkling::PyValue& messages, const fi::inkling::PyValue* tools,
+                                               const fi::mistral::EncodeOptions& encode_options,
+                                               std::span<const fi::mistral::ImageGrid> image_grids = {},
+                                               std::vector<std::size_t>* image_order = nullptr) const {
+        return fi::mistral::render_chat(
+            messages, tools, encode_options,
+            [this](std::string_view text) {
+                return tokenizer->encode(text, {.parse_added_tokens = false, .add_bos = false});
+            },
+            *mistral, image_grids, image_order);
+    }
+
+    /// The parsed messages and tools of a request with images, as the chat-completions body carries them: every
+    /// message as structured_chat_messages writes it, a message with media with its parts as a content list -- text
+    /// parts and image_url parts in order -- so mistral_common's chunk rules (no join between a message's text parts,
+    /// an image kept in place, image first after text) apply. The image parts carry no URL: the renderer numbers them
+    /// in body order, the order of `input.messages`' media parts.
+    [[nodiscard]] std::pair<fi::inkling::PyValue, std::optional<fi::inkling::PyValue>>
+    mistral_media_conversation(const PromptInput& input) const {
+        using fi::inkling::PyValue;
+        std::vector<ChatMessage> text_only;
+        text_only.reserve(input.messages.size());
+        for (const ChatMessage& message : input.messages) {
+            ChatMessage copy;
+            copy.role                  = message.role;
+            copy.reasoning_content     = message.reasoning_content;
+            copy.tool_calls            = message.tool_calls;
+            copy.tool_call_id          = message.tool_call_id;
+            copy.has_reasoning_content = message.has_reasoning_content;
+            for (const MessagePart& part : message.parts) {
+                if (part.kind == MessagePartKind::Text) { copy.parts.push_back(part); }
+            }
+            text_only.push_back(std::move(copy));
+        }
+        // developer_as_sent: one structured message per parsed one (no system consolidation), so indices line up.
+        nlohmann::ordered_json structured = structured_chat_messages(convert_messages(std::move(text_only)),
+                                                                     /*developer_as_sent=*/true);
+        for (std::size_t i = 0; i < input.messages.size() && i < structured.size(); ++i) {
+            const ChatMessage& message = input.messages[i];
+            if (std::none_of(message.parts.begin(), message.parts.end(),
+                             [](const MessagePart& part) { return part.kind == MessagePartKind::Media; })) {
+                continue;
+            }
+            nlohmann::ordered_json parts = nlohmann::ordered_json::array();
+            for (const MessagePart& part : message.parts) {
+                if (part.kind == MessagePartKind::Text) {
+                    parts.push_back({{"type", "text"}, {"text", part.text}});
+                } else {
+                    parts.push_back({{"type", "image_url"}, {"image_url", {{"url", ""}}}});
+                }
+            }
+            structured[i]["content"] = std::move(parts);
+        }
+        PyValue conversation = fi::inkling::py_json_loads(structured.dump());
+        std::optional<PyValue> tools;
+        if (!input.options.tool_jsons.empty()) {
+            PyValue list = PyValue::array();
+            for (const std::string& tool : input.options.tool_jsons) {
+                list.items.push_back(fi::inkling::py_json_loads(tool));
+            }
+            tools = std::move(list);
+        }
+        return {std::move(conversation), std::move(tools)};
+    }
+
+    /// The Mistral prompt, token-exact to mistral_common (mistral_render.h): from the chat-completions body when the
+    /// serving layer hands one over, otherwise from the parsed messages and tools. Throws std::invalid_argument
+    /// (mistral::RequestError) where mistral_common or vLLM refuses the request.
+    ///
+    /// Images (vision on), as vLLM serves them with mistral_common: the prompt's [IMG] grid of each image comes from
+    /// mistral_common's own decode of the URL (Image.open: the stored size, no EXIF rotation), the pixels and the grid
+    /// vLLM looks for from vLLM's decode (ImageMediaIO: EXIF transposed, transparency on white;
+    /// inkling::decode_image Served); vLLM finds image k's tokens in the prompt by its own grid
+    /// (mistral::find_image_placeholders) and refuses the request when they are not all there. Each image is resized
+    /// and normalised as mistral_common's ImageEncoder does (pixtral_vision.h) on the media cache's workers.
+    /// `with_media` false (a count): the ids only, nothing decoded.
+    [[nodiscard]] MistralPrompt prepare_mistral(const PromptInput& input, const PreparationControl& control,
+                                                bool with_media = true) const {
+        using fi::inkling::PyValue;
+        const PromptOptions& options = input.options;
+        // The images, in body order (message by message, part by part): the order vLLM's chat parser loads them in.
+        std::vector<const OwnedMedia*> images;
+        if (options.raw_chat_request) {
+            for (const OwnedMedia& media : input.raw_chat_media) { images.push_back(&media); }
+        } else {
+            for (const ChatMessage& message : input.messages) {
+                for (const MessagePart& part : message.parts) {
+                    if (part.kind == MessagePartKind::Text) { continue; }
+                    if (part.media.kind != MediaKind::Image) {
+                        throw std::invalid_argument("video is not supported for this model");
+                    }
+                    images.push_back(&part.media);
+                }
+            }
+        }
+        if (!images.empty()) {
+            if (!vision_enabled || !media_cache) { throw std::invalid_argument("Vision is disabled for this Engine"); }
+            if (!mistral->has_image_tokens()) {
+                throw std::invalid_argument("images are not supported for this model");
+            }
+            // vLLM's chat parser: --limit-mm-per-prompt.
+            if (images.size() > inkling_image_limit) {
+                throw fi::inkling::RequestError(fi::inkling::image_count_message(inkling_image_limit));
+            }
+        }
+        const auto [messages, tools] =
+            images.empty() || options.raw_chat_request ? qwen4_conversation(input) : mistral_media_conversation(input);
+        const fi::mistral::EncodeOptions encode_options = mistral_encode_options(options);
+
+        // 1. The sizes, from the headers: vLLM's refusals before any decode (pixel limit, unreadable image), the grid
+        //    the prompt is rendered with (mistral_common: the stored size) and the one vLLM looks for (its EXIF
+        //    transposed size).
+        const auto started = Clock::now();
+        std::vector<fi::mistral::ImageGrid> rendered_grids, served_grids;
+        std::vector<fi::Sha256Digest> digests;
+        rendered_grids.reserve(images.size());
+        served_grids.reserve(images.size());
+        digests.reserve(images.size());
+        for (const OwnedMedia* media : images) {
+            fi::check_preparation_control(control);
+            const fi::inkling::ImageProbe probe = fi::inkling::probe_image(media->bytes, fi::inkling::DecodePath::Served);
+            const media::decode::PilHeader stored =
+                media::decode::probe_image_pil(media->bytes, {.append_jpeg_eoi = false, .exif_transpose = false});
+            const fi::pixtral::TokenGrid rendered = fi::pixtral::image_to_num_tokens(stored.width, stored.height);
+            const fi::pixtral::TokenGrid served   = fi::pixtral::image_to_num_tokens(probe.width, probe.height);
+            rendered_grids.push_back({rendered.width_tokens, rendered.height_tokens});
+            served_grids.push_back({served.width_tokens, served.height_tokens});
+            if (with_media) {
+                digests.push_back(fi::sha256(media->bytes, [&control] { fi::check_preparation_control(control); }));
+            }
+        }
+
+        // 2. The prompt (mistral_common), then where vLLM finds each image in it.
+        MistralPrompt out;
+        out.media_seconds = images.empty() ? 0.0 : std::chrono::duration<double>(Clock::now() - started).count();
+        std::vector<std::size_t> order;
+        out.ids = mistral_ids(messages, tools ? &*tools : nullptr, encode_options, rendered_grids, &order);
+        if (order.size() != images.size()) {
+            throw std::invalid_argument("the request's images were not acquired: " + std::to_string(order.size()) +
+                                        " image parts, " + std::to_string(images.size()) + " images");
+        }
+        const std::vector<std::size_t> starts = fi::mistral::find_image_placeholders(out.ids, served_grids, *mistral);
+        if (messages.is_array()) {
+            for (const PyValue& message : messages.items) {
+                if (!message.is_object()) { continue; }
+                for (const char* key : {"content", "reasoning_content"}) {
+                    const PyValue* value = message.find(key);
+                    if (value == nullptr) { continue; }
+                    if (value->is_string()) { out.characters += utf8_code_points(value->text); }
+                    if (!value->is_array()) { continue; }
+                    for (const PyValue& part : value->items) {
+                        const PyValue* text = part.is_object() ? part.find("text") : nullptr;
+                        if (text != nullptr && text->is_string()) { out.characters += utf8_code_points(text->text); }
+                    }
+                }
+            }
+        }
+
+        // 3. vLLM's per-image limit (the encoder cache: an image's [IMG] tokens), then this engine's per-prompt Vision
+        //    budget, the bound every processor enforces and the media cache's live bytes are sized for (a Pixtral
+        //    token's payload, 4 x 588 bf16, is below a Qwen token's).
+        std::uint64_t planned = 0;
+        for (const fi::mistral::ImageGrid& grid : served_grids) {
+            const std::uint64_t tokens =
+                static_cast<std::uint64_t>(grid.width_tokens) * static_cast<std::uint64_t>(grid.height_tokens);
+            if (tokens > inkling_max_image_tokens) {
+                throw fi::inkling::RequestError(fi::inkling::image_too_large_message(tokens, inkling_max_image_tokens));
+            }
+            planned += tokens;
+        }
+        if (planned > processor.max_vision_tokens) {
+            throw fi::ProcessorError(fi::ProcessorErrorKind::BudgetExceeded, "vision tokens exceed processor budget");
+        }
+        out.vision_tokens = planned;
+        out.raw_patches   = planned * fi::pixtral::kPatchesPerToken;
+
+        // 4. Decode and payload for every image at once on the media cache's workers (single-flight by content), as
+        //    the Inkling path does: a failure stops the others and waits for them before it is thrown.
+        if (with_media && !images.empty()) {
+            const auto decoding = Clock::now();
+            fi::MediaPreparationPermit permit = media_cache->acquire_request(control);
+            std::atomic<bool> stop{false};
+            const PreparationControl worker_control{
+                .deadline     = control.deadline,
+                .cancellation = CancellationView([&stop] { return stop.load(std::memory_order_relaxed); }),
+                .prefix_cache_scope = control.prefix_cache_scope,
+            };
+            const media::decode::Policy policy{
+                .max_bytes                = processor.max_encoded_media_bytes,
+                .max_decoded_pixels       = processor.max_decoded_pixels,
+                .max_decoded_video_pixels = processor.max_decoded_video_pixels,
+                .checkpoint               = [&worker_control] { fi::check_preparation_control(worker_control); },
+            };
+            std::vector<fi::PendingMedia> pending;
+            pending.reserve(images.size());
+            std::exception_ptr failure;
+            for (std::size_t k = 0; k < images.size(); ++k) {
+                const std::span<const std::uint8_t> bytes = images[k]->bytes;
+                const fi::Sha256Digest digest             = digests[k];
+                const fi::mistral::ImageGrid expected     = served_grids[k];
+                try {
+                    pending.push_back(media_cache->begin_prepare(
+                        fi::MediaCacheKey{.digest = digest, .modality = fi::Modality::Image}, worker_control,
+                        [this, bytes, digest, expected, &policy, &worker_control]() {
+                            const fi::inkling::DecodedImage image =
+                                fi::inkling::decode_image(bytes, policy, fi::inkling::DecodePath::Served);
+                            const fi::pixtral::TokenGrid grid = fi::pixtral::image_to_num_tokens(image.width, image.height);
+                            if (grid.width_tokens != expected.width_tokens || grid.height_tokens != expected.height_tokens) {
+                                // The prompt was rendered from the header's size.
+                                throw std::invalid_argument("Failed to load image: its pixels are " +
+                                                            std::to_string(image.width) + "x" +
+                                                            std::to_string(image.height) +
+                                                            ", not the size its header states");
+                            }
+                            auto payload = media_cache->allocate_payload(
+                                static_cast<std::size_t>(grid.patches()) * fi::pixtral::kPatchFeatures, worker_control);
+                            fi::pixtral::write_patches_merge(image.rgb, image.width, image.height, grid,
+                                                             payload->mutable_span());
+                            fi::VisionItem item;
+                            item.modality = fi::Modality::Image;
+                            // In 14 px patches, as every Vision item's grid: 2 x 2 of them per [IMG] token.
+                            item.grid = {1, grid.height_tokens * fi::pixtral::kMergeSize,
+                                         grid.width_tokens * fi::pixtral::kMergeSize};
+                            item.patch_count    = static_cast<std::size_t>(grid.patches());
+                            item.content_digest = digest;
+                            return fi::PreparedMedia{std::move(item), std::move(payload)};
+                        }));
+                } catch (...) {
+                    failure = std::current_exception();
+                    stop.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            std::size_t patch_cursor = 0;
+            for (std::size_t k = 0; k < pending.size(); ++k) {
+                fi::PendingMedia& flight = pending[k];
+                fi::PreparedMedia prepared;
+                try {
+                    prepared = media_cache->await(flight, failure ? PreparationControl{} : control, out.cache);
+                } catch (...) {
+                    if (!failure) {
+                        failure = std::current_exception();
+                        stop.store(true, std::memory_order_relaxed);
+                    }
+                    // The builder borrows this frame: wait for it to stop before leaving.
+                    fi::MediaCacheRequestStats discarded;
+                    try {
+                        (void)media_cache->await(flight, {}, discarded);
+                    } catch (...) {}
+                    continue;
+                }
+                if (failure) { continue; }
+                fi::VisionItem item = prepared.item;
+                item.patch_begin    = patch_cursor;
+                patch_cursor += item.patch_count;
+                // One span per row of [IMG] tokens (the row's [IMG_BREAK] / the last [IMG_END] carry no embedding),
+                // where vLLM found this image.
+                const fi::mistral::ImageGrid& grid = served_grids[k];
+                item.token_spans.clear();
+                for (int row = 0; row < grid.height_tokens; ++row) {
+                    item.token_spans.push_back(fi::TokenSpan{
+                        starts[k] + static_cast<std::size_t>(row) * static_cast<std::size_t>(grid.width_tokens + 1),
+                        static_cast<std::size_t>(grid.width_tokens)});
+                }
+                out.patch_bytes += prepared.payload->patch_elements * sizeof(std::uint16_t);
+                out.media_bytes += images[k]->bytes.size();
+                out.items.push_back(std::move(item));
+                out.payloads.push_back(std::move(prepared.payload));
+            }
+            if (failure) {
+                try {
+                    std::rethrow_exception(failure);
+                } catch (const media::decode::Error& error) {
+                    // A decode budget (pixels, bytes) is the client's: the same refusal as the other processors'.
+                    throw fi::ProcessorError(fi::ProcessorErrorKind::BudgetExceeded, error.what());
+                }
+            }
+            permit.reset();
+            out.media_seconds += std::chrono::duration<double>(Clock::now() - decoding).count();
+        }
+
+        if (options.add_generation_prompt && !out.ids.empty()) {
+            // As the Qwen4 path: the prompt's end is where the reply is replayed from (a completed turn renders as
+            // the model wrote it, `[THINK]...[/THINK]answer</s>`); without preserved reasoning the next turn shares
+            // the prompt up to where it re-renders this turn.
+            std::uint32_t frontier = static_cast<std::uint32_t>(out.ids.size());
+            RewriteCheckpointKind kind = RewriteCheckpointKind::ResponseReplay;
+            if (!options.preserve_thinking) {
+                frontier = 0;
+                kind     = RewriteCheckpointKind::TurnClosure;
+                try {
+                    PyValue next = messages;
+                    const auto message = [](const char* role, const char* content) {
+                        PyValue m = PyValue::object();
+                        m.set("role", PyValue::from_string(role));
+                        m.set("content", PyValue::from_string(content));
+                        return m;
+                    };
+                    PyValue reply = message("assistant", "cache boundary answer");
+                    reply.set("reasoning_content", PyValue::from_string("cache boundary reasoning"));
+                    next.items.push_back(std::move(reply));
+                    next.items.push_back(message("user", "cache boundary next question"));
+                    const std::vector<int> future =
+                        mistral_ids(next, tools ? &*tools : nullptr, encode_options, rendered_grids);
+                    frontier = static_cast<std::uint32_t>(
+                        std::mismatch(out.ids.begin(), out.ids.end(), future.begin(), future.end()).first -
+                        out.ids.begin());
+                } catch (const std::exception&) {
+                    // A conversation the hypothetical turn cannot extend still renders; it just leaves no boundary.
+                }
+            }
+            if (frontier > 0) { out.rewrite_checkpoint = RewriteCheckpointSpec{.kind = kind, .frontier = frontier}; }
+        }
+        return out;
+    }
+
     /// Renders the conversation with whichever renderer this checkpoint's template
     /// belongs to. Both prepare() and count_tokens() come through here: rendering in
     /// two places is how counting a prompt came to throw for every artifact whose
@@ -1806,6 +2195,8 @@ public:
     std::optional<fi::inkling::SpecialTokens> inkling;
     /// Qwen4: prompts come from the checkpoint encoder's port (PromptCapabilities::qwen4_native_chat).
     bool qwen4_native = false;
+    /// Mistral (tekken v11+, no template): the control tokens; prompts come from mistral_render.h.
+    std::optional<fi::mistral::SpecialTokens> mistral;
     bool vision_enabled = true;
     /// Inkling-2 (vision): vLLM's per-prompt image count, 0 when vision is off (vLLM at image limit 0), and the
     /// per-image token cap.
@@ -2266,6 +2657,53 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.prepare.seconds     = std::chrono::duration<double>(Clock::now() - start).count();
         return PreparedPrompt(std::move(prepared));
     }
+    if (impl_->mistral) {
+        auto prepared              = std::make_unique<PreparedPromptData>();
+        PreparedPromptData& result = *prepared;
+        result.uses_chat_template  = true;
+        Impl::MistralPrompt mistral;
+        try {
+            mistral = impl_->prepare_mistral(input, control);
+        } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+        result.prepare.tokenize_seconds =
+            std::chrono::duration<double>(Clock::now() - start).count() - mistral.media_seconds;
+        fi::check_preparation_control(control, "tokenization");
+        result.prompt_characters           = mistral.characters;
+        result.token_ids.assign(mistral.ids.begin(), mistral.ids.end());
+        result.identity.rewrite_checkpoint = mistral.rewrite_checkpoint;
+        // Plain 1-D positions on all three axes (the decoder has no M-RoPE); [IMG] tokens are typed as image tokens.
+        assign_text_positions(result);
+        (void)checked_token_count(result.token_ids.size());
+        if (!mistral.items.empty()) {
+            for (const fi::VisionItem& item : mistral.items) {
+                for (const fi::TokenSpan& span : item.token_spans) {
+                    std::fill_n(result.token_types.begin() + static_cast<std::ptrdiff_t>(span.begin), span.count,
+                                static_cast<std::uint8_t>(fi::Modality::Image));
+                }
+            }
+            result.media_payloads = std::move(mistral.payloads);
+            result.vision_items.reserve(mistral.items.size());
+            for (fi::VisionItem& item : mistral.items) { result.vision_items.push_back(convert_vision_item(std::move(item))); }
+            result.prepare.media_items              = result.vision_items.size();
+            result.prepare.media_bytes              = mistral.media_bytes;
+            result.prepare.raw_patches              = mistral.raw_patches;
+            result.prepare.vision_tokens            = mistral.vision_tokens;
+            result.prepare.patch_bytes              = mistral.patch_bytes;
+            result.prepare.media_cache_hits         = mistral.cache.hits;
+            result.prepare.media_cache_misses       = mistral.cache.misses;
+            result.prepare.media_singleflight_waits = mistral.cache.singleflight_waits;
+            result.prepare.built_patch_bytes        = mistral.cache.built_patch_bytes;
+            result.prepare.reused_patch_bytes       = mistral.cache.reused_patch_bytes;
+            result.prepare.media_preprocess_seconds = mistral.media_seconds;
+            result.prepare.media_preprocess_work_seconds = mistral.cache.build_seconds;
+        }
+        result.identity.prefix_cache_scope = control.prefix_cache_scope;
+        result.identity.reusable           = true;
+        // The model writes `[THINK]` itself: a prompt never ends in a thought.
+        result.starts_in_reasoning         = false;
+        result.prepare.seconds             = std::chrono::duration<double>(Clock::now() - start).count();
+        return PreparedPrompt(std::move(prepared));
+    }
     if (impl_->qwen4_native) {
         auto prepared              = std::make_unique<PreparedPromptData>();
         PreparedPromptData& result = *prepared;
@@ -2538,6 +2976,16 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
         fi::check_preparation_control(control, "tokenization");
         return count;
     }
+    if (impl_->mistral) {
+        std::size_t ids = 0;
+        try {
+            // The ids do not depend on the pixels: images are sized from their headers, not decoded.
+            ids = impl_->prepare_mistral(input, control, /*with_media=*/false).ids.size();
+        } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+        const std::uint32_t count = checked_token_count(ids);
+        fi::check_preparation_control(control, "tokenization");
+        return count;
+    }
     if (impl_->qwen4_native) {
         const Impl::Qwen4Prompt prompt = impl_->prepare_qwen4(input, control);
         const std::uint32_t count =
@@ -2611,7 +3059,9 @@ MediaCacheSummary Frontend::media_cache_summary() const {
     };
 }
 
-bool Frontend::supports_chat() const noexcept { return impl_->has_chat_template || impl_->inkling.has_value(); }
+bool Frontend::supports_chat() const noexcept {
+    return impl_->has_chat_template || impl_->inkling.has_value() || impl_->mistral.has_value();
+}
 
 std::vector<std::pair<TokenId, std::string>> Frontend::named_special_tokens() const {
     std::vector<std::pair<TokenId, std::string>> out;

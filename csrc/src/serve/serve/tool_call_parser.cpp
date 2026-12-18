@@ -1,5 +1,7 @@
 #include "serve/tool_call_parser.h"
 
+#include "family/impl/frontend/mistral_render.h"
+
 #include "serve/tool_constraints.h"
 #include "serve/vllm_tool_arguments.h"
 
@@ -564,6 +566,23 @@ ParsedToolCallOutput parse_gemma4_tool_call_output(const std::string& text, std:
     return out;
 }
 
+ParsedToolCallOutput parse_mistral_tool_call_output(const std::string& text, std::size_t max_name,
+                                                    const std::vector<ToolDefinition>& tools) {
+    (void)tools;
+    namespace mistral = sinfer::family::frontend_internal::mistral;
+    mistral::ParsedToolCalls parsed = mistral::parse_tool_calls(text);
+    if (parsed.calls.empty()) { return fallback(text); }
+    ParsedToolCallOutput out;
+    for (mistral::ParsedCall& call : parsed.calls) {
+        if (!valid_function_name(call.name, max_name)) { return fallback(text); }
+        out.tool_calls.push_back(
+            ToolCall{.id = new_tool_call_id(), .name = std::move(call.name), .arguments_json = std::move(call.arguments)});
+    }
+    out.content               = std::move(parsed.content);
+    out.is_tool_call_response = true;
+    return out;
+}
+
 std::string ToolCallStreamFilter::feed(std::string_view text) {
     if (finished_) { throw std::logic_error("tool-call stream filter is already finished"); }
     if (text.empty()) { return {}; }
@@ -572,9 +591,10 @@ std::string ToolCallStreamFilter::feed(std::string_view text) {
         return {};
     }
 
-    const std::string_view kToolOpen = muse_tools_    ? "<atem:function_calls>"
-                                       : gemma_tools_ ? "<|tool_call>"
-                                                      : "<tool_call>";
+    const std::string_view kToolOpen = muse_tools_      ? "<atem:function_calls>"
+                                       : gemma_tools_   ? "<|tool_call>"
+                                       : mistral_tools_ ? "[TOOL_CALLS]"
+                                                        : "<tool_call>";
     pending_.append(text);
     std::size_t marker = pending_.find(kToolOpen);
     if (json_tools_) {

@@ -38,13 +38,19 @@ ParsedToolCallOutput parse_muse_tool_call_output(const std::string& text,
 ParsedToolCallOutput parse_gemma4_tool_call_output(const std::string& text,
     std::size_t max_tool_name_length, const std::vector<ToolDefinition>& tools = {});
 
+// Mistral (tekken v11+): `[TOOL_CALLS]name[ARGS]{json}`, one marker per call, read by the frontend's own reading of
+// the format (family/impl/frontend/mistral_render.h). The arguments are returned as the model wrote them.
+ParsedToolCallOutput parse_mistral_tool_call_output(const std::string& text,
+    std::size_t max_tool_name_length, const std::vector<ToolDefinition>& tools = {});
+
 // Incrementally publishes text outside a possible tool-call suffix. At terminal time, a valid tool response discards the
 // buffered tool region; malformed/non-tool output flushes it verbatim.
 class ToolCallStreamFilter {
 public:
     explicit ToolCallStreamFilter(bool json_tools = false, bool muse_tools = false, bool gemma_tools = false,
-                                  bool qwen3_coder = false)
-        : json_tools_(json_tools), muse_tools_(muse_tools), gemma_tools_(gemma_tools), qwen3_coder_(qwen3_coder) {}
+                                  bool qwen3_coder = false, bool mistral_tools = false)
+        : json_tools_(json_tools), muse_tools_(muse_tools), gemma_tools_(gemma_tools), qwen3_coder_(qwen3_coder),
+          mistral_tools_(mistral_tools) {}
     std::string feed(std::string_view text);
     std::string finish(bool is_tool_call_response);
     /// Ends the stream without publishing what it held back: the caller publishes the final content itself.
@@ -61,6 +67,7 @@ private:
     bool muse_tools_ = false;
     bool gemma_tools_ = false;
     bool qwen3_coder_ = false;
+    bool mistral_tools_ = false;
     std::string pending_;
     std::string tool_region_;
     std::size_t emitted_bytes_ = 0;

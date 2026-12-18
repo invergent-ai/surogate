@@ -1,0 +1,477 @@
+{
+ "two_images": {
+  "body": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@rgba_97x61.png"
+       }
+      },
+      {
+       "type": "text",
+       "text": "Compare them."
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@photo_160x120.jpg"
+       }
+      }
+     ]
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "images": [
+   "rgba_97x61.png",
+   "photo_160x120.jpg"
+  ],
+  "ids": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   10,
+   10,
+   10,
+   10,
+   12,
+   10,
+   10,
+   10,
+   10,
+   12,
+   10,
+   10,
+   10,
+   10,
+   13,
+   58705,
+   4360,
+   1046,
+   10,
+   10,
+   10,
+   10,
+   10,
+   10,
+   12,
+   10,
+   10,
+   10,
+   10,
+   10,
+   10,
+   12,
+   10,
+   10,
+   10,
+   10,
+   10,
+   10,
+   12,
+   10,
+   10,
+   10,
+   10,
+   10,
+   10,
+   12,
+   10,
+   10,
+   10,
+   10,
+   10,
+   10,
+   13,
+   4
+  ],
+  "placeholders": [
+   14,
+   32
+  ]
+ },
+ "text_then_image": {
+  "body": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "What is this?"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@gray_64x45.png"
+       }
+      }
+     ]
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "images": [
+   "gray_64x45.png"
+  ],
+  "ids": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   10,
+   10,
+   10,
+   12,
+   10,
+   10,
+   10,
+   13,
+   14603,
+   1460,
+   1769,
+   1063,
+   4
+  ],
+  "placeholders": [
+   14
+  ]
+ },
+ "text_parts_then_image": {
+  "body": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "One. "
+      },
+      {
+       "type": "text",
+       "text": "Two."
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@gray_64x45.png"
+       }
+      }
+     ]
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "images": [
+   "gray_64x45.png"
+  ],
+  "ids": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   10,
+   10,
+   10,
+   12,
+   10,
+   10,
+   10,
+   13,
+   9943,
+   1046,
+   21904,
+   1046,
+   4
+  ],
+  "placeholders": [
+   14
+  ]
+ },
+ "multi_turn": {
+  "body": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@palette_trns_50x70.png"
+       }
+      },
+      {
+       "type": "text",
+       "text": "First?"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "Noise."
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "And this?"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@la_40x30.png"
+       }
+      }
+     ]
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "images": [
+   "palette_trns_50x70.png",
+   "la_40x30.png"
+  ],
+  "ids": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   10,
+   10,
+   12,
+   10,
+   10,
+   12,
+   10,
+   10,
+   13,
+   12826,
+   1063,
+   4,
+   138375,
+   1046,
+   2,
+   3,
+   10,
+   10,
+   12,
+   10,
+   10,
+   13,
+   6890,
+   1769,
+   1063,
+   4
+  ],
+  "placeholders": [
+   14,
+   30
+  ]
+ },
+ "same_image_twice": {
+  "body": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@palette_50x70.png"
+       }
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@palette_50x70.png"
+       }
+      },
+      {
+       "type": "text",
+       "text": "Same?"
+      }
+     ]
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "images": [
+   "palette_50x70.png",
+   "palette_50x70.png"
+  ],
+  "ids": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   10,
+   10,
+   12,
+   10,
+   10,
+   12,
+   10,
+   10,
+   13,
+   10,
+   10,
+   12,
+   10,
+   10,
+   12,
+   10,
+   10,
+   13,
+   60977,
+   1063,
+   4
+  ],
+  "placeholders": [
+   14,
+   23
+  ]
+ },
+ "exif_same_grid": {
+  "body": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@exif6_56x50.jpg"
+       }
+      },
+      {
+       "type": "text",
+       "text": "Rotated?"
+      }
+     ]
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "images": [
+   "exif6_56x50.jpg"
+  ],
+  "ids": [
+   1,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   10,
+   10,
+   12,
+   10,
+   10,
+   13,
+   47476,
+   2005,
+   1063,
+   4
+  ],
+  "placeholders": [
+   14
+  ]
+ },
+ "exif_other_grid": {
+  "body": {
+   "model": "m",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "@exif6_90x40.jpg"
+       }
+      },
+      {
+       "type": "text",
+       "text": "Rotated?"
+      }
+     ]
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "images": [
+   "exif6_90x40.jpg"
+  ],
+  "error": "Expected there to be 1 prompt placeholders corresponding to 1 image items, but instead found 0 prompt placeholders! Make sure the implementation of `_apply_hf_processor_main` and `_get_mm_fields_config` are consistent with each other."
+ }
+}

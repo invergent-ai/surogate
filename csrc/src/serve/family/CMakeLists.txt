@@ -12,6 +12,8 @@ target_sources(sinfer_engine PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/inkling_parse.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/inkling_render.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/qwen4_render.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/mistral_render.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/pixtral_vision.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/inkling_vision.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/media_cache.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/processor.cpp
@@ -32,6 +34,8 @@ target_sources(sinfer_engine PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/muse_vision_ops.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling_vision.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling_vision_ops.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/pixtral_vision.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/pixtral_vision_ops.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/gemma_vision.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/gemma_vision_ops.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/vision_tower.cpp

@@ -208,6 +208,50 @@ inline void bind_inkling_vision(artifact::Binder& binder, GemmaVisionPlan& out, 
     linear("projector/out", g.output_hidden, g.projector_hidden);
 }
 
+/// Mistral's Pixtral tower (NemoChonk-Nano; converter: surogate/serve/convert/nemochonk/convert.py vision_entries).
+/// `enabled` false validates the objects without placing them, so a text-only engine still accepts an artifact that
+/// carries them.
+inline void bind_pixtral_vision(artifact::Binder& binder, GemmaVisionPlan& out, std::int32_t text_hidden,
+                                bool enabled) {
+    if (!binder.has("vision/patch_embedding")) {
+        if (enabled) {
+            throw std::invalid_argument("this artifact carries no vision tower; convert it again without --no-vision");
+        }
+        return;
+    }
+    out.vision_geometry = VisionGeometry::resolved(binder.reader().vision_geometry());
+    const auto& g       = out.vision_geometry;
+    if (!g.pixtral || g.output_hidden != text_hidden || g.projector_hidden != text_hidden) {
+        throw std::invalid_argument("Pixtral vision geometry disagrees with the decoder");
+    }
+    const auto place = enabled ? artifact::TensorPlacement::Device : artifact::TensorPlacement::ValidateOnly;
+    const auto linear = [&](const std::string& name, int rows, int cols) {
+        out.vision_linears[name] = {artifact::bind_linear(binder, "vision/" + name, rows, cols, place), rows, cols};
+    };
+    const auto tensor = [&](const std::string& name, std::initializer_list<std::uint64_t> shape) {
+        out.vision_tensors[name] = {artifact::bind_tensor(binder, "vision/" + name, artifact::NumericFormat::BF16,
+                                                          shape, place),
+                                    artifact::NumericFormat::BF16, shape};
+    };
+    const auto h = static_cast<std::uint64_t>(g.hidden);
+    linear("patch_embedding", g.hidden, g.patch_dim);
+    tensor("pre_norm", {h});
+    for (int i = 0; i < g.layers; ++i) {
+        const auto p = "layers/" + std::to_string(i) + "/";
+        tensor(p + "attention_norm", {h});
+        tensor(p + "ffn_norm", {h});
+        for (const auto* role : {"attention/query", "attention/key", "attention/value", "attention/output"}) {
+            linear(p + role, g.hidden, g.hidden);
+        }
+        linear(p + "mlp/gate_up", 2 * g.intermediate, g.hidden);
+        linear(p + "mlp/down", g.hidden, g.intermediate);
+    }
+    tensor("merge_norm", {h});
+    linear("merger", g.hidden, g.merger_hidden());
+    linear("projector/in", g.projector_hidden, g.hidden);
+    linear("projector/out", g.output_hidden, g.projector_hidden);
+}
+
 inline VisionWeights materialize_gemma_vision(const artifact::MaterializedArtifact& backing,
                                               const GemmaVisionPlan& plan) {
     VisionWeights result;

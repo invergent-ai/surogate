@@ -37,6 +37,7 @@ enum class ToolCallFormat {
     Spark25,     ///< `<tool_call>name<arg_key>key</arg_key><arg_value>value</arg_value></tool_call>`
     Llama3Json,  ///< bare `{"name":..,"parameters":{..}}`, optionally after `<|python_tag|>`
     Gemma4,      ///< `<|tool_call>call:name{key:<|"|>text<|"|>,count:2}<tool_call|>`
+    Mistral,     ///< `[TOOL_CALLS]name[ARGS]{json}` per call (Mistral tekken v11+; family/impl/frontend/mistral_render.h)
 };
 
 /// Parses `--reasoning-parser`. Throws std::invalid_argument naming the

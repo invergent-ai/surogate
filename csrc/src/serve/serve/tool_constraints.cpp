@@ -154,6 +154,13 @@ std::string make_tool_constraint(const GenerationRequest& request, ToolCallForma
         throw ApiException({.message="tool_choice 'required' or a named function is not supported with the gemma4 tool-call parser",
                             .param="tool_choice", .code="tool_choice_not_supported"});
     }
+    // Mistral's calls open with the [TOOL_CALLS] special token, which no structural tag here is built for yet: the
+    // same policy as Gemma 4 (strict tools run unconstrained, a demanded call is refused).
+    if (format == ToolCallFormat::Mistral) {
+        if (!required) { return {}; }
+        throw ApiException({.message="tool_choice 'required' or a named function is not supported with the mistral tool-call parser",
+                            .param="tool_choice", .code="tool_choice_not_supported"});
+    }
     if (request.ignore_eos || request.min_tokens != 0 || !request.stop_strings.empty()) {
         throw ApiException({.message="constrained tools require ignore_eos=false, min_tokens=0, and no custom stops", .param="tools"});
     }

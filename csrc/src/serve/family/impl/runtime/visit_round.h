@@ -221,6 +221,68 @@ void lm_head_if(const Model& model, const Tensor& hidden, Tensor& logits, cudaSt
     }
 }
 
+/// A target whose visit state is not Inkling's conv history folds a speculative commit itself
+/// (`V::visit_fold(model, rows, records, pool, target_state, stream)`), in place of `ops::inkling_conv_fold`.
+template <class V>
+[[nodiscard]] constexpr bool visit_folds_itself() {
+    return requires { &V::visit_fold; };
+}
+
+template <class V, class Model, class Rows>
+void visit_fold_if(const Model& model, Rows rows, const VisitRecords& records, LinearAttentionStatePool& pool,
+                   void* target_state, cudaStream_t stream) {
+    if constexpr (visit_folds_itself<V>()) {
+        V::visit_fold(model, rows, records, pool, target_state, stream);
+    } else {
+        (void)model; (void)rows; (void)records; (void)pool; (void)target_state; (void)stream;
+    }
+}
+
+/// One call of a visit target's MTP draft head (`V::mtp_forward_visit(model, call)`): the whole head -- input
+/// projection, its attention layer over its own KV plane, its FFN and output norm -- over `ids.ne[0]` columns laid
+/// out [width, batch]. A target that declares it runs every head call through it (the family's MTP leaves are not
+/// used); its scratch is `V::mtp_visit_workspace_capacity_bytes(geometry, batch, width, max_visible_keys)`.
+struct MtpVisitCall {
+    Tensor ids;                               ///< I32 [T]: the next tokens
+    Tensor hidden;                            ///< BF16 [hidden, T]: the target's (or the head's previous) hidden
+    const Tensor* input_embeddings = nullptr; ///< BF16 [hidden, T] in place of embed(ids), or null
+    Tensor positions;                         ///< I32 [T]: the columns' KV positions
+    std::int32_t width = 0;                   ///< columns per row
+    std::int32_t batch = 1;                   ///< rows (T = width * batch)
+    Tensor valid_columns;                     ///< I32 [batch]: columns of each row that write KV, or empty: all
+    Tensor kv_table_rows;                     ///< I32 [batch]: each row's block-table row in `cache`
+    PagedKVBatchLayerView cache;              ///< the head's KV plane
+    ops::GqaExecutionEnvelope envelope{};
+    Tensor out;                               ///< BF16 [hidden, T], or [hidden, 1]: the last column only
+    WorkspaceArena* work = nullptr;
+    cudaStream_t stream  = nullptr;
+};
+
+template <class V>
+[[nodiscard]] constexpr bool mtp_visit_head() {
+    return requires { &V::mtp_forward_visit; };
+}
+
+template <class V, class Model>
+void mtp_forward_visit_if(const Model& model, const MtpVisitCall& call) {
+    if constexpr (mtp_visit_head<V>()) {
+        V::mtp_forward_visit(model, call);
+    } else {
+        (void)model; (void)call;
+    }
+}
+
+template <class V>
+[[nodiscard]] std::size_t mtp_visit_workspace_if(const TextGeometry& geometry, std::int32_t batch, std::int32_t width,
+                                                 std::uint32_t max_visible_keys) {
+    if constexpr (mtp_visit_head<V>()) {
+        return V::mtp_visit_workspace_capacity_bytes(geometry, batch, width, max_visible_keys);
+    } else {
+        (void)geometry; (void)batch; (void)width; (void)max_visible_keys;
+        return 0;
+    }
+}
+
 template <class V>
 [[nodiscard]] std::size_t visit_target_state_bytes_if() {
     if constexpr (visit_schedule<V>()) {

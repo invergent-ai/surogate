@@ -16,6 +16,11 @@ struct VisionGeometry {
     /// Inkling-2's PE-style tower: a CLS token per image, LayerScale residuals, interleaved 2D RoPE and a 2 x 2
     /// merge projector without bias or norm (family/inkling_vision.cpp).
     std::int32_t inkling = 0;
+    /// Mistral's Pixtral tower (NemoChonk-Nano): RMSNorm blocks with SwiGLU, interleaved 2D RoPE over the patch grid
+    /// (rows on the first half of the pairs, columns on the second), an RMSNorm before a 2 x 2 patch merger, then a
+    /// GELU-tanh adapter into the decoder's width (family/pixtral_vision.cpp). `position_embeddings` is the largest
+    /// patch grid side squared (no learned table); `projector_hidden` the adapter's width.
+    std::int32_t pixtral = 0;
     std::int32_t gemma_version = 0;
     std::int32_t gemma_pad_token = 0;
     std::int32_t encoder_free = 0;
@@ -61,7 +66,7 @@ struct VisionGeometry {
         VisionGeometry g;
         g.override_from(values);
 #define SINFER_GEOMETRY_INT(name) \
-        if (std::string_view(#name) != "muse_glimmer" && std::string_view(#name) != "inkling" && std::string_view(#name) != "gemma_pad_token" && std::string_view(#name) != "gemma_version" && std::string_view(#name) != "encoder_free" && \
+        if (std::string_view(#name) != "muse_glimmer" && std::string_view(#name) != "inkling" && std::string_view(#name) != "pixtral" && std::string_view(#name) != "gemma_pad_token" && std::string_view(#name) != "gemma_version" && std::string_view(#name) != "encoder_free" && \
             std::string_view(#name) != "clipped_linears" && std::string_view(#name) != "standardize" && \
             std::string_view(#name) != "attention_mode" && std::string_view(#name) != "max_image_tokens" && \
             !(g.encoder_free && std::string_view(#name) == "layers") && \
@@ -84,6 +89,11 @@ struct VisionGeometry {
             g.deepstack_layers || g.attention_mode || g.merge != 2 || g.projector_hidden <= 0 ||
             g.max_image_tokens <= 0 || g.rotary_dim != g.head_dim())) {
             throw std::invalid_argument("invalid Inkling-2 vision geometry");
+        }
+        if (g.pixtral && (g.pixtral != 1 || g.inkling || g.muse_glimmer || g.gemma_version || g.siglip2 ||
+            g.encoder_free || g.deepstack_layers || g.attention_mode || g.merge != 2 || g.projector_hidden <= 0 ||
+            g.max_image_tokens <= 0 || g.rotary_dim != g.head_dim() || g.head_dim() != 128)) {
+            throw std::invalid_argument("invalid Pixtral vision geometry");
         }
         if ((g.gemma_version != 0 && g.gemma_version != 3 && g.gemma_version != 4) ||
             g.encoder_free > 1 || g.clipped_linears > 1 || g.standardize > 1 || g.attention_mode > 2 ||

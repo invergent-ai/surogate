@@ -1,3 +1,4 @@
+#include "serve/output_parsers.h"
 #include "serve/tool_call_parser.h"
 #include "serve/tool_constraints.h"
 
@@ -320,8 +321,51 @@ int test_gemma4_calls() {
     return failures;
 }
 
+// Mistral (tekken v11+): `[TOOL_CALLS]name[ARGS]{json}` per call, as NemoChonk-Nano writes them (golden vLLM output).
+int test_mistral_calls() {
+    using namespace sinfer::serve;
+    int failures = 0;
+    const auto single = parse_mistral_tool_call_output("[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Cluj\"}", 64);
+    failures += check(single.is_tool_call_response && single.tool_calls.size() == 1 &&
+                          single.tool_calls[0].name == "get_weather" &&
+                          single.tool_calls[0].arguments_json == "{\"city\": \"Cluj\"}" && single.content.empty(),
+                      "one Mistral call, arguments as written");
+    const auto two = parse_tool_calls(ToolCallFormat::Mistral,
+                                      "Checking both.\n[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Cluj\"}"
+                                      "[TOOL_CALLS]get_time[ARGS] {\"tz\": \"Europe/Bucharest\"} ",
+                                      64);
+    failures += check(two.is_tool_call_response && two.tool_calls.size() == 2 && two.content == "Checking both." &&
+                          two.tool_calls[1].name == "get_time" &&
+                          Json::parse(two.tool_calls[1].arguments_json) == Json{{"tz", "Europe/Bucharest"}},
+                      "parallel Mistral calls after content");
+    const auto braced = parse_mistral_tool_call_output("[TOOL_CALLS]clock{}", 64);
+    failures += check(braced.tool_calls.size() == 1 && braced.tool_calls[0].name == "clock" &&
+                          braced.tool_calls[0].arguments_json == "{}",
+                      "name{args} without [ARGS]");
+    for (const std::string malformed : {"[TOOL_CALLS]f[ARGS]{\"a\": ", "[TOOL_CALLS][ARGS]{}", "[TOOL_CALLS]f[ARGS][1]",
+                                        "[TOOL_CALLS]bad name[ARGS]{}", "[TOOL_CALLS]f"}) {
+        const auto fallback = parse_mistral_tool_call_output(malformed, 64);
+        failures += check(!fallback.is_tool_call_response && fallback.content == malformed,
+                          "malformed Mistral call stays visible: " + malformed);
+    }
+    failures += check(parse_mistral_tool_call_output("get_weather{\"city\": \"Cluj\"}", 64).tool_calls.empty(),
+                      "a call without [TOOL_CALLS] is prose");
+    failures += check(parse_tool_call_format("mistral") == ToolCallFormat::Mistral, "mistral parser name");
+
+    const std::string streamed = "Sure.  \n[TOOL_CALLS]clock[ARGS]{}";
+    for (std::size_t split = 0; split <= streamed.size(); ++split) {
+        ToolCallStreamFilter filter(false, false, false, false, true);
+        std::string visible = filter.feed(std::string_view(streamed).substr(0, split));
+        visible += filter.feed(std::string_view(streamed).substr(split));
+        visible += filter.finish(true);
+        failures += check(visible == "Sure.", "Mistral call leaked through split streaming");
+    }
+    return failures;
+}
+
 int main() {
     int failures = 0;
+    failures += test_mistral_calls();
     failures += test_arguments_keep_emission_order();
     failures += test_undeclared_values_stay_text();
     failures += test_gemma4_calls();

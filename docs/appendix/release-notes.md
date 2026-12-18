@@ -6,6 +6,15 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 18, 2026: NemoChonk-Nano
+
+### NemoChonk-Nano
+
+- **Serve NemoChonk-Nano-95B-A7B-Preview-NVFP4A16**, a Mistral 5 Nano model: gated delta product and sparse MQA attention over three residual streams, 512 NVFP4 experts and an MTP head. Convert its Mistral checkpoint with `python -m surogate.serve.convert.nemochonk` and serve it with `--spec mtp --draft-tokens 3`; the greedy output is the same as without MTP. On a DGX Spark it decodes at about 50 to 57 tokens/s for one user and 107 in total for four. See [NemoChonk-Nano in NVFP4](../inference/serving-models.md#nemochonk-nano-in-nvfp4)
+- **Long prompts.** The DSA indexer keeps 2,048 keys per query over FP8 indexer keys, as the release does. A DGX Spark prefills about 2,300 tokens/s at 11k tokens and answers a 130k-token prompt after about 90 s, still finding a fact placed anywhere in it
+- **Images.** Convert with the vision encoder (the default) and serve with `--vision`. Images are resized and laid out as mistral_common does for vLLM, so the prompt's token ids are the same as vLLM's
+- **Prompts as mistral_common renders them**: the system prompt, `reasoning_effort` (`low`, `high`, `max`), tools and earlier reasoning. The reasoning comes back as `reasoning_content` and tool calls through the `mistral` parser
+
 ## December 18, 2026: Turn detection for voice agents
 
 ### Speech
