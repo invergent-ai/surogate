@@ -33,6 +33,13 @@ target_include_directories(sinfer_turns PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_directories(sinfer_turns PUBLIC "${TURNS_TORCH_ROOT}/lib")
 target_link_libraries(sinfer_turns PUBLIC sinfer_turns_chain torch_cpu c10 ${CMAKE_DL_LIBS})
 
+add_executable(surogate-turns EXCLUDE_FROM_ALL server.cpp)
+target_include_directories(surogate-turns PRIVATE ${SUROGATE_VENDOR_DIR}/cpp-httplib)
+target_link_libraries(surogate-turns PRIVATE sinfer_turns)
+set_target_properties(surogate-turns PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    INSTALL_RPATH "$ORIGIN/../../../torch/lib")
+
 if(SUROGATE_SERVE_TESTS)
     set(TURNS_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/../../testing/serve)
     # Every rule of the decode chain on written sequences; with SUROGATE_TURNS_GOLDEN, a replay

@@ -6,6 +6,12 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 18, 2026: Turn detection for voice agents
+
+### Speech
+
+- **Turn detection over a WebSocket.** `surogate serve --turns fishaudio/realtime1-mini-atd` serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU. A voice agent streams the caller's audio to `/v1/audio/turns`, says when its own reply is playing, and receives the caller's `taken`, `backchannel`, `eager`, `resumed` and `end` events, with the model's probabilities per chunk on request. The engine reimplements the model in C++ and matches its PyTorch reference bit for bit on the same PyTorch release. One RTX 5090 keeps up with about 20 calls. The checkpoint has its own license, the Fish Audio Community License v1.1. See [Turn detection](../inference/turns.md). ([#433](https://github.com/invergent-ai/surogate/pull/433), [#PRB](https://github.com/invergent-ai/surogate/pull/PRB))
+
 ## December 10, 2026: Surogate Engine 1.5.19
 
 QSA training, a PPO critic, dispatch-PP data parallelism across pipelines, and faster long prompts on Qwen4-35B-A3B.

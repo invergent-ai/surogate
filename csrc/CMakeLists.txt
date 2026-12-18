@@ -1748,6 +1748,18 @@ else()
   endif()
 endif()
 add_subdirectory(${SERVE_ROOT}/tts)
+# The turn-detection server (Realtime1-Mini-ATD) is LibTorch-only like the speech server, and
+# needs neither FFmpeg nor the CUDA toolkit: its CUDA backend is the installed PyTorch's.
+option(SUROGATE_BUILD_TURNS "Serve: build the turn-detection server" ON)
+if(SUROGATE_BUILD_TURNS)
+  add_subdirectory(${SERVE_ROOT}/turns)
+  set(SUROGATE_TURNS_TARGETS surogate-turns)
+else()
+  set(SUROGATE_TURNS_TARGETS)
+  add_custom_target(surogate-turns
+    COMMAND ${CMAKE_COMMAND} -E echo "surogate-turns: not built (needs SUROGATE_BUILD_TURNS=ON)"
+    VERBATIM)
+endif()
 target_include_directories(surogate-embed PRIVATE
   ${SERVE_ROOT} ${SINFER_JSON_INCLUDE} ${SUROGATE_VENDOR_DIR}/cpp-httplib)
 # Links sinfer_shared, with the other three products, once that target exists below.
@@ -2090,7 +2102,7 @@ set_target_properties(sinfer-serve PROPERTIES OUTPUT_NAME surogate-engine)
                 INSTALL_RPATH "${SINFER_LIB_RPATH}"
                 BUILD_WITH_INSTALL_RPATH OFF
                 INSTALL_RPATH_USE_LINK_PATH FALSE)
-            install(TARGETS ${SUROGATE_STT_TARGETS} surogate-tts surogate-tts-worker RUNTIME DESTINATION ${SUROGATE_SERVE_INSTALL_DIR} COMPONENT serve)
+            install(TARGETS ${SUROGATE_STT_TARGETS} ${SUROGATE_TURNS_TARGETS} surogate-tts surogate-tts-worker RUNTIME DESTINATION ${SUROGATE_SERVE_INSTALL_DIR} COMPONENT serve)
             install(TARGETS sinfer sinfer-serve surogate-embed
                     RUNTIME DESTINATION ${SUROGATE_SERVE_INSTALL_DIR}
                     COMPONENT serve)
@@ -2109,7 +2121,7 @@ set_target_properties(sinfer-serve PROPERTIES OUTPUT_NAME surogate-engine)
             endif()
         else()
             install(TARGETS sinfer_tts_bridge LIBRARY DESTINATION bin COMPONENT serve)
-            install(TARGETS sinfer sinfer-serve surogate-embed ${SUROGATE_STT_TARGETS} surogate-tts surogate-tts-worker sinfer_shared
+            install(TARGETS sinfer sinfer-serve surogate-embed ${SUROGATE_STT_TARGETS} ${SUROGATE_TURNS_TARGETS} surogate-tts surogate-tts-worker sinfer_shared
                     RUNTIME DESTINATION bin
                     LIBRARY DESTINATION lib
                     COMPONENT serve)

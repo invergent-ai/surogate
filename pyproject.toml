@@ -124,6 +124,7 @@ build.targets = [
     "surogate-embed",
     "surogate-stt",
     "surogate-tts",
+    "surogate-turns",
     "_surogate_serve",
 ]
 # Install this project's own components and nothing else. Two reasons, both load-bearing:

@@ -20,6 +20,7 @@ usage: surogate serve <model> [engine options...]
        surogate serve --embed <model> [--frontend DIR] [options...]
        surogate serve --stt <model> [--lm PATH] [--device N|cpu] [options...]
        surogate serve --tts <model> [--voice NAME] [--device cpu|N] [options...]
+       surogate serve --turns <model> [--device N] [options...]
 
 <model> is a Hugging Face repo id, a local safetensors model directory, or a
 GGUF file. First use converts transparently into a local cache; after that,
@@ -75,6 +76,9 @@ a language model. See docs/inference/speech.md for file uploads and live audio.
 --tts serves surogate speech generation models with named voices, on CPU or a GPU.
 See docs/inference/tts.md.
 
+--turns serves turn detection for voice calls (Realtime1-Mini-ATD) on a GPU, over a
+WebSocket. See docs/inference/turns.md.
+
 From a source checkout, build the engine first with: make serve-build
 """
 
@@ -92,6 +96,7 @@ _MODES = {
     "embed": ("surogate-embed", "SUROGATE_EMBED_BIN"),
     "stt": ("surogate-stt", "SUROGATE_STT_BIN"),
     "tts": ("surogate-tts", "SUROGATE_TTS_BIN"),
+    "turns": ("surogate-turns", "SUROGATE_TURNS_BIN"),
 }
 
 # Arity is needed before preparing a model: an option value may itself start with
@@ -132,6 +137,10 @@ _VALUE_OPTIONS = {
     "embed": frozenset("--host --port --device --served-model-name".split()),
     "stt": frozenset("--host --port --device --served-model-name --api-key --api-key-file --max-num-seqs --threads --cpu-kernels".split()),
     "tts": frozenset("--host --port --device --served-model-name --api-key --api-key-file --voice --max-pending-requests --max-num-seqs --request-timeout --max-input-characters --threads --codec-threads --cpu-kernels".split()),
+    "turns": frozenset("""
+        --host --port --device --served-model-name --api-key --api-key-file --max-num-seqs --threads
+        --step-threads --eager-theta --end-rule --soft-reset-chunks --hard-reset-chunks --preroll-chunks
+    """.split()),
 }
 _SWITCH_OPTIONS = {
     "server": _COMMON_SWITCHES | frozenset("""
@@ -147,6 +156,7 @@ _SWITCH_OPTIONS = {
     "embed": frozenset({"--batch-invariant"}),
     "stt": frozenset(),
     "tts": frozenset(),
+    "turns": frozenset(),
 }
 
 
@@ -154,7 +164,7 @@ def _parse_invocation(args: list[str]) -> tuple[str, str | None, list[str], bool
     """Return mode, model, native options, cache policy and preparation resource."""
     values = frozenset().union(*_VALUE_OPTIONS.values(), {"--frontend", "--mmproj", "--dflash-model", "--lm"})
     switches = frozenset().union(*_SWITCH_OPTIONS.values(), {
-        "--generate", "--embed", "--stt", "--tts", "--no-cache", "--engine-help", "--help", "-h",
+        "--generate", "--embed", "--stt", "--tts", "--turns", "--no-cache", "--engine-help", "--help", "-h",
     })
     parsed: list[tuple[str, str | None]] = []
     models: list[str] = []
@@ -184,9 +194,9 @@ def _parse_invocation(args: list[str]) -> tuple[str, str | None, list[str], bool
             raise ValueError(f"unknown option: {flag}")
 
     flags = {flag for flag, _ in parsed}
-    if len(flags & {"--generate", "--embed", "--stt", "--tts"}) > 1:
-        raise ValueError("--embed, --generate, --stt and --tts are different modes")
-    mode = next((name for name in ("tts", "stt", "embed", "generate") if f"--{name}" in flags), "server")
+    if len(flags & {"--generate", "--embed", "--stt", "--tts", "--turns"}) > 1:
+        raise ValueError("--embed, --generate, --stt, --tts and --turns are different modes")
+    mode = next((name for name in ("tts", "stt", "turns", "embed", "generate") if f"--{name}" in flags), "server")
     if flags & {"--engine-help", "--help", "-h"}:
         return mode, None, ["--help"], True, None
     if len(models) != 1 or not models[0]:
@@ -194,7 +204,7 @@ def _parse_invocation(args: list[str]) -> tuple[str, str | None, list[str], bool
     native: list[str] = []
     frontend = None
     for flag, value in parsed:
-        if flag in {"--generate", "--embed", "--stt", "--tts", "--no-cache"}:
+        if flag in {"--generate", "--embed", "--stt", "--tts", "--turns", "--no-cache"}:
             continue
         if flag == "--lm" and mode == "stt":
             frontend = value
@@ -228,6 +238,9 @@ def _parse_invocation(args: list[str]) -> tuple[str, str | None, list[str], bool
 _INSTALLED_BIN_DIR = Path(__file__).resolve().parent.parent / "serve" / "_bin"
 
 
+_BUILD_HINT = {"tts": "make serve-tts-build", "turns": "make serve-turns-build"}
+
+
 def _resolve_binary(mode: str) -> str | None:
     name, env_var = _MODES[mode]
     env = os.environ.get(env_var)
@@ -238,7 +251,7 @@ def _resolve_binary(mode: str) -> str | None:
         cand = root / "csrc" / "build-serve" / name
         if cand.is_file():
             return str(cand)
-        if mode in ("stt", "tts"):
+        if mode in ("stt", "tts", "turns"):
             cand = root / "csrc" / f"build-{mode}" / name
             if cand.is_file():
                 return str(cand)
@@ -270,7 +283,7 @@ def maybe_exec_serve() -> None:
         name = _MODES[mode][0]
         sys.stderr.write(
             f"surogate serve: the serving engine is not built ({name} not found).\n"
-            f"Build it first:  {'make serve-tts-build' if mode == 'tts' else 'make serve-build'}\n"
+            f"Build it first:  {_BUILD_HINT.get(mode, 'make serve-build')}\n"
             "An installed wheel ships it; a source tree builds it into csrc/build-serve.\n"
         )
         sys.exit(127)
@@ -339,6 +352,9 @@ def maybe_exec_serve() -> None:
                 if mode == "stt":
                     from surogate.serve.speech import ensure_speech_weights
                     resolved = ensure_speech_weights(model, lm=frontend, **kwargs)
+                elif mode == "turns":
+                    from surogate.serve.turns import ensure_turns_weights
+                    resolved = ensure_turns_weights(model, **kwargs)
                 elif mode == "embed":
                     resolved = ensure_encoder_weights(model, frontend=frontend, **kwargs)
                 else:
@@ -353,7 +369,7 @@ def maybe_exec_serve() -> None:
         # Keep the public identity from the user's original argument, before the
         # checkpoint is replaced by its prepared cache path (as vLLM does before
         # resolving/redirecting a model). An explicit deployment alias wins.
-        if mode in ("server", "embed", "stt") and "--served-model-name" not in selected:
+        if mode in ("server", "embed", "stt", "turns") and "--served-model-name" not in selected:
             rest.extend(["--served-model-name", model])
         rest = [str(resolved), *rest]
 
