@@ -212,7 +212,8 @@ struct LanguageModel::Batch {
     const LmPool* pool = nullptr;
     at::Tensor index;               // [B] slots (B > 1)
     at::Tensor fresh_rows;          // rows whose context is fresh, when only some are
-    std::vector<at::Tensor> masks;  // per row: the causal mask over its cache (continuing rows)
+    std::vector<at::Tensor> masks;  // one call: the causal mask over its cache (continuing)
+    at::Tensor tail;                // B > 1: -inf above the diagonal of the last seq x seq scores
 };
 
 at::Tensor LanguageModel::embed(const std::array<int64_t, kTokensPerChunk>& ids, const at::Tensor& audio) const {
@@ -316,8 +317,10 @@ at::Tensor LanguageModel::attend(const at::Tensor& x, const Attention& w, Batch&
     q = rope(q);
     k = rope(k);
 
-    // Each call attends over its own cache, as a single call does.
+    // Each call attends over its own cache.
     const double scale = std::pow(double(kHeadDim), -0.5);
+    // 1/16: scaling the bf16 queries by it is exact, so the scores equal scale * (q . k).
+    const at::Tensor scaled = batch > 1 ? at::mul(q, scale) : at::Tensor();
     std::vector<at::Tensor> outs;
     for (int64_t r = 0; r < batch; ++r) {
         LmState& state = *calls.states[std::size_t(r)];
@@ -330,6 +333,20 @@ at::Tensor LanguageModel::attend(const at::Tensor& x, const Attention& w, Batch&
             // No cached tokens: no mask, is_causal, GQA inside SDPA (use_gqa_in_sdpa).
             outs.push_back(at::scaled_dot_product_attention(qr, kr.contiguous(), vr.contiguous(), {}, 0.0,
                                                             /*is_causal=*/true, scale, /*enable_gqa=*/true));
+        } else if (batch > 1) {
+            // A step of several calls: the 4 query heads of a KV head as one GEMM over the cache,
+            // fp32 scores and softmax, then bf16 probabilities times V with fp32 accumulation. The
+            // reference's SDPA (the memory-efficient kernel, 16 blocks for 8 query rows) costs about
+            // 10x more at 8,000 cached tokens; the outputs differ in their last bits, as the batched
+            // GEMMs' do (docs/inference/turns.md, "Parity with the reference").
+            const int64_t kv_len = past + seq, rep = kHeads / kKvHeads;
+            const at::Tensor kc = state.k[slot].select(0, 0).slice(1, 0, kv_len);  // [4, kv_len, 256]
+            const at::Tensor vc = state.v[slot].select(0, 0).slice(1, 0, kv_len);
+            const at::Tensor qg = scaled.select(0, r).reshape({kKvHeads, rep * seq, kHeadDim});
+            const at::Tensor scores = at::bmm(qg, kc.transpose(1, 2), at::kFloat);  // [4, 4 x 8, kv_len]
+            scores.view({kKvHeads, rep, seq, kv_len}).slice(-1, past).add_(calls.tail);
+            const at::Tensor probs = at::softmax(scores, -1).to(at::kBFloat16);
+            outs.push_back(at::bmm(probs, vc, at::kFloat).to(at::kBFloat16).view({1, kHeads, seq, kHeadDim}));
         } else {
             // A boolean causal mask over the cache and repeat_kv to 16 heads.
             const int64_t kv_len = past + seq;
@@ -383,17 +400,18 @@ at::Tensor LanguageModel::step(const at::Tensor& embeds, const std::vector<LmSta
         if (calls.any_fresh && !calls.all_fresh)
             calls.fresh_rows = at::tensor(fresh, at::TensorOptions().dtype(at::kLong)).to(device_);
     }
-    // The causal mask of each continuing row over its cache, as the reference builds it.
-    for (int64_t r = 0; r < batch; ++r) {
-        const int64_t past = lengths[std::size_t(r)];
-        if (past == 0) {
-            calls.masks.emplace_back();
-            continue;
-        }
-        const int64_t kv_len = past + seq;
+    // One continuing call: its causal mask over the cache, as the reference builds it. Several
+    // calls: row i of a call sees the cached tokens and its own first i + 1, so only the last
+    // seq x seq block of its scores is masked.
+    if (batch == 1 && lengths[0] > 0) {
+        const int64_t past = lengths[0], kv_len = past + seq;
         calls.masks.push_back(
             at::le(at::arange(kv_len, longs).unsqueeze(0), at::add(at::arange(seq, longs), past).unsqueeze(1))
                 .view({1, 1, seq, kv_len}));
+    } else if (batch > 1 && !calls.all_fresh) {
+        calls.tail = at::full({seq, seq}, -std::numeric_limits<float>::infinity(),
+                              at::TensorOptions().device(device_).dtype(at::kFloat))
+                         .triu(1);
     }
     // FishAtdRotaryEmbedding for positions length .. length + 7 of each row.
     const at::Tensor positions =
