@@ -1,0 +1,512 @@
+// Copyright (c) 2026 Invergent SA. SPDX-License-Identifier: Apache-2.0
+//
+// Turn-detection stage parity on a GPU against the golden data written by
+// scripts/serve_turns_reference.py. Needs SUROGATE_TURNS_GOLDEN, SUROGATE_TURNS_MODEL (the
+// checkpoint directory) and a CUDA device (SUROGATE_TURNS_DEVICE, default 0); exits 77 without.
+//
+// Gates (bf16-aware):
+//   static tables          LM inv_freq exact
+//   encoder                4 kept rows of every chunk: rel L2 <= 1e-2, cosine >= 0.9999
+//   LM single step         from the KV + GDN snapshot: every layer and the final norm rel L2
+//                          <= 1e-2, logits within 0.125
+//   LM streamed            golden embeddings of every chunk: logits within 0.20, probs 0.05
+//   end to end             PCM in random pieces: raw / aggregated / decoded tokens, rules,
+//                          resets and events (type, at) exact, except listed chunks
+//   model fixtures         the released fixtures (examples/) at their default tolerance
+// The golden pass "sdpa" is the gate; "default" is reported. When the golden data was made with
+// the PyTorch release linked here, encoder rows, logits and probabilities must be bit-exact. Golden
+// data from another release is held to the gates above; its cuDNN can pick other algorithms for
+// the encoder's BF16 convolutions, whose rounding differences can exceed the encoder gate
+// (docs/inference/turns.md, "Parity with the reference").
+#include "session.h"
+#include "turns_golden.h"
+
+#include <ATen/Parallel.h>
+#include <c10/core/InferenceMode.h>
+#include <torch/version.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <map>
+#include <random>
+#include <set>
+
+using namespace sinfer::turns;
+using namespace turns_golden;
+
+namespace {
+
+constexpr double kEncRelL2 = 1e-2, kEncCos = 0.9999;
+constexpr double kStepRelL2 = 1e-2, kStepLogit = 0.125;
+constexpr double kStreamLogit = 0.20, kStreamProb = 0.05;
+constexpr double kFixtureProb = 0.05, kFixtureLogit = 0.20;
+
+// Chunks allowed to differ end to end, by "<pass>/<input>__<chain>" and session chunk. Only
+// chunks whose golden margin is below the tolerance may be listed (top-2 logit gap <= 0.25,
+// or an event score within 0.05 of its threshold). Empty: every chunk must match.
+const std::set<std::pair<std::string, int64_t>> kListedChunks = {};
+
+const std::map<std::string, std::string> kFixtures = {
+    {"fish_preroll4", "reference_chunks_preroll4.jsonl"},
+    {"fish_preroll0", "reference_chunks_preroll0.jsonl"},
+    {"fish_multiturn", "reference_chunks_multiturn_reset.jsonl"},
+};
+
+int failures = 0;
+// The golden data came from the PyTorch release this test links against: every stage must then
+// match bit for bit.
+bool same_torch = false;
+
+void gate(bool ok, const std::string& what) {
+    std::cout << (ok ? "PASS " : "FAIL ") << what << std::endl;
+    if (!ok) ++failures;
+}
+
+std::string fmt(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.3g", v);
+    return b;
+}
+
+int turn_index(const std::string& name) {
+    for (int i = 0; i < kTurnClasses; ++i) {
+        if (name == kTurnNames[i]) return i;
+    }
+    throw std::runtime_error("unknown token " + name);
+}
+
+const char* event_name(int token) {
+    switch (token) {
+    case kTaken: return "taken";
+    case kBackchannel: return "backchannel";
+    case kEager: return "eager";
+    case kResumed: return "resumed";
+    case kEnd: return "end";
+    default: return nullptr;
+    }
+}
+
+std::string rule_text(const char* r) { return r == nullptr ? "null" : r; }
+std::string json_rule(const json& v) { return v.is_null() ? "null" : v.get<std::string>(); }
+
+SessionSettings settings_for(const Model& model, const json& input, bool wrapper, double eager) {
+    SessionSettings s;
+    s.chain = ChainSettings::released(model.config());
+    if (!input.at("soft_reset_chunks").is_null()) s.chain.soft_reset_chunks = input["soft_reset_chunks"].get<int>();
+    if (!input.at("hard_reset_chunks").is_null()) s.chain.hard_reset_chunks = input["hard_reset_chunks"].get<int>();
+    if (wrapper) {
+        s.chain.aggregator.label_theta = {{kEager, eager}};
+        s.chain.eager_first = true;
+    }
+    s.preroll_chunks = input.at("preroll_chunks").get<int>();
+    return s;
+}
+
+// Streams a call through a Session in random pieces, `playing` sent before the piece that
+// completes each chunk. Returns the outputs and the step times in ms.
+std::vector<ChunkOutput> run_call(const Model& model, const SessionSettings& settings, const std::vector<int16_t>& pcm,
+                                  const std::vector<bool>& playing, uint32_t seed, std::vector<double>* step_ms) {
+    LmState state = model.lm().new_state(int64_t(settings.chain.hard_reset_chunks) * kTokensPerChunk);
+    Session session(model, settings, state);
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> size(1, 6000);
+    std::vector<ChunkOutput> out;
+    auto drain = [&]() {
+        while (session.due()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto r = session.step();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (r) {
+                out.push_back(*r);
+                if (step_ms) step_ms->push_back(ms);
+            }
+        }
+    };
+    drain();
+    std::size_t at = 0;
+    int64_t next_chunk = 0;
+    while (at < pcm.size()) {
+        std::size_t n = std::min<std::size_t>(size(rng), pcm.size() - at);
+        const int64_t boundary = chunk_available_at_samples(next_chunk);
+        if (int64_t(at) < boundary && int64_t(at + n) >= boundary) {
+            n = std::size_t(boundary - int64_t(at));  // this piece completes chunk next_chunk
+            if (std::size_t(next_chunk) < playing.size()) session.set_playing(playing[next_chunk]);
+            ++next_chunk;
+        }
+        session.append_pcm16(pcm.data() + at, n);
+        at += n;
+        drain();
+    }
+    return out;
+}
+
+double top2_gap(const json& logits) {
+    std::vector<double> v;
+    for (const auto& [k, x] : logits.items()) v.push_back(x.get<double>());
+    std::sort(v.rbegin(), v.rend());
+    return v.size() > 1 ? v[0] - v[1] : 1e9;
+}
+
+// Smallest |score - theta| over the events of a golden row, with the previous row's probs.
+double score_margin(const json& row, const json* prev, double theta) {
+    double m = 1e9;
+    for (int e = kTaken; e <= kEnd; ++e) {
+        double s = row["probs"][kTurnNames[e]].get<double>();
+        if (prev) s += (*prev)["probs"][kTurnNames[e]].get<double>();
+        m = std::min(m, std::abs(s - theta));
+    }
+    return m;
+}
+
+void end_to_end(const Model& model, const std::string& label, const json& input, const std::vector<json>& rows,
+                const std::vector<int16_t>& pcm, bool wrapper, double eager, std::vector<double>* step_ms) {
+    const SessionSettings settings = settings_for(model, input, wrapper, eager);
+    const auto out = run_call(model, settings, pcm, playing_chunks(input), 20261218u, step_ms);
+    int bad = 0, listed = 0;
+    double max_logit = 0, max_prob = 0;
+    const std::size_t n = std::min(out.size(), rows.size());
+    for (std::size_t k = 0; k < n; ++k) {
+        const ChunkOutput& r = out[k];
+        const json& g = rows[k];
+        for (int i = 0; i < kTurnClasses; ++i) {
+            // rows.jsonl holds the logits rounded to 5 decimals, as the reference writes them.
+            max_logit = std::max(max_logit, std::abs(round5(r.step.logits[i]) - g["logits"][kTurnNames[i]].get<double>()));
+            max_prob = std::max(max_prob, std::abs(r.step.probs[i] - g["probs"][kTurnNames[i]].get<double>()));
+        }
+        const char* ev = event_name(r.chain.decoded);
+        const bool same =
+            r.chain.raw == turn_index(g["raw"]) && r.chain.aggregated == turn_index(g["aggregated"]) &&
+            r.chain.decoded == turn_index(g["decoded"]) &&
+            rule_text(r.chain.aggregator_rule) == json_rule(g["aggregator_rule"]) &&
+            rule_text(r.chain.state_machine_rule) == json_rule(g["state_machine_rule"]) &&
+            rule_text(r.chain.reset ? r.chain.reset->reason : nullptr) == json_rule(g["reset_reason"]) &&
+            rule_text(ev) == json_rule(g["event"]) && r.at == g["at"].get<double>() &&
+            r.engine_chunk == g["engine_chunk"].get<int64_t>() && r.ctx_chunk == g["ctx_chunk"].get<int64_t>();
+        if (same) continue;
+        const bool is_listed = kListedChunks.count({label, int64_t(k)}) != 0;
+        (is_listed ? listed : bad) += 1;
+        if (bad + listed <= 8) {
+            std::cout << "  " << label << " chunk " << k << (is_listed ? " (listed)" : "") << ": got raw "
+                      << kTurnNames[r.chain.raw] << " agg " << kTurnNames[r.chain.aggregated] << " dec "
+                      << kTurnNames[r.chain.decoded] << " rules " << rule_text(r.chain.aggregator_rule) << "/"
+                      << rule_text(r.chain.state_machine_rule) << "; golden " << g["raw"] << " " << g["aggregated"]
+                      << " " << g["decoded"] << " margins: top2 " << fmt(top2_gap(g["logits"])) << " score-theta "
+                      << fmt(score_margin(g, k > 0 ? &rows[k - 1] : nullptr, wrapper ? eager : 0.6)) << std::endl;
+        }
+    }
+    gate(out.size() == rows.size() && bad == 0 && (!same_torch || (max_logit == 0 && max_prob == 0)),
+         "end to end " + label + ": " + std::to_string(out.size()) + "/" + std::to_string(rows.size()) +
+             " chunks, " + std::to_string(bad) + " differ, " + std::to_string(listed) + " listed; logits max " +
+             fmt(max_logit) + ", probs max " + fmt(max_prob));
+}
+
+void fixture(const Model& model, const fs::path& model_dir, const std::string& name, const json& input,
+             const std::vector<int16_t>& pcm) {
+    const auto it = kFixtures.find(name);
+    if (it == kFixtures.end() || !fs::exists(model_dir / "examples" / it->second)) return;
+    const auto rows = read_jsonl(model_dir / "examples" / it->second);
+    const auto out = run_call(model, settings_for(model, input, false, 0.0), pcm, playing_chunks(input), 7u, nullptr);
+    int mismatch = 0;
+    double max_prob = 0, max_logit = 0;
+    for (std::size_t k = 0; k < std::min(out.size(), rows.size()); ++k) {
+        const ChunkOutput& r = out[k];
+        const json& g = rows[k];
+        char t_end[32];
+        std::snprintf(t_end, sizeof t_end, "%.2f", (r.chunk + 1) * 0.32);
+        const bool same = r.chunk == g["chunk"].get<int64_t>() && r.ctx_chunk == g["ctx_chunk"].get<int64_t>() &&
+                          (r.playing ? "<|asst_playing|>" : "<|asst_idle|>") == g["state"].get<std::string>() &&
+                          kTurnNames[r.chain.raw] == g["raw"].get<std::string>() &&
+                          kTurnNames[r.chain.aggregated] == g["aggregated"].get<std::string>() &&
+                          kTurnNames[r.chain.decoded] == g["decoded"].get<std::string>() &&
+                          rule_text(r.chain.aggregator_rule) == json_rule(g["aggregator_rule"]) &&
+                          rule_text(r.chain.state_machine_rule) == json_rule(g["state_machine_rule"]) &&
+                          (!g.contains("engine_chunk") || r.engine_chunk == g["engine_chunk"].get<int64_t>()) &&
+                          (!g.contains("reset_reason") ||
+                           rule_text(r.chain.reset ? r.chain.reset->reason : nullptr) == json_rule(g["reset_reason"])) &&
+                          std::abs(std::strtod(t_end, nullptr) - g["t_end_s"].get<double>()) <= 1e-6;
+        mismatch += !same;
+        for (int i = 0; i < kTurnClasses; ++i) {
+            max_prob = std::max(max_prob, std::abs(r.step.probs[i] - g["probs"][kTurnNames[i]].get<double>()));
+            max_logit = std::max(max_logit, std::abs(r.step.logits[i] - g["logits"][kTurnNames[i]].get<double>()));
+        }
+    }
+    gate(out.size() == rows.size() && mismatch == 0 && max_prob <= kFixtureProb && max_logit <= kFixtureLogit,
+         "fixture " + it->second + ": " + std::to_string(rows.size()) + " rows, " + std::to_string(mismatch) +
+             " differ; probs max " + fmt(max_prob) + ", logits max " + fmt(max_logit));
+}
+
+}  // namespace
+
+int main() {
+    const char* golden_env = std::getenv("SUROGATE_TURNS_GOLDEN");
+    const char* model_env = std::getenv("SUROGATE_TURNS_MODEL");
+    const char* device_env = std::getenv("SUROGATE_TURNS_DEVICE");
+    if (golden_env == nullptr || model_env == nullptr || !fs::exists(fs::path(golden_env) / "manifest.json") ||
+        !fs::exists(fs::path(model_env) / "config.json")) {
+        std::cout << "SUROGATE_TURNS_GOLDEN / SUROGATE_TURNS_MODEL not set: skipped\n";
+        return 77;
+    }
+    const fs::path golden = golden_env, model_dir = model_env;
+    try {
+        at::Device device = at::kCPU;
+        try {
+            device = select_device(device_env != nullptr ? device_env : "0");
+        } catch (const std::exception& e) {
+            std::cout << "no CUDA: " << e.what() << "; skipped\n";
+            return 77;
+        }
+        at::set_num_threads(2);
+        // Diagnostics: SUROGATE_TURNS_CUDNN=benchmark|deterministic|off|limit<N> changes the cuDNN
+        // settings after the server's own (pin_numerics); SUROGATE_TURNS_ONLY=<input> runs one input.
+        const std::string cudnn = std::getenv("SUROGATE_TURNS_CUDNN") ? std::getenv("SUROGATE_TURNS_CUDNN") : "";
+        const std::string only = std::getenv("SUROGATE_TURNS_ONLY") ? std::getenv("SUROGATE_TURNS_ONLY") : "";
+        const auto t0 = std::chrono::steady_clock::now();
+        const Model model(model_dir.string(), device);
+        std::cout << "model loaded: " << fmt(model.weight_bytes() / 1e9) << " GB of weights in "
+                  << fmt(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()) << " s"
+                  << std::endl;
+        c10::InferenceMode guard;
+        if (cudnn == "benchmark" || cudnn.rfind("limit", 0) == 0) at::globalContext().setBenchmarkCuDNN(true);
+        if (cudnn == "deterministic") at::globalContext().setDeterministicCuDNN(true);
+        if (cudnn == "off") at::globalContext().setUserEnabledCuDNN(false);
+        if (cudnn.rfind("limit", 0) == 0) at::globalContext().setBenchmarkLimitCuDNN(std::stoi(cudnn.substr(5)));
+        if (!cudnn.empty()) std::cout << "cuDNN setting: " << cudnn << std::endl;
+        const json manifest = read_json(golden / "manifest.json");
+        const std::string golden_torch = manifest.at("versions").at("torch").get<std::string>();
+        same_torch = golden_torch.rfind(std::string(TORCH_VERSION) + "+", 0) == 0 || golden_torch == TORCH_VERSION;
+        std::cout << "golden data: torch " << golden_torch << ", " << manifest["versions"].value("gpu", "?")
+                  << "; this build: torch " << TORCH_VERSION
+                  << (same_torch ? " (same release: bit-exact gates)" : " (another release: tolerance gates)")
+                  << std::endl;
+        const double eager = manifest.value("wrapper_eager_theta", 0.8);
+        const Checkpoint statics((golden / "static.safetensors").string());
+        const at::Tensor inv = LanguageModel::inv_freq(device).to(at::kCPU);
+        gate(at::equal(inv, statics.tensor("lm_inv_freq")),
+             "LM inv_freq exact (max abs " + fmt(compare(inv, statics.tensor("lm_inv_freq")).max_abs) + ")");
+
+        std::vector<double> step_ms;
+        for (const char* pass : {"sdpa", "default"}) {
+            const bool gating = std::string(pass) == "sdpa" || !fs::exists(golden / "sdpa");
+            const int failures_before = failures;
+            if (!fs::exists(golden / pass)) continue;
+            std::cout << "== pass " << pass << (gating ? " (gates)" : " (reported)") << std::endl;
+            for (const auto& [name, input] : manifest.at("inputs").items()) {
+                if (!only.empty() && name != only) continue;
+                const fs::path dir = golden / pass / (name + "__released");
+                if (!fs::exists(dir / "tensors.safetensors")) continue;
+                const Checkpoint tensors((dir / "tensors.safetensors").string());
+                const json chunks = read_json(dir / "chunks.json");
+                const at::Tensor mel = tensors.tensor("mel");
+                const int64_t n = mel.size(0);
+
+                // Encoder: the 4 kept rows of every chunk; the stages of the selected chunks.
+                double enc_rel = 0, enc_cos = 1;
+                std::map<std::string, double> stage_rel;
+                for (int64_t ec = 0; ec < n; ++ec) {
+                    char sel[16];
+                    std::snprintf(sel, sizeof sel, "/ec%04lld", (long long)ec);
+                    const bool selected = tensors.has(std::string("enc_out") + sel);
+                    EncoderTrace trace;
+                    const at::Tensor rows = model.encoder().forward(mel[ec], selected ? &trace : nullptr);
+                    const Stat s = compare(rows.slice(0, kEncFirstRow, kEncFirstRow + kAudioSlots),
+                                           tensors.tensor("enc_sel")[ec]);
+                    enc_rel = std::max(enc_rel, s.rel_l2);
+                    enc_cos = std::min(enc_cos, s.cosine);
+                    for (const auto& [stage, t] : trace.tensors) {
+                        const std::string key = stage + sel;
+                        if (tensors.has(key)) {
+                            stage_rel[stage] = std::max(stage_rel[stage], compare(t, tensors.tensor(key)).rel_l2);
+                        }
+                    }
+                }
+                std::string stages;
+                for (const auto& [stage, v] : stage_rel) stages += " " + stage + " " + fmt(v);
+                std::cout << "  encoder stages " << name << " (rel L2, selected chunks):" << stages << std::endl;
+                // The same stages from golden inputs part way: which part of the stack the drift comes from.
+                for (const auto& [start_name, first] : {std::pair<std::string, int>{"enc_conv_out", 0},
+                                                        {"enc_layer00", 1}, {"enc_layer15", 16}, {"enc_layer31", 32}}) {
+                    std::map<std::string, double> rel;
+                    for (int64_t ec = 0; ec < n; ++ec) {
+                        char sel[16];
+                        std::snprintf(sel, sizeof sel, "/ec%04lld", (long long)ec);
+                        if (!tensors.has(start_name + sel)) continue;
+                        EncoderTrace trace;
+                        const at::Tensor start = tensors.tensor(start_name + sel, device).reshape({kEncRows, kEncDim});
+                        (void)model.encoder().transformer(start, first, &trace);
+                        for (const auto& [stage, t] : trace.tensors) {
+                            if (tensors.has(stage + sel)) {
+                                rel[stage] = std::max(rel[stage], compare(t, tensors.tensor(stage + sel)).rel_l2);
+                            }
+                        }
+                    }
+                    std::string line;
+                    for (const auto& [stage, v] : rel) line += " " + stage + " " + fmt(v);
+                    std::cout << "    from golden " << start_name << ":" << line << std::endl;
+                }
+                gate(enc_rel <= kEncRelL2 && enc_cos >= kEncCos && (!same_torch || enc_rel == 0), "encoder " + name + ": " + std::to_string(n) +
+                                                                     " chunks, rel L2 max " + fmt(enc_rel) +
+                                                                     ", cosine min " + fmt(enc_cos));
+
+                // State snapshots of the reference (KV, and GDN state when the dump holds it).
+                std::map<int64_t, fs::path> snapshots;
+                for (const auto& entry : fs::directory_iterator(dir)) {
+                    const std::string f = entry.path().filename().string();
+                    if (f.rfind("state_ec", 0) == 0) snapshots[std::stoll(f.substr(8, 4))] = entry.path();
+                }
+                struct GdnCopy {
+                    std::vector<at::Tensor> conv, rec;
+                };
+                std::map<int64_t, GdnCopy> gdn_at;
+
+                // LM streamed on the golden embeddings; every layer at the selected chunks.
+                {
+                    LmState state = model.lm().new_state(int64_t(kMaxChunks) * kTokensPerChunk);
+                    double max_logit = 0, max_prob = 0, norm_rel = 0, layer_rel = 0, kv_abs = 0;
+                    int layers_compared = 0;
+                    bool positions_ok = true;
+                    int64_t ctx_start = 0;
+                    for (int64_t ec = 0; ec < n; ++ec) {
+                        const json& meta = chunks.at(ec);
+                        if (meta["ctx_start_chunk"].get<int64_t>() != ctx_start) {
+                            ctx_start = meta["ctx_start_chunk"].get<int64_t>();
+                            state.length = 0;
+                        }
+                        positions_ok = positions_ok && state.length == meta["pos0"].get<int64_t>();
+                        LmTrace trace;
+                        const at::Tensor embeds = tensors.tensor("lm_in")[ec].to(device).unsqueeze(0);
+                        const at::Tensor logits = model.lm().step(embeds, state, &trace);
+                        const at::Tensor probs = at::softmax(logits, 0).to(at::kCPU);
+                        const at::Tensor want = tensors.tensor("turn_logits")[ec];
+                        max_logit = std::max(max_logit, compare(logits, want).max_abs);
+                        for (int i = 0; i < kTurnClasses; ++i) {
+                            max_prob = std::max(max_prob, std::abs(round5(probs[i].item<double>()) -
+                                                                   meta["probs"][i].get<double>()));
+                        }
+                        norm_rel = std::max(norm_rel, compare(trace.tensors["lm_norm"][kTokensPerChunk - 1],
+                                                              tensors.tensor("lm_norm_last")[ec]).rel_l2);
+                        char sel[16];
+                        std::snprintf(sel, sizeof sel, "/ec%04lld", (long long)ec);
+                        for (const auto& [stage, t] : trace.tensors) {
+                            if (!tensors.has(stage + sel)) continue;
+                            layer_rel = std::max(layer_rel, compare(t, tensors.tensor(stage + sel)).rel_l2);
+                            ++layers_compared;
+                        }
+                        if (const auto snap = snapshots.find(ec); snap != snapshots.end()) {
+                            const Checkpoint st(snap->second.string());
+                            for (int l = 0, att = 0; l < kLayers; ++l) {
+                                if (!is_attention_layer(l)) continue;
+                                char p[16];
+                                std::snprintf(p, sizeof p, "layer%02d/", l);
+                                const at::Tensor k = st.tensor(std::string(p) + "k");
+                                kv_abs = std::max(kv_abs, compare(state.k[att].slice(2, 0, state.length), k).max_abs);
+                                kv_abs = std::max(kv_abs, compare(state.v[att].slice(2, 0, state.length),
+                                                                  st.tensor(std::string(p) + "v")).max_abs);
+                                ++att;
+                            }
+                            GdnCopy copy;
+                            for (std::size_t i = 0; i < state.conv.size(); ++i) {
+                                copy.conv.push_back(state.conv[i].clone());
+                                copy.rec.push_back(state.rec[i].clone());
+                            }
+                            gdn_at[ec] = std::move(copy);
+                        }
+                    }
+                    gate(positions_ok, "LM positions " + name + " follow pos0 (" + std::to_string(n) + " chunks)");
+                    gate(max_logit <= kStreamLogit && max_prob <= kStreamProb && (!same_torch || max_logit == 0),
+                         "LM streamed " + name + ": logits max " + fmt(max_logit) + ", probs max " + fmt(max_prob) +
+                             ", final norm rel L2 max " + fmt(norm_rel));
+                    gate(layers_compared > 0 && layer_rel <= kStepRelL2,
+                         "LM layers " + name + ": " + std::to_string(layers_compared) +
+                             " layer outputs at the selected chunks, rel L2 max " + fmt(layer_rel));
+                    if (!snapshots.empty()) {
+                        gate(kv_abs <= 0.0, "LM KV " + name + " at the snapshot chunks: max abs " + fmt(kv_abs));
+                    }
+                }
+
+                // LM single step from the state snapshot: its KV, and its GDN state when the dump holds
+                // it (older dumps hold KV only; then the GDN state is the streamed run's at that chunk).
+                for (const auto& [snap, path] : snapshots) {
+                    const int64_t ec = snap + 1;
+                    const Checkpoint st(path.string());
+                    LmState state = model.lm().new_state(int64_t(kMaxChunks) * kTokensPerChunk);
+                    int lin = 0, att = 0;
+                    bool golden_gdn = true;
+                    for (int l = 0; l < kLayers; ++l) {
+                        char p[16];
+                        std::snprintf(p, sizeof p, "layer%02d/", l);
+                        if (is_attention_layer(l)) {
+                            const at::Tensor k = st.tensor(std::string(p) + "k", device);
+                            state.k[att].slice(2, 0, k.size(2)).copy_(k);
+                            state.v[att].slice(2, 0, k.size(2)).copy_(st.tensor(std::string(p) + "v", device));
+                            state.length = k.size(2);
+                            ++att;
+                        } else if (st.has(std::string(p) + "conv") && st.has(std::string(p) + "rec")) {
+                            state.conv[lin].copy_(st.tensor(std::string(p) + "conv", device));
+                            state.rec[lin].copy_(st.tensor(std::string(p) + "rec", device));
+                            ++lin;
+                        } else {
+                            golden_gdn = false;
+                            state.conv[lin].copy_(gdn_at.at(snap).conv[lin]);
+                            state.rec[lin].copy_(gdn_at.at(snap).rec[lin]);
+                            ++lin;
+                        }
+                    }
+                    gate(state.length == chunks.at(ec)["pos0"].get<int64_t>(),
+                         "snapshot " + path.filename().string() + " holds " + std::to_string(state.length) +
+                             " tokens");
+                    LmTrace trace;
+                    const at::Tensor logits =
+                        model.lm().step(tensors.tensor("lm_in")[ec].to(device).unsqueeze(0), state, &trace);
+                    double worst = 0;
+                    std::string worst_name;
+                    int compared = 0;
+                    char sel[16];
+                    std::snprintf(sel, sizeof sel, "/ec%04lld", (long long)ec);
+                    for (const auto& [stage, t] : trace.tensors) {
+                        if (!tensors.has(stage + sel)) continue;
+                        ++compared;
+                        const double rel = compare(t, tensors.tensor(stage + sel)).rel_l2;
+                        if (rel >= worst) worst = rel, worst_name = stage;
+                    }
+                    const double logit = compare(logits, tensors.tensor("turn_logits")[ec]).max_abs;
+                    gate(compared == kLayers + 1 && worst <= kStepRelL2 && logit <= kStepLogit,
+                         "LM single step " + name + " chunk " + std::to_string(ec) + " (GDN state " +
+                             (golden_gdn ? "from the snapshot" : "from the streamed run") + "): " +
+                             std::to_string(compared) + " outputs, rel L2 max " + fmt(worst) + " (" + worst_name +
+                             "), logits max " + fmt(logit));
+                }
+
+                // End to end from PCM, and the model's own fixtures.
+                const std::vector<int16_t> pcm = input_pcm(golden, model_dir, name, input);
+                if (pcm.empty()) {
+                    std::cout << "  skip end to end " << name << ": no input audio" << std::endl;
+                    continue;
+                }
+                for (const auto& chain : input.at("chains")) {
+                    const fs::path cdir = golden / pass / (name + "__" + chain.get<std::string>());
+                    if (!fs::exists(cdir / "rows.jsonl")) continue;
+                    end_to_end(model, std::string(pass) + "/" + name + "__" + chain.get<std::string>(), input,
+                               read_jsonl(cdir / "rows.jsonl"), pcm, chain == "wrapper", eager,
+                               gating ? &step_ms : nullptr);
+                }
+                if (gating) fixture(model, model_dir, name, input, pcm);
+            }
+            if (!gating) failures = failures_before;  // reported only
+        }
+        if (!step_ms.empty()) {
+            std::sort(step_ms.begin(), step_ms.end());
+            double sum = 0;
+            for (double v : step_ms) sum += v;
+            std::cout << "step time (one call, chunk final to tokens): mean " << fmt(sum / step_ms.size())
+                      << " ms, p50 " << fmt(step_ms[step_ms.size() / 2]) << " ms, p99 "
+                      << fmt(step_ms[std::min(step_ms.size() - 1, step_ms.size() * 99 / 100)]) << " ms over "
+                      << step_ms.size() << " chunks" << std::endl;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+    }
+    std::cout << (failures ? "FAILED\n" : "turns model: ok\n");
+    return failures ? 1 : 0;
+}
