@@ -21,6 +21,12 @@ The checkpoint is licensed under the **Fish Audio Community License, Version 1.1
 2.0 license. Read its `LICENSE` before you deploy it. Among its terms:
 
 - Commercial use is allowed only while your annual revenue is below USD 500,000.
+- Offering the model to third parties as a hosted service, such as a turn-detection API or a WebSocket endpoint
+  they send their own audio to, needs a separate written license from Fish Audio, whatever your revenue. The
+  license names three uses that aren't a hosted service: running the model as a component of your own product
+  that you control, such as a voice agent, where users use your product and not the model directly; a service in
+  which you run each job and deliver only the finished output; and a free, non-commercial research or demo
+  service that isn't offered as a production service or API.
 - A product or service that uses the model must display "Built with Fish Audio" prominently.
 - The model's outputs may not be used to train or improve other turn-detection, speech or audio models.
 
@@ -221,7 +227,7 @@ token, event, rule and reset of the decode chain.
 
 Another PyTorch release can pick other cuDNN algorithms for the encoder's BF16 convolutions. Their last-bit
 differences grow through the encoder's 32 layers: against PyTorch 2.14 the encoder outputs differ by up to 11 %
-(relative L2, cosine 0.994 or more), and the turn logits by one BF16 step (0.125). On our golden calls, three
+(relative L2, cosine 0.994 or more), and the turn logits by one BF16 step (0.125). On the golden calls, three
 chunks of nine calls then decided differently, each at a probability tie or within 0.002 of a threshold. cuDNN's
 autotuning (`benchmark` mode) can find the reference's algorithms, but not reliably from run to run, so the engine
 keeps cuDNN's deterministic heuristics. For bit-exact parity, compare with a reference that uses the same PyTorch
