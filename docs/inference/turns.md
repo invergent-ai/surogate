@@ -50,8 +50,8 @@ the same files works in place of the repo id.
 The server needs a CUDA GPU with about 9 GB for the weights, plus the calls' context (see
 [Capacity](#capacity)). Before it accepts calls, it loads the weights, prepares every call slot, and warms up each
 step thread: its largest step at the longest context (`--max-batch` calls, at most `--max-num-seqs`), then steps
-on silence of every size down to one call. The first calls are then no slower than later ones, and the working memory of the steps is already
-reserved.
+on silence of every size down to one call. The first calls are then no slower than later ones, and the working
+memory of the steps is already reserved.
 
 | Flag | Default | Meaning |
 |---|---|---|
