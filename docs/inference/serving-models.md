@@ -410,7 +410,7 @@ which the server picks for this checkpoint. Images in tool results are refused.
 On a DGX Spark, with MTP: about 50 to 57 tokens/s for one user and 107 in total for four, the same
 greedy output as without MTP, and prompts prefill at about 2,300 tokens/s at 11k tokens and
 2,000 at 64k. A 130k-token prompt starts answering after about 90 s and then decodes at about 37
-tokens/s. Past 2,048 tokens the sparse attention reads the indexer's 2,048 keys per query; FP8
+tokens/s (tested up to 130k tokens; the model allows 1,048,576 positions). Past 2,048 tokens the sparse attention reads the indexer's 2,048 keys per query; FP8
 indexer keys are stored in the cache, as the release does. `--kv-cache-dtype fp8` gives the same
 answers on long prompts but decodes about 20% slower than the BF16 cache.
 
