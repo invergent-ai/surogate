@@ -345,8 +345,8 @@ at::Tensor LanguageModel::attend(const at::Tensor& x, const Attention& w, Batch&
             const at::Tensor qg = scaled.select(0, r).reshape({kKvHeads, rep * seq, kHeadDim});
             const at::Tensor scores = at::bmm(qg, kc.transpose(1, 2), at::kFloat);  // [4, 4 x 8, kv_len]
             scores.view({kKvHeads, rep, seq, kv_len}).slice(-1, past).add_(calls.tail);
-            const at::Tensor probs = at::softmax(scores, -1).to(at::kBFloat16);
-            outs.push_back(at::bmm(probs, vc, at::kFloat).to(at::kBFloat16).view({1, kHeads, seq, kHeadDim}));
+            const at::Tensor probs = at::softmax(scores, -1).to(vc.scalar_type());
+            outs.push_back(at::bmm(probs, vc, at::kFloat).to(vc.scalar_type()).view({1, kHeads, seq, kHeadDim}));
         } else {
             // A boolean causal mask over the cache and repeat_kv to 16 heads.
             const int64_t kv_len = past + seq;

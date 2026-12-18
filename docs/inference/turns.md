@@ -317,9 +317,10 @@ with two requests at a time, so the GPU was 89 to 92 % busy. The calls lasted 30
 | 24 | 74 ms | not measured |
 | 27 | 69 ms | 58 ms |
 
-So a card shared with busy speech synthesis serves the 27 calls that fit at a 99th percentile under 80 ms on
-30-second calls. Over whole calls, whose context grows to 16,000 tokens, expect about twice that, as on a card of
-its own (see [Capacity](#capacity)). Each synthesis request took 3.5 s on average while turn detection was loaded.
+Each synthesis request took 3.5 s on average while turn detection was loaded. Over whole 11-minute calls, whose
+context grows to 16,000 tokens, the 27 calls had a 99th percentile of 77 ms (median 52 ms, largest 126 ms), with the
+GPU 90 % busy, and each synthesis request took 4.8 s on average. So a card shared with busy speech synthesis serves
+the 27 calls that fit at a 99th percentile under 80 ms.
 
 ### A GPU shared with an LLM
 
@@ -364,21 +365,21 @@ both sides.
 These results hold for a call whose steps run it alone. A step of several calls computes the same operations on
 all their rows at once, but the convolutions and matrix products then run in other kernels, which round
 differently, and each call's attention over its cache runs as two matrix products with an FP32 softmax instead of
-the reference's attention kernel. So a call's results depend slightly on the calls that share its steps: on the
+the reference's attention kernel. So a call's results depend slightly on the calls that share its steps. On the
 golden calls run 7 or 32 at a time, the turn logits differed from the call alone by up to 0.19 and the
-probabilities by up to 0.054. Where calls share steps, a chunk can then decide differently from the reference
-only at a near-tie of one of two kinds:
+probabilities by up to 0.054, and chunks decided differently from the reference only at near-ties of two kinds,
+which the tests allow:
 
 - A logit near-tie: the reference's two top logits are 0.25 or less apart. The chunk's tokens can differ.
-- A threshold near-tie: an event's score is within 0.054 of its threshold in the reference. The model's tokens
-  stay the same, and that event can come one chunk (0.32 s) earlier or later.
+- A threshold near-tie: the score of an event is within 0.054 of its threshold in the reference. The model's
+  tokens stay the same, and that event can come one chunk (0.32 s) earlier or later.
 
-No event is added or lost over a call. On the golden calls run 32 at a time, 8 of 6,000 chunks were logit near-ties
-that decided differently, all the same chunk of one recording, whose two top logits are 0.125 apart; of 116
-threshold near-ties, 3 moved their event by one chunk, all the same eager end of turn, whose score is 0.001 from its
-threshold. With 7 calls at a time, none of 878 chunks differed. One call run to 12,000 tokens in steps shared with
-another had the raw tokens of the call run alone at all but 3 of 1,500 chunks, all logit near-ties. `--max-batch 1`
-runs each call in steps of its own, and keeps it bit-exact.
+No event was added or lost over a call. Run 32 at a time, 8 of 6,000 chunks were logit near-ties that decided
+differently, all the same chunk of one recording, whose two top logits are 0.125 apart; of 116 threshold near-ties,
+3 moved their event by one chunk, all the same eager end of turn, whose score is 0.001 from its threshold. With 7
+calls at a time, none of 878 chunks differed. One call run to 12,000 tokens in steps shared with another had the raw
+tokens of the call run alone at all but one of 1,500 chunks, a logit near-tie. `--max-batch 1` runs each call in
+steps of its own, and keeps it bit-exact.
 
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its

@@ -59,15 +59,16 @@ constexpr double kFixtureProb = 0.05, kFixtureLogit = 0.20;
 //
 // Logit near-ties, listed below by "<run> <pass>/<input>__<chain>" and session chunk: the golden
 // top-2 logit gap is <= kNearTieGap there (the test checks it), and the chunk may differ in any
-// token. The chunk after a listed one that differed may differ only in the decode chain's rule
-// fields, whose state it inherits.
+// token. The chunk after a listed one that differed, listed too, may differ only in the decode
+// chain's rule fields, whose state it inherits. (The WebSocket test finds these chunks from the
+// golden data instead: its steps depend on timing.)
 //
-// Threshold near-ties, found in the golden data (not listed): an event's score is within
-// kThresholdTie of its threshold (see score_margin). Raw tokens stay unchanged; that event fires
-// at the near-tie chunk or the next one, so it may move by exactly one chunk either way; the two
-// chunks may differ in their aggregated and decoded tokens and rule fields. kThresholdTie is the
-// largest probability difference from the call run alone measured in shared steps (B = 32
-// staggered with the folded attention; 0.0537 before it).
+// Threshold near-ties, found in the golden data (not listed): the score of an event class is
+// within kThresholdTie of its threshold (see event_margin). Raw tokens stay unchanged; the event
+// that the aggregator fires for that class comes at the near-tie chunk or the next one, so it may
+// move by exactly one chunk either way; the two chunks may differ in their aggregated and decoded
+// tokens and rule fields. kThresholdTie is the largest probability difference from the call run
+// alone measured in shared steps (B = 32 staggered with the folded attention; 0.0537 before it).
 constexpr double kNearTieGap = 0.25, kThresholdTie = 0.0541;
 const std::set<std::pair<std::string, int64_t>> kListedChunks = {
     // background_third_party / background_user_silent, top-2 gap 0.125 (no event either way).
@@ -181,22 +182,26 @@ double top2_gap(const json& logits) {
     return v.size() > 1 ? v[0] - v[1] : 1e9;
 }
 
-// How close golden row k's events come to their thresholds: the smallest |score - theta| over
-// the events, each at its own threshold. The score adds the previous row's probability, except
-// at the first row; after a row with a context reset the aggregator may have forgotten it, so
-// both scores count there.
-double score_margin(const std::vector<json>& rows, std::size_t k, const AggregatorParams& agg) {
+// How close golden row k's score for event class e comes to its threshold. The score adds the
+// previous row's probability, except at the first row; after a row with a context reset the
+// aggregator may have forgotten it, so both scores count there.
+double event_margin(const std::vector<json>& rows, std::size_t k, const AggregatorParams& agg, int e) {
     const json* prev = k > 0 ? &rows[k - 1] : nullptr;
     const bool after_reset = prev && !prev->value("reset_reason", json()).is_null();
+    double theta = agg.theta;
+    for (const auto& [event, t] : agg.label_theta)
+        if (event == e) theta = t;
+    const double p = rows[k]["probs"][kTurnNames[e]].get<double>();
     double m = 1e9;
-    for (int e = kTaken; e <= kEnd; ++e) {
-        double theta = agg.theta;
-        for (const auto& [event, t] : agg.label_theta)
-            if (event == e) theta = t;
-        const double p = rows[k]["probs"][kTurnNames[e]].get<double>();
-        if (!prev || after_reset) m = std::min(m, std::abs(p - theta));
-        if (prev) m = std::min(m, std::abs(p + (*prev)["probs"][kTurnNames[e]].get<double>() - theta));
-    }
+    if (!prev || after_reset) m = std::min(m, std::abs(p - theta));
+    if (prev) m = std::min(m, std::abs(p + (*prev)["probs"][kTurnNames[e]].get<double>() - theta));
+    return m;
+}
+
+// The smallest event_margin over the event classes, each at its own threshold.
+double score_margin(const std::vector<json>& rows, std::size_t k, const AggregatorParams& agg) {
+    double m = 1e9;
+    for (int e = kTaken; e <= kEnd; ++e) m = std::min(m, event_margin(rows, k, agg, e));
     return m;
 }
 
@@ -249,7 +254,8 @@ RowCompare compare_rows(const std::string& label, const std::vector<ChunkOutput>
                   << " score-theta " << fmt(score_margin(rows, k, agg)) << std::endl;
     };
     // Threshold near-ties: chunks t and t + 1 with their raw tokens, resets and clock unchanged,
-    // and one event, the same, in both the golden data and the output, at the other chunk.
+    // and one event, the same, in both the golden data and the output, at the other chunk, fired
+    // by the aggregator for a class whose score is within kThresholdTie of its threshold at t.
     if (shared) {
         for (std::size_t t = 0; t < n; ++t) {
             if (score_margin(rows, t, agg) > kThresholdTie) continue;
@@ -259,6 +265,11 @@ RowCompare compare_rows(const std::string& label, const std::vector<ChunkOutput>
             const bool later = g0 != "null" && g1 == "null" && o0 == "null" && o1 == g0;
             const bool earlier = g0 == "null" && g1 != "null" && o0 == g1 && o1 == "null";
             if (!later && !earlier) continue;
+            const std::size_t fired_golden = later ? t : t + 1, fired_out = later ? t + 1 : t;
+            const int e = turn_index(rows[fired_golden]["aggregated"]);
+            if (e < kTaken || e > kEnd || out[fired_out].chain.aggregated != e ||
+                event_margin(rows, t, agg, e) > kThresholdTie)
+                continue;
             explained[t] = explained[t + 1] = 1;
             ++c.moved;
             show(t, later ? " (threshold near-tie; its event one chunk later)"
@@ -392,7 +403,7 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
     std::size_t chunks = 0;
     for (Live& l : live) {
         const RowCompare c =
-            compare_rows(name + " " + l.g->label, l.out, l.g->rows, l.g->settings.chain.aggregator, true);
+            compare_rows(name + " " + l.g->label, l.out, l.g->rows, l.g->settings.chain.aggregator, max_batch > 1);
         bad += c.bad;
         listed += c.listed;
         threshold_ties += c.threshold_ties;
@@ -419,43 +430,52 @@ void batched(const Model& model, const std::vector<GoldenCall>& golden, int call
              fmt(max_logit) + ", probs max " + fmt(max_prob) + " from the golden data");
 }
 
-// A context longer than any golden call's: one call's audio, repeated, to 1,500 chunks (12,000
-// tokens; no soft reset), run alone on the one-call path and, as a second copy, in steps of two
-// calls with other audio. Steps of several calls attend through the folded GEMMs, so this holds
-// that path to the one-call path where the cache is long: the raw tokens must agree except at
-// near-ties (top-2 gap <= kNearTieGap alone), the contexts must reset together, and the
-// differences are logged. The LM's input does not depend on the raw tokens (only a reset's
-// prefix does), so a near-tie flip leaves both contexts equal.
+// A context longer than any golden call's: one call's audio, repeated, to 1,500 chunks (12,032
+// tokens; the hard reset at kMaxChunks and no soft reset), run alone on the one-call path and, as a
+// second copy, in steps of two calls with other audio that starts kLate chunks later, so the two
+// rows hold contexts of other lengths, and the first steps mix a fresh context with a continuing
+// one. The copy takes row 0 and row 1 in turn. Steps of several calls attend through the folded
+// GEMMs, so this holds that path to the one-call path where the cache is long: the contexts must
+// reach the length and reset together, the raw tokens must agree except at near-ties (top-2 gap
+// <= kNearTieGap alone), and the logits and probabilities stay within the streaming bounds. The
+// LM's input does not depend on the raw tokens (only a reset's prefix does), so a near-tie flip
+// leaves both contexts equal.
 void long_context(const Model& model, const GoldenCall& g) {
-    constexpr int64_t kChunks = 1500;
+    constexpr int64_t kChunks = 1500, kLate = 40;
     SessionSettings settings = g.settings;
-    settings.chain.soft_reset_chunks = settings.chain.hard_reset_chunks - 1;
+    settings.chain.hard_reset_chunks = kMaxChunks;
+    settings.chain.soft_reset_chunks = kMaxChunks - 1;
     std::vector<int16_t> pcm;
     while (int64_t(pcm.size()) < (kChunks + 8) * kChunkSamples) pcm.insert(pcm.end(), g.pcm.begin(), g.pcm.end());
-    const std::size_t shift = std::size_t(kChunkSamples) * 5 / 2;  // the other call: 0.8 s on
+    const int64_t shift = int64_t(kChunkSamples) * 5 / 2;  // the other call hears the audio 0.8 s on
     LmPool pool = model.lm().new_pool(3, int64_t(kMaxChunks) * kTokensPerChunk);
     LmState alone_state = pool_state(pool, 0), paired_state = pool_state(pool, 1), other_state = pool_state(pool, 2);
-    Session alone(model, settings, alone_state), paired(model, settings, paired_state),
-        other(model, settings, other_state);
+    Session alone(model, settings, alone_state), paired(model, settings, paired_state);
+    std::unique_ptr<Session> other;
     std::vector<ChunkOutput> a, b;
-    int differ = 0, near = 0, two = 0;
+    int differ = 0, near = 0, two = 0, steps = 0;
     bool diverged = false, finite = true;
     double max_logit = 0, max_prob = 0;
     int64_t longest = 0;
-    for (int64_t fed = 0; int64_t(a.size()) < kChunks && fed + kChunkSamples <= int64_t(pcm.size()) - int64_t(shift);
+    for (int64_t fed = 0; int64_t(a.size()) < kChunks && fed + kChunkSamples <= int64_t(pcm.size()) - shift;
          fed += kChunkSamples) {
         alone.append_pcm16(pcm.data() + fed, kChunkSamples);
         paired.append_pcm16(pcm.data() + fed, kChunkSamples);
-        other.append_pcm16(pcm.data() + fed + shift, kChunkSamples);
+        if (fed >= kLate * kChunkSamples) {
+            if (!other) other = std::make_unique<Session>(model, settings, other_state);
+            other->append_pcm16(pcm.data() + fed + shift, kChunkSamples);
+        }
         while (alone.due()) {
             const auto out = model.run_batch({alone.begin()});
             finite = finite && out[0].finite;
             if (auto r = alone.finish(out[0])) a.push_back(*r);
         }
-        while (paired.due() || other.due()) {
+        while (paired.due() || (other && other->due())) {
             std::vector<Session*> due;
-            for (Session* s : {&paired, &other})
-                if (s->due()) due.push_back(s);
+            for (Session* s : {&paired, other.get()})
+                if (s != nullptr && s->due()) due.push_back(s);
+            if (due.size() == 2 && steps % 2 == 1) std::swap(due[0], due[1]);
+            ++steps;
             std::vector<StepInput> inputs;
             for (Session* s : due) inputs.push_back(s->begin());
             two += inputs.size() == 2;
@@ -481,13 +501,15 @@ void long_context(const Model& model, const GoldenCall& g) {
             (v[0] - v[1] <= kNearTieGap ? near : differ) += 1;
         }
     }
-    gate(a.size() == std::size_t(kChunks) && b.size() == a.size() && two > 0 && finite && differ == 0 && !diverged,
-         "long context " + g.label + ": " + std::to_string(a.size()) + " chunks to " +
-             std::to_string(longest * kTokensPerChunk) + " tokens, alone and in " + std::to_string(two) +
-             " two-call steps; raw tokens: " + std::to_string(differ) + " differ outside near-ties, " +
-             std::to_string(near) + " at near-ties" + (diverged ? ", contexts DIVERGED" : "") + "; logits max " +
-             fmt(max_logit) +
-             ", probs max " + fmt(max_prob));
+    gate(a.size() == std::size_t(kChunks) && b.size() == a.size() && longest >= kChunks &&
+             two >= kChunks - kLate - 8 && finite && differ == 0 && !diverged && max_logit <= kStreamLogit &&
+             max_prob <= kStreamProb,
+         "long context " + g.label + ": " + std::to_string(a.size()) + " chunks, contexts to " +
+             std::to_string(longest * kTokensPerChunk) + " tokens, alone and in steps of two calls (" +
+             std::to_string(two) + " of " + std::to_string(steps) + "); raw tokens: " + std::to_string(differ) +
+             " differ outside near-ties, " + std::to_string(near) + " at near-ties" +
+             (diverged ? ", contexts DIVERGED" : "") + "; logits max " + fmt(max_logit) + ", probs max " +
+             fmt(max_prob));
 }
 
 void fixture(const Model& model, const fs::path& model_dir, const std::string& name, const json& input,

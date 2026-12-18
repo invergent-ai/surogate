@@ -298,12 +298,16 @@ def _theta(model: Path) -> float:
 
 # Near-tie classes of a call that shares its steps, as the engine's C++ test defines them
 # (test_turns_model.cpp): logit near-ties, where the golden top-2 logit gap is <= 0.25 and the chunk
-# may differ in any token; and threshold near-ties, where an event's score is within THRESHOLD_TIE
-# of its threshold, the raw tokens stay unchanged and that event may move by exactly one chunk.
-# THRESHOLD_TIE is the largest probability difference from the call run alone measured in shared
-# steps. The chunk after a logit near-tie may differ only in the decode chain's rule fields, which
-# the WebSocket does not send. Every other chunk is exact; no event is added or lost.
+# may differ in any token; and threshold near-ties, where the score of an event class is within
+# THRESHOLD_TIE of its threshold, the raw tokens stay unchanged and that event may move by exactly
+# one chunk. THRESHOLD_TIE is the largest probability difference from the call run alone measured in
+# shared steps. Every other chunk is exact; no event is added or lost. What differs from the C++
+# test is what the WebSocket shows: the steps depend on timing, so the logit near-ties are found in
+# the golden data rather than listed; the chunk messages carry no aggregated token and no rule
+# fields, so a moved event is matched by its decoded type, and the chunk after a logit near-tie,
+# which may differ only in rule fields, looks exact here.
 LOGIT_TIE, THRESHOLD_TIE = 0.25, 0.0541
+EVENT_CLASS = {"taken": NAMES[3], "backchannel": NAMES[4], "eager": NAMES[5], "resumed": NAMES[6], "end": NAMES[7]}
 
 
 def _logit_tie(rows, k):
@@ -311,18 +315,20 @@ def _logit_tie(rows, k):
     return logits[0] - logits[1] <= LOGIT_TIE
 
 
-def _score_margin(rows, k, theta, eager):
-    """How close golden row k's events come to their thresholds (`eager` for the eager event, else
-    `theta`). The score adds the previous row's probability, except at the first row; after a row
-    with a context reset the aggregator may have forgotten it, so both scores count there."""
+def _event_margin(rows, k, event, theta, eager):
+    """How close golden row k's score for an event class comes to its threshold (`eager` for the
+    eager event, else `theta`). The score adds the previous row's probability, except at the first
+    row; after a row with a context reset the aggregator may have forgotten it, so both scores count
+    there."""
     row, previous = rows[k], rows[k - 1] if k else None
     after_reset = previous is not None and previous["reset_reason"] is not None
-    margin = 1e9
-    for e in EVENTS:
-        p, threshold = row["probs"][e], eager if e == NAMES[5] else theta
-        scores = ([p] if previous is None or after_reset else []) + ([p + previous["probs"][e]] if previous else [])
-        margin = min([margin] + [abs(score - threshold) for score in scores])
-    return margin
+    p, threshold = row["probs"][event], eager if event == NAMES[5] else theta
+    scores = ([p] if previous is None or after_reset else []) + ([p + previous["probs"][event]] if previous else [])
+    return min(abs(score - threshold) for score in scores)
+
+
+def _score_margin(rows, k, theta, eager):
+    return min(_event_margin(rows, k, event, theta, eager) for event in EVENTS)
 
 
 def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
@@ -354,7 +360,9 @@ def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
         if t + 1 >= len(rows) or t in explained or (same[t] and same[t + 1]) or not (same_raw[t] and same_raw[t + 1]):
             continue
         g, o = (want_event.get(t), want_event.get(t + 1)), (got_event.get(t), got_event.get(t + 1))
-        if (g[0] and not g[1] and o == (None, g[0])) or (not g[0] and g[1] and o == (g[1], None)):
+        if not ((g[0] and not g[1] and o == (None, g[0])) or (not g[0] and g[1] and o == (g[1], None))):
+            continue
+        if _event_margin(rows, t, EVENT_CLASS[g[0] or g[1]], theta, eager_theta) <= THRESHOLD_TIE:
             explained.update((t, t + 1))
             moved += 1
     differed = []
