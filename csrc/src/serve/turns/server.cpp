@@ -49,7 +49,8 @@ const char* usage =
     "  --hard-reset-chunks N      forced context reset after N chunks (default: the model's, at most 2000)\n"
     "  --preroll-chunks N         chunks of silence before the call's audio (default: the model's)\n"
     "  --threads N                CPU threads for the log-mel front end (default 2)\n"
-    "  --step-threads N           model steps run at once, each on its own CUDA stream (default 4)\n"
+    "  --step-threads N           model steps run at once, 1..8 and at most --max-num-seqs, each on\n"
+    "                             its own CUDA stream (default 4)\n"
     "surogate serve --turns MODEL prepares a Hugging Face checkpoint and starts this server.\n";
 
 constexpr std::size_t kMaxMessageBytes = 320000;  // 10 s of PCM16
@@ -227,7 +228,11 @@ void warm_up(const Model& model, const SessionSettings& settings, LmState& state
     const at::Tensor embeds =
         at::zeros({1, kTokensPerChunk, kHidden}, at::TensorOptions().dtype(at::kBFloat16).device(model.device()));
     (void)model.lm().step(embeds, state);
-    state.length = 0;  // the next session starts a new context
+    // Leave the slot as allocated. A new Session resets the length too, and a step at length 0
+    // overwrites the DeltaNet states; zeroing them keeps the slot clean regardless.
+    state.length = 0;
+    for (at::Tensor& conv : state.conv) conv.zero_();
+    for (at::Tensor& rec : state.rec) rec.zero_();
 }
 
 }  // namespace
@@ -291,12 +296,16 @@ int main(int argc, char** argv) {
         const int hard = defaults.chain.hard_reset_chunks;
         if (hard < 1 || hard > kMaxChunks)
             throw std::invalid_argument("--hard-reset-chunks must be in 1.." + std::to_string(kMaxChunks));
-        if (defaults.chain.soft_reset_chunks < 0 || defaults.chain.soft_reset_chunks >= hard)
-            throw std::invalid_argument("--soft-reset-chunks must be in 0.." + std::to_string(hard - 1) +
-                                        " (below the hard reset limit)");
-        if (defaults.preroll_chunks < 0 || defaults.preroll_chunks >= hard)
-            throw std::invalid_argument("--preroll-chunks must be in 0.." + std::to_string(hard - 1) +
-                                        " (below the hard reset limit)");
+        // A value the user did not give is the model's: say which, so a lone --hard-reset-chunks
+        // that falls below the model's soft limit is understood.
+        const auto below_hard = [&](const char* flag, int value, bool given) {
+            if (value >= 0 && value < hard) return;
+            throw std::invalid_argument(std::string(flag) + " must be in 0.." + std::to_string(hard - 1) +
+                                        " (below the hard reset limit, " + std::to_string(hard) + "); it is " +
+                                        std::to_string(value) + (given ? "" : ", the model's default"));
+        };
+        below_hard("--soft-reset-chunks", defaults.chain.soft_reset_chunks, soft_flag.has_value());
+        below_hard("--preroll-chunks", defaults.preroll_chunks, preroll_flag.has_value());
 
         at::set_num_threads(threads);
         at::set_num_interop_threads(1);
@@ -307,7 +316,8 @@ int main(int argc, char** argv) {
                                         " CUDA devices are visible");
         }
         pin_numerics();
-        // A step thread beyond the number of calls would never run a step.
+        // At most one step per call is in flight, so threads beyond the number of calls would never
+        // run at the same time; they would only take startup time and working memory.
         step_threads = std::min(step_threads, limit);
         // Declared before the step threads, so they are joined before the model and slots go.
         std::unique_ptr<Model> model;
@@ -326,15 +336,20 @@ int main(int argc, char** argv) {
            }).get();
         if (step_threads > 1) {
             // Then one warm-up on each step thread: a thread busy with its job cannot take another, so
-            // the latch holds every job until each thread has one.
+            // the latch holds every job until each thread has one. The warm-ups then run one at a
+            // time, as each is its thread's first use of the GPU libraries.
             std::latch started(step_threads);
+            std::mutex one_at_a_time;
             std::vector<std::future<void>> warm;
             for (int i = 0; i < step_threads; ++i) {
                 warm.push_back(gpu.submit([&, i] {
                     started.arrive_and_wait();
+                    std::lock_guard lock(one_at_a_time);
                     warm_up(*model, defaults, slots->state(std::size_t(i)));
                 }));
             }
+            // Every warm-up ends before the latch and the lock go out of scope, also if one failed.
+            for (auto& done : warm) done.wait();
             for (auto& done : warm) done.get();
         }
         const CallPolicy server_policy{eager_flag.value_or(defaults.chain.aggregator.theta), end_rule == "eager", false};

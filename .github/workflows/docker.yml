@@ -304,6 +304,9 @@ jobs:
           tts = _resolve_binary("tts")
           for path in (tts, str(Path(tts).with_name("surogate-tts-worker")), _resolve_binary("stt"),
                        _resolve_binary("turns")):
+              if path is None or not Path(path).is_file():
+                  problems.append(f"a speech binary is missing ({path})")
+                  continue
               ldd = subprocess.run(["ldd", path], capture_output=True, text=True).stdout
               missing = [ln.split("=>")[0].strip() for ln in ldd.splitlines()
                          if "not found" in ln and "libcuda.so.1" not in ln]

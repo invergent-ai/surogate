@@ -185,8 +185,9 @@ With an API key set, every endpoint needs it.
 
 Each call holds a context slot on the GPU for the whole connection: up to 16,000 tokens of attention cache
 (500 MiB) and 49 MiB of DeltaNet state. All slots are allocated at startup, so `--max-num-seqs` decides the GPU
-memory. The warm-up also reserves each step thread's working memory at the longest context, so an accepted call
-doesn't need more GPU memory later.
+memory. The warm-up also reserves each step thread's working memory at the longest context, about 0.4 GB a thread,
+so an accepted call doesn't need more GPU memory later. With 24 slots and 4 step threads, the server uses 23.8 GB of
+an RTX 5090 in all.
 
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. A step
 runs one call's chunk and takes about 27 ms on an RTX 5090, most of it spent by the CPU launching kernels. The

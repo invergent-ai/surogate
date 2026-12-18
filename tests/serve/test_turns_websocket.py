@@ -5,13 +5,15 @@ Starts real servers on a GPU; skipped unless SUROGATE_TURNS_MODEL names the chec
 and surogate-turns is built (SUROGATE_TURNS_BIN picks the binary). SUROGATE_TURNS_DEVICE picks
 the CUDA device (default 0).
 
-Every golden call is streamed in random piece sizes, with {"playing": ...} sent before the piece
-that completes each chunk. The per-chunk messages (probs=1) and the events must equal the golden
+Every golden call is streamed in random piece sizes. Calls whose agent plays are cut at the chunk
+boundaries, with {"playing": ...} sent before the piece that completes each chunk; the others are
+sent in pieces that may complete several chunks at once. The per-chunk messages (probs=1) and the events must equal the golden
 rows for both chains: the model's own (end=model) and end=eager with eager 0.8. Equality is exact:
 run it against golden data made with the PyTorch release the server links (docs/inference/turns.md).
 Both sides round the probabilities to 5 decimals, as the reference's decode chain reads them.
 """
 
+import contextlib
 import json
 import os
 import random
@@ -151,7 +153,9 @@ def _stream(connection, pcm: bytes, playing_chunks: set, chunks: int, seed: int)
 
 
 # Server settings of the golden inputs (preroll, soft and hard reset chunks), and step threads:
-# the results must not depend on how many steps run at once.
+# the results must not depend on how many steps run at once. Each server has SLOTS call slots, and
+# the golden calls run SLOTS at a time, so up to SLOTS steps run at once.
+SLOTS = 4
 CONFIGS = {
     "default": (4, None, None, 4),
     "preroll0": (0, None, None, 1),
@@ -169,7 +173,7 @@ def _config(input_):
 @pytest.fixture(scope="module", params=list(CONFIGS))
 def server(request, tmp_path_factory):
     preroll, soft, hard, step_threads = CONFIGS[request.param]
-    flags = ["--max-num-seqs", "2", "--preroll-chunks", str(preroll), "--step-threads", str(step_threads)]
+    flags = ["--max-num-seqs", str(SLOTS), "--preroll-chunks", str(preroll), "--step-threads", str(step_threads)]
     if soft is not None:
         flags += ["--soft-reset-chunks", str(soft), "--hard-reset-chunks", str(hard)]
     instance = Server(tmp_path_factory.mktemp(f"turns-{request.param}"), *flags)
@@ -208,8 +212,8 @@ def test_golden_calls(server):
             rows = [json.loads(line) for line in rows_path.read_text().splitlines()]
             calls.append((name, input_, pcm, chain, rows))
     assert calls
-    # Two calls at a time (the server's two slots), so steps of different calls run at once.
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    # As many calls at a time as the server has slots, so steps of different calls run at once.
+    with ThreadPoolExecutor(max_workers=SLOTS) as pool:
         for done in [pool.submit(_check_call, server, manifest, *call) for call in calls]:
             done.result()
     if server.config != "default":
@@ -226,13 +230,14 @@ def test_golden_calls(server):
         with pytest.raises(InvalidStatus) as refused:
             server.connect(query)
         assert refused.value.response.status_code == 400, query
-    with server.connect_when_free("") as first, server.connect_when_free("") as second:
-        for connection in (first, second):
+    with contextlib.ExitStack() as stack:
+        for _ in range(SLOTS):
+            connection = stack.enter_context(server.connect_when_free(""))
             ready = json.loads(connection.recv(timeout=60))
             assert ready == {"type": "ready", "sample_rate": 16000, "channels": 1, "encoding": "pcm_s16le",
                              "model": "realtime1-mini-atd", "eager": 0.6, "end": "model"}
         metrics = _get(server.base, "/metrics")[1]
-        assert 'surogate_streams_open{model="realtime1-mini-atd"} 2' in metrics
+        assert f'surogate_streams_open{{model="realtime1-mini-atd"}} {SLOTS}' in metrics
         with pytest.raises(InvalidStatus) as refused:
             server.connect()
         assert refused.value.response.status_code == 429

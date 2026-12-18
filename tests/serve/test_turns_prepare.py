@@ -181,3 +181,12 @@ def test_refuses_a_shard_that_is_not_safetensors(tmp_path, cache):
     (model / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "config.json"}}))
     with pytest.raises(ValueError, match="invalid weight shard: config.json"):
         turns.ensure_turns_weights(str(model), echo=lambda message: None)
+
+
+@pytest.mark.parametrize("line", ["not-a-digest  config.json", "g" * 64 + "  config.json", "0" * 64])
+def test_refuses_an_unreadable_sums_line(tmp_path, cache, line):
+    model = make_model(tmp_path / "atd")
+    with (model / "SHA256SUMS").open("a") as sums:
+        sums.write(line + "\n")
+    with pytest.raises(ValueError, match="SHA256SUMS: cannot read the line"):
+        turns.ensure_turns_weights(str(model), echo=lambda message: None)

@@ -8,11 +8,12 @@ the files the server reads (config, mel calibration, weights, tokenizer, license
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 from filelock import FileLock
 
-_VERSION = 1
+_VERSION = 2
 _ARCHITECTURE = "FishAtdForConditionalGeneration"
 # The files the server reads, and the license files that travel with the weights.
 _PATTERNS = (
@@ -155,7 +156,7 @@ def _read_sums(path: Path) -> dict[str, str]:
             digest, _, name = line.partition(" ")
             name = name.strip().lstrip("*")
         name = name.removeprefix("./")
-        if len(digest) != 64 or not name:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", digest) or not name:
             raise ValueError(f"SHA256SUMS: cannot read the line {line!r}")
         sums[name] = digest.lower()
     return sums
