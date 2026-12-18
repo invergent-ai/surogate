@@ -35,14 +35,16 @@ surogate serve --turns fishaudio/realtime1-mini-atd --device 0 \
 ```
 
 The first start downloads the checkpoint (about 10 GB) and prepares it under `~/.cache/surogate/serve`. It reads
-only the configuration, tokenizer, weights and license files, and checks every file against the checkpoint's
-`SHA256SUMS`. The preparation checks the model's geometry and token ids, and refuses another model with a message.
+only the configuration, tokenizer, weights and license files, and checks each of them against the checkpoint's
+`SHA256SUMS`, which must list them all. The preparation checks the model's geometry and token ids, and refuses
+another model with a message.
 Later starts reuse the prepared directory. Set `SUROGATE_SERVE_CACHE` to move the cache. A local directory with
 the same files works in place of the repo id.
 
 The server needs a CUDA GPU with about 9 GB for the weights, plus the calls' context (see
-[Capacity](#capacity)). It loads the weights, prepares every call slot and runs one warm-up step before it accepts
-calls, so the first call isn't slower than later ones.
+[Capacity](#capacity)). Before it accepts calls, it loads the weights, prepares every call slot, and warms up each
+step thread: a few steps on silence and one step at the longest context. The first call is then no slower than
+later ones, and the working memory of the steps is already reserved.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -55,11 +57,11 @@ calls, so the first call isn't slower than later ones.
 | `--max-num-seqs N` | 8 | Concurrent calls, 1 to 256; each holds its context on the GPU from startup |
 | `--eager-theta X` | the model's (0.6) | Default threshold of the `eager` event, in (0, 2] |
 | `--end-rule model\|eager` | `model` | Default end rule; see [Two end rules](#two-end-rules) |
-| `--soft-reset-chunks N` | the model's (906) | A quiet context reset is allowed after N chunks |
+| `--soft-reset-chunks N` | the model's (906) | A quiet context reset is allowed after N chunks; below the hard limit |
 | `--hard-reset-chunks N` | the model's (2000) | The context is reset after N chunks, at most 2000 |
-| `--preroll-chunks N` | the model's (4) | Chunks of silence the model reads before the call's audio |
+| `--preroll-chunks N` | the model's (4) | Chunks of silence the model reads before the call's audio; below the hard limit |
 | `--threads N` | 2 | CPU threads for the log-mel front end |
-| `--step-threads N` | 4 | Model steps that run at once, 1 to 8, each on its own CUDA stream; see [Capacity](#capacity) |
+| `--step-threads N` | 4 | Model steps that run at once, 1 to 8 and at most `--max-num-seqs`, each on its own CUDA stream; see [Capacity](#capacity) |
 
 Keep the model's reset and preroll values unless you are reproducing a reference run: the model was trained with
 them.
@@ -125,15 +127,19 @@ With `probs=1`, every chunk also gets a message before its event:
 `user_turn_resumed`, `user_turn_end`, rounded to 5 decimals as the decode chain reads them. `raw` is the most likely token and `decoded` what the decode chain made of it.
 `reset` is `"quiet"` or `"hard"` when the call's context was reset after this chunk.
 
-Close the WebSocket to end the call. On a protocol error, the server sends
+Close the WebSocket to end the call; the server answers with status 1000. On an error, the server sends
 `{"type": "error", "error": {"message": …}}` and closes with a status code:
 
 | Code | Cause |
 |---|---|
-| 1007 | Half a sample (an odd number of bytes), or a text message that isn't JSON with a boolean `playing` |
+| 1007 | Half a sample (an odd number of bytes), a text message that isn't JSON with a boolean `playing`, or text that isn't valid UTF-8 |
 | 1009 | A message over ten seconds of audio (320,000 bytes) |
-| 1001 | Nothing received for 60 seconds, not even a ping |
+| 1002 | Any other WebSocket protocol error, such as an unmasked frame |
 | 1011 | The model step failed; the server log has the cause |
+
+A connection that sends nothing for 60 seconds, not even a ping, is closed with status 1001, without an error
+message. A call stops when the server can no longer send to its client; audio it has already received may still be
+run until then.
 
 ```python
 import json
@@ -158,8 +164,8 @@ With `end=model`, the default, the model's own chain decides: an `end` comes eit
 1.92 seconds without speech inside a turn.
 
 With `end=eager`, an `end` needs an `eager` event first, which the caller then confirms by staying quiet. Pair it
-with a higher `eager` threshold, such as `eager=0.8`, so that an `eager` event is a firmer signal. This is the rule
-of Fish Audio's own wrapper server.
+with a higher `eager` threshold, such as `eager=0.8`, so that an `eager` event is a firmer signal. This rule is a
+variant of the model's chain that the server adds; it isn't part of the model's release.
 
 The aggregation thresholds, the state machine and the 1.92-second silence rule are the model's, as its release
 defines them.
@@ -169,8 +175,9 @@ defines them.
 - `GET /health` answers `{"status": "ok"}` once the model is loaded and warmed up.
 - `GET /v1/models` lists the served model ID.
 - `GET /metrics` reports the server in Prometheus text format, like the [speech recognition server](speech.md#metrics):
-  `surogate_streams_open` counts the open calls, `surogate_requests_total{endpoint="turns",outcome}` the accepted
-  and refused handshakes, and `surogate_audio_seconds_total` the caller audio received.
+  `surogate_streams_open` counts the open calls, `surogate_requests_total{endpoint="turns",outcome}` the calls
+  accepted (`ok`) and those refused for a bad query or a full server (`error`), and `surogate_audio_seconds_total`
+  the caller audio received. Requests refused for a missing key or a failed WebSocket handshake aren't counted.
 
 With an API key set, every endpoint needs it.
 
@@ -178,7 +185,8 @@ With an API key set, every endpoint needs it.
 
 Each call holds a context slot on the GPU for the whole connection: up to 16,000 tokens of attention cache
 (500 MiB) and 49 MiB of DeltaNet state. All slots are allocated at startup, so `--max-num-seqs` decides the GPU
-memory, and a call never fails for memory once it is accepted.
+memory. The warm-up also reserves each step thread's working memory at the longest context, so an accepted call
+doesn't need more GPU memory later.
 
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. A step
 runs one call's chunk and takes about 27 ms on an RTX 5090, most of it spent by the CPU launching kernels. The
@@ -216,7 +224,8 @@ differences grow through the encoder's 32 layers: against PyTorch 2.14 the encod
 chunks of nine calls then decided differently, each at a probability tie or within 0.002 of a threshold. cuDNN's
 autotuning (`benchmark` mode) can find the reference's algorithms, but not reliably from run to run, so the engine
 keeps cuDNN's deterministic heuristics. For bit-exact parity, compare with a reference that uses the same PyTorch
-release.
+release. Bit-exactness was verified on an RTX 5090; on another GPU, the libraries can choose other kernels for
+both sides.
 
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its

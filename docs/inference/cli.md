@@ -905,10 +905,10 @@ Serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU: a voice agent streams the 
 | `--max-num-seqs N` | 8 | Concurrent calls (1-256); each holds its context on the GPU from startup |
 | `--eager-theta X` | the model's (0.6) | Default threshold of the `eager` event, in (0, 2] |
 | `--end-rule model\|eager` | `model` | Default end rule: the model's own, or an end only after an `eager` event |
-| `--soft-reset-chunks N`, `--hard-reset-chunks N` | the model's (906, 2000) | Context resets, in chunks of 0.32 s; hard at most 2000 |
+| `--soft-reset-chunks N`, `--hard-reset-chunks N` | the model's (906, 2000) | Context resets, in chunks of 0.32 s; hard at most 2000, soft below hard |
 | `--preroll-chunks N` | the model's (4) | Chunks of silence the model reads before the call's audio |
 | `--threads N` | 2 | CPU threads for the log-mel front end |
-| `--step-threads N` | 4 | Model steps that run at once (1-8), each on its own CUDA stream; results don't depend on it |
+| `--step-threads N` | 4 | Model steps that run at once (1-8, at most `--max-num-seqs`), each on its own CUDA stream; results don't depend on it |
 
 ## Environment
 

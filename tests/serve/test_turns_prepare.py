@@ -39,7 +39,7 @@ ADDED = dict(zip(turns._TURN_TOKENS, TURN_IDS)) | {
 }
 
 
-def make_model(root: Path, config=CONFIG, added=ADDED, sums=True) -> Path:
+def make_model(root: Path, config=CONFIG, added=ADDED, sums=True, sums_format="gnu", unlisted=()) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     files = {
         "config.json": json.dumps(config),
@@ -56,7 +56,14 @@ def make_model(root: Path, config=CONFIG, added=ADDED, sums=True) -> Path:
     for name, text in files.items():
         (root / name).write_text(text)
     if sums:
-        lines = [f"{hashlib.sha256(text.encode()).hexdigest()}  {name}" for name, text in files.items()]
+        line = {
+            "gnu": "{digest}  {name}",
+            "binary": "{digest} *{name}",
+            "dotted": "{digest}  ./{name}",
+            "bsd": "SHA256 ({name}) = {digest}",
+        }[sums_format]
+        lines = [line.format(digest=hashlib.sha256(text.encode()).hexdigest(), name=name)
+                 for name, text in files.items() if name not in unlisted]
         (root / "SHA256SUMS").write_text("\n".join(lines) + "\n")
     return root
 
@@ -146,4 +153,31 @@ def test_refuses_a_missing_shard(tmp_path, cache):
     model = make_model(tmp_path / "atd")
     (model / "model-00002-of-00002.safetensors").unlink()
     with pytest.raises(ValueError, match="missing or invalid weight shard"):
+        turns.ensure_turns_weights(str(model), echo=lambda message: None)
+
+
+@pytest.mark.parametrize("sums_format", ["binary", "dotted", "bsd"])
+def test_reads_every_sums_format(tmp_path, cache, sums_format):
+    prepared = turns.ensure_turns_weights(str(make_model(tmp_path / "atd", sums_format=sums_format)),
+                                          echo=lambda message: None)
+    assert all(json.loads((prepared / "turns.json").read_text())["files"].values())
+
+
+@pytest.mark.parametrize("name", ["model-00001-of-00002.safetensors", "tokenizer.json", "LICENSE"])
+def test_refuses_a_file_the_sums_do_not_list(tmp_path, cache, name):
+    with pytest.raises(ValueError, match=f"SHA256SUMS does not list {name}"):
+        turns.ensure_turns_weights(str(make_model(tmp_path / "atd", unlisted=(name,))), echo=lambda message: None)
+
+
+def test_refuses_swapped_audio_token_ids(tmp_path, cache):
+    added = dict(ADDED)
+    added["<|audio_start|>"], added["<|audio_end|>"] = ADDED["<|audio_end|>"], ADDED["<|audio_start|>"]
+    with pytest.raises(ValueError, match="audio_start"):
+        turns.ensure_turns_weights(str(make_model(tmp_path / "atd", added=added)), echo=lambda message: None)
+
+
+def test_refuses_a_shard_that_is_not_safetensors(tmp_path, cache):
+    model = make_model(tmp_path / "atd")
+    (model / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "config.json"}}))
+    with pytest.raises(ValueError, match="invalid weight shard: config.json"):
         turns.ensure_turns_weights(str(model), echo=lambda message: None)

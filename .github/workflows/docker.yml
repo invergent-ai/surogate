@@ -289,6 +289,7 @@ jobs:
 
       # The speech image serves pocket-tts packages, whose worker runs in the image's Python
       # (SUROGATE_TTS_PYTHON): the TTS binaries must load, and the worker's third-party imports resolve.
+      # The turn-detection server links the installed PyTorch like the STT server: it must load too.
       - name: The speech servers and the pocket-tts worker environment are whole
         if: steps.should_build.outputs.build == 'true' && matrix.variant == 'speech-'
         run: |
@@ -301,7 +302,8 @@ jobs:
 
           problems = []
           tts = _resolve_binary("tts")
-          for path in (tts, str(Path(tts).with_name("surogate-tts-worker")), _resolve_binary("stt")):
+          for path in (tts, str(Path(tts).with_name("surogate-tts-worker")), _resolve_binary("stt"),
+                       _resolve_binary("turns")):
               ldd = subprocess.run(["ldd", path], capture_output=True, text=True).stdout
               missing = [ln.split("=>")[0].strip() for ln in ldd.splitlines()
                          if "not found" in ln and "libcuda.so.1" not in ln]

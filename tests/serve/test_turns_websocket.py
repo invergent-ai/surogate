@@ -118,13 +118,18 @@ def _pcm(model: Path, golden: Path, name: str, source: str) -> bytes:
 
 
 def _stream(connection, pcm: bytes, playing_chunks: set, chunks: int, seed: int):
-    """Sends the call in random pieces; returns the chunk messages and the events."""
+    """Sends the call in random pieces; returns the chunk messages and the events.
+
+    A call with `playing` changes is cut at the chunk boundaries, so the state reaches the chunk it
+    belongs to; the others are sent in pieces of up to 2.5 s, which complete several chunks at once.
+    """
     rng = random.Random(seed)
     samples, at, chunk, playing = len(pcm) // 2, 0, 0, False
+    cut = bool(playing_chunks)
     while at < samples:
-        n = min(rng.randint(1, 6000), samples - at)
+        n = min(rng.randint(1, 6000 if cut else 40000), samples - at)
         boundary = CHUNK_SAMPLES * (chunk + 1) + FIRST_CHUNK_SAMPLES - CHUNK_SAMPLES
-        if at < boundary <= at + n:
+        if cut and at < boundary <= at + n:
             n = boundary - at  # this piece completes `chunk`
             wanted = chunk in playing_chunks
             if wanted != playing:
@@ -136,6 +141,12 @@ def _stream(connection, pcm: bytes, playing_chunks: set, chunks: int, seed: int)
     messages = []
     while sum(m["type"] == "chunk" for m in messages) < chunks:
         messages.append(json.loads(connection.recv(timeout=120)))
+    # The last chunk's event follows its chunk message; nothing else may follow.
+    while True:
+        try:
+            messages.append(json.loads(connection.recv(timeout=1)))
+        except TimeoutError:
+            break
     return [m for m in messages if m["type"] == "chunk"], [(m["type"], m["at"]) for m in messages if m["type"] != "chunk"]
 
 
@@ -193,9 +204,9 @@ def test_golden_calls(server):
         pcm = _pcm(model, golden, name, input_["source"])
         for chain in input_["chains"]:
             rows_path = golden / "sdpa" / f"{name}__{chain}" / "rows.jsonl"
-            if rows_path.is_file():
-                rows = [json.loads(line) for line in rows_path.read_text().splitlines()]
-                calls.append((name, input_, pcm, chain, rows))
+            assert rows_path.is_file(), f"the golden data has no rows for {name}__{chain}"
+            rows = [json.loads(line) for line in rows_path.read_text().splitlines()]
+            calls.append((name, input_, pcm, chain, rows))
     assert calls
     # Two calls at a time (the server's two slots), so steps of different calls run at once.
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -225,9 +236,13 @@ def test_golden_calls(server):
         with pytest.raises(InvalidStatus) as refused:
             server.connect()
         assert refused.value.response.status_code == 429
+    # An eager threshold alone keeps the model's end rule.
+    with server.connect_when_free("?eager=0.7") as connection:
+        ready = json.loads(connection.recv(timeout=60))
+        assert (ready["eager"], ready["end"]) == (0.7, "model")
     for message, code in ((b"\x00", 1007), ("not json", 1007), (json.dumps({"playing": 1}), 1007),
                           (b"\x00" * 320002, 1009)):
-        with server.connect() as connection:
+        with server.connect_when_free("") as connection:
             json.loads(connection.recv(timeout=60))
             connection.send(message)
             with pytest.raises(ConnectionClosed) as closed:

@@ -114,9 +114,10 @@ def _validate(config: dict, tokenizer: dict | None) -> None:
         for name, value in named.items():
             if added.get(name) != value:
                 raise ValueError(f"tokenizer.json gives {name} the id {added.get(name)!r}, config.json {value}")
-        audio = {added.get(name) for name in ("<|audio_start|>", "<|audio_end|>", "<|audio_pad|>")}
-        if None not in audio and audio != set(ids.values()):
-            raise ValueError("tokenizer.json and config.json disagree on the audio token ids")
+        for token, key in (("<|audio_start|>", "audio_start_token_id"), ("<|audio_end|>", "audio_end_token_id"),
+                           ("<|audio_pad|>", "audio_pad_token_id")):
+            if token in added and added[token] != ids[key]:
+                raise ValueError(f"tokenizer.json gives {token} the id {added[token]!r}, config.json {ids[key]}")
 
 
 def _sha256(path: Path) -> str:
@@ -136,9 +137,28 @@ def _weights(root: Path) -> list[str]:
     else:
         raise ValueError(f"{root} holds no safetensors weights")
     for shard in shards:
-        if "/" in shard or shard.startswith(".") or not (root / shard).is_file():
+        if "/" in shard or shard.startswith(".") or not shard.endswith(".safetensors") or not (root / shard).is_file():
             raise ValueError(f"missing or invalid weight shard: {shard}")
     return shards
+
+
+def _read_sums(path: Path) -> dict[str, str]:
+    """SHA256SUMS in the GNU format (`hash  name`, `hash *name`) or the BSD one (`SHA256 (name) = hash`)."""
+    sums = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("SHA256 (") and ") = " in line:
+            name, digest = line[len("SHA256 ("):].rsplit(") = ", 1)
+        else:
+            digest, _, name = line.partition(" ")
+            name = name.strip().lstrip("*")
+        name = name.removeprefix("./")
+        if len(digest) != 64 or not name:
+            raise ValueError(f"SHA256SUMS: cannot read the line {line!r}")
+        sums[name] = digest.lower()
+    return sums
 
 
 def _resolve(model: str) -> Path:
@@ -180,13 +200,14 @@ def ensure_turns_weights(model: str, *, reuse_cache: bool = True, echo=print) ->
             return target
         sums = {}
         if (root / "SHA256SUMS").is_file():
-            for line in (root / "SHA256SUMS").read_text().splitlines():
-                parts = line.split()
-                if len(parts) == 2:
-                    sums[parts[1].lstrip("*")] = parts[0].lower()
+            sums = _read_sums(root / "SHA256SUMS")
+            # Every file the server will read must be listed: an unlisted one would go unchecked.
+            unlisted = [name for name in files if name not in sums]
+            if unlisted:
+                raise ValueError(f"SHA256SUMS does not list {', '.join(unlisted)}")
             echo("surogate serve: checking the turn-detection checkpoint against SHA256SUMS")
             for name in files:
-                if name in sums and _sha256(root / name) != sums[name]:
+                if _sha256(root / name) != sums[name]:
                     raise ValueError(f"{name} does not match SHA256SUMS")
         else:
             echo("surogate serve: the checkpoint has no SHA256SUMS; its files are not hash-checked")

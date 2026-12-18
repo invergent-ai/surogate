@@ -20,13 +20,16 @@
 #include <charconv>
 #include <condition_variable>
 #include <deque>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 
 namespace {
 using namespace sinfer::turns;
@@ -52,13 +55,18 @@ const char* usage =
 constexpr std::size_t kMaxMessageBytes = 320000;  // 10 s of PCM16
 
 /// Runs model steps on `threads` threads, in the order submitted. Each thread has its own CUDA
-/// stream from the pool and waits for it after every job, so a job's GPU work, the context resets
-/// that follow a step included, is complete before the call's next job runs on any thread. A step
-/// launches the same kernels on any stream, so the results do not depend on the thread.
+/// stream from the pool. A job's result (or exception) is delivered only once the thread's stream
+/// has finished the job's GPU work, so the call's next job may run on any thread, and a slot that a
+/// failed call gives back is idle. A step launches the same kernels on any stream, so the results
+/// do not depend on the thread.
 class GpuWorker {
 public:
     GpuWorker(int threads, const at::Device& device) {
-        for (int i = 0; i < threads; ++i) threads_.emplace_back([this, device] { run(device); });
+        // Streams come from the calling thread: a bad device fails here, as an exception.
+        c10::impl::VirtualGuardImpl impl(device.type());
+        std::vector<c10::Stream> streams;
+        for (int i = 0; i < threads; ++i) streams.push_back(impl.getStreamFromGlobalPool(device));
+        for (const c10::Stream& stream : streams) threads_.emplace_back([this, stream] { run(stream); });
     }
     ~GpuWorker() {
         {
@@ -73,7 +81,28 @@ public:
 
     template <class F>
     auto submit(F job) -> std::future<decltype(job())> {
-        auto task = std::make_shared<std::packaged_task<decltype(job())()>>(std::move(job));
+        using R = decltype(job());
+        // The future is ready once the thread's stream is idle, whether the job returned or threw.
+        auto finished = [job = std::move(job)]() mutable -> R {
+            try {
+                if constexpr (std::is_void_v<R>) {
+                    job();
+                    current_stream_->synchronize();
+                } else {
+                    R result = job();
+                    current_stream_->synchronize();
+                    return result;
+                }
+            } catch (...) {
+                try {
+                    current_stream_->synchronize();
+                } catch (...) {
+                    // The job's own exception is the one to report.
+                }
+                throw;
+            }
+        };
+        auto task = std::make_shared<std::packaged_task<R()>>(std::move(finished));
         auto result = task->get_future();
         {
             std::lock_guard lock(mutex_);
@@ -84,10 +113,20 @@ public:
     }
 
 private:
-    void run(const at::Device& device) {
+    void run(c10::Stream stream) {
+        try {
+            serve(stream);
+        } catch (const std::exception& e) {
+            // Only the stream setup can throw here (a job's exceptions go to its future). Without this
+            // thread the server cannot keep its promises: stop it.
+            std::cerr << "surogate-turns: step thread: " << e.what() << std::endl;
+            std::quick_exit(1);
+        }
+    }
+    void serve(const c10::Stream& stream) {
         c10::InferenceMode guard;
-        const c10::Stream stream = c10::impl::VirtualGuardImpl(device.type()).getStreamFromGlobalPool(device);
         c10::StreamGuard on_stream(stream);
+        current_stream_ = &stream;
         for (;;) {
             std::function<void()> job;
             {
@@ -98,9 +137,9 @@ private:
                 jobs_.pop_front();
             }
             job();  // a packaged task: an exception reaches the caller through its future
-            stream.synchronize();
         }
     }
+    static inline thread_local const c10::Stream* current_stream_ = nullptr;
     std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::function<void()>> jobs_;
@@ -174,6 +213,23 @@ struct CallPolicy {
     bool probs = false;
 };
 
+/// Runs on each step thread before calls are accepted: a call's first steps on silence (kernels,
+/// cuDNN plans, this thread's library handles), then one language-model step at the longest
+/// context, so the working memory of every step is reserved in this thread's stream pool.
+void warm_up(const Model& model, const SessionSettings& settings, LmState& state) {
+    {
+        Session session(model, settings, state);
+        const std::vector<int16_t> silence(std::size_t(chunk_available_at_samples(0)), 0);
+        session.append_pcm16(silence.data(), silence.size());
+        while (session.due()) (void)session.step();
+    }
+    state.length = state.capacity - kTokensPerChunk;
+    const at::Tensor embeds =
+        at::zeros({1, kTokensPerChunk, kHidden}, at::TensorOptions().dtype(at::kBFloat16).device(model.device()));
+    (void)model.lm().step(embeds, state);
+    state.length = 0;  // the next session starts a new context
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -212,49 +268,75 @@ int main(int argc, char** argv) {
             } else if (!arg.starts_with('-') && model_dir.empty()) model_dir = arg;
             else throw std::invalid_argument("unknown option: " + arg);
         }
-        if (model_dir.empty() || port < 1 || port > 65535 || limit < 1 || limit > 256 || threads < 1 ||
-            threads > 256)
-            throw std::invalid_argument(usage);
+        if (model_dir.empty()) throw std::invalid_argument(usage);
+        if (port < 1 || port > 65535) throw std::invalid_argument("--port must be in 1..65535");
+        if (limit < 1 || limit > 256) throw std::invalid_argument("--max-num-seqs must be in 1..256");
+        if (threads < 1 || threads > 256) throw std::invalid_argument("--threads must be in 1..256");
         if (step_threads < 1 || step_threads > 8) throw std::invalid_argument("--step-threads must be in 1..8");
         if (end_rule != "model" && end_rule != "eager") throw std::invalid_argument("--end-rule must be model or eager");
         if (device_spec == "cpu") throw std::invalid_argument("surogate-turns needs a CUDA device");
         if (name.empty()) name = model_dir;
         const std::string key = sinfer::serve::resolve_api_key(key_flag, key_file);
 
+        // The calls' settings, checked before the weights load.
+        SessionSettings defaults;
+        {
+            const ModelConfig config = ModelConfig::load(model_dir);
+            defaults.chain = ChainSettings::released(config);
+            defaults.preroll_chunks = config.preroll_chunks;
+        }
+        if (soft_flag) defaults.chain.soft_reset_chunks = *soft_flag;
+        if (hard_flag) defaults.chain.hard_reset_chunks = *hard_flag;
+        if (preroll_flag) defaults.preroll_chunks = *preroll_flag;
+        const int hard = defaults.chain.hard_reset_chunks;
+        if (hard < 1 || hard > kMaxChunks)
+            throw std::invalid_argument("--hard-reset-chunks must be in 1.." + std::to_string(kMaxChunks));
+        if (defaults.chain.soft_reset_chunks < 0 || defaults.chain.soft_reset_chunks >= hard)
+            throw std::invalid_argument("--soft-reset-chunks must be in 0.." + std::to_string(hard - 1) +
+                                        " (below the hard reset limit)");
+        if (defaults.preroll_chunks < 0 || defaults.preroll_chunks >= hard)
+            throw std::invalid_argument("--preroll-chunks must be in 0.." + std::to_string(hard - 1) +
+                                        " (below the hard reset limit)");
+
         at::set_num_threads(threads);
         at::set_num_interop_threads(1);
         const at::Device device = select_device(device_spec);
+        const auto visible = c10::impl::VirtualGuardImpl(device.type()).deviceCount();
+        if (device.index() >= visible) {
+            throw std::invalid_argument("--device " + device_spec + ": " + std::to_string(visible) +
+                                        " CUDA devices are visible");
+        }
         pin_numerics();
+        // A step thread beyond the number of calls would never run a step.
+        step_threads = std::min(step_threads, limit);
+        // Declared before the step threads, so they are joined before the model and slots go.
         std::unique_ptr<Model> model;
+        std::unique_ptr<Slots> slots;
         GpuWorker gpu(step_threads, device);
         // The model, its slots and every step live on the step threads (inference mode).
-        SessionSettings defaults;
-        std::unique_ptr<Slots> slots;
         gpu.submit([&] {
                model = std::make_unique<Model>(model_dir, device);
-               defaults.chain = ChainSettings::released(model->config());
-               defaults.preroll_chunks = model->config().preroll_chunks;
-               if (soft_flag) defaults.chain.soft_reset_chunks = *soft_flag;
-               if (hard_flag) defaults.chain.hard_reset_chunks = *hard_flag;
-               if (preroll_flag) defaults.preroll_chunks = *preroll_flag;
-               const int hard = defaults.chain.hard_reset_chunks;
-               if (hard < 1 || hard > kMaxChunks)
-                   throw std::invalid_argument("--hard-reset-chunks must be in 1.." + std::to_string(kMaxChunks));
-               if (defaults.chain.soft_reset_chunks < 0 || defaults.chain.soft_reset_chunks > hard)
-                   throw std::invalid_argument("--soft-reset-chunks must be in 0..hard reset chunks");
-               if (defaults.preroll_chunks < 0 || defaults.preroll_chunks >= hard)
-                   throw std::invalid_argument("--preroll-chunks must be in 0..hard reset chunks - 1");
                std::vector<std::unique_ptr<LmState>> states;
                for (int i = 0; i < limit; ++i)
                    states.push_back(std::make_unique<LmState>(model->lm().new_state(int64_t(hard) * kTokensPerChunk)));
                slots = std::make_unique<Slots>(std::move(states));
-               // Warm-up: the first steps load the kernels and plan the convolutions before any call
-               // is accepted.
-               Session warm_up(*model, defaults, slots->state(0));
-               const std::vector<int16_t> silence(std::size_t(chunk_available_at_samples(0)), 0);
-               warm_up.append_pcm16(silence.data(), silence.size());
-               while (warm_up.due()) (void)warm_up.step();
+               // The first steps load PyTorch's lazily loaded libraries, which is not safe to do from
+               // several threads at once: one warm-up runs alone first.
+               warm_up(*model, defaults, slots->state(0));
            }).get();
+        if (step_threads > 1) {
+            // Then one warm-up on each step thread: a thread busy with its job cannot take another, so
+            // the latch holds every job until each thread has one.
+            std::latch started(step_threads);
+            std::vector<std::future<void>> warm;
+            for (int i = 0; i < step_threads; ++i) {
+                warm.push_back(gpu.submit([&, i] {
+                    started.arrive_and_wait();
+                    warm_up(*model, defaults, slots->state(std::size_t(i)));
+                }));
+            }
+            for (auto& done : warm) done.get();
+        }
         const CallPolicy server_policy{eager_flag.value_or(defaults.chain.aggregator.theta), end_rule == "eager", false};
         std::cerr << "surogate-turns: " << model->weight_bytes() / (1 << 20) << " MiB of weights and " << limit
                   << " call slots of " << defaults.chain.hard_reset_chunks << " chunks on " << device << ", "

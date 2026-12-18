@@ -1749,16 +1749,34 @@ else()
 endif()
 add_subdirectory(${SERVE_ROOT}/tts)
 # The turn-detection server (Realtime1-Mini-ATD) is LibTorch-only like the speech server, and
-# needs neither FFmpeg nor the CUDA toolkit: its CUDA backend is the installed PyTorch's.
-option(SUROGATE_BUILD_TURNS "Serve: build the turn-detection server" ON)
+# needs neither FFmpeg nor the CUDA toolkit: its CUDA backend is the installed PyTorch's. It is
+# built when the configuring Python imports torch; otherwise it drops out like the speech server.
+option(SUROGATE_BUILD_TURNS "Serve: build the turn-detection server; needs PyTorch in the configuring Python" ON)
+set(SUROGATE_TURNS_TORCH FALSE)
 if(SUROGATE_BUILD_TURNS)
+  find_package(Python COMPONENTS Interpreter QUIET)
+  if(Python_Interpreter_FOUND)
+    execute_process(COMMAND "${Python_EXECUTABLE}" -c "import torch"
+                    RESULT_VARIABLE SUROGATE_TURNS_TORCH_PROBE OUTPUT_QUIET ERROR_QUIET)
+    if(SUROGATE_TURNS_TORCH_PROBE EQUAL 0)
+      set(SUROGATE_TURNS_TORCH TRUE)
+    endif()
+  endif()
+endif()
+if(SUROGATE_TURNS_TORCH)
   add_subdirectory(${SERVE_ROOT}/turns)
   set(SUROGATE_TURNS_TARGETS surogate-turns)
 else()
   set(SUROGATE_TURNS_TARGETS)
+  # pyproject.toml's build targets and the Makefile name surogate-turns: keep it a target.
   add_custom_target(surogate-turns
-    COMMAND ${CMAKE_COMMAND} -E echo "surogate-turns: not built (needs SUROGATE_BUILD_TURNS=ON)"
+    COMMAND ${CMAKE_COMMAND} -E echo "surogate-turns: not built (needs SUROGATE_BUILD_TURNS=ON and PyTorch)"
     VERBATIM)
+  if(SUROGATE_REQUIRE_SERVE)
+    message(WARNING "serve: surogate-turns is not built (SUROGATE_BUILD_TURNS=${SUROGATE_BUILD_TURNS}, "
+                    "PyTorch importable: ${SUROGATE_TURNS_TORCH}), so `surogate serve --turns` will not "
+                    "work with this build.")
+  endif()
 endif()
 target_include_directories(surogate-embed PRIVATE
   ${SERVE_ROOT} ${SINFER_JSON_INCLUDE} ${SUROGATE_VENDOR_DIR}/cpp-httplib)
