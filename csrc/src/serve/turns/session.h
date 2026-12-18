@@ -33,6 +33,15 @@ struct StepOutput {
     std::array<double, kTurnClasses> logits{};  // bf16 values
     Probs probs{};                              // softmax in fp32, rounded to 5 decimals
     int raw = 0;                                // argmax (first maximum)
+    bool finite = true;                         // every logit is finite
+};
+
+/// One call's chunk for a step: its normalised window [128, 300] fp32 on the CPU, its 8 input
+/// ids and its context.
+struct StepInput {
+    at::Tensor window;
+    std::array<int64_t, kTokensPerChunk> ids{};
+    LmState* state = nullptr;
 };
 
 class Model {
@@ -53,6 +62,11 @@ public:
     /// One engine chunk: the normalised window and the 8 input ids through the encoder and the LM.
     StepOutput run(const at::Tensor& window, const std::array<int64_t, kTokensPerChunk>& ids, LmState& state,
                    StepTrace* trace = nullptr) const;
+
+    /// One engine chunk for each of several calls in one step (LanguageModel::step's batch
+    /// rules). A row whose logits are not finite has `finite` false. `trace` receives row 0's
+    /// tensors (the encoder's: every row's).
+    std::vector<StepOutput> run_batch(const std::vector<StepInput>& inputs, StepTrace* trace = nullptr) const;
 
 private:
     at::Device device_;
@@ -101,12 +115,19 @@ public:
     /// the session's clock and context are inconsistent, and every later step throws.
     std::optional<ChunkOutput> step(StepTrace* trace = nullptr);
 
+    /// step() in two halves, for a step shared with other calls: begin() gives the chunk's
+    /// input, finish() takes its output. Between them the session takes no other step; abort()
+    /// marks it failed when the shared step threw.
+    StepInput begin();
+    std::optional<ChunkOutput> finish(const StepOutput& out);
+    void abort();
+
     int64_t caller_samples() const { return caller_samples_; }
     int64_t engine_chunk() const { return engine_chunk_; }
     const std::deque<int>& preroll_tokens() const { return preroll_tokens_; }
 
 private:
-    std::optional<ChunkOutput> run_step(StepTrace* trace);
+    std::optional<ChunkOutput> complete(const StepOutput& out);
     const Model& model_;
     SessionSettings settings_;
     LmState& state_;
@@ -117,6 +138,7 @@ private:
     int64_t next_token_;
     bool playing_ = false;
     bool failed_ = false;
+    bool in_step_ = false;
     std::deque<bool> due_playing_;  // `playing` of each session chunk that became final
     std::deque<int> preroll_tokens_;
 };

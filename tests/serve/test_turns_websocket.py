@@ -8,9 +8,11 @@ the CUDA device (default 0).
 Every golden call is streamed in random piece sizes. Calls whose agent plays are cut at the chunk
 boundaries, with {"playing": ...} sent before the piece that completes each chunk; the others are
 sent in pieces that may complete several chunks at once. The per-chunk messages (probs=1) and the events must equal the golden
-rows for both chains: the model's own (end=model) and end=eager with eager 0.8. Equality is exact:
-run it against golden data made with the PyTorch release the server links (docs/inference/turns.md).
-Both sides round the probabilities to 5 decimals, as the reference's decode chain reads them.
+rows for both chains: the model's own (end=model) and end=eager with eager 0.8. Equality is exact
+for servers that run one call per step (--max-batch 1): run it against golden data made with the
+PyTorch release the server links (docs/inference/turns.md). Both sides round the probabilities to
+5 decimals, as the reference's decode chain reads them. Calls that share steps are held to the
+same tokens and events, except where the golden data is a near-tie.
 """
 
 import contextlib
@@ -154,8 +156,9 @@ def _stream(connection, pcm: bytes, playing_chunks: set, chunks: int, seed: int)
 
 
 # Server settings of the golden inputs (preroll, soft and hard reset chunks), and step threads:
-# the results must not depend on how many steps run at once. Each server has SLOTS call slots, and
-# the golden calls run SLOTS at a time, so up to SLOTS steps run at once.
+# the results must not depend on how many steps run at once. Each server has SLOTS call slots and
+# runs one call per step (--max-batch 1), and the golden calls run SLOTS at a time, so up to SLOTS
+# steps run at once.
 SLOTS = 4
 CONFIGS = {
     "default": (4, None, None, 4),
@@ -174,7 +177,8 @@ def _config(input_):
 @pytest.fixture(scope="module", params=list(CONFIGS))
 def server(request, tmp_path_factory):
     preroll, soft, hard, step_threads = CONFIGS[request.param]
-    flags = ["--max-num-seqs", str(SLOTS), "--preroll-chunks", str(preroll), "--step-threads", str(step_threads)]
+    flags = ["--max-num-seqs", str(SLOTS), "--preroll-chunks", str(preroll), "--step-threads", str(step_threads),
+             "--max-batch", "1"]
     if soft is not None:
         flags += ["--soft-reset-chunks", str(soft), "--hard-reset-chunks", str(hard)]
     instance = Server(tmp_path_factory.mktemp(f"turns-{request.param}"), *flags)
@@ -280,18 +284,112 @@ def _refusal(*flags):
     return run.stderr
 
 
+NAMES = ["<|background_user_silent|>", "<|background_user_speak|>", "<|background_third_party|>",
+         "<|user_turn_taken|>", "<|user_backchannel|>", "<|user_turn_end_eager|>", "<|user_turn_resumed|>",
+         "<|user_turn_end|>"]
+EVENTS = NAMES[3:]
+
+
+def _theta(model: Path) -> float:
+    """The model's event threshold, as the server reads it from config.json."""
+    config = json.loads((model / "config.json").read_text())
+    return config["turn_detection"].get("decode_defaults", {}).get("theta", 0.6)
+
+
+def _near_tie(rows, k, theta, eager):
+    """Golden row k's decision is a near-tie: top-2 logit gap <= 0.25, or an event's score within
+    0.05 of its threshold (`eager` for the eager event, else `theta`). The score adds the previous
+    row's probability, except at the first row; after a row with a context reset the aggregator
+    may have forgotten it, so both scores count there."""
+    row, previous = rows[k], rows[k - 1] if k else None
+    logits = sorted(row["logits"].values(), reverse=True)
+    if logits[0] - logits[1] <= 0.25:
+        return True
+    after_reset = previous is not None and previous["reset_reason"] is not None
+    for e in EVENTS:
+        p, threshold = row["probs"][e], eager if e == NAMES[5] else theta
+        scores = ([p] if previous is None or after_reset else []) + ([p + previous["probs"][e]] if previous else [])
+        if any(abs(score - threshold) <= 0.05 for score in scores):
+            return True
+    return False
+
+
+def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
+    """A call whose steps other calls share: its tokens and events equal the golden ones, except at
+    near-ties and at the chunk right after a differing near-tie, if its raw token still agrees (the
+    decode chain's state differs). Returns the chunks that differed."""
+    eager = manifest["wrapper_eager_theta"]
+    query = "?probs=1" if chain == "released" else f"?probs=1&eager={eager}&end=eager"
+    with server.connect_when_free(query) as connection:
+        json.loads(connection.recv(timeout=60))
+        chunks, events = _stream(connection, pcm, set(input_["playing_chunks"]), len(rows), seed=len(rows))
+    assert len(chunks) == len(rows), (name, chain)
+    eager_theta = theta if chain == "released" else eager
+    differed, ties = [], set()
+    for k, (got, want) in enumerate(zip(chunks, rows)):
+        assert got["chunk"] == want["chunk"] and got["at"] == want["at"], (name, chain, got)
+        assert got["playing"] == (want["state"] == "<|asst_playing|>"), (name, chain, got["chunk"])
+        if got["raw"] == want["raw"] and got["decoded"] == want["decoded"] and got["reset"] == want["reset_reason"]:
+            continue
+        if _near_tie(rows, k, theta, eager_theta):
+            ties.add(k)
+        else:
+            assert k - 1 in ties and got["raw"] == want["raw"], (name, chain, got, want)
+        differed.append((name, chain, k))
+    # The events of the chunks that agree are the golden ones.
+    differing_at = {rows[k]["at"] for (_, _, k) in differed}
+    expected = [(r["event"], r["at"]) for r in rows if r["event"] and r["at"] not in differing_at]
+    assert [e for e in events if e[1] not in differing_at] == expected, (name, chain)
+    return differed
+
+
+def test_calls_share_steps(tmp_path):
+    """Calls streamed at once share model steps (--max-batch 8): each keeps its golden tokens and events
+    except at near-ties, and the server's steps held several calls."""
+    model, golden, _ = _paths()
+    manifest = json.loads((golden / "manifest.json").read_text())
+    calls = []
+    for name, input_ in manifest["inputs"].items():
+        if _config(input_) != "default":
+            continue
+        pcm = _pcm(model, golden, name, input_["source"])
+        for chain in input_["chains"]:
+            rows = [json.loads(line) for line in
+                    (golden / "sdpa" / f"{name}__{chain}" / "rows.jsonl").read_text().splitlines()]
+            calls.append((name, input_, pcm, chain, rows))
+    server = Server(tmp_path, "--max-num-seqs", "8", "--max-batch", "8", "--step-threads", "1")
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            theta = _theta(model)
+            differed = [d for done in [pool.submit(_check_shared, server, manifest, theta, *call) for call in calls]
+                        for d in done.result()]
+        metrics = _get(server.base, "/metrics")[1]
+        most = int(re.search(r'surogate_turns_step_calls_max\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
+        steps = int(re.search(r'surogate_turns_steps_total\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
+        in_steps = int(re.search(r'surogate_turns_step_calls_total\{model="realtime1-mini-atd"\} (\d+)',
+                                 metrics).group(1))
+    finally:
+        server.stop()
+    print(f"{len(calls)} calls; steps held up to {most} calls, {in_steps / steps:.2f} on average; "
+          f"near-tie chunks that differed: {differed}")
+    assert most > 1 and in_steps > steps
+
+
 # A budget that holds the weights, two step threads and a few call slots.
 LIMIT_MIB = int(os.getenv("SUROGATE_TURNS_LIMIT_MIB", "14000"))
 
 
 def test_placement_within_a_memory_limit(tmp_path):
-    """--max-num-seqs auto fits the slots in --gpu-memory-limit-mib; the process stays within it."""
-    server = Server(tmp_path, "--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "auto",
-                    "--step-threads", "2")
+    """--max-num-seqs auto fits the slots in --gpu-memory-limit-mib; the process stays within it.
+
+    With the default --max-batch 32, fewer slots fit than a step could hold: the server measures the
+    working memory of steps as large as the slots instead, and fits the slots again."""
+    server = Server(tmp_path, "--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "auto")
     try:
         line = next(line for line in server.log.read_text().splitlines() if " holds " in line)
-        held, slots = re.search(r"holds (\d+) MiB .* (\d+) call slots \(auto\)", line).groups()
-        assert 2 <= int(slots) and int(held) + 1024 <= LIMIT_MIB, line
+        held, slots, batch = re.search(r"holds (\d+) MiB .* (\d+) call slots \(auto\) .* up to (\d+) calls",
+                                       line).groups()
+        assert 2 <= int(batch) <= int(slots) < 32 and int(held) + 1024 <= LIMIT_MIB, line
         # Calls run their steps within the budget too: as many calls as slots, 20 s of speech each.
         pcm = (server.golden / "inputs" / "ro_call.s16").read_bytes()[: 2 * 16000 * 20]
 
@@ -311,7 +409,7 @@ def test_placement_within_a_memory_limit(tmp_path):
     finally:
         server.stop()
     # An explicit slot count that does not fit is refused, naming the count that would.
-    message = _refusal("--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "64", "--step-threads", "2")
+    message = _refusal("--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "64", "--max-batch", batch)
     most = int(re.search(r"--max-num-seqs 64 does not fit: at most (\d+) call slots fit", message).group(1))
     assert abs(most - int(slots)) <= 1, message
     # A limit below the weights is refused before they load.

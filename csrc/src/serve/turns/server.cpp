@@ -13,6 +13,7 @@
 #include "../serve/audio_metrics.h"
 #include "../serve/websocket.h"
 
+#include <ATen/DeviceAccelerator.h>
 #include <ATen/Parallel.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/StreamGuard.h>
@@ -20,8 +21,10 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -55,8 +58,9 @@ const char* usage =
     "  --hard-reset-chunks N      forced context reset after N chunks (default: the model's, at most 2000)\n"
     "  --preroll-chunks N         chunks of silence before the call's audio (default: the model's)\n"
     "  --threads N                CPU threads for the log-mel front end (default 2)\n"
-    "  --step-threads N           model steps run at once, 1..8 and at most --max-num-seqs, each on\n"
-    "                             its own CUDA stream (default 4)\n"
+    "  --max-batch N              calls one model step runs together, 1..256 (default 32)\n"
+    "  --step-threads N           model steps run at once, 1..8, each on its own CUDA stream and taking\n"
+    "                             every call with a chunk due, up to --max-batch (default 1)\n"
     "surogate serve --turns MODEL prepares a Hugging Face checkpoint and starts this server.\n";
 
 constexpr std::size_t kMaxMessageBytes = 320000;  // 10 s of PCM16
@@ -154,11 +158,14 @@ private:
     std::vector<std::thread> threads_;
 };
 
-/// The calls' context slots, allocated once at startup.
+/// The calls' context slots: one pool, allocated once at startup.
 class Slots {
 public:
-    Slots(std::vector<std::unique_ptr<LmState>> states) : states_(std::move(states)) {
-        for (std::size_t i = 0; i < states_.size(); ++i) free_.push_back(i);
+    explicit Slots(std::unique_ptr<LmPool> pool) : pool_(std::move(pool)) {
+        for (int64_t i = 0; i < pool_->slots; ++i) {
+            states_.push_back(std::make_unique<LmState>(pool_state(*pool_, i)));
+            free_.push_back(std::size_t(i));
+        }
     }
     std::optional<std::size_t> take() {
         std::lock_guard lock(mutex_);
@@ -178,10 +185,99 @@ public:
     LmState& state(std::size_t slot) { return *states_.at(slot); }
 
 private:
+    std::unique_ptr<LmPool> pool_;
     std::vector<std::unique_ptr<LmState>> states_;
     std::deque<std::size_t> free_;
     std::mutex mutex_;
 };
+
+/// The calls' due chunks, run together: a step takes every chunk waiting when a step thread is
+/// free, up to --max-batch, in the order they became due. Each call has at most one chunk
+/// waiting or running.
+class StepBatcher {
+public:
+    StepBatcher(GpuWorker& gpu, const Model& model, int max_batch) : gpu_(gpu), model_(model), max_batch_(max_batch) {}
+
+    /// Runs `input` in a step shared with the other calls' due chunks; blocks until it is done.
+    StepOutput run(const StepInput& input) {
+        auto waiting = std::make_shared<Waiting>(Waiting{input, {}});
+        auto result = waiting->done.get_future();
+        {
+            std::lock_guard lock(mutex_);
+            queue_.push_back(waiting);
+        }
+        // One step job per chunk: a job that finds the queue empty (an earlier job took its chunk)
+        // does nothing.
+        (void)gpu_.submit([this] { drain(); });
+        return result.get();
+    }
+
+    struct Stats {
+        uint64_t steps = 0, chunks = 0;
+        double seconds = 0;
+        int largest = 0;
+    };
+    Stats stats() {
+        std::lock_guard lock(mutex_);
+        return stats_;
+    }
+
+private:
+    struct Waiting {
+        StepInput input;
+        std::promise<StepOutput> done;
+    };
+    void drain() {
+        std::vector<std::shared_ptr<Waiting>> batch;
+        {
+            std::lock_guard lock(mutex_);
+            while (!queue_.empty() && int(batch.size()) < max_batch_) {
+                batch.push_back(std::move(queue_.front()));
+                queue_.pop_front();
+            }
+            if (batch.empty()) return;
+            ++stats_.steps;
+            stats_.chunks += batch.size();
+            stats_.largest = std::max(stats_.largest, int(batch.size()));
+        }
+        std::vector<StepInput> inputs;
+        for (const auto& w : batch) inputs.push_back(w->input);
+        const auto started = std::chrono::steady_clock::now();
+        const auto count_time = [&] {
+            std::lock_guard lock(mutex_);
+            stats_.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        };
+        try {
+            // Returns once the step's results are on the host, after every write to the calls'
+            // contexts: a call's next chunk may run on another stream.
+            const std::vector<StepOutput> outs = model_.run_batch(inputs);
+            count_time();
+            for (std::size_t i = 0; i < batch.size(); ++i) batch[i]->done.set_value(outs[i]);
+        } catch (...) {
+            // The step's GPU work ends before its calls learn of the failure and give back their slots.
+            const auto error = std::current_exception();
+            try {
+                c10::impl::VirtualGuardImpl impl(model_.device().type());
+                impl.getStream(model_.device()).synchronize();
+            } catch (...) {
+            }
+            count_time();
+            for (const auto& w : batch) w->done.set_exception(error);
+        }
+    }
+    GpuWorker& gpu_;
+    const Model& model_;
+    const int max_batch_;
+    std::mutex mutex_;
+    std::deque<std::shared_ptr<Waiting>> queue_;
+    Stats stats_;
+};
+
+std::string seconds_text(double seconds) {
+    char text[32];
+    std::snprintf(text, sizeof text, "%.6f", seconds);
+    return text;
+}
 
 const char* event_type(int token) {
     switch (token) {
@@ -220,25 +316,39 @@ struct CallPolicy {
     bool probs = false;
 };
 
-/// Runs on each step thread before calls are accepted: a call's first steps on silence (kernels,
-/// cuDNN plans, this thread's library handles), then one language-model step at the longest
-/// context, so the working memory of every step is reserved in this thread's stream pool.
-void warm_up(const Model& model, const SessionSettings& settings, LmState& state) {
-    {
-        Session session(model, settings, state);
-        const std::vector<int16_t> silence(std::size_t(chunk_available_at_samples(0)), 0);
-        session.append_pcm16(silence.data(), silence.size());
-        while (session.due()) (void)session.step();
+/// Runs on each step thread before calls are accepted, so that the kernels, cuDNN plans (cached
+/// per thread) and library handles exist, and the working memory of every step is reserved in
+/// this thread's stream pool: `rows` calls at the longest context, a step mixing fresh and
+/// continuing calls, then a continuing and a fresh step at each batch size from `rows` down to 1
+/// with `every_size` (the convolutions' plans depend on it), else at `rows` only. Leaves the
+/// slots as allocated.
+void warm_up(const Model& model, LmPool& pool, int rows, bool every_size) {
+    const ModelConfig& c = model.config();
+    std::vector<LmState> states;
+    for (int r = 0; r < rows; ++r) states.push_back(pool_state(pool, pool.shared_rows ? 0 : r));
+    const at::Tensor window = at::zeros({kMels, kWindowFrames});
+    const std::array<int64_t, kTokensPerChunk> ids = {c.turn_slot, c.audio_start, c.audio_pad, c.audio_pad,
+                                                      c.audio_pad, c.audio_pad, c.audio_end, c.idle};
+    // A step of `size` calls whose row 0 holds `first` context tokens and the others `rest`.
+    const auto run = [&](int size, int64_t first, int64_t rest) {
+        std::vector<StepInput> inputs;
+        for (int r = 0; r < size; ++r) {
+            states[std::size_t(r)].length = r == 0 ? first : rest;
+            inputs.push_back(StepInput{window, ids, &states[std::size_t(r)]});
+        }
+        (void)model.run_batch(inputs);
+    };
+    // Largest first: the caching allocator splits the blocks a larger step freed for a smaller
+    // one, while a larger step can't use a smaller one's blocks and would cache new ones.
+    const int64_t longest = pool.capacity - kTokensPerChunk;
+    run(rows, longest, longest);
+    if (rows > 1) run(rows, 0, kTokensPerChunk);        // fresh and continuing together
+    for (int size = rows; size >= (every_size ? 1 : rows); --size) {
+        run(size, kTokensPerChunk, kTokensPerChunk);    // continuing
+        run(size, 0, 0);                                // fresh
     }
-    state.length = state.capacity - kTokensPerChunk;
-    const at::Tensor embeds =
-        at::zeros({1, kTokensPerChunk, kHidden}, at::TensorOptions().dtype(at::kBFloat16).device(model.device()));
-    (void)model.lm().step(embeds, state);
-    // Leave the slot as allocated. A new Session resets the length too, and a step at length 0
-    // overwrites the DeltaNet states; zeroing them keeps the slot clean regardless.
-    state.length = 0;
-    for (at::Tensor& conv : state.conv) conv.zero_();
-    for (at::Tensor& rec : state.rec) rec.zero_();
+    for (at::Tensor& conv : pool.conv) conv.zero_();
+    for (at::Tensor& rec : pool.rec) rec.zero_();
 }
 
 }  // namespace
@@ -249,7 +359,7 @@ int main(int argc, char** argv) {
         std::optional<std::string> key_flag, key_file;
         std::optional<double> eager_flag;
         std::optional<int> soft_flag, hard_flag, preroll_flag;
-        int port = 8080, limit = 8, threads = 2, step_threads = 4;
+        int port = 8080, limit = 8, threads = 2, step_threads = 1, max_batch = 32;
         bool auto_slots = false;
         std::size_t memory_limit = 0;
         for (int i = 1; i < argc; ++i) {
@@ -279,6 +389,7 @@ int main(int argc, char** argv) {
             }
             else if (arg == "--threads") threads = parse_int(arg, value());
             else if (arg == "--step-threads") step_threads = parse_int(arg, value());
+            else if (arg == "--max-batch") max_batch = parse_int(arg, value());
             else if (arg == "--soft-reset-chunks") soft_flag = parse_int(arg, value());
             else if (arg == "--hard-reset-chunks") hard_flag = parse_int(arg, value());
             else if (arg == "--preroll-chunks") preroll_flag = parse_int(arg, value());
@@ -295,6 +406,7 @@ int main(int argc, char** argv) {
         if (limit < 1 || limit > 256) throw std::invalid_argument("--max-num-seqs must be in 1..256 or auto");
         if (threads < 1 || threads > 256) throw std::invalid_argument("--threads must be in 1..256");
         if (step_threads < 1 || step_threads > 8) throw std::invalid_argument("--step-threads must be in 1..8");
+        if (max_batch < 1 || max_batch > 256) throw std::invalid_argument("--max-batch must be in 1..256");
         if (end_rule != "model" && end_rule != "eager") throw std::invalid_argument("--end-rule must be model or eager");
         if (device_spec == "cpu") throw std::invalid_argument("surogate-turns needs a CUDA device");
         if (name.empty()) name = model_dir;
@@ -333,8 +445,10 @@ int main(int argc, char** argv) {
                                         " CUDA devices are visible");
         }
         pin_numerics();
-        // At most one step per call is in flight, so threads beyond the number of calls would never
-        // run at the same time; they would only take startup time and working memory.
+        // A step never holds more calls than there are, and each call is in at most one step, so
+        // threads beyond the number of calls would never run at the same time; they would only take
+        // startup time and working memory.
+        max_batch = std::min(max_batch, limit);
         step_threads = std::min(step_threads, limit);
         const auto mib = [](std::size_t bytes) { return std::to_string((bytes + kMiB / 2) / kMiB) + " MiB"; };
         const std::string within =
@@ -359,99 +473,140 @@ int main(int argc, char** argv) {
         std::unique_ptr<Model> model;
         std::unique_ptr<Slots> slots;
         std::unique_ptr<GpuMemory> memory;
-        std::vector<std::unique_ptr<LmState>> states;
+        std::unique_ptr<LmPool> pool;
+        // Declared before the step threads too: their queued step jobs call into it until they are joined.
+        std::unique_ptr<StepBatcher> batcher;
         GpuWorker gpu(step_threads, device);
-        // Slots are allocated on the device's default stream, which no step uses: the working
-        // memory the warm-ups leave cached in each step thread's stream stays there for its steps.
-        // A slot's states are zeroed there too; the steps that read them run on other streams, so
-        // each allocation waits for its stream.
-        const auto add_slot = [&] {
+        // Context pools are allocated on the device's default stream, which no step uses: the
+        // working memory the warm-ups leave cached in each step thread's stream stays there for its
+        // steps. A pool's states are zeroed there too; the steps that read them run on other
+        // streams, so each allocation waits for its stream.
+        const auto new_pool = [&](int64_t count) {
             const c10::Stream stream = c10::impl::VirtualGuardImpl(device.type()).getDefaultStream(device);
             c10::StreamGuard on_default(stream);
-            states.push_back(std::make_unique<LmState>(model->lm().new_state(capacity)));
+            auto made = std::make_unique<LmPool>(model->lm().new_pool(count, capacity));
             stream.synchronize();
+            return made;
         };
-        // The model, its slots and every step live on the step threads (inference mode).
-        gpu.submit([&] {
-               (void)at::empty({1}, at::TensorOptions().device(device));  // this thread's CUDA context
-               memory = std::make_unique<GpuMemory>(device.index());
-               model = std::make_unique<Model>(model_dir, device);
-               const auto loaded = memory->sample();
-               if (budget_free(loaded.free, loaded.held, memory_limit) < kPlacementMargin)
-                   throw std::invalid_argument("the weights and the CUDA context hold " + mib(loaded.held) +
-                                               ", which leaves less than 1024 MiB free " + within);
-               // A slot for each step thread's warm-up. The first steps load PyTorch's lazily loaded
-               // libraries, which is not safe to do from several threads at once: one warm-up runs
-               // alone first, and what its slot and working memory took is what each further step
-               // thread will take, checked before they take it.
-               add_slot();
-               warm_up(*model, defaults, *states[0]);
-               const auto first = memory->sample();
-               const std::size_t per_thread = first.held > loaded.held ? first.held - loaded.held : 0;
-               if (budget_free(first.free, first.held, memory_limit) <
-                   std::size_t(step_threads - 1) * per_thread + kPlacementMargin)
-                   throw std::invalid_argument(
-                       "the weights and " + std::to_string(step_threads) + " step threads with a call slot each " +
-                       "need about " + mib(loaded.held + std::size_t(step_threads) * per_thread) +
-                       ", which leaves less than 1024 MiB free " + within + "; fewer --step-threads need less");
-               for (int i = 1; i < step_threads; ++i) add_slot();
-           }).get();
-        if (step_threads > 1) {
-            // Then one warm-up on each step thread: a thread busy with its job cannot take another, so
-            // the latch holds every job until each thread has one. The warm-ups then run one at a
-            // time, as each is its thread's first use of the GPU libraries.
+        // Every step thread warms up in turn: a thread busy with its job cannot take another, so the
+        // latch holds every job until each thread has one. The warm-ups then run one at a time, as
+        // each is its thread's first use of the GPU libraries.
+        const auto warm_every_thread = [&](int rows, bool every_size) {
             std::latch started(step_threads);
             std::mutex one_at_a_time;
             std::vector<std::future<void>> warm;
             for (int i = 0; i < step_threads; ++i) {
-                warm.push_back(gpu.submit([&, i] {
+                warm.push_back(gpu.submit([&] {
                     started.arrive_and_wait();
                     std::lock_guard lock(one_at_a_time);
-                    warm_up(*model, defaults, *states[std::size_t(i)]);
+                    warm_up(*model, *pool, rows, every_size);
                 }));
             }
             // Every warm-up ends before the latch and the lock go out of scope, also if one failed.
             for (auto& done : warm) done.wait();
             for (auto& done : warm) done.get();
+        };
+        const auto sample = [&] { return gpu.submit([&] { return memory->sample(); }).get(); };
+
+        // 1. The weights, then the step threads' working memory, measured with a one-slot pool that
+        // stands for every row of the largest step.
+        GpuMemory::Sample loaded, warm;
+        std::size_t scratch = 0;
+        gpu.submit([&] {
+               (void)at::empty({1}, at::TensorOptions().device(device));  // this thread's CUDA context
+               memory = std::make_unique<GpuMemory>(device.index());
+               model = std::make_unique<Model>(model_dir, device);
+               loaded = memory->sample();
+               if (budget_free(loaded.free, loaded.held, memory_limit) < kPlacementMargin)
+                   throw std::invalid_argument("the weights and the CUDA context hold " + mib(loaded.held) +
+                                               ", which leaves less than 1024 MiB free " + within);
+               pool = new_pool(1);
+               pool->shared_rows = true;
+               scratch = pool_bytes(1, capacity);
+               // The first steps load PyTorch's lazily loaded libraries, which is not safe to do from
+               // several threads at once: one warm-up runs alone first, and what it takes is what
+               // each further step thread will take, checked before they take it. Steps that don't
+               // fit are halved: smaller steps need less working memory.
+               for (;;) {
+                   warm_up(*model, *pool, max_batch, true);
+                   const auto first = memory->sample();
+                   const std::size_t per_thread =
+                       first.held > loaded.held + scratch ? first.held - loaded.held - scratch : 0;
+                   if (budget_free(first.free, first.held, memory_limit) >=
+                       std::size_t(step_threads - 1) * per_thread + kPlacementMargin)
+                       break;
+                   if (max_batch == 1)
+                       throw std::invalid_argument(
+                           "the weights and " + std::to_string(step_threads) + " step threads of one call a " +
+                           "step need about " + mib(loaded.held + scratch + std::size_t(step_threads) * per_thread) +
+                           " with one call slot, which leaves less than 1024 MiB free " + within +
+                           "; fewer --step-threads need less");
+                   max_batch = std::max(1, max_batch / 2);
+                   at::accelerator::emptyCache();
+               }
+           }).get();
+        if (step_threads > 1) warm_every_thread(max_batch, true);
+        warm = sample();
+        std::size_t working = warm.held > loaded.held + scratch ? warm.held - loaded.held - scratch : 0;
+
+        // 2. The call slots: as many as asked and fit, in one pool, with the step threads' working
+        // memory and 1024 MiB left over. The scratch pool goes first, and with it the working
+        // memory the warm-ups cached, which the warm-ups below take again. What the GPU libraries
+        // keep (workspaces, loaded kernels) stays held, and the room already excludes it.
+        int fit = 0;
+        const auto fit_slots = [&] {
+            gpu.submit([&] {
+                   pool.reset();
+                   at::accelerator::emptyCache();
+                   const auto now = memory->sample();
+                   const std::size_t room = budget_free(now.free, now.held, memory_limit);
+                   const std::size_t cached = warm.held > scratch + now.held ? warm.held - scratch - now.held : 0;
+                   fit = pool_slots_that_fit(room > cached ? room - cached : 0, capacity, limit);
+               }).get();
+        };
+        fit_slots();
+        if (fit < max_batch) {
+            // No step can hold more calls than there are slots. Steps of `fit` calls (or one) need
+            // less working memory than the steps measured, so measure theirs: more slots may fit,
+            // which then share steps of at most that many calls.
+            max_batch = std::max(fit, 1);
+            gpu.submit([&] {
+                   pool = new_pool(1);
+                   pool->shared_rows = true;
+               }).get();
+            warm_every_thread(max_batch, true);
+            warm = sample();
+            working = warm.held > loaded.held + scratch ? warm.held - loaded.held - scratch : 0;
+            fit_slots();
         }
-        // Then as many more call slots as asked and fit, one at a time against a fresh measurement,
-        // with 1024 MiB left free after each; each slot holds its full context. A slot is counted at
-        // the most it can add, or more if one was measured to add more.
-        std::size_t per_slot = slot_bytes_bound(capacity);
-        GpuMemory::Sample held = gpu.submit([&] {
-                                        auto sample = memory->sample();
-                                        if (budget_free(sample.free, sample.held, memory_limit) < kPlacementMargin)
-                                            throw std::invalid_argument(
-                                                "the weights, " + std::to_string(step_threads) + " call slots and " +
-                                                std::to_string(step_threads) + " step threads hold " +
-                                                mib(sample.held) + ", which leaves less than 1024 MiB free " + within +
-                                                "; fewer --step-threads need less");
-                                        while (int(states.size()) < limit &&
-                                               slots_that_fit(budget_free(sample.free, sample.held, memory_limit),
-                                                              per_slot) >= 1) {
-                                            add_slot();
-                                            const auto before = sample.held;
-                                            sample = memory->sample();
-                                            if (sample.held > before) per_slot = std::max(per_slot, sample.held - before);
-                                        }
-                                        // Only memory taken elsewhere on the device during startup can
-                                        // bring the room below the margin now.
-                                        if (budget_free(sample.free, sample.held, memory_limit) < kPlacementMargin)
-                                            throw std::runtime_error(
-                                                "after " + std::to_string(states.size()) + " call slots, less than " +
-                                                "1024 MiB stay free " + within + " (another process took device " +
-                                                "memory during startup?); start again, or give --max-num-seqs a number");
-                                        return sample;
-                                    }).get();
-        if (int(states.size()) < limit && !auto_slots) {
+        if (fit < 1)
+            throw std::invalid_argument("no call slot fits " + within + ": the weights and " +
+                                        std::to_string(step_threads) + " step threads of up to " +
+                                        std::to_string(max_batch) + " calls a step hold about " +
+                                        mib(warm.held - scratch) + ", and a slot takes about " +
+                                        mib(pool_bytes(1, capacity)) + " with 1024 MiB kept free");
+        if (fit < limit && !auto_slots) {
             throw std::invalid_argument("--max-num-seqs " + std::to_string(limit) + " does not fit: at most " +
-                                        std::to_string(states.size()) + " call slots fit " + within +
-                                        " with " + std::to_string(step_threads) +
-                                        " step threads (each slot takes about " + mib(per_slot) +
-                                        ", and 1024 MiB stay free)");
+                                        std::to_string(fit) + " call slots fit " + within + " with " +
+                                        std::to_string(step_threads) + " step threads of up to " +
+                                        std::to_string(max_batch) + " calls a step (each slot takes about " +
+                                        mib(pool_bytes(fit, capacity) / std::size_t(fit)) + ", and 1024 MiB stay free)");
         }
-        limit = int(states.size());
-        slots = std::make_unique<Slots>(std::move(states));
+        limit = fit;
+        max_batch = std::min(max_batch, limit);
+        // Every step thread stays, and is warmed up below: each takes steps.
+        gpu.submit([&] { pool = new_pool(limit); }).get();
+        // 3. The warm-ups again, on the calls' pool: every batch size, every thread.
+        warm_every_thread(max_batch, true);
+        GpuMemory::Sample held = sample();
+        // Only memory taken elsewhere on the device during startup can bring the room below the
+        // margin now.
+        if (budget_free(held.free, held.held, memory_limit) < kPlacementMargin)
+            throw std::runtime_error("after " + std::to_string(limit) + " call slots, less than 1024 MiB stay free " +
+                                     within + " (another process took device memory during startup?); start " +
+                                     "again, or give --max-num-seqs a number");
+        slots = std::make_unique<Slots>(std::move(pool));
+        batcher = std::make_unique<StepBatcher>(gpu, *model, max_batch);
         const CallPolicy server_policy{eager_flag.value_or(defaults.chain.aggregator.theta), end_rule == "eager", false};
         if (!held.attributed)
             std::cerr << "surogate-turns: NVML cannot attribute this process's GPU memory (" << memory->note()
@@ -462,12 +617,30 @@ int main(int argc, char** argv) {
                                         : ", " + mib(held.free) + " of the device free")
                   << ": " << mib(model->weight_bytes()) << " of weights, " << limit << " call slots"
                   << (auto_slots ? " (auto)" : "") << " of " << defaults.chain.hard_reset_chunks << " chunks, "
-                  << step_threads << " step threads; eager " << server_policy.eager << ", end " << end_rule << '\n';
+                  << step_threads << " step threads of up to " << max_batch << " calls (about " << mib(working)
+                  << " of working memory); eager " << server_policy.eager << ", end " << end_rule << '\n';
 
         sinfer::serve::audio::Metrics metrics(
             name, {.streams      = true,
                    .streams_help = "Open turn-detection calls, from the accepted handshake until the connection closes.",
-                   .audio_help   = "Seconds of caller audio received."});
+                   .audio_help   = "Seconds of caller audio received.",
+                   .extra        = [&](const std::string& model_label) {
+                       const auto st = batcher->stats();
+                       return "# HELP surogate_turns_steps_total Model steps run.\n"
+                              "# TYPE surogate_turns_steps_total counter\n"
+                              "surogate_turns_steps_total{" + model_label + "} " + std::to_string(st.steps) + "\n"
+                              "# HELP surogate_turns_step_calls_total Calls' chunks run in the steps (calls per step: "
+                              "this over the steps).\n"
+                              "# TYPE surogate_turns_step_calls_total counter\n"
+                              "surogate_turns_step_calls_total{" + model_label + "} " + std::to_string(st.chunks) + "\n"
+                              "# HELP surogate_turns_step_seconds_total Seconds the steps took, from a step thread "
+                              "taking its calls to their results on the host, summed over the step threads.\n"
+                              "# TYPE surogate_turns_step_seconds_total counter\n"
+                              "surogate_turns_step_seconds_total{" + model_label + "} " + seconds_text(st.seconds) + "\n"
+                              "# HELP surogate_turns_step_calls_max Most calls one step has run.\n"
+                              "# TYPE surogate_turns_step_calls_max gauge\n"
+                              "surogate_turns_step_calls_max{" + model_label + "} " + std::to_string(st.largest) + "\n";
+                   }});
         metrics.declare_endpoint("turns");
         httplib::Server server;
         sinfer::serve::audio::configure(server, key, 64 * 1024, &metrics);
@@ -566,7 +739,15 @@ int main(int argc, char** argv) {
                 // reached: its remaining audio is not run.
                 const auto run_due = [&]() {
                     while (session->due()) {
-                        const auto result = gpu.submit([&] { return session->step(); }).get();
+                        const StepInput input = session->begin();
+                        StepOutput out;
+                        try {
+                            out = batcher->run(input);
+                        } catch (...) {
+                            session->abort();
+                            throw;
+                        }
+                        const auto result = session->finish(out);
                         if (result && !send_output(*result)) return false;
                     }
                     return true;

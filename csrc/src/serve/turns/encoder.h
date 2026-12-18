@@ -29,9 +29,16 @@ public:
     /// in bf16 on the device; rows 35..38 are the chunk's audio slots.
     at::Tensor forward(const at::Tensor& window, EncoderTrace* trace = nullptr) const;
 
+    /// `windows` [B, 128, 300]: one window per call. Returns [B, 39, 2560]. Trace tensors hold
+    /// every call's rows.
+    at::Tensor forward_batch(const at::Tensor& windows, EncoderTrace* trace = nullptr) const;
+
     /// The transformer and head from layer `first_layer` on: `rows` [39, 1280] bf16 on the device
     /// is the input of that layer (the conv front's output for layer 0). Returns [39, 2560].
     at::Tensor transformer(const at::Tensor& rows, int first_layer, EncoderTrace* trace = nullptr) const;
+
+    /// transformer() for B calls: `calls` [B, 39, 1280]; returns [B, 39, 2560].
+    at::Tensor transformer_batch(const at::Tensor& calls, int first_layer, EncoderTrace* trace = nullptr) const;
 
     /// The RoPE table, bf16 [32000, 32, 2], computed on the CPU as the reference does.
     static at::Tensor rope_table();

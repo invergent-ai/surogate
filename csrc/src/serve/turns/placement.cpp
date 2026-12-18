@@ -18,11 +18,51 @@
 
 namespace sinfer::turns {
 
-std::size_t slot_bytes(std::int64_t capacity_tokens) {
-    const std::size_t conv = std::size_t(kConvDim) * kConvKernel * 2;                     // bf16
-    const std::size_t rec = std::size_t(kLinValueHeads) * kLinKeyDim * kLinValueDim * 4;  // fp32
-    const std::size_t kv = std::size_t(kKvHeads) * std::size_t(capacity_tokens) * kHeadDim * 2;
-    return kLinearLayers * (allocator_bytes(conv) + allocator_bytes(rec)) + 2 * kAttentionLayers * allocator_bytes(kv);
+std::size_t pool_bytes(std::int64_t slots, std::int64_t capacity_tokens) {
+    constexpr std::size_t kMinBlock = 512, kSmallSize = kMiB, kSmallBuffer = 2 * kMiB, kLargeBuffer = 20 * kMiB,
+                          kMinLargeAlloc = 10 * kMiB, kRoundLarge = 2 * kMiB;
+    const std::size_t n = std::size_t(slots);
+    const std::size_t conv = n * kConvDim * kConvKernel * 2;                        // bf16
+    const std::size_t rec = n * kLinValueHeads * kLinKeyDim * kLinValueDim * 4;     // fp32
+    const std::size_t kv = n * kKvHeads * std::size_t(capacity_tokens) * kHeadDim * 2;  // bf16
+    std::vector<std::size_t> order;
+    for (int i = 0; i < kLinearLayers; ++i) {
+        order.push_back(conv);
+        order.push_back(rec);
+    }
+    for (int i = 0; i < kAttentionLayers; ++i) {
+        order.push_back(kv);
+        order.push_back(kv);
+    }
+    // Free remainders of the small and the large pool's segments; best fit, as the allocator.
+    std::vector<std::size_t> small_free, large_free;
+    std::size_t total = 0;
+    for (const std::size_t bytes : order) {
+        const std::size_t block = (bytes + kMinBlock - 1) / kMinBlock * kMinBlock;
+        auto& pool = block <= kSmallSize ? small_free : large_free;
+        auto best = pool.end();
+        for (auto it = pool.begin(); it != pool.end(); ++it)
+            if (*it >= block && (best == pool.end() || *it < *best)) best = it;
+        if (best == pool.end()) {
+            const std::size_t segment = block <= kSmallSize        ? kSmallBuffer
+                                        : block < kMinLargeAlloc ? kLargeBuffer
+                                                                 : (block + kRoundLarge - 1) / kRoundLarge * kRoundLarge;
+            total += segment;
+            best = pool.insert(pool.end(), segment);
+        }
+        // The rest of the free block stays free, unless too small to split off (large pool: 1 MiB).
+        const std::size_t rest = *best - block;
+        if (block <= kSmallSize ? rest >= kMinBlock : rest > kSmallSize) *best = rest;
+        else pool.erase(best);
+    }
+    return total;
+}
+
+int pool_slots_that_fit(std::size_t room, std::int64_t capacity_tokens, int most) {
+    if (room <= kPlacementMargin) return 0;
+    int slots = 0;
+    while (slots < most && pool_bytes(slots + 1, capacity_tokens) <= room - kPlacementMargin) ++slots;
+    return slots;
 }
 
 namespace {

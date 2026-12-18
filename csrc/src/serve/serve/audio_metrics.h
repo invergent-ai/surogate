@@ -28,6 +28,8 @@ public:
         /// (turn detection); nullptr keeps the STT/TTS wording.
         const char* streams_help = nullptr;
         const char* audio_help   = nullptr;
+        /// More series, appended to the output: called with the `model="..."` label.
+        std::function<std::string(const std::string& model_label)> extra;
     };
 
     /// `model` is the served model id, the `model` label of every series.
@@ -123,6 +125,7 @@ public:
             out += "surogate_characters_total{" + model + "} " + std::to_string(characters_.load()) +
                    "\n";
         }
+        if (options_.extra) { out += options_.extra(model); }
         return out;
     }
 

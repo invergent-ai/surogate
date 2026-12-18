@@ -49,8 +49,9 @@ the same files works in place of the repo id.
 
 The server needs a CUDA GPU with about 9 GB for the weights, plus the calls' context (see
 [Capacity](#capacity)). Before it accepts calls, it loads the weights, prepares every call slot, and warms up each
-step thread: a few steps on silence and one step at the longest context. The first call is then no slower than
-later ones, and the working memory of the steps is already reserved.
+step thread: a step of `--max-batch` calls at the longest context, then steps on silence of every size down to
+one call. The first calls are then no slower than later ones, and the working memory of the steps is already
+reserved.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -68,7 +69,8 @@ later ones, and the working memory of the steps is already reserved.
 | `--hard-reset-chunks N` | the model's (2000) | The context is reset after N chunks, at most 2000 |
 | `--preroll-chunks N` | the model's (4) | Chunks of silence the model reads before the call's audio; below the hard limit |
 | `--threads N` | 2 | CPU threads for the log-mel front end |
-| `--step-threads N` | 4 | Model steps that run at once, 1 to 8 and at most `--max-num-seqs`, each on its own CUDA stream; see [Capacity](#capacity) |
+| `--max-batch N` | 32 | Calls one model step runs together, 1 to 256 and at most `--max-num-seqs`; see [Capacity](#capacity) |
+| `--step-threads N` | 1 | Model steps that run at once, 1 to 8 and at most `--max-num-seqs`, each on its own CUDA stream; see [Capacity](#capacity) |
 
 Keep the model's reset and preroll values unless you are reproducing a reference run: the model was trained with
 them.
@@ -185,38 +187,60 @@ defines them.
   `surogate_streams_open` counts the open calls, `surogate_requests_total{endpoint="turns",outcome}` the calls
   accepted (`ok`) and those refused for a bad query or a full server (`error`), and `surogate_audio_seconds_total`
   the caller audio received. Requests refused for a missing key or a failed WebSocket handshake aren't counted.
+  `surogate_turns_steps_total` counts the model steps, `surogate_turns_step_calls_total` the call chunks they ran,
+  `surogate_turns_step_seconds_total` their time from start to results, and `surogate_turns_step_calls_max` the
+  most calls one step has run.
 
 With an API key set, every endpoint needs it.
 
 ## Capacity
 
 Each call holds a context slot on the GPU for the whole connection: up to 16,000 tokens of attention cache
-(500 MiB) and 49 MiB of DeltaNet state. All slots are allocated at startup, so `--max-num-seqs` decides the GPU
-memory. The warm-up also reserves each step thread's working memory at the longest context, about 0.3 GiB a thread,
-so an accepted call doesn't need more GPU memory later. With 24 slots and 4 step threads, the server holds about
-23.3 GiB of an RTX 5090 in all.
+(500 MiB) and 49.5 MiB of DeltaNet state, 550 MiB in all. All slots are allocated at startup, so `--max-num-seqs`
+decides the GPU memory. The warm-up also reserves the working memory of the largest step at the longest context,
+about 1.3 GiB with the default `--max-batch 32`, so an accepted call doesn't need more GPU memory later. With 32
+slots, the server holds about 27.1 GiB of an RTX 5090 in all.
 
-Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. A step
-runs one call's chunk and takes about 27 ms on an RTX 5090, most of it spent by the CPU launching kernels. The
-server therefore runs several steps at once: `--step-threads` threads take the due chunks in the order they
-complete, each on its own CUDA stream. A step's results don't depend on the thread or on the other calls.
+Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. The server
+runs the due chunks together: a step takes every call with a chunk waiting, up to `--max-batch` calls in the order
+their chunks completed, and runs their encoder and language model as one batch. A step of one call takes about
+27 ms on an RTX 5090, most of it spent by the CPU launching kernels, and a step of a few calls takes little more.
+As the load grows, each step runs more calls. `--step-threads` runs several steps at once, each on its own CUDA
+stream; on an RTX 5090 one thread is fastest, because steps that run at once slow each other down.
 
-Measured on one RTX 5090 with 6 CPU cores, with calls of continuous speech that send audio in real time in 40 ms
-pieces, from the piece that completes a chunk to that chunk's answer:
+Measured on one RTX 5090 with 6 CPU cores and [`surogate-turns-bench`](#measure-a-server): calls of continuous
+speech that send audio in real time in 40 ms pieces, each starting at a random point of a chunk, from the piece
+that completes a chunk to that chunk's answer. GPU busy is the share of time the GPU ran a kernel, as `nvidia-smi`
+reports it, while all the calls stream.
 
-| Step threads | Calls | Latency, 99th percentile |
-|---:|---:|---:|
-| 1 | 4 | 90 ms |
-| 1 | 6 | 271 ms |
-| 2 | 14 | 109 ms |
-| 3 | 18 | 110 ms |
-| 4 (default) | 18 | 64 ms |
-| 4 (default) | 20 | 145 ms |
+| Step threads | Calls | Latency, 99th percentile | GPU busy |
+|---:|---:|---:|---:|
+| 1 (default) | 1 | 37 ms | 6 % |
+| 1 (default) | 8 | 56 ms | 49 % |
+| 1 (default) | 16 | 56 ms | 69 % |
+| 1 (default) | 24 | 63 ms | 70 % |
+| 1 (default) | 32 | 60 ms | 79 % |
+| 2 | 32 | 86 ms | 72 % |
+| 4 | 32 | 84 ms | 86 % |
 
-So one RTX 5090 serves about 20 calls with the default settings. At about 70 steps a second the GPU is saturated,
-and with more calls the answers fall further and further behind. Set `--max-num-seqs` to the number of calls the
-card keeps up with, so the server refuses the next call with HTTP 429 instead. Each step thread keeps a CPU core
-busy while the server is loaded.
+These calls lasted 20 seconds, so their context stayed short. Over whole 11-minute calls, whose context grows to
+the 16,000 tokens of the hard reset, 32 calls had a 99th percentile of 118 ms (median 56 ms), with the GPU 86 %
+busy. So one RTX 5090 serves 32 calls. Each step thread keeps a CPU core busy while the server is loaded.
+
+### Measure a server
+
+`make serve-turns-build` also builds `surogate-turns-bench`, which loads a running server with calls:
+
+```bash
+csrc/build-turns/surogate-turns-bench 127.0.0.1:9000 --audio call.s16 --api-key-file /run/secrets/turns-key \
+  --calls 8,16,32 --seconds 20 --gpu 0
+```
+
+`--audio` is raw 16 kHz mono 16-bit PCM (little-endian, no header), repeated as long as the calls last. For each
+number of calls, the tool streams that many calls at once for `--seconds` and prints a JSON line: the latency
+percentiles (`p50_ms`, `p90_ms`, `p99_ms`, `max_ms`), the chunks answered, the calls refused and the errors, the
+GPU's busy share (`gpu_busy_pct`, from NVML for the GPU that `--gpu` names, as `nvidia-smi` numbers it), and,
+from the server's metrics, the steps it ran (`steps`, `calls_per_step`, `calls_per_step_max`, `step_ms_mean`).
 
 ## Placement
 
@@ -226,11 +250,11 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 |---|---|
 | Weights | 7.9 GiB (8,046 MiB) |
 | CUDA context and GPU libraries | about 0.9 GiB |
-| Each step thread's working memory | about 0.3 GiB |
-| Each call slot | about 0.55 GiB (562 MiB) |
+| Each step thread's working memory | about 0.3 GiB for steps of up to 8 calls, 1.3 GiB for 32 |
+| Each call slot | about 0.55 GiB (550 MiB) |
 
-The smallest start, with one call slot and one step thread, holds 9.6 GiB (9,842 MiB). The default of 4 step
-threads and 8 calls holds about 14.4 GiB.
+The smallest start, with one call slot and one step thread, holds 9.6 GiB (9,842 MiB). The defaults, 8 calls in
+steps of up to 8 calls on one step thread, hold about 13.6 GiB.
 
 Two flags control the memory:
 
@@ -242,10 +266,15 @@ Two flags control the memory:
   device's free memory at startup, again with 1024 MiB left free. A number of calls that doesn't fit is refused,
   and the message gives the most that fit.
 
+The warm-up first measures the working memory of steps of `--max-batch` calls, and halves the steps until that
+fits. If fewer slots fit than a step would hold, the server measures the working memory of steps as large as the
+slots that fit, which is smaller, and fits the slots again. Steps then hold at most that many calls; the startup
+line gives the size.
+
 At startup the server prints what it holds, for example:
 
 ```
-surogate-turns: holds 12538 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 4 call slots (auto) of 2000 chunks, 4 step threads; ...
+surogate-turns: holds 12554 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of 2000 chunks, 1 step threads of up to 4 calls (about 322 MiB of working memory); ...
 ```
 
 The server measures its own usage through NVML, as the LLM server does. Inside a container that hides host
@@ -258,12 +287,12 @@ compete with the other servers' work, so turn detection serves fewer calls there
 ### A GPU of its own
 
 ```bash
-surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 20
+surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 32
 ```
 
-On an RTX 5090, the GPU's speed limits the calls, not its memory. `auto` would start about 36 slots, but the card
-keeps up with about 20 calls (see [Capacity](#capacity)). Give `--max-num-seqs` the number of calls the card serves
-in time, so the server refuses the next call with HTTP 429 instead of falling behind.
+On an RTX 5090, `auto` starts 37 call slots. The card serves 32 calls at a 99th percentile of 118 ms over whole
+calls (see [Capacity](#capacity)). Give `--max-num-seqs` the number of calls the card serves at the latency you
+need, so the server refuses the next call with HTTP 429 instead of falling behind.
 
 ### A GPU shared with speech recognition and synthesis
 
@@ -272,20 +301,20 @@ server keeps the memory it started with. Without either, `auto` takes the memory
 server started later, or one that grows, can run out.
 
 Measured on one RTX 5090 with the Romanian speech recognition server (about 1 GiB) and the
-[text-to-speech](tts.md) server with two workers (2.4 GiB each). Turn detection, with `--max-num-seqs auto` and 4
-step threads, then held 24.3 GiB in 26 slots, and 1.3 GiB of the card stayed free. The speech servers and turn
-detection shared 6 CPU cores. Synthesis was kept busy with two requests at a time, so the GPU was 96 to 98 % busy:
+[text-to-speech](tts.md) server with two workers (2.4 GiB each). Turn detection, with `--max-num-seqs auto` and the
+other flags at their defaults, then held 23.5 GiB in 26 slots, and 2.5 GiB of the card stayed free. The speech
+servers and turn detection shared 6 CPU cores. Synthesis was kept busy with two requests at a time, so the GPU was
+89 to 94 % busy. The calls lasted 30 seconds:
 
 | Calls | Latency, 99th percentile, synthesis busy | Synthesis idle |
 |---:|---:|---:|
-| 4 | 77 ms | 46 ms |
-| 8 | 78 ms | 54 ms |
-| 12 | 110 ms | 58 ms |
-| 16 | 93 ms | 114 ms |
-| 20 | 405 ms | 111 to 129 ms |
+| 8 | 70 ms | |
+| 16 | 86 ms | 60 ms |
+| 24 | 76 ms | |
+| 26 | 72 ms | 61 ms |
 
-So a card shared with busy speech synthesis serves about 16 calls at a 99th percentile under 150 ms, against about
-20 on a card of its own. Set `--max-num-seqs 16` there.
+So a card shared with busy speech synthesis serves the 26 calls that fit at a 99th percentile under 90 ms. Each
+synthesis request took 3.2 s on average while turn detection was loaded.
 
 ### A GPU shared with an LLM
 
@@ -297,13 +326,12 @@ surogate serve MODEL --device 0 --gpu-memory-limit-mib 17500 ...
 surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --gpu-memory-limit-mib 14000 --max-num-seqs auto
 ```
 
-On an RTX 5090, this limit gives turn detection 4 calls with the default 4 step threads, or 5 calls with
-`--step-threads 2`.
+On an RTX 5090, this limit gives turn detection 6 calls, in steps of up to 4 calls.
 
 The arithmetic for an RTX 5090: the card has 31.8 GiB (32,607 MiB), and about 0.5 GiB of it is reserved, so 31.3
-GiB can be shared. Turn detection needs a limit of at least 10.6 GiB: 9.6 GiB for one call slot and one step thread,
-plus the 1 GiB the limit keeps free. Each further call adds 0.55 GiB, and each further step thread 0.3 GiB. That
-leaves an LLM at most 20.7 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
+GiB can be shared. Turn detection needs a limit of at least 10.6 GiB: 9.6 GiB for one call slot and one step
+thread, plus the 1 GiB the limit keeps free. Each further call adds 0.55 GiB, and each further step thread 0.3 to
+1.3 GiB. That leaves an LLM at most 20.7 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
 weights take about 19 GiB or more therefore leaves no room for turn detection on a 32 GB card, and one with 22 GiB
 of weights, such as a 35B mixture-of-experts model in NVFP4, does not fit beside it at all. Put such a model and
 turn detection on different cards.
@@ -328,6 +356,14 @@ keeps cuDNN's deterministic heuristics. For bit-exact parity, compare with a ref
 release. Bit-exactness was verified on an RTX 5090; on another GPU, the libraries can choose other kernels for
 both sides.
 
+These results hold for a call whose steps run it alone. A step of several calls computes the same operations on
+all their rows at once, but the convolutions and matrix products then run in other kernels,
+which round differently, so a call's results depend slightly on the calls that share its steps. On the golden
+calls run 32 at a time, in steps of up to 32 calls, the turn logits differed from the call alone by up to 0.19
+and the probabilities by up to 0.054. 8 of 6,000 chunks then decided differently, all the same chunk of one
+recording, whose two top logits are 0.125 apart in the reference. With 7 calls at a time, none of 878 chunks did.
+`--max-batch 1` runs each call in steps of its own, and keeps it bit-exact.
+
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its
 docstring shows. With the golden data and the checkpoint:
@@ -338,6 +374,7 @@ SUROGATE_TURNS_MODEL=/models/realtime1-mini-atd SUROGATE_TURNS_GOLDEN=/data/turn
 ```
 
 The tests require bit-exact results when the golden data's PyTorch release equals the engine's, and the gates
-above otherwise.
+above otherwise. Calls that share steps must decide every chunk as the golden data does, except for listed
+near-ties.
 
 See also: [Romanian speech recognition](speech.md), which streams audio over a WebSocket the same way.

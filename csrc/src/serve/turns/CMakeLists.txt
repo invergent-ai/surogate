@@ -40,6 +40,14 @@ set_target_properties(surogate-turns PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     INSTALL_RPATH "$ORIGIN/../../../torch/lib")
 
+# The capacity bench: a WebSocket client of a running server; neither Torch nor a GPU library
+# (NVML is loaded at run time).
+find_package(Threads REQUIRED)
+add_executable(surogate-turns-bench EXCLUDE_FROM_ALL bench.cpp)
+target_include_directories(surogate-turns-bench PRIVATE ${SINFER_JSON_INCLUDE})
+target_link_libraries(surogate-turns-bench PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+set_target_properties(surogate-turns-bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
 if(SUROGATE_SERVE_TESTS)
     set(TURNS_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/../../testing/serve)
     # Every rule of the decode chain on written sequences; with SUROGATE_TURNS_GOLDEN, a replay

@@ -21,25 +21,17 @@ inline constexpr std::size_t kPlacementMargin = 1024 * kMiB;
 /// this much is counted for it, as the LLM server counts it.
 inline constexpr std::size_t kFallbackContext = 512 * kMiB;
 
-/// Bytes one PyTorch tensor of `bytes` takes from the CUDA caching allocator, amortized over many
-/// slots: blocks round up to 512 bytes; blocks of 10 MiB or more get their own segment, rounded up
-/// to 2 MiB; smaller blocks share segments.
-inline std::size_t allocator_bytes(std::size_t bytes) {
-    constexpr std::size_t kMinBlock = 512, kRoundLarge = 2 * kMiB, kMinLargeAlloc = 10 * kMiB;
-    const std::size_t block = (bytes + kMinBlock - 1) / kMinBlock * kMinBlock;
-    return block >= kMinLargeAlloc ? (block + kRoundLarge - 1) / kRoundLarge * kRoundLarge : block;
-}
+/// What a context pool of `slots` call slots of `capacity_tokens` each takes from PyTorch's CUDA
+/// caching allocator, allocated in LanguageModel::new_pool's order on a stream with no cached
+/// blocks: per DeltaNet layer a convolution and a recurrent state tensor, per attention layer a
+/// key and a value tensor, each holding every slot. Blocks round up to 512 bytes; blocks up to
+/// 1 MiB share 2 MiB segments, blocks under 10 MiB share 20 MiB segments (best fit into what
+/// earlier blocks left), larger ones get a segment of their own rounded up to 2 MiB.
+std::size_t pool_bytes(std::int64_t slots, std::int64_t capacity_tokens);
 
-/// What one call slot holds on the GPU for `capacity_tokens` of context, with the allocator's
-/// rounding: per DeltaNet layer its convolution and recurrent states, per attention layer its
-/// keys and values. The same shapes as LanguageModel::new_state.
-std::size_t slot_bytes(std::int64_t capacity_tokens);
-
-/// The most one more slot can add to the server's memory: slot_bytes plus a fresh segment for
-/// each kind of shared segment its smaller tensors may start (20 MiB and 2 MiB).
-inline std::size_t slot_bytes_bound(std::int64_t capacity_tokens) {
-    return slot_bytes(capacity_tokens) + 20 * kMiB + 2 * kMiB;
-}
+/// The most call slots, at most `most`, whose pool fits in `room` bytes with kPlacementMargin
+/// left over; 0 when not even one fits.
+int pool_slots_that_fit(std::size_t room, std::int64_t capacity_tokens, int most);
 
 /// What the server may still allocate: the device's free memory, and under a limit (non-zero) no
 /// more than the limit less what the server holds.
@@ -47,13 +39,6 @@ inline std::size_t budget_free(std::size_t device_free, std::size_t held, std::s
     if (limit == 0) return device_free;
     const std::size_t room = limit > held ? limit - held : 0;
     return room < device_free ? room : device_free;
-}
-
-/// Call slots of `slot` bytes that fit in `free` bytes with kPlacementMargin left over.
-inline int slots_that_fit(std::size_t free, std::size_t slot) {
-    if (slot == 0 || free <= kPlacementMargin) return 0;
-    const std::size_t n = (free - kPlacementMargin) / slot;
-    return n > 100000 ? 100000 : int(n);
 }
 
 /// The device memory this process holds, counted as the LLM server counts it: NVML's figure for
