@@ -296,28 +296,44 @@ def _theta(model: Path) -> float:
     return config["turn_detection"].get("decode_defaults", {}).get("theta", 0.6)
 
 
-def _near_tie(rows, k, theta, eager):
-    """Golden row k's decision is a near-tie: top-2 logit gap <= 0.25, or an event's score within
-    0.05 of its threshold (`eager` for the eager event, else `theta`). The score adds the previous
-    row's probability, except at the first row; after a row with a context reset the aggregator
-    may have forgotten it, so both scores count there."""
+# Near-tie classes of a call that shares its steps, as the engine's C++ test defines them
+# (test_turns_model.cpp): logit near-ties, where the golden top-2 logit gap is <= 0.25 and the chunk
+# may differ in any token; and threshold near-ties, where the score of an event class is within
+# THRESHOLD_TIE of its threshold, the raw tokens stay unchanged and that event may move by exactly
+# one chunk. THRESHOLD_TIE is the largest probability difference from the call run alone measured in
+# shared steps. Every other chunk is exact; no event is added or lost. What differs from the C++
+# test is what the WebSocket shows: the steps depend on timing, so the logit near-ties are found in
+# the golden data rather than listed; the chunk messages carry no aggregated token and no rule
+# fields, so a moved event's class is the golden aggregated token where the golden data fires it,
+# and the chunk after a logit near-tie, which may differ only in rule fields, looks exact here.
+LOGIT_TIE, THRESHOLD_TIE = 0.25, 0.0541
+
+
+def _logit_tie(rows, k):
+    logits = sorted(rows[k]["logits"].values(), reverse=True)
+    return logits[0] - logits[1] <= LOGIT_TIE
+
+
+def _event_margin(rows, k, event, theta, eager):
+    """How close golden row k's score for an event class comes to its threshold (`eager` for the
+    eager event, else `theta`). The score adds the previous row's probability, except at the first
+    row; after a row with a context reset the aggregator may have forgotten it, so both scores count
+    there."""
     row, previous = rows[k], rows[k - 1] if k else None
-    logits = sorted(row["logits"].values(), reverse=True)
-    if logits[0] - logits[1] <= 0.25:
-        return True
     after_reset = previous is not None and previous["reset_reason"] is not None
-    for e in EVENTS:
-        p, threshold = row["probs"][e], eager if e == NAMES[5] else theta
-        scores = ([p] if previous is None or after_reset else []) + ([p + previous["probs"][e]] if previous else [])
-        if any(abs(score - threshold) <= 0.05 for score in scores):
-            return True
-    return False
+    p, threshold = row["probs"][event], eager if event == NAMES[5] else theta
+    scores = ([p] if previous is None or after_reset else []) + ([p + previous["probs"][event]] if previous else [])
+    return min(abs(score - threshold) for score in scores)
+
+
+def _score_margin(rows, k, theta, eager):
+    return min(_event_margin(rows, k, event, theta, eager) for event in EVENTS)
 
 
 def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
-    """A call whose steps other calls share: its tokens and events equal the golden ones, except at
-    near-ties and at the chunk right after a differing near-tie, if its raw token still agrees (the
-    decode chain's state differs). Returns the chunks that differed."""
+    """A call whose steps other calls share: its tokens and events equal the golden ones except in
+    the near-tie classes above. Returns the chunks that differed, the threshold near-ties and the
+    events that moved."""
     eager = manifest["wrapper_eager_theta"]
     query = "?probs=1" if chain == "released" else f"?probs=1&eager={eager}&end=eager"
     with server.connect_when_free(query) as connection:
@@ -325,22 +341,38 @@ def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
         chunks, events = _stream(connection, pcm, set(input_["playing_chunks"]), len(rows), seed=len(rows))
     assert len(chunks) == len(rows), (name, chain)
     eager_theta = theta if chain == "released" else eager
-    differed, ties = [], set()
+    chunk_at = {row["at"]: k for k, row in enumerate(rows)}
+    assert all(at in chunk_at for _, at in events), (name, chain, events)
+    got_event = {chunk_at[at]: kind for kind, at in events}
+    want_event = {k: row["event"] for k, row in enumerate(rows) if row["event"]}
+    same_raw, same = [], []
     for k, (got, want) in enumerate(zip(chunks, rows)):
         assert got["chunk"] == want["chunk"] and got["at"] == want["at"], (name, chain, got)
         assert got["playing"] == (want["state"] == "<|asst_playing|>"), (name, chain, got["chunk"])
-        if got["raw"] == want["raw"] and got["decoded"] == want["decoded"] and got["reset"] == want["reset_reason"]:
+        same_raw.append(got["raw"] == want["raw"] and got["reset"] == want["reset_reason"])
+        same.append(same_raw[k] and got["decoded"] == want["decoded"] and got_event.get(k) == want_event.get(k))
+    explained, ties, moved = set(), 0, 0
+    for t in range(len(rows)):
+        if _score_margin(rows, t, theta, eager_theta) > THRESHOLD_TIE:
             continue
-        if _near_tie(rows, k, theta, eager_theta):
-            ties.add(k)
-        else:
-            assert k - 1 in ties and got["raw"] == want["raw"], (name, chain, got, want)
+        ties += 1
+        if t + 1 >= len(rows) or t in explained or (same[t] and same[t + 1]) or not (same_raw[t] and same_raw[t + 1]):
+            continue
+        g, o = (want_event.get(t), want_event.get(t + 1)), (got_event.get(t), got_event.get(t + 1))
+        if not ((g[0] and not g[1] and o == (None, g[0])) or (not g[0] and g[1] and o == (g[1], None))):
+            continue
+        fired = rows[t if g[0] else t + 1]["aggregated"]
+        if fired in EVENTS and _event_margin(rows, t, fired, theta, eager_theta) <= THRESHOLD_TIE:
+            explained.update((t, t + 1))
+            moved += 1
+    differed = []
+    for k in range(len(rows)):
+        if same[k] or k in explained:
+            continue
+        assert _logit_tie(rows, k), (name, chain, chunks[k], rows[k])
         differed.append((name, chain, k))
-    # The events of the chunks that agree are the golden ones.
-    differing_at = {rows[k]["at"] for (_, _, k) in differed}
-    expected = [(r["event"], r["at"]) for r in rows if r["event"] and r["at"] not in differing_at]
-    assert [e for e in events if e[1] not in differing_at] == expected, (name, chain)
-    return differed
+    assert len(events) == len(want_event), (name, chain, events)
+    return differed + [(name, chain, k) for k in sorted(explained)], ties, moved
 
 
 def test_calls_share_steps(tmp_path):
@@ -361,8 +393,10 @@ def test_calls_share_steps(tmp_path):
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             theta = _theta(model)
-            differed = [d for done in [pool.submit(_check_shared, server, manifest, theta, *call) for call in calls]
-                        for d in done.result()]
+            results = [done.result() for done in [pool.submit(_check_shared, server, manifest, theta, *call)
+                                                   for call in calls]]
+        differed = [d for result in results for d in result[0]]
+        ties, moved = sum(result[1] for result in results), sum(result[2] for result in results)
         metrics = _get(server.base, "/metrics")[1]
         most = int(re.search(r'surogate_turns_step_calls_max\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
         steps = int(re.search(r'surogate_turns_steps_total\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
@@ -371,7 +405,7 @@ def test_calls_share_steps(tmp_path):
     finally:
         server.stop()
     print(f"{len(calls)} calls; steps held up to {most} calls, {in_steps / steps:.2f} on average; "
-          f"near-tie chunks that differed: {differed}")
+          f"near-tie chunks that differed: {differed}; {ties} threshold near-ties, {moved} events moved")
     assert most > 1 and in_steps > steps
 
 

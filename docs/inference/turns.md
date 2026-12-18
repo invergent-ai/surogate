@@ -204,10 +204,12 @@ slots, the server holds about 27.1 GiB of an RTX 5090 in all.
 
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. The server
 runs the due chunks together: a step takes every call with a chunk waiting, up to `--max-batch` calls in the order
-their chunks completed, and runs their encoder and language model as one batch. A step of one call takes about
-27 ms on an RTX 5090, most of it spent by the CPU launching kernels, and a step of a few calls takes little more.
-As the load grows, each step runs more calls. `--step-threads` runs several steps at once, each on its own CUDA
-stream; on an RTX 5090 one thread is fastest, because steps that run at once slow each other down.
+their chunks completed, and runs their encoder and language model as one batch. A step of one call takes about 27 ms
+on an RTX 5090, and a step of a few calls takes little more. In a step of several calls, each call's attention over
+its cache runs as two matrix products, which cost about a tenth of the reference's attention kernel at 8,000 cached
+tokens, so a long call adds little to a step. As the load grows, each step runs more calls. `--step-threads` runs
+several steps at once, each on its own CUDA stream; on an RTX 5090 one thread is fastest, because steps that run at
+once slow each other down.
 
 Measured on one RTX 5090 with 6 CPU cores and [`surogate-turns-bench`](#measure-a-server): calls of continuous
 speech that send audio in real time in 40 ms pieces, each starting at a random point of a chunk, from the piece
@@ -216,17 +218,17 @@ reports it, while all the calls stream.
 
 | Step threads | Calls | Latency, 99th percentile | GPU busy |
 |---:|---:|---:|---:|
-| 1 (default) | 1 | 37 ms | 6 % |
-| 1 (default) | 8 | 56 ms | 49 % |
-| 1 (default) | 16 | 56 ms | 69 % |
-| 1 (default) | 24 | 63 ms | 70 % |
-| 1 (default) | 32 | 60 ms | 79 % |
-| 2 | 32 | 86 ms | 72 % |
-| 4 | 32 | 84 ms | 86 % |
+| 1 (default) | 1 | 36 ms | 7 % |
+| 1 (default) | 8 | 59 ms | 44 % |
+| 1 (default) | 16 | 57 ms | 70 % |
+| 1 (default) | 24 | 60 ms | 75 % |
+| 1 (default) | 32 | 61 ms | 77 % |
+| 2 | 32 | 78 ms | 82 % |
+| 4 | 32 | 101 ms | 84 % |
 
 These calls lasted 20 seconds, so their context stayed short. Over whole 11-minute calls, whose context grows to
-the 16,000 tokens of the hard reset, 32 calls had a 99th percentile of 118 ms (median 56 ms), with the GPU 86 %
-busy. So one RTX 5090 serves 32 calls. Each step thread keeps a CPU core busy while the server is loaded.
+the 16,000 tokens of the hard reset, 32 calls had a 99th percentile of 63 ms (median 45 ms, largest 96 ms), with
+the GPU 81 % busy. So one RTX 5090 serves 32 calls. Each step thread keeps a CPU core busy while the server is loaded.
 
 ### Measure a server
 
@@ -292,7 +294,7 @@ compete with the other servers' work, so turn detection serves fewer calls there
 surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 32
 ```
 
-On an RTX 5090, `auto` starts 37 call slots. The card serves 32 calls at a 99th percentile of 118 ms over whole
+On an RTX 5090, `auto` starts 37 call slots. The card serves 32 calls at a 99th percentile of 63 ms over whole
 calls (see [Capacity](#capacity)). Give `--max-num-seqs` the number of calls the card serves at the latency you
 need, so the server refuses the next call with HTTP 429 instead of falling behind.
 
@@ -315,9 +317,10 @@ with two requests at a time, so the GPU was 89 to 92 % busy. The calls lasted 30
 | 24 | 74 ms | not measured |
 | 27 | 69 ms | 58 ms |
 
-So a card shared with busy speech synthesis serves the 27 calls that fit at a 99th percentile under 80 ms on
-30-second calls. Over whole calls, whose context grows to 16,000 tokens, expect about twice that, as on a card of
-its own (see [Capacity](#capacity)). Each synthesis request took 3.5 s on average while turn detection was loaded.
+Each synthesis request took 3.5 s on average while turn detection was loaded. Over whole 11-minute calls, whose
+context grows to 16,000 tokens, the 27 calls had a 99th percentile of 77 ms (median 52 ms, largest 126 ms), with the
+GPU 90 % busy, and each synthesis request took 4.8 s on average. So a card shared with busy speech synthesis serves
+the 27 calls that fit at a 99th percentile under 80 ms.
 
 ### A GPU shared with an LLM
 
@@ -360,12 +363,23 @@ release. Bit-exactness was verified on an RTX 5090; on another GPU, the librarie
 both sides.
 
 These results hold for a call whose steps run it alone. A step of several calls computes the same operations on
-all their rows at once, but the convolutions and matrix products then run in other kernels,
-which round differently, so a call's results depend slightly on the calls that share its steps. On the golden
-calls run 32 at a time, in steps of up to 32 calls, the turn logits differed from the call alone by up to 0.19
-and the probabilities by up to 0.054. 8 of 6,000 chunks then decided differently, all the same chunk of one
-recording, whose two top logits are 0.125 apart in the reference. With 7 calls at a time, none of 878 chunks did.
-`--max-batch 1` runs each call in steps of its own, and keeps it bit-exact.
+all their rows at once, but the convolutions and matrix products then run in other kernels, which round
+differently, and each call's attention over its cache runs as two matrix products with an FP32 softmax instead of
+the reference's attention kernel. So a call's results depend slightly on the calls that share its steps. On the
+golden calls run 7 or 32 at a time, the turn logits differed from the call alone by up to 0.19 and the
+probabilities by up to 0.054, and chunks decided differently from the reference only at near-ties of two kinds,
+which the tests allow:
+
+- A logit near-tie: the reference's two top logits are 0.25 or less apart. The chunk's tokens can differ.
+- A threshold near-tie: the score of an event is within 0.054 of its threshold in the reference. The model's
+  tokens stay the same, and that event can come one chunk (0.32 s) earlier or later.
+
+No event was added or lost over a call. Run 32 at a time, 8 of 6,000 chunks were logit near-ties that decided
+differently, all the same chunk of one recording, whose two top logits are 0.125 apart; of 116 threshold near-ties,
+3 moved their event by one chunk, all the same eager end of turn, whose score is 0.001 from its threshold. With 7
+calls at a time, none of 878 chunks differed. One call run to about 12,000 tokens in steps shared with another had
+the raw tokens of the call run alone at all but one of 1,500 chunks, a logit near-tie. `--max-batch 1` runs each
+call in steps of its own, and keeps it bit-exact.
 
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its
@@ -377,7 +391,7 @@ SUROGATE_TURNS_MODEL=/models/realtime1-mini-atd SUROGATE_TURNS_GOLDEN=/data/turn
 ```
 
 The tests require bit-exact results when the golden data's PyTorch release equals the engine's, and the gates
-above otherwise. Calls that share steps must decide every chunk as the golden data does, except for listed
-near-ties.
+above otherwise. Calls that share steps must decide every chunk as the golden data does, except within the two
+near-tie classes above.
 
 See also: [Romanian speech recognition](speech.md), which streams audio over a WebSocket the same way.
