@@ -49,8 +49,8 @@ the same files works in place of the repo id.
 
 The server needs a CUDA GPU with about 9 GB for the weights, plus the calls' context (see
 [Capacity](#capacity)). Before it accepts calls, it loads the weights, prepares every call slot, and warms up each
-step thread: a step of `--max-batch` calls at the longest context, then steps on silence of every size down to
-one call. The first calls are then no slower than later ones, and the working memory of the steps is already
+step thread: its largest step at the longest context (`--max-batch` calls, at most `--max-num-seqs`), then steps
+on silence of every size down to one call. The first calls are then no slower than later ones, and the working memory of the steps is already
 reserved.
 
 | Flag | Default | Meaning |
@@ -198,7 +198,8 @@ With an API key set, every endpoint needs it.
 Each call holds a context slot on the GPU for the whole connection: up to 16,000 tokens of attention cache
 (500 MiB) and 49.5 MiB of DeltaNet state, 550 MiB in all. All slots are allocated at startup, so `--max-num-seqs`
 decides the GPU memory. The warm-up also reserves the working memory of the largest step at the longest context,
-about 1.3 GiB with the default `--max-batch 32`, so an accepted call doesn't need more GPU memory later. With 32
+so an accepted call doesn't need more GPU memory later: about 1.3 GiB for steps of 32 calls, which the default
+`--max-batch 32` allows once `--max-num-seqs` is 32 or more. With 32
 slots, the server holds about 27.1 GiB of an RTX 5090 in all.
 
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. The server
@@ -240,7 +241,8 @@ csrc/build-turns/surogate-turns-bench 127.0.0.1:9000 --audio call.s16 --api-key-
 number of calls, the tool streams that many calls at once for `--seconds` and prints a JSON line: the latency
 percentiles (`p50_ms`, `p90_ms`, `p99_ms`, `max_ms`), the chunks answered, the calls refused and the errors, the
 GPU's busy share (`gpu_busy_pct`, from NVML for the GPU that `--gpu` names, as `nvidia-smi` numbers it), and,
-from the server's metrics, the steps it ran (`steps`, `calls_per_step`, `calls_per_step_max`, `step_ms_mean`).
+from the server's metrics, the steps it ran (`steps`, `calls_per_step`, `step_ms_mean`) and the most calls one step
+has run since the server started (`calls_per_step_max`).
 
 ## Placement
 
@@ -250,7 +252,7 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 |---|---|
 | Weights | 7.9 GiB (8,046 MiB) |
 | CUDA context and GPU libraries | about 0.9 GiB |
-| Each step thread's working memory | about 0.3 GiB for steps of up to 8 calls, 1.3 GiB for 32 |
+| Each step thread's working memory | about 0.3 GiB for steps of up to 4 calls, 0.5 GiB for 8, 1.3 GiB for 32 |
 | Each call slot | about 0.55 GiB (550 MiB) |
 
 The smallest start, with one call slot and one step thread, holds 9.6 GiB (9,842 MiB). The defaults, 8 calls in
@@ -302,19 +304,20 @@ server started later, or one that grows, can run out.
 
 Measured on one RTX 5090 with the Romanian speech recognition server (about 1 GiB) and the
 [text-to-speech](tts.md) server with two workers (2.4 GiB each). Turn detection, with `--max-num-seqs auto` and the
-other flags at their defaults, then held 23.5 GiB in 26 slots, and 2.5 GiB of the card stayed free. The speech
-servers and turn detection shared 6 CPU cores. Synthesis was kept busy with two requests at a time, so the GPU was
-89 to 94 % busy. The calls lasted 30 seconds:
+other flags at their defaults, then held 24.1 GiB in 27 slots. 1.5 GiB of the device stayed free: the 1 GiB margin,
+and less than one more slot. The speech servers and turn detection shared 6 CPU cores. Synthesis was kept busy
+with two requests at a time, so the GPU was 89 to 92 % busy. The calls lasted 30 seconds:
 
 | Calls | Latency, 99th percentile, synthesis busy | Synthesis idle |
 |---:|---:|---:|
-| 8 | 70 ms | |
-| 16 | 86 ms | 60 ms |
-| 24 | 76 ms | |
-| 26 | 72 ms | 61 ms |
+| 8 | 67 ms | not measured |
+| 16 | 65 ms | 58 ms |
+| 24 | 74 ms | not measured |
+| 27 | 69 ms | 58 ms |
 
-So a card shared with busy speech synthesis serves the 26 calls that fit at a 99th percentile under 90 ms. Each
-synthesis request took 3.2 s on average while turn detection was loaded.
+So a card shared with busy speech synthesis serves the 27 calls that fit at a 99th percentile under 80 ms on
+30-second calls. Over whole calls, whose context grows to 16,000 tokens, expect about twice that, as on a card of
+its own (see [Capacity](#capacity)). Each synthesis request took 3.5 s on average while turn detection was loaded.
 
 ### A GPU shared with an LLM
 
