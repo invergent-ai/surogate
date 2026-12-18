@@ -129,8 +129,14 @@ VisionControl build_vision_control(const PreparedPromptData& prompt, std::int32_
         if (item.patch_begin != patch_cursor || item.patch_count != item_patches) {
             throw std::invalid_argument("vision control patch ranges are not canonical");
         }
+        // A video: one span per frame. An image: one span, or one per row of merged tokens where the prompt breaks
+        // its rows with a marker token between them (Pixtral's [IMG_BREAK]).
         const std::size_t expected_spans =
-            item.modality == PromptModality::Video ? static_cast<std::size_t>(item.grid.temporal) : 1;
+            item.modality == PromptModality::Video ? static_cast<std::size_t>(item.grid.temporal)
+            : item.token_spans.size() > 1 && merge > 0 &&
+                    item.token_spans.size() == static_cast<std::size_t>(item.grid.height / merge)
+                ? item.token_spans.size()
+                : 1;
         if (item.token_spans.size() != expected_spans) {
             throw std::invalid_argument("vision control token spans do not match modality grid");
         }

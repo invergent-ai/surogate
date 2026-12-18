@@ -2,6 +2,7 @@
 #include "family/gemma_vision.h"
 #include "family/muse_vision.h"
 #include "family/inkling_vision.h"
+#include "family/pixtral_vision.h"
 #include "family/vision_fp8.h"
 
 #include "core/layout.h"
@@ -196,7 +197,7 @@ VisionContext::VisionContext(DeviceContext& ctx, const VisionWeights& vision,
                              Probe probe)
     : weights_(&vision), ctx_(ctx), probe_(std::move(probe)) {
     cfg_               = bound_vision_geometry(tower, text);
-    if (cfg_.gemma_version || cfg_.muse_glimmer || cfg_.inkling) { return; }
+    if (cfg_.gemma_version || cfg_.muse_glimmer || cfg_.inkling || cfg_.pixtral) { return; }
     patch_embed_       = &vision.common.patch_embedding;
     patch_embed_bias_  = &vision.common.patch_embedding_bias;
     position_embed_    = &vision.common.position_embedding;
@@ -262,6 +263,7 @@ std::size_t VisionContext::workspace_bytes(const VisionGeometry& geometry,
                                            const VisionItemControl& item) {
     if (geometry.muse_glimmer) { return muse_vision_workspace_bytes(geometry,item.merged_count); }
     if (geometry.inkling) { return inkling_vision_workspace_bytes(geometry, item.merged_count); }
+    if (geometry.pixtral) { return pixtral_vision_workspace_bytes(geometry, item.merged_count); }
     if (geometry.gemma_version) { return gemma_vision_workspace_bytes(geometry,item.merged_count); }
     return build_workspace_layout(geometry, item.patch_count, item.merged_count,
                                   static_cast<std::size_t>(item.segment_count))
@@ -306,6 +308,7 @@ std::size_t VisionContext::workspace_capacity_bytes(const VisionGeometry& geomet
     }
     if (geometry.muse_glimmer) { return muse_vision_workspace_bytes(geometry, std::min(max_merged_tokens, static_cast<std::uint32_t>(geometry.max_image_tokens))); }
     if (geometry.inkling) { return inkling_vision_workspace_bytes(geometry, std::min(max_merged_tokens, static_cast<std::uint32_t>(geometry.max_image_tokens))); }
+    if (geometry.pixtral) { return pixtral_vision_workspace_bytes(geometry, std::min(max_merged_tokens, static_cast<std::uint32_t>(geometry.max_image_tokens))); }
     if (geometry.gemma_version) { return gemma_vision_workspace_bytes(geometry, std::min(max_merged_tokens, static_cast<std::uint32_t>(geometry.max_image_tokens))); }
     const std::uint32_t segments = std::min(max_merged_tokens, max_segments);
     return build_workspace_layout(geometry,
@@ -349,6 +352,9 @@ bool VisionContext::encode_step(const VisionItemView& item, Tensor& output,
     }
     if (g.inkling) {
         return encode_inkling_vision_step(g, *weights_, item, output, workspace, ctx_.stream, probe_, state);
+    }
+    if (g.pixtral) {
+        return encode_pixtral_vision_step(g, *weights_, item, output, workspace, ctx_.stream, probe_, state);
     }
     if (g.gemma_version) {
         return encode_gemma_vision_step(g, *weights_, item, output, workspace, ctx_.stream, probe_, state);

@@ -742,6 +742,11 @@ struct PromptCapabilities {
     /// Qwen3-Coder's `<function=NAME><parameter=KEY>` calls (Qwen3.5 / Qwen3.6): served with vLLM's qwen3_coder
     /// parser unless told otherwise (serve/vllm_qwen3_parser.h).
     bool qwen3_coder_tool_calls = false;
+    /// Mistral (tekken v11+, no chat template): the vocabulary spells [INST], [THINK], [TOOL_CALLS], [ARGS] and the
+    /// other protocol markers as special tokens and the frontend renders the prompt natively
+    /// (family/impl/frontend/mistral_render.h): calls `[TOOL_CALLS]name[ARGS]{json}` are read with the mistral
+    /// tool-call parser unless told otherwise.
+    bool mistral_tool_calls = false;
     /// Inkling-2: no chat template; the prompt is rendered token by token from the request body
     /// (PromptOptions::raw_chat_request, family/impl/frontend/inkling_render.h) and the reply is read back with vLLM's
     /// Inkling parser (inkling_parse.h), both token-exact to vLLM. Set when the vocabulary spells Inkling's framing

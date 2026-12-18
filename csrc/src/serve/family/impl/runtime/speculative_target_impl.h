@@ -12,10 +12,12 @@ namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS::schedule {
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
                           ops::GqaExecutionEnvelope envelope, const MixedTargetForward& mixed_target) {
-    if (frame.replay_records == nullptr && !execution.model.gdn_layers.empty()) {
+    // A visit-schedule target records and folds its own linear state (Variant::visit_fold).
+    const bool replays = !execution.model.gdn_layers.empty() && !family::visit_schedule<Variant>();
+    if (frame.replay_records == nullptr && replays) {
         throw std::logic_error("speculative target verify has no ReplaySSM record storage");
     }
-    if (frame.ids.ne[0] == 1 || execution.model.gdn_layers.empty()) {
+    if (frame.ids.ne[0] == 1 || !replays) {
         card.set_gdn_state_action(GdnStateAction::UpdateInPlace, nullptr);
     } else {
         card.set_gdn_state_action(GdnStateAction::RecordForReplay, frame.replay_records);

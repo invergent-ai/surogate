@@ -370,9 +370,9 @@ void populate_score_texts(Engine& engine, GenerationOutcome& outcome) {
 class ServiceOutputSink final : public sinfer::OutputSink {
 public:
     ServiceOutputSink(Engine& engine, const StreamSink& sink, bool filter_tool_calls, bool json_tools, bool muse_tools,
-                      bool gemma_tools, bool qwen3_coder = false)
+                      bool gemma_tools, bool qwen3_coder = false, bool mistral_tools = false)
         : engine_(&engine), sink_(&sink), filter_tool_calls_(filter_tool_calls), muse_tools_(muse_tools),
-          tool_filter_(json_tools, muse_tools, gemma_tools, qwen3_coder) {}
+          tool_filter_(json_tools, muse_tools, gemma_tools, qwen3_coder, mistral_tools) {}
 
     void publish(sinfer::OutputDelta delta) override {
         if (inkling_) {
@@ -662,6 +662,11 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     // vLLM returns as calls (any name, cut off or not) come back as calls here too (serve/vllm_qwen3_parser.h).
     if (prompt_capabilities_.qwen3_coder_tool_calls && !options_.tool_call_format_explicit) {
         options_.tool_call_format = ToolCallFormat::Qwen3Coder;
+    }
+    // A Mistral (tekken) checkpoint writes `[TOOL_CALLS]name[ARGS]{json}`: read with the mistral parser unless told
+    // otherwise.
+    if (prompt_capabilities_.mistral_tool_calls && !options_.tool_call_format_explicit) {
+        options_.tool_call_format = ToolCallFormat::Mistral;
     }
     if (options_.tool_call_format == ToolCallFormat::Qwen3Coder &&
         options_.reasoning_format == ReasoningFormat::ThinkTags) {
@@ -1308,7 +1313,8 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
             options_.tool_call_format == ToolCallFormat::Llama3Json,
             options_.tool_call_format == ToolCallFormat::MuseAtem,
             options_.tool_call_format == ToolCallFormat::Gemma4,
-            options_.tool_call_format == ToolCallFormat::Qwen3Coder);
+            options_.tool_call_format == ToolCallFormat::Qwen3Coder,
+            options_.tool_call_format == ToolCallFormat::Mistral);
         if (prepared.inkling_request && inkling_vocabulary_) {
             output_sink->stream_inkling(*prepared.inkling_request, *inkling_vocabulary_, prepared.inkling_stop_strings);
         }

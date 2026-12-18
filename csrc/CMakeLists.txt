@@ -1309,6 +1309,7 @@ add_library(sinfer_ops STATIC EXCLUDE_FROM_ALL
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa256_16q8.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa256_32q16.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa256_8q1.cu
+  ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa256_16q1.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa512_16q1.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa512_16q2.cu
   ${SERVE_ROOT}/ops/launcher/gqa_attention_decode_gqa512_32q4.cu
@@ -1881,6 +1882,7 @@ add_subdirectory(${SERVE_ROOT}/targets/qwen3_5 serve_t_qwen3_5 EXCLUDE_FROM_ALL)
 add_subdirectory(${SERVE_ROOT}/targets/qwen3_5_moe serve_t_qwen3_5_moe EXCLUDE_FROM_ALL)
 add_subdirectory(${SERVE_ROOT}/targets/qwen4exp serve_t_qwen4exp EXCLUDE_FROM_ALL)
 add_subdirectory(${SERVE_ROOT}/targets/inkling2 serve_t_inkling2 EXCLUDE_FROM_ALL)
+add_subdirectory(${SERVE_ROOT}/targets/nemochonk serve_t_nemochonk EXCLUDE_FROM_ALL)
 
 target_link_libraries(sinfer_engine
   PRIVATE

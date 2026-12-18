@@ -376,6 +376,44 @@ and the drafter's cache is BF16.
 every draft, so this changes how many drafts are accepted, never the output. `--spec-adaptive` does not work with
 this drafter yet; use a fixed `--draft-tokens`.
 
+## NemoChonk-Nano in NVFP4
+
+[NemoChonk-Nano-95B-A7B-Preview-NVFP4A16](https://huggingface.co/primitive-ai/NemoChonk-Nano-95B-A7B-Preview-NVFP4A16)
+is a Mistral 5 Nano model (vLLM's `mistral_large5`): 40 blocks of gated delta product and sparse
+MQA attention (a DSA indexer that keeps 2,048 keys per query) over three residual streams, 512
+NVFP4 experts (10 per token), an MTP head and a Pixtral vision encoder. Its release is a Mistral
+checkpoint (`params.json`, `consolidated-*.safetensors`, `tekken.json`), converted once and then
+served. The artifact is about 62 GB, so a DGX Spark serves it with room for long contexts:
+
+```bash
+python -m surogate.serve.convert.nemochonk --model ~/models/NemoChonk-Nano-NVFP4A16 \
+  --out ~/models/nemochonk-nano.sinfer
+surogate serve ~/models/nemochonk-nano.sinfer --served-model-name nemochonk-nano --port 8080 \
+  --max-model-len 131072 --spec mtp --draft-tokens 3 --vision --enable-auto-tool-choice
+```
+
+The converter stores the BF16 dense projections and the LM head as W8 (`--dense bf16` keeps the
+release's own numbers) and carries the vision encoder (`--no-vision` leaves it out). The routed
+experts keep the release's NVFP4 codes and scales. `--draft-counts COUNTS.npy` (an int64 array of
+token counts over your own traffic, one per vocabulary entry) adds a draft head of the
+`--draft-vocab` most frequent tokens (default 65,536) that MTP proposes through instead of the
+full 262,144-row head; the target still checks every draft, so it changes speed, never the output.
+
+Prompts are rendered as mistral_common writes them for vLLM, token for token: the system prompt,
+`[MODEL_SETTINGS]` with the request's `reasoning_effort` (`low`, `high` or `max`; default
+`high`), tools, and images as `[IMG]` rows ended by `[IMG_BREAK]` and `[IMG_END]`. Images are
+resized and normalised as mistral_common does (OpenCV's area resize, to multiples of 28 pixels,
+at most 1,540 on a side, so at most 3,025 image tokens). The model opens its thought with
+`[THINK]`, which the server returns as `reasoning_content`; tool calls use the `mistral` parser,
+which the server picks for this checkpoint. Images in tool results are refused.
+
+On a DGX Spark, with MTP: about 50 to 57 tokens/s for one user and 107 in total for four, the same
+greedy output as without MTP, and prompts prefill at about 2,300 tokens/s at 11k tokens and
+2,000 at 64k. A 130k-token prompt starts answering after about 90 s and then decodes at about 37
+tokens/s. Past 2,048 tokens the sparse attention reads the indexer's 2,048 keys per query; FP8
+indexer keys are stored in the cache, as the release does. `--kv-cache-dtype fp8` gives the same
+answers on long prompts but decodes about 20% slower than the BF16 cache.
+
 ## A model larger than the card
 
 When a model's weights don't fit in GPU memory, you can keep part of it in system RAM (see

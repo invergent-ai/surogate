@@ -134,6 +134,10 @@ template <class V>
 inline constexpr bool has_glm_indexer_v = requires { V::has_glm_indexer; };
 template <class V>
 inline constexpr bool has_qsa_indexer_v = requires { V::has_qsa_indexer; };
+/// A per-token sparse-attention indexer the target runs itself (NemoChonk's DSA): BF16 keys of
+/// geometry.indexer_head_dim beside each attention layer's K/V, the MTP layer's included.
+template <class V>
+inline constexpr bool has_dsa_indexer_v = requires { V::has_dsa_indexer; };
 
 // QSA indexer width of the target (design/INFERENCE.md, phase 4), or 0 when the model has no
 // indexer: the KV cache then carries one extra BF16 plane per full-attention layer.
@@ -377,7 +381,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                          : has_qsa_indexer_v<Variant>
                                ? ops::kQsaIndexerStorageHeadDim : plan.geometry.indexer_head_dim,
                      .indexer_dtype = has_glm_indexer_v<Variant> ? DType::FP32 : DType::BF16,
-                     .mtp_indexer = has_glm_indexer_v<Variant>,
+                     .mtp_indexer = has_glm_indexer_v<Variant> || has_dsa_indexer_v<Variant>,
                      .kv_skip_layers            = plan.kv_skip_layers,
                      .enable_mtp                = plan.features.mtp(),
                      .elastic_kv                = plan.elastic_kv,
@@ -434,7 +438,9 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         checkpoint_ple.snapshot_width = 0;
         out.checkpoints.ple = plan_ngram_ple_state_pool(checkpoint_builder, checkpoint_ple);
     }
-    if (plan.speculative_backend != SpeculativeBackend::None && geometry_gdn_layers(plan.geometry) > 0) {
+    // A visit-schedule target keeps (and folds) its own linear state: no ReplaySSM records.
+    if (plan.speculative_backend != SpeculativeBackend::None && geometry_gdn_layers(plan.geometry) > 0 &&
+        !family::visit_schedule<Variant>()) {
         out.replay_records = plan_gdn_replay_records(
             builder, GdnReplayRecordSpec{
                          .layers          = geometry_gdn_layers(plan.geometry),
@@ -688,8 +694,9 @@ std::size_t post_mixer_workspace_capacity(const SequencePlanImpl& plan, family::
 /// encoder-free towers, keep 32,768 here.
 [[nodiscard]] inline std::uint32_t planned_vision_item_tokens(const family::VisionGeometry& g) noexcept {
     constexpr std::uint32_t kFrontendMergedLimit = 32768;
-    const bool qwen_vl = !g.muse_glimmer && !g.inkling && !g.gemma_version && !g.siglip2 && !g.encoder_free;
-    return qwen_vl && g.max_image_tokens > 0
+    const bool qwen_vl = !g.muse_glimmer && !g.inkling && !g.pixtral && !g.gemma_version && !g.siglip2 && !g.encoder_free;
+    // Pixtral's frontend refuses an image past max_image_tokens (its largest grid), as Qwen's does.
+    return (qwen_vl || g.pixtral) && g.max_image_tokens > 0
                ? std::min(kFrontendMergedLimit, static_cast<std::uint32_t>(g.max_image_tokens))
                : kFrontendMergedLimit;
 }
@@ -875,6 +882,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     };
     const auto proposal_scratch = [&](WorkspaceLayoutBuilder& layout, std::int32_t columns) {
         collapse_scratch(layout, columns);
+        // An FP32-logits target proposes through its own head into FP32 scratch (TextContext::proposal_argmax).
+        if constexpr (family::logits_fp32<Variant>()) {
+            if (plan.proposal_head != ProposalHead::Optimized) {
+                matrix(layout, DType::FP32, plan.geometry.output_rows, columns);
+            }
+        }
         if (plan.proposal_head == ProposalHead::Optimized) {
             matrix(layout, DType::BF16, plan.geometry.draft_vocab, columns);
         }
@@ -903,6 +916,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     };
     const auto mtp_full_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
                                    ops::GqaExecutionEnvelope envelope) {
+        if constexpr (family::mtp_visit_head<Variant>()) {
+            scratch(layout, family::mtp_visit_workspace_if<Variant>(plan.geometry, 1, tokens, envelope.max_visible_keys));
+            return;
+        }
         if constexpr (mtp_block_is_trunk_layer<Variant>()) {
             mtp_trunk_core(layout, tokens, tokens, false, 1, tokens, tokens, envelope);
             return;
@@ -960,6 +977,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     const auto mtp_prefill_chunk = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
                                        std::int32_t last, bool preembedded) {
         auto call = layout.scope();
+        if constexpr (family::mtp_visit_head<Variant>()) {
+            (void)first; (void)preembedded;
+            matrix(layout, DType::I32, 1, 1);
+            scratch(layout, family::mtp_visit_workspace_if<Variant>(
+                                plan.geometry, 1, last,
+                                std::max<std::uint32_t>(text_envelope.max_visible_keys, static_cast<std::uint32_t>(last))));
+            proposal_scratch(layout, 1);
+            return;
+        }
         if constexpr (mtp_block_is_trunk_layer<Variant>()) {
             mtp_trunk_prefill_core(layout, first, last, preembedded);
             proposal_scratch(layout, 1);
@@ -1076,6 +1102,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
 
             const auto mtp_decode_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t width) {
                 const std::int32_t tokens = batch * width;
+                if constexpr (family::mtp_visit_head<Variant>()) {
+                    (void)tokens;
+                    scratch(layout, family::mtp_visit_workspace_if<Variant>(plan.geometry, batch, width,
+                                                                            text_envelope.max_visible_keys));
+                    return;
+                }
                 if constexpr (mtp_block_is_trunk_layer<Variant>()) {
                     mtp_trunk_core(layout, tokens, tokens, false, batch, width, width, text_envelope);
                     return;

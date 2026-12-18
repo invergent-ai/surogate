@@ -46,7 +46,7 @@ struct ToolCallName {
     ToolCallFormat format;
 };
 
-constexpr std::array<ToolCallName, 10> kToolCallNames{{
+constexpr std::array<ToolCallName, 11> kToolCallNames{{
     {"none", ToolCallFormat::None},
     {"off", ToolCallFormat::None},
     {"qwen3_coder", ToolCallFormat::Qwen3Coder},
@@ -57,6 +57,7 @@ constexpr std::array<ToolCallName, 10> kToolCallNames{{
     {"llama3_json", ToolCallFormat::Llama3Json},
     {"llama4_json", ToolCallFormat::Llama3Json},
     {"gemma4", ToolCallFormat::Gemma4},
+    {"mistral", ToolCallFormat::Mistral},
 }};
 
 template <class Table>
@@ -274,8 +275,11 @@ ParsedToolCalls parse_tool_calls(ToolCallFormat format, const std::string& text,
     }
     case ToolCallFormat::Llama3Json:
         return parse_llama3_json(text, max_tool_name_length);
-    case ToolCallFormat::Gemma4: {
-        ParsedToolCallOutput parsed = parse_gemma4_tool_call_output(text, max_tool_name_length, tools);
+    case ToolCallFormat::Gemma4:
+    case ToolCallFormat::Mistral: {
+        ParsedToolCallOutput parsed = format == ToolCallFormat::Mistral
+            ? parse_mistral_tool_call_output(text, max_tool_name_length, tools)
+            : parse_gemma4_tool_call_output(text, max_tool_name_length, tools);
         out.is_tool_call_response = parsed.is_tool_call_response;
         out.content               = std::move(parsed.content);
         out.tool_calls            = std::move(parsed.tool_calls);

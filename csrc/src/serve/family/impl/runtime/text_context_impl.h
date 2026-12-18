@@ -434,6 +434,18 @@ const MtpW& TextContext::mtp_weights() const {
     return mtp_;
 }
 
+/// The dtype a draft call's logits buffer may have: BF16, or the caller's FP32 for an FP32-logits target (whose
+/// proposals use their own scratch, see proposal_argmax).
+template <class V>
+[[nodiscard]] DType proposal_logits_dtype(const Tensor& logits) {
+    if constexpr (family::logits_fp32<V>()) {
+        return logits.dtype == DType::FP32 ? DType::FP32 : DType::BF16;
+    } else {
+        (void)logits;
+        return DType::BF16;
+    }
+}
+
 void TextContext::mtp_forward_stem(const Tensor& ids, const Tensor& hidden,
                                    const Tensor* input_embeddings, Tensor& x, Tensor& ah) {
     cudaStream_t s     = ctx_.stream;
@@ -580,7 +592,36 @@ void TextContext::mtp_forward_core(const Tensor& ids, const Tensor& hidden, cons
         }
     }
     auto scratch_scope = work_.scope();
-    if constexpr (mtp_block_is_trunk_layer<Variant>()) {
+    if constexpr (family::mtp_visit_head<Variant>()) {
+        // A visit target runs its whole head itself, over the plane and rows the trunk's MTP path binds.
+        (void)rope_positions;
+        const int T = ids.ne[0] * ids.ne[1];
+        family::MtpVisitCall call;
+        call.ids              = ids.view({T});
+        call.hidden           = hidden.view({cfg_.hidden, T});
+        call.input_embeddings = input_embeddings;
+        call.positions        = positions.view({T});
+        if (active_sequence_batch_ != 0) {
+            if (active_sequence_width_ <= 0 || active_sequence_width_ * active_sequence_batch_ != T ||
+                active_backend_kv_table_rows_ == nullptr || active_valid_columns_ == nullptr) {
+                throw std::logic_error("MTP sequence batch binding is incomplete");
+            }
+            call.width         = active_sequence_width_;
+            call.batch         = active_sequence_batch_;
+            call.valid_columns = *active_valid_columns_;
+            call.kv_table_rows = *active_backend_kv_table_rows_;
+        } else {
+            call.width         = T;
+            call.batch         = 1;
+            call.kv_table_rows = io_.backend_kv_table_row;
+        }
+        call.cache    = batch_mtp_kv_->batch_layer_view(0);
+        call.envelope = envelope;
+        call.out      = mtp_hidden.view({cfg_.hidden, T});
+        call.work     = &work_;
+        call.stream   = ctx_.stream;
+        family::mtp_forward_visit_if<Variant>(weights_, call);
+    } else if constexpr (mtp_block_is_trunk_layer<Variant>()) {
         mtp_forward_trunk_block(ids, hidden, input_embeddings, positions, rope_positions, envelope,
                                 mtp_hidden);
     } else {
@@ -765,12 +806,47 @@ void TextContext::mtp_prefill_chunk(const Tensor& ids, const Tensor& hidden,
         }
         require_tensor_shape(*final_hidden, DType::BF16, {round_hidden_width(), 1},
                              "MTP final prefill hidden");
-        require_tensor_shape(*logits, DType::BF16, {cfg_.vocab, 1}, "MTP final prefill logits");
+        require_tensor_shape(*logits, proposal_logits_dtype<Variant>(*logits), {cfg_.vocab, 1}, "MTP final prefill logits");
         require_tensor_shape(*draft_token, DType::I32, {1}, "MTP final prefill draft token");
     }
 
     cudaStream_t s     = ctx_.stream;
     auto scratch_scope = work_.scope();
+    if constexpr (family::mtp_visit_head<Variant>()) {
+        // One sequence over its own view of the head's plane (row 0 of the view's block table), as a visit
+        // target's prompt segment attends; the head runs over every column and keeps the last one.
+        (void)rope_positions;
+        const PagedKVLayerView v = mtp_kv_.layer_view(0);
+        family::MtpVisitCall call;
+        call.ids              = ids;
+        call.hidden           = hidden;
+        call.input_embeddings = input_embeddings;
+        call.positions        = positions;
+        call.width            = T;
+        call.batch            = 1;
+        call.cache.k_pages       = v.k_pages;
+        call.cache.v_pages       = v.v_pages;
+        call.cache.k_scale_pages = v.k_scale_pages;
+        call.cache.v_scale_pages = v.v_scale_pages;
+        call.cache.indexer_pages = v.indexer_pages;
+        call.cache.block_tables  = Tensor(v.block_table.data, DType::I32,
+                                          {static_cast<std::int32_t>(v.block_table.ne[0]), 1});
+        call.cache.head_dim      = v.head_dim;
+        call.cache.num_kv_heads  = v.num_kv_heads;
+        call.cache.dtype         = v.dtype;
+        call.cache.quant_group   = v.quant_group;
+        call.kv_table_rows    = work_.alloc(DType::I32, {1});
+        CUDA_CHECK(cudaMemsetAsync(call.kv_table_rows.data, 0, sizeof(std::int32_t), s));
+        call.envelope = envelope;
+        call.envelope.min_visible_keys = 1;
+        call.envelope.max_visible_keys = std::max<std::uint32_t>(envelope.max_visible_keys, static_cast<std::uint32_t>(T));
+        if (final_chunk) { call.out = *final_hidden; }
+        call.work   = &work_;
+        call.stream = s;
+        family::mtp_forward_visit_if<Variant>(weights_, call);
+        if (final_chunk) { proposal_argmax(*final_hidden, *logits, *draft_token); }
+        return;
+    }
     if constexpr (mtp_block_is_trunk_layer<Variant>()) {
         // Earlier prompt columns contribute only keys and values to this one-layer head.
         mtp_prefill_trunk_block(ids, hidden, input_embeddings, positions, rope_positions,
@@ -924,13 +1000,19 @@ void TextContext::proposal_argmax(const Tensor& wide, Tensor& logits, Tensor& pr
     }
     require_tensor_shape(hidden, DType::BF16, {cfg_.hidden, T}, "proposal hidden");
     require_tensor_shape(proposal_tokens, DType::I32, {T}, "proposal tokens");
-    require_tensor_window(logits, DType::BF16, cfg_.vocab, T, "proposal logits");
+    require_tensor_window(logits, proposal_logits_dtype<V>(logits), cfg_.vocab, T, "proposal logits");
     if (proposal_head_ != nullptr) {
         Tensor proposal_logits = work_.alloc(DType::BF16, {proposal_head_n_, T});
         ops::linear(hidden, *proposal_head_, proposal_logits, ctx_.stream);
         ops::argmax(proposal_logits, proposal_tokens, proposal_head_n_, ctx_.stream);
         ops::proposal_remap_token_ids(proposal_tokens, proposal_head_ids_, proposal_head_n_,
                                       ctx_.stream);
+    } else if constexpr (family::logits_fp32<V>()) {
+        // An FP32-logits target's proposals come from its own head, into scratch: the caller's buffer may be
+        // either dtype and nothing reads a draft's logits (drafts are argmax only).
+        Tensor output_logits = work_.alloc(DType::FP32, {cfg_.vocab, T});
+        family::lm_head_if<V>(weights_, hidden, output_logits, ctx_.stream);
+        ops::argmax(output_logits, proposal_tokens, cfg_.token_domain, ctx_.stream);
     } else {
         Tensor output_logits = matrix_window(logits, T);
         // A draft head's proposal logits are BF16 for every target: the family head, not head_logits.
@@ -960,7 +1042,7 @@ void TextContext::mtp_forward_batch(const Tensor& ids, const Tensor& hidden,
         if (logits == nullptr || draft_token == nullptr) {
             throw std::invalid_argument("MTP logits and draft_token outputs are required");
         }
-        require_tensor_shape(*logits, DType::BF16, {cfg_.vocab, 1}, "MTP logits");
+        require_tensor_shape(*logits, proposal_logits_dtype<Variant>(*logits), {cfg_.vocab, 1}, "MTP logits");
         require_tensor_shape(*draft_token, DType::I32, {1}, "MTP draft token");
     }
 
@@ -997,7 +1079,7 @@ void TextContext::mtp_forward_ar_step(const Tensor& token, const Tensor& previou
                          "MTP AR previous hidden");
     require_tensor_shape(mtp_hidden, DType::BF16, {round_hidden_width(), 1},
                          "MTP AR output hidden");
-    require_tensor_shape(logits, DType::BF16, {cfg_.vocab, 1}, "MTP AR logits");
+    require_tensor_shape(logits, proposal_logits_dtype<Variant>(logits), {cfg_.vocab, 1}, "MTP AR logits");
     require_tensor_shape(draft_token, DType::I32, {1}, "MTP AR draft token");
 
     auto position_scope  = work_.scope();
@@ -1344,7 +1426,7 @@ void TextContext::mtp_propose_batch(const Tensor& hidden, Tensor& logits, Tensor
     const std::int32_t batch = hidden.ne[1];
     require_tensor_shape(hidden, DType::BF16, {round_hidden_width(), batch},
                          "MTP proposal batch hidden");
-    require_tensor_shape(logits, DType::BF16, {cfg_.vocab, batch}, "MTP proposal batch logits");
+    require_tensor_shape(logits, proposal_logits_dtype<Variant>(logits), {cfg_.vocab, batch}, "MTP proposal batch logits");
     require_tensor_shape(draft_tokens, DType::I32, {batch}, "MTP proposal batch tokens");
     proposal_argmax(hidden, logits, draft_tokens);
 }

@@ -129,6 +129,9 @@ using Gqa512_8q2   = GqaGeometry<512, 8, 2, 2>;  // gemma-4-e4b, global
 // key/value heads, the 31B's counts at half its windowed width. Split 1: sixteen KV heads give the
 // grid its parallelism.
 using Gqa128_32q16 = GqaGeometry<128, 32, 16, 1>; // gemma-3-27b
+// NemoChonk-Nano's sparse MQA: sixteen 256-wide query heads over one key/value head. DecodeSplitScale 4, the
+// single-KV-head rule: the grid takes its parallelism from the keys.
+using Gqa256_16q1  = GqaGeometry<256, 16, 1, 4>; // nemochonk-nano
 
 // The registry. Every dispatcher below and in the launchers is generated from
 // this list, so a registration line is the whole of adding a shape — with the
@@ -160,7 +163,8 @@ using Gqa128_32q16 = GqaGeometry<128, 32, 16, 1>; // gemma-3-27b
     X(Gqa256_8q1)                                                                                  \
     X(Gqa512_8q1)                                                                                  \
     X(Gqa512_8q2)                                                                                  \
-    X(Gqa128_32q16)
+    X(Gqa128_32q16)                                                                                \
+    X(Gqa256_16q1)
 
 namespace detail {
 

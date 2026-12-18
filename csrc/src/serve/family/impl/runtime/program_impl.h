@@ -523,7 +523,8 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in, const Sequence
                          speculative_backend == SpeculativeBackend::DFlash ? "DFlash" : "MTP");
         }
     }
-    if (replay_records.has_value() != (speculative_backend != SpeculativeBackend::None && !model.gdn_layers.empty())) {
+    if (replay_records.has_value() != (speculative_backend != SpeculativeBackend::None && !model.gdn_layers.empty() &&
+                                       !family::visit_schedule<Variant>())) {
         throw std::logic_error("ReplaySSM records do not match the sequence plan");
     }
     if (plan.persistent.dflash) {
@@ -1446,7 +1447,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
         return;
     }
 
-    if (!replay_records && !model.gdn_layers.empty()) {
+    if (!replay_records && !model.gdn_layers.empty() && !family::visit_schedule<Variant>()) {
         throw std::logic_error("speculative pending batch has no ReplaySSM records");
     }
 
@@ -1543,6 +1544,15 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                     .row = static_cast<std::int32_t>(row), .slot = fold_rows[row].linear_state_slot,
                     .committed = static_cast<std::int32_t>(cancelled[row] ? 0U : accepted_tokens[row])};
             }
+            if constexpr (family::visit_folds_itself<Variant>()) {
+                // A target whose visit state is not Inkling's conv history folds it itself.
+                family::visit_fold_if<Variant>(model, std::span<const ops::InklingConvFoldRow>(visit_rows.data(), visit_count),
+                                    family::VisitRecords{.old = io.visit_records_old, .inputs = io.visit_records_inputs,
+                                                         .visits = io.visit_records_visits,
+                                                         .width_max = io.visit_records_width,
+                                                         .batch_max = io.visit_records_batch},
+                                    decoder->linear_attention, io.visit_target_state, device.stream);
+            } else {
             const auto& conv = decoder->linear_attention.conv;
             const ops::InklingConvPool pool{
                 conv.front().data,
@@ -1555,6 +1565,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                                                            io.visit_records_visits, io.visit_records_width,
                                                            io.visit_records_batch},
                                    device.stream);
+            }
         }
         // The n-gram PLE layer wrote its state from the round's last column, rejected drafts
         // included; its snapshots hold the state after each column, and the committed prefix's

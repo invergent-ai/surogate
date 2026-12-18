@@ -655,8 +655,12 @@ static std::vector<size_t> unicode_regex_split_custom_qwen(const std::string& te
 // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|
 // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|
 // \p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// Mistral tekken (v15, NemoChonk) is the same pattern without the contraction suffixes, and with
+// digit runs cut into groups of three aligned to the right:
+// \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}  ("12345" -> "12" "345").
 static std::vector<size_t> unicode_regex_split_custom_gpt_oss(const std::string& text,
-                                                              const std::vector<size_t>& offsets) {
+                                                              const std::vector<size_t>& offsets,
+                                                              const bool tekken = false) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
 
@@ -688,7 +692,7 @@ static std::vector<size_t> unicode_regex_split_custom_gpt_oss(const std::string&
         };
 
         auto _match_apostrophe_suffix = [&](size_t pos) -> size_t {
-            if (_get_cpt(pos) != '\'' || pos + 1 >= offset_end) {
+            if (tekken || _get_cpt(pos) != '\'' || pos + 1 >= offset_end) {
                 return pos;
             }
 
@@ -818,6 +822,18 @@ static std::vector<size_t> unicode_regex_split_custom_gpt_oss(const std::string&
             }
 
             // regex: \p{N}{1,3}
+            if (flags.is_number && tekken) {
+                size_t run = 0;
+                while (_get_flags(pos + run).is_number) { ++run; }
+                const size_t head = run % 3 == 0 ? 3 : run % 3;
+                pos += head;
+                _add_token(pos);
+                for (size_t left = run - head; left > 0; left -= 3) {
+                    pos += 3;
+                    _add_token(pos);
+                }
+                continue;
+            }
             if (flags.is_number) {
                 size_t ini = pos;
                 while (_get_flags(pos).is_number) {
@@ -1170,6 +1186,12 @@ unicode_regex_split_custom(const std::string& text, const std::string& regex_exp
                              "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|"
                              "\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
         bpe_offsets = unicode_regex_split_custom_gpt_oss(text, offsets);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|"
+                             "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|"
+                             "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|"
+                             "\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        // Mistral tekken v15 (NemoChonk / Mistral 5).
+        bpe_offsets = unicode_regex_split_custom_gpt_oss(text, offsets, true);
     } else if (regex_expr == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|"
                              "\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" ||
                regex_expr == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}"
