@@ -1,0 +1,134 @@
+// Copyright (c) 2026 Invergent SA. SPDX-License-Identifier: Apache-2.0
+//
+// The shared model (weights on one device) and one call's streaming session: the audio clock
+// with its preroll, the 320 ms chunk schedule, the per-chunk `playing` state, the model step,
+// the decode chain and context resets, as the reference streaming engine runs them.
+#pragma once
+#include "config.h"
+#include "decode_chain.h"
+#include "encoder.h"
+#include "lm.h"
+#include "mel.h"
+#include "weights.h"
+
+#include <ATen/ATen.h>
+
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace sinfer::turns {
+
+struct StepTrace {
+    EncoderTrace encoder;
+    LmTrace lm;
+    at::Tensor window, embeds;  // [128, 300] fp32 CPU; [8, 2560] bf16
+    std::array<int64_t, kTokensPerChunk> ids{};
+};
+
+struct StepOutput {
+    std::array<double, kTurnClasses> logits{};  // bf16 values
+    Probs probs{};                              // softmax in fp32, rounded to 5 decimals
+    int raw = 0;                                // argmax (first maximum)
+};
+
+class Model {
+public:
+    /// Loads `dir` (config.json + safetensors) onto `device`.
+    Model(const std::string& dir, const at::Device& device);
+    // Sessions hold references into the model.
+    Model(const Model&) = delete;
+    Model& operator=(const Model&) = delete;
+
+    const ModelConfig& config() const { return config_; }
+    const MelTables& mel_tables() const { return mel_; }
+    const Encoder& encoder() const { return *encoder_; }
+    const LanguageModel& lm() const { return *lm_; }
+    const at::Device& device() const { return device_; }
+    std::size_t weight_bytes() const { return weight_bytes_; }
+
+    /// One engine chunk: the normalised window and the 8 input ids through the encoder and the LM.
+    StepOutput run(const at::Tensor& window, const std::array<int64_t, kTokensPerChunk>& ids, LmState& state,
+                   StepTrace* trace = nullptr) const;
+
+private:
+    at::Device device_;
+    ModelConfig config_;
+    MelTables mel_;
+    std::unique_ptr<Encoder> encoder_;
+    std::unique_ptr<LanguageModel> lm_;
+    std::size_t weight_bytes_ = 0;
+};
+
+struct SessionSettings {
+    ChainSettings chain;
+    int preroll_chunks = 4;
+};
+
+/// What one session chunk produced.
+struct ChunkOutput {
+    int64_t chunk = 0;         // session chunk (the caller's clock)
+    int64_t engine_chunk = 0;  // including the preroll
+    int64_t ctx_chunk = 0;     // chunk index inside the current context
+    double at = 0.0;           // seconds of caller audio at which the chunk was final (3 decimals)
+    bool playing = false;
+    StepOutput step;
+    ChainResult chain{};
+};
+
+class Session {
+public:
+    /// `state` must hold the context of `settings.chain.hard_reset_chunks` chunks.
+    Session(const Model& model, const SessionSettings& settings, LmState& state);
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+
+    /// Caller audio: 16 kHz mono PCM16.
+    void append_pcm16(const int16_t* samples, std::size_t count);
+    /// The assistant's audio is heard from now on (true) or not (false). A chunk takes the state
+    /// in force when its last sample arrived.
+    void set_playing(bool playing) { playing_ = playing; }
+
+    /// An engine chunk (preroll or a session chunk) is ready to run.
+    bool due() const;
+    /// Session chunks ready to run.
+    int64_t chunks_due() const { return int64_t(due_playing_.size()); }
+    /// Runs the next engine chunk. Returns the session chunk's output, or nothing for a preroll
+    /// chunk. `trace` (tests) receives the step's intermediate tensors. After a step has thrown,
+    /// the session's clock and context are inconsistent, and every later step throws.
+    std::optional<ChunkOutput> step(StepTrace* trace = nullptr);
+
+    int64_t caller_samples() const { return caller_samples_; }
+    int64_t engine_chunk() const { return engine_chunk_; }
+    const std::deque<int>& preroll_tokens() const { return preroll_tokens_; }
+
+private:
+    std::optional<ChunkOutput> run_step(StepTrace* trace);
+    const Model& model_;
+    SessionSettings settings_;
+    LmState& state_;
+    StreamingMel mel_;
+    DecodeChain chain_;
+    int64_t caller_samples_ = 0;
+    int64_t engine_chunk_ = 0, ctx_chunk_ = 0, ctx_start_chunk_ = 0, session_chunk_ = 0, chunks_final_ = 0;
+    int64_t next_token_;
+    bool playing_ = false;
+    bool failed_ = false;
+    std::deque<bool> due_playing_;  // `playing` of each session chunk that became final
+    std::deque<int> preroll_tokens_;
+};
+
+/// Seconds of caller audio at which session chunk `chunk` is final, rounded to 3 decimals.
+double chunk_end_seconds(int64_t chunk);
+
+/// A CUDA ordinal ("0", "7"); loads the installed PyTorch's libtorch_cuda.so first. "cpu" is
+/// refused: the reference computes in FP32 there, the engine in BF16.
+at::Device select_device(const std::string& spec);
+
+/// The reference's numerics: no TF32 in cuBLAS or cuDNN, fp32 matmul at full precision.
+void pin_numerics();
+
+}  // namespace sinfer::turns
