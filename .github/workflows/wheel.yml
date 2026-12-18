@@ -260,6 +260,7 @@ jobs:
                    surogate/serve/_bin/surogate-stt-lm \
                    surogate/serve/_bin/surogate-tts \
                    surogate/serve/_bin/surogate-tts-worker \
+                   surogate/serve/_bin/surogate-turns \
                    surogate/libsinfer.so \
                    surogate/serve/_llama_cpp/bin/llama-quantize; do
             if [ ! -f "/tmp/wheel-check/$f" ]; then

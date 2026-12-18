@@ -4,6 +4,7 @@
 surogate serve <model> [options...]                       # OpenAI/Anthropic HTTP server
 surogate serve --generate <model> --prompt "..."          # one-shot generation
 surogate serve --embed <model> [--frontend DIR]           # embeddings server
+surogate serve --turns <model> [--device N]               # turn detection for voice agents
 ```
 
 `<model>` is a Hugging Face repo id, a local safetensors directory, or a GGUF file. The first
@@ -17,8 +18,8 @@ surogate serve ~/models/qwen3.6-27b-Q4_K_M.gguf
 ```
 
 From a source checkout, build serving support with `make serve-build`.
-`surogate serve --engine-help` prints server help. Add `--generate` or `--embed` to see the
-options for those modes. Help does not prepare or download a model. Options may appear before
+`surogate serve --engine-help` prints server help. Add `--generate`, `--embed` or `--turns` to see
+the options for those modes. Help does not prepare or download a model. Options may appear before
 or after the model, and value options accept both `--flag value` and `--flag=value`.
 
 ## Server options
@@ -884,11 +885,37 @@ is required. If both tokenizer files are beside the GGUF, they are used instead.
 Pin CPU and memory use to the same node with `numactl --cpunodebind=0 --membind=0`.
 See [CPU embedding examples](serving-models.md#on-cpu).
 
+## `--turns`: turn detection
+
+```bash
+surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --port 9000 --api-key-file KEY_FILE
+```
+
+Serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU: a voice agent streams the caller's audio over the
+`/v1/audio/turns` WebSocket and receives the caller's turn events. The checkpoint has its own license. See
+[Turn detection](turns.md) for the protocol, the license and capacity.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--host H` | `127.0.0.1` | Bind address |
+| `--port N` | 8080 | HTTP port |
+| `--device N` | `0` | CUDA device |
+| `--served-model-name NAME` | model argument | Model ID that `/v1/models` lists |
+| `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` on every endpoint |
+| `--max-num-seqs N` | 8 | Concurrent calls (1-256); each holds its context on the GPU from startup |
+| `--eager-theta X` | the model's (0.6) | Default threshold of the `eager` event, in (0, 2] |
+| `--end-rule model\|eager` | `model` | Default end rule: the model's own, or an end only after an `eager` event |
+| `--soft-reset-chunks N`, `--hard-reset-chunks N` | the model's (906, 2000) | Context resets, in chunks of 0.32 s; hard at most 2000, soft below hard |
+| `--preroll-chunks N` | the model's (4) | Chunks of silence the model reads before the call's audio |
+| `--threads N` | 2 | CPU threads for the log-mel front end |
+| `--step-threads N` | 4 | Model steps that run at once (1-8, at most `--max-num-seqs`), each on its own CUDA stream; results don't depend on it |
+
 ## Environment
 
 | Variable | Meaning |
 |---|---|
 | `SUROGATE_SERVE_CACHE` | Prepared-model cache directory; default `~/.cache/surogate/serve` |
+| `SUROGATE_TURNS_BIN` | Path of the `surogate-turns` binary that `surogate serve --turns` starts; default: the built one |
 | `SUROGATE_CONVERT_DEVICE` | Override the preparation device, such as `cuda:1` or `cpu`; otherwise follows the serving GPU |
 | `SUROGATE_SERVE_ELASTIC_KV_HEADROOM_MIB` | GPU memory kept free when sharing caches across models; default 1024 MiB |
 | `SUROGATE_SERVE_DFLASH_Q4` | `1`: a DFlash drafter's W8 projections get 4-bit copies that its decode-width calls read. Drafts only change acceptance, never the output, since the target verifies each one; off by default |

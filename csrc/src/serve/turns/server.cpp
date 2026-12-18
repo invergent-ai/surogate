@@ -1,0 +1,533 @@
+// Copyright (c) 2026 Invergent SA. SPDX-License-Identifier: Apache-2.0
+//
+// surogate-turns: caller turn detection with Realtime1-Mini-ATD over one WebSocket per call.
+// The client streams the caller's audio (binary PCM16) and says when the assistant is heard
+// ({"playing": bool}); the server answers each decoded turn event as {"type", "at"}. A few step
+// threads, each on its own CUDA stream, run the calls' model steps in arrival order, one call per
+// step; a call holds one preallocated context slot.
+#include "session.h"
+#include "../serve/api_key_file.h"
+#include "../serve/audio_http.h"
+#include "../serve/audio_metrics.h"
+#include "../serve/websocket.h"
+
+#include <ATen/Parallel.h>
+#include <c10/core/InferenceMode.h>
+#include <c10/core/StreamGuard.h>
+#include <c10/core/impl/VirtualGuardImpl.h>
+
+#include <algorithm>
+#include <charconv>
+#include <condition_variable>
+#include <deque>
+#include <cstdlib>
+#include <functional>
+#include <future>
+#include <iostream>
+#include <latch>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <type_traits>
+
+namespace {
+using namespace sinfer::turns;
+using sinfer::serve::audio::error;
+using sinfer::serve::audio::json;
+using sinfer::serve::audio::response;
+
+const char* usage =
+    "surogate-turns MODEL_DIR [--host HOST] [--port PORT] [--device N]\n"
+    "  --served-model-name NAME   public model ID\n"
+    "  --api-key KEY              authenticate requests\n"
+    "  --api-key-file PATH        read the key from a file, keeping it off the command line\n"
+    "  --max-num-seqs N           concurrent calls (default 8); each holds its context on the GPU\n"
+    "  --eager-theta X            default eager threshold (default: the model's theta)\n"
+    "  --end-rule model|eager     default end rule: the model's end, or an end only after an eager\n"
+    "  --soft-reset-chunks N      quiet context reset after N chunks (default: the model's)\n"
+    "  --hard-reset-chunks N      forced context reset after N chunks (default: the model's, at most 2000)\n"
+    "  --preroll-chunks N         chunks of silence before the call's audio (default: the model's)\n"
+    "  --threads N                CPU threads for the log-mel front end (default 2)\n"
+    "  --step-threads N           model steps run at once, 1..8 and at most --max-num-seqs, each on\n"
+    "                             its own CUDA stream (default 4)\n"
+    "surogate serve --turns MODEL prepares a Hugging Face checkpoint and starts this server.\n";
+
+constexpr std::size_t kMaxMessageBytes = 320000;  // 10 s of PCM16
+
+/// Runs model steps on `threads` threads, in the order submitted. Each thread has its own CUDA
+/// stream from the pool. A job's result (or exception) is delivered only once the thread's stream
+/// has finished the job's GPU work, so the call's next job may run on any thread, and a slot that a
+/// failed call gives back is idle. A step launches the same kernels on any stream, so the results
+/// do not depend on the thread.
+class GpuWorker {
+public:
+    GpuWorker(int threads, const at::Device& device) {
+        // Streams come from the calling thread: a bad device fails here, as an exception.
+        c10::impl::VirtualGuardImpl impl(device.type());
+        std::vector<c10::Stream> streams;
+        for (int i = 0; i < threads; ++i) streams.push_back(impl.getStreamFromGlobalPool(device));
+        for (const c10::Stream& stream : streams) threads_.emplace_back([this, stream] { run(stream); });
+    }
+    ~GpuWorker() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        ready_.notify_all();
+        for (auto& thread : threads_) thread.join();
+    }
+    GpuWorker(const GpuWorker&) = delete;
+    GpuWorker& operator=(const GpuWorker&) = delete;
+
+    template <class F>
+    auto submit(F job) -> std::future<decltype(job())> {
+        using R = decltype(job());
+        // The future is ready once the thread's stream is idle, whether the job returned or threw.
+        auto finished = [job = std::move(job)]() mutable -> R {
+            try {
+                if constexpr (std::is_void_v<R>) {
+                    job();
+                    current_stream_->synchronize();
+                } else {
+                    R result = job();
+                    current_stream_->synchronize();
+                    return result;
+                }
+            } catch (...) {
+                try {
+                    current_stream_->synchronize();
+                } catch (...) {
+                    // The job's own exception is the one to report.
+                }
+                throw;
+            }
+        };
+        auto task = std::make_shared<std::packaged_task<R()>>(std::move(finished));
+        auto result = task->get_future();
+        {
+            std::lock_guard lock(mutex_);
+            jobs_.emplace_back([task] { (*task)(); });
+        }
+        ready_.notify_one();
+        return result;
+    }
+
+private:
+    void run(c10::Stream stream) {
+        try {
+            serve(stream);
+        } catch (const std::exception& e) {
+            // Only the stream setup can throw here (a job's exceptions go to its future). Without this
+            // thread the server cannot keep its promises: stop it.
+            std::cerr << "surogate-turns: step thread: " << e.what() << std::endl;
+            std::quick_exit(1);
+        }
+    }
+    void serve(const c10::Stream& stream) {
+        c10::InferenceMode guard;
+        c10::StreamGuard on_stream(stream);
+        current_stream_ = &stream;
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock lock(mutex_);
+                ready_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
+                if (jobs_.empty()) return;
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            job();  // a packaged task: an exception reaches the caller through its future
+        }
+    }
+    static inline thread_local const c10::Stream* current_stream_ = nullptr;
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::deque<std::function<void()>> jobs_;
+    bool stop_ = false;
+    std::vector<std::thread> threads_;
+};
+
+/// The calls' context slots, allocated once at startup.
+class Slots {
+public:
+    Slots(std::vector<std::unique_ptr<LmState>> states) : states_(std::move(states)) {
+        for (std::size_t i = 0; i < states_.size(); ++i) free_.push_back(i);
+    }
+    std::optional<std::size_t> take() {
+        std::lock_guard lock(mutex_);
+        if (free_.empty()) return std::nullopt;
+        const std::size_t slot = free_.front();
+        free_.pop_front();
+        return slot;
+    }
+    void give_back(std::size_t slot) {
+        std::lock_guard lock(mutex_);
+        free_.push_back(slot);
+    }
+    std::size_t in_use() {
+        std::lock_guard lock(mutex_);
+        return states_.size() - free_.size();
+    }
+    LmState& state(std::size_t slot) { return *states_.at(slot); }
+
+private:
+    std::vector<std::unique_ptr<LmState>> states_;
+    std::deque<std::size_t> free_;
+    std::mutex mutex_;
+};
+
+const char* event_type(int token) {
+    switch (token) {
+    case kTaken: return "taken";
+    case kBackchannel: return "backchannel";
+    case kEager: return "eager";
+    case kResumed: return "resumed";
+    case kEnd: return "end";
+    default: return nullptr;
+    }
+}
+
+int parse_int(const std::string& flag, const std::string& text) {
+    int value = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc() || end != text.data() + text.size()) throw std::invalid_argument(flag + " must be an integer");
+    return value;
+}
+
+/// An eager threshold: a two-chunk probability sum, so in (0, 2].
+std::optional<double> parse_theta(const std::string& text) {
+    std::size_t used = 0;
+    double value = 0;
+    try {
+        value = std::stod(text, &used);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    if (used != text.size() || !(value > 0.0 && value <= 2.0)) return std::nullopt;
+    return value;
+}
+
+struct CallPolicy {
+    double eager = 0.6;
+    bool end_after_eager = false;
+    bool probs = false;
+};
+
+/// Runs on each step thread before calls are accepted: a call's first steps on silence (kernels,
+/// cuDNN plans, this thread's library handles), then one language-model step at the longest
+/// context, so the working memory of every step is reserved in this thread's stream pool.
+void warm_up(const Model& model, const SessionSettings& settings, LmState& state) {
+    {
+        Session session(model, settings, state);
+        const std::vector<int16_t> silence(std::size_t(chunk_available_at_samples(0)), 0);
+        session.append_pcm16(silence.data(), silence.size());
+        while (session.due()) (void)session.step();
+    }
+    state.length = state.capacity - kTokensPerChunk;
+    const at::Tensor embeds =
+        at::zeros({1, kTokensPerChunk, kHidden}, at::TensorOptions().dtype(at::kBFloat16).device(model.device()));
+    (void)model.lm().step(embeds, state);
+    // Leave the slot as allocated. A new Session resets the length too, and a step at length 0
+    // overwrites the DeltaNet states; zeroing them keeps the slot clean regardless.
+    state.length = 0;
+    for (at::Tensor& conv : state.conv) conv.zero_();
+    for (at::Tensor& rec : state.rec) rec.zero_();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        std::string model_dir, host = "127.0.0.1", device_spec = "0", name, end_rule = "model";
+        std::optional<std::string> key_flag, key_file;
+        std::optional<double> eager_flag;
+        std::optional<int> soft_flag, hard_flag, preroll_flag;
+        int port = 8080, limit = 8, threads = 2, step_threads = 4;
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                std::cout << usage;
+                return 0;
+            }
+            auto value = [&]() {
+                if (++i >= argc) throw std::invalid_argument(arg + " needs a value");
+                return std::string(argv[i]);
+            };
+            if (arg == "--host") host = value();
+            else if (arg == "--port") port = parse_int(arg, value());
+            else if (arg == "--device") device_spec = value();
+            else if (arg == "--served-model-name") name = value();
+            else if (arg == "--api-key") key_flag = value();
+            else if (arg == "--api-key-file") key_file = value();
+            else if (arg == "--max-num-seqs") limit = parse_int(arg, value());
+            else if (arg == "--threads") threads = parse_int(arg, value());
+            else if (arg == "--step-threads") step_threads = parse_int(arg, value());
+            else if (arg == "--soft-reset-chunks") soft_flag = parse_int(arg, value());
+            else if (arg == "--hard-reset-chunks") hard_flag = parse_int(arg, value());
+            else if (arg == "--preroll-chunks") preroll_flag = parse_int(arg, value());
+            else if (arg == "--end-rule") end_rule = value();
+            else if (arg == "--eager-theta") {
+                eager_flag = parse_theta(value());
+                if (!eager_flag) throw std::invalid_argument("--eager-theta must be a number in (0, 2]");
+            } else if (!arg.starts_with('-') && model_dir.empty()) model_dir = arg;
+            else throw std::invalid_argument("unknown option: " + arg);
+        }
+        if (model_dir.empty()) throw std::invalid_argument(usage);
+        if (port < 1 || port > 65535) throw std::invalid_argument("--port must be in 1..65535");
+        if (limit < 1 || limit > 256) throw std::invalid_argument("--max-num-seqs must be in 1..256");
+        if (threads < 1 || threads > 256) throw std::invalid_argument("--threads must be in 1..256");
+        if (step_threads < 1 || step_threads > 8) throw std::invalid_argument("--step-threads must be in 1..8");
+        if (end_rule != "model" && end_rule != "eager") throw std::invalid_argument("--end-rule must be model or eager");
+        if (device_spec == "cpu") throw std::invalid_argument("surogate-turns needs a CUDA device");
+        if (name.empty()) name = model_dir;
+        const std::string key = sinfer::serve::resolve_api_key(key_flag, key_file);
+
+        // The calls' settings, checked before the weights load.
+        SessionSettings defaults;
+        {
+            const ModelConfig config = ModelConfig::load(model_dir);
+            defaults.chain = ChainSettings::released(config);
+            defaults.preroll_chunks = config.preroll_chunks;
+        }
+        if (soft_flag) defaults.chain.soft_reset_chunks = *soft_flag;
+        if (hard_flag) defaults.chain.hard_reset_chunks = *hard_flag;
+        if (preroll_flag) defaults.preroll_chunks = *preroll_flag;
+        const int hard = defaults.chain.hard_reset_chunks;
+        if (hard < 1 || hard > kMaxChunks)
+            throw std::invalid_argument("--hard-reset-chunks must be in 1.." + std::to_string(kMaxChunks));
+        // A value the user did not give is the model's: say which, so a lone --hard-reset-chunks
+        // that falls below the model's soft limit is understood.
+        const auto below_hard = [&](const char* flag, int value, bool given) {
+            if (value >= 0 && value < hard) return;
+            throw std::invalid_argument(std::string(flag) + " must be in 0.." + std::to_string(hard - 1) +
+                                        " (below the hard reset limit, " + std::to_string(hard) + "); it is " +
+                                        std::to_string(value) + (given ? "" : ", the model's default"));
+        };
+        below_hard("--soft-reset-chunks", defaults.chain.soft_reset_chunks, soft_flag.has_value());
+        below_hard("--preroll-chunks", defaults.preroll_chunks, preroll_flag.has_value());
+
+        at::set_num_threads(threads);
+        at::set_num_interop_threads(1);
+        const at::Device device = select_device(device_spec);
+        const auto visible = c10::impl::VirtualGuardImpl(device.type()).deviceCount();
+        if (device.index() >= visible) {
+            throw std::invalid_argument("--device " + device_spec + ": " + std::to_string(visible) +
+                                        " CUDA devices are visible");
+        }
+        pin_numerics();
+        // At most one step per call is in flight, so threads beyond the number of calls would never
+        // run at the same time; they would only take startup time and working memory.
+        step_threads = std::min(step_threads, limit);
+        // Declared before the step threads, so they are joined before the model and slots go.
+        std::unique_ptr<Model> model;
+        std::unique_ptr<Slots> slots;
+        GpuWorker gpu(step_threads, device);
+        // The model, its slots and every step live on the step threads (inference mode).
+        gpu.submit([&] {
+               model = std::make_unique<Model>(model_dir, device);
+               std::vector<std::unique_ptr<LmState>> states;
+               for (int i = 0; i < limit; ++i)
+                   states.push_back(std::make_unique<LmState>(model->lm().new_state(int64_t(hard) * kTokensPerChunk)));
+               slots = std::make_unique<Slots>(std::move(states));
+               // The first steps load PyTorch's lazily loaded libraries, which is not safe to do from
+               // several threads at once: one warm-up runs alone first.
+               warm_up(*model, defaults, slots->state(0));
+           }).get();
+        if (step_threads > 1) {
+            // Then one warm-up on each step thread: a thread busy with its job cannot take another, so
+            // the latch holds every job until each thread has one. The warm-ups then run one at a
+            // time, as each is its thread's first use of the GPU libraries.
+            std::latch started(step_threads);
+            std::mutex one_at_a_time;
+            std::vector<std::future<void>> warm;
+            for (int i = 0; i < step_threads; ++i) {
+                warm.push_back(gpu.submit([&, i] {
+                    started.arrive_and_wait();
+                    std::lock_guard lock(one_at_a_time);
+                    warm_up(*model, defaults, slots->state(std::size_t(i)));
+                }));
+            }
+            // Every warm-up ends before the latch and the lock go out of scope, also if one failed.
+            for (auto& done : warm) done.wait();
+            for (auto& done : warm) done.get();
+        }
+        const CallPolicy server_policy{eager_flag.value_or(defaults.chain.aggregator.theta), end_rule == "eager", false};
+        std::cerr << "surogate-turns: " << model->weight_bytes() / (1 << 20) << " MiB of weights and " << limit
+                  << " call slots of " << defaults.chain.hard_reset_chunks << " chunks on " << device << ", "
+                  << step_threads << " step threads; eager " << server_policy.eager << ", end " << end_rule
+                  << '\n';
+
+        sinfer::serve::audio::Metrics metrics(
+            name, {.streams      = true,
+                   .streams_help = "Open turn-detection calls, from the accepted handshake until the connection closes.",
+                   .audio_help   = "Seconds of caller audio received."});
+        metrics.declare_endpoint("turns");
+        httplib::Server server;
+        sinfer::serve::audio::configure(server, key, 64 * 1024, &metrics);
+        // A call holds an HTTP thread for its whole life: room for every call and as many requests.
+        const size_t http_threads = std::max<size_t>(CPPHTTPLIB_THREAD_POOL_COUNT, 2 * size_t(limit) + 8);
+        server.new_task_queue = [http_threads] { return new httplib::ThreadPool(http_threads); };
+        server.Get("/health", [](const auto&, auto& r) { response(r, {{"status", "ok"}}); });
+        server.Get("/v1/models", [&](const auto&, auto& r) {
+            response(r, {{"object", "list"},
+                         {"data", json::array({{{"id", name}, {"object", "model"}, {"owned_by", "surogate"}}})}});
+        });
+        metrics.serve(server, [&] { metrics.set_open_streams(slots->in_use()); });
+
+        server.Get("/v1/audio/turns", [&](const httplib::Request& q, httplib::Response& r) {
+            namespace ws = sinfer::serve::websocket;
+            if (const auto problem = ws::handshake_error(q)) {
+                error(r, problem->message + "; open a turn-detection call as a WebSocket", problem->status);
+                ws::refuse_handshake(q, r);
+                return;
+            }
+            CallPolicy policy = server_policy;
+            if (q.has_param("eager")) {
+                const auto theta = parse_theta(q.get_param_value("eager"));
+                if (!theta) {
+                    metrics.request_done("turns", false);
+                    error(r, "eager must be a number in (0, 2]", 400);
+                    return;
+                }
+                policy.eager = *theta;
+            }
+            if (q.has_param("end")) {
+                const std::string end = q.get_param_value("end");
+                if (end != "model" && end != "eager") {
+                    metrics.request_done("turns", false);
+                    error(r, "end must be model or eager", 400);
+                    return;
+                }
+                policy.end_after_eager = end == "eager";
+            }
+            if (q.has_param("probs")) {
+                const std::string probs = q.get_param_value("probs");
+                if (probs != "0" && probs != "1") {
+                    metrics.request_done("turns", false);
+                    error(r, "probs must be 0 or 1", 400);
+                    return;
+                }
+                policy.probs = probs == "1";
+            }
+            const auto slot = slots->take();
+            if (!slot) {
+                metrics.request_done("turns", false);
+                error(r, "maximum concurrent calls reached", 429);
+                return;
+            }
+            metrics.request_done("turns", true);
+            metrics.set_open_streams(slots->in_use());
+            // The slot is given back with the call, or with the response if the call never runs (the
+            // client left during the handshake): whichever releases this last.
+            const auto owner = std::shared_ptr<void>(nullptr, [&, slot = *slot](void*) {
+                slots->give_back(slot);
+                metrics.set_open_streams(slots->in_use());
+            });
+            ws::accept(q, r, [&, policy, owner, slot = *slot](httplib::Stream& connection) {
+                const auto text = [](const json& message) {
+                    return message.dump(-1, ' ', false, json::error_handler_t::replace);
+                };
+                const auto fail = [&](const std::string& message, uint16_t code) {
+                    (void)ws::send(connection, ws::Opcode::Text,
+                                   text({{"type", "error"}, {"error", {{"message", message}}}}));
+                    ws::close(connection, code, message);
+                };
+                SessionSettings settings = defaults;
+                if (policy.eager != settings.chain.aggregator.theta)
+                    settings.chain.aggregator.label_theta = {{kEager, policy.eager}};
+                settings.chain.eager_first = policy.end_after_eager;
+                std::unique_ptr<Session> session;
+                const auto send_output = [&](const ChunkOutput& o) {
+                    if (policy.probs) {
+                        json message = {{"type", "chunk"},
+                                        {"chunk", o.chunk},
+                                        {"at", o.at},
+                                        {"playing", o.playing},
+                                        {"raw", kTurnNames[o.chain.raw]},
+                                        {"decoded", kTurnNames[o.chain.decoded]},
+                                        {"probs", o.step.probs},
+                                        {"reset", nullptr}};
+                        if (o.chain.reset) message["reset"] = o.chain.reset->reason;
+                        if (!ws::send(connection, ws::Opcode::Text, text(message))) return false;
+                    }
+                    if (const char* type = event_type(o.chain.decoded))
+                        return ws::send(connection, ws::Opcode::Text, text({{"type", type}, {"at", o.at}}));
+                    return true;
+                };
+                // Runs every due engine chunk, one GPU job each, so other calls' chunks interleave, and
+                // answers each chunk as soon as it is done. False once the client can no longer be
+                // reached: its remaining audio is not run.
+                const auto run_due = [&]() {
+                    while (session->due()) {
+                        const auto result = gpu.submit([&] { return session->step(); }).get();
+                        if (result && !send_output(*result)) return false;
+                    }
+                    return true;
+                };
+                try {
+                    gpu.submit([&] { session = std::make_unique<Session>(*model, settings, slots->state(slot)); })
+                        .get();
+                    (void)run_due();  // the preroll's silent chunks
+                    if (!ws::send(connection, ws::Opcode::Text,
+                                  text({{"type", "ready"},
+                                        {"sample_rate", kSampleRate},
+                                        {"channels", 1},
+                                        {"encoding", "pcm_s16le"},
+                                        {"model", name},
+                                        {"eager", policy.eager},
+                                        {"end", policy.end_after_eager ? "eager" : "model"}})))
+                        return;
+                    std::vector<int16_t> pcm;
+                    for (;;) {
+                        ws::Failure failure;
+                        auto message = ws::receive(connection, kMaxMessageBytes, &failure);
+                        if (!message) {
+                            if (failure.code != 0) fail(failure.reason, failure.code);
+                            else ws::close(connection, 1001, "connection lost or idle");
+                            return;
+                        }
+                        if (message->opcode == ws::Opcode::Close) {
+                            ws::close(connection, 1000);
+                            return;
+                        }
+                        if (message->opcode == ws::Opcode::Text) {
+                            const auto control = json::parse(message->payload, nullptr, false);
+                            if (!control.is_object() || !control.contains("playing") ||
+                                !control["playing"].is_boolean()) {
+                                fail("send PCM16 audio as binary messages and {\"playing\": true|false} as text",
+                                     1007);
+                                return;
+                            }
+                            session->set_playing(control["playing"].get<bool>());
+                            continue;
+                        }
+                        const std::string& body = message->payload;
+                        if (body.size() % 2) {
+                            fail("send whole little-endian PCM16 samples, at most 10 seconds per message", 1007);
+                            return;
+                        }
+                        pcm.resize(body.size() / 2);
+                        for (std::size_t i = 0; i < pcm.size(); ++i) {
+                            pcm[i] = static_cast<int16_t>(uint16_t(static_cast<unsigned char>(body[2 * i])) |
+                                                          uint16_t(static_cast<unsigned char>(body[2 * i + 1]) << 8));
+                        }
+                        session->append_pcm16(pcm.data(), pcm.size());
+                        metrics.add_audio_seconds(double(pcm.size()) / kSampleRate);
+                        if (!run_due()) return;
+                    }
+                } catch (const std::exception& e) {
+                    // what() may carry a backtrace with source paths (c10::Error): logged, not sent.
+                    std::cerr << "surogate-turns: call: " << e.what() << '\n';
+                    fail("turn detection failed", 1011);
+                }
+            });
+        });
+        std::cerr << "surogate-turns: serving " << name << " on " << host << ':' << port
+                  << " (Realtime1-Mini-ATD, built with Fish Audio)\n";
+        if (!server.listen(host, port)) throw std::runtime_error("cannot bind turn-detection server");
+    } catch (const std::exception& e) {
+        std::cerr << "surogate-turns: " << e.what() << '\n';
+        return 1;
+    }
+}

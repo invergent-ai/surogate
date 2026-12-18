@@ -80,7 +80,7 @@ serve-configure:
 
 serve-build: serve-configure
 	cmake --build $(SERVE_BUILD_DIR) --parallel $(PARALLEL_JOBS) \
-		--target surogate-engine-cli surogate-engine surogate-embed surogate-stt surogate-tts _surogate_serve
+		--target surogate-engine-cli surogate-engine surogate-embed surogate-stt surogate-tts surogate-turns _surogate_serve
 	cp -f $(SERVE_BUILD_DIR)/_surogate_serve*.so surogate/ 2>/dev/null || true
 	cp -f $(SERVE_BUILD_DIR)/_surogate_serve*.so .venv/lib/python3.12/site-packages/surogate/ 2>/dev/null || true
 	# The module holds no device code of its own any more; libsinfer.so does, and
@@ -102,7 +102,21 @@ serve-tts-build:
 	cmake -S csrc/src/serve/tts -B csrc/build-tts -G Ninja -DCMAKE_BUILD_TYPE=Release
 	cmake --build csrc/build-tts --parallel $(PARALLEL_JOBS) --target surogate-tts test_tts_frontend test_tts_input_characters
 
-.PHONY: serve-stt-build serve-tts-build
+# Turn-detection-only build: a C++ compiler and the active Python environment's PyTorch,
+# without the CUDA toolkit. serve-turns-test also builds the turn-detection tests and runs
+# them; the golden-data tests skip without SUROGATE_TURNS_GOLDEN (docs/inference/turns.md).
+TURNS_PYTHON ?= $(abspath .venv/bin/python)
+serve-turns-build:
+	cmake -S csrc/src/serve/turns -B csrc/build-turns -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE=$(TURNS_PYTHON)
+	cmake --build csrc/build-turns --parallel $(PARALLEL_JOBS) --target surogate-turns
+
+serve-turns-test: serve-turns-build
+	cmake --build csrc/build-turns --parallel $(PARALLEL_JOBS) \
+		--target test_turns_decode_chain test_turns_mel test_turns_model
+	cd csrc/build-turns && ctest --output-on-failure -R turns
+
+.PHONY: serve-stt-build serve-tts-build serve-turns-build serve-turns-test
 
 # Build the engine *and* every registered test binary. The tests are excluded from `all`,
 # so naming the aggregate is what makes them exist; without it ctest reports "Not Run"

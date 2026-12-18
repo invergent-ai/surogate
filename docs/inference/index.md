@@ -22,6 +22,8 @@ surogate serve Qwen/Qwen3.6-27B --port 8080
   [`surogate serve --stt`](speech.md).
 - Romanian speech generation on CPU, with named and cloned voices through
   [`surogate serve --tts`](tts.md).
+- Turn detection for voice agents over a WebSocket, with Fish Audio's Realtime1-Mini-ATD, through
+  [`surogate serve --turns`](turns.md).
 
 See [Serving models](serving-models.md) for worked examples.
 

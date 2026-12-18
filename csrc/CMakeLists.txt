@@ -1748,6 +1748,50 @@ else()
   endif()
 endif()
 add_subdirectory(${SERVE_ROOT}/tts)
+# The turn-detection server (Realtime1-Mini-ATD) is LibTorch-only like the speech server, and
+# needs neither FFmpeg nor the CUDA toolkit: its CUDA backend is the installed PyTorch's. It is
+# built when the configuring Python imports torch; otherwise it drops out like the speech server.
+option(SUROGATE_BUILD_TURNS "Serve: build the turn-detection server; needs PyTorch in the configuring Python" ON)
+# The probe runs in a function, so a second FindPython call does not reset the top-level
+# Python_*_FOUND variables that the Python bindings rely on.
+function(surogate_turns_probe_torch result)
+  set(${result} FALSE PARENT_SCOPE)
+  if(NOT Python_EXECUTABLE)
+    find_package(Python COMPONENTS Interpreter QUIET)
+  endif()
+  if(NOT Python_EXECUTABLE)
+    message(STATUS "serve: surogate-turns needs a Python interpreter with PyTorch; none was found")
+    return()
+  endif()
+  execute_process(COMMAND "${Python_EXECUTABLE}" -c "import torch"
+                  RESULT_VARIABLE probe OUTPUT_QUIET ERROR_VARIABLE probe_error)
+  if(probe EQUAL 0)
+    set(${result} TRUE PARENT_SCOPE)
+  else()
+    string(STRIP "${probe_error}" probe_error)
+    string(REGEX REPLACE ".*\n" "" probe_error "${probe_error}")
+    message(STATUS "serve: surogate-turns is not built: ${Python_EXECUTABLE} cannot import torch (${probe_error})")
+  endif()
+endfunction()
+set(SUROGATE_TURNS_TORCH FALSE)
+if(SUROGATE_BUILD_TURNS)
+  surogate_turns_probe_torch(SUROGATE_TURNS_TORCH)
+endif()
+if(SUROGATE_TURNS_TORCH)
+  add_subdirectory(${SERVE_ROOT}/turns)
+  set(SUROGATE_TURNS_TARGETS surogate-turns)
+else()
+  set(SUROGATE_TURNS_TARGETS)
+  # pyproject.toml's build targets and the Makefile name surogate-turns: keep it a target.
+  add_custom_target(surogate-turns
+    COMMAND ${CMAKE_COMMAND} -E echo "surogate-turns: not built (needs SUROGATE_BUILD_TURNS=ON and PyTorch)"
+    VERBATIM)
+  if(SUROGATE_REQUIRE_SERVE)
+    message(WARNING "serve: surogate-turns is not built (SUROGATE_BUILD_TURNS=${SUROGATE_BUILD_TURNS}, "
+                    "PyTorch importable: ${SUROGATE_TURNS_TORCH}), so `surogate serve --turns` will not "
+                    "work with this build.")
+  endif()
+endif()
 target_include_directories(surogate-embed PRIVATE
   ${SERVE_ROOT} ${SINFER_JSON_INCLUDE} ${SUROGATE_VENDOR_DIR}/cpp-httplib)
 # Links sinfer_shared, with the other three products, once that target exists below.
@@ -2090,7 +2134,7 @@ set_target_properties(sinfer-serve PROPERTIES OUTPUT_NAME surogate-engine)
                 INSTALL_RPATH "${SINFER_LIB_RPATH}"
                 BUILD_WITH_INSTALL_RPATH OFF
                 INSTALL_RPATH_USE_LINK_PATH FALSE)
-            install(TARGETS ${SUROGATE_STT_TARGETS} surogate-tts surogate-tts-worker RUNTIME DESTINATION ${SUROGATE_SERVE_INSTALL_DIR} COMPONENT serve)
+            install(TARGETS ${SUROGATE_STT_TARGETS} ${SUROGATE_TURNS_TARGETS} surogate-tts surogate-tts-worker RUNTIME DESTINATION ${SUROGATE_SERVE_INSTALL_DIR} COMPONENT serve)
             install(TARGETS sinfer sinfer-serve surogate-embed
                     RUNTIME DESTINATION ${SUROGATE_SERVE_INSTALL_DIR}
                     COMPONENT serve)
@@ -2109,7 +2153,7 @@ set_target_properties(sinfer-serve PROPERTIES OUTPUT_NAME surogate-engine)
             endif()
         else()
             install(TARGETS sinfer_tts_bridge LIBRARY DESTINATION bin COMPONENT serve)
-            install(TARGETS sinfer sinfer-serve surogate-embed ${SUROGATE_STT_TARGETS} surogate-tts surogate-tts-worker sinfer_shared
+            install(TARGETS sinfer sinfer-serve surogate-embed ${SUROGATE_STT_TARGETS} ${SUROGATE_TURNS_TARGETS} surogate-tts surogate-tts-worker sinfer_shared
                     RUNTIME DESTINATION bin
                     LIBRARY DESTINATION lib
                     COMPONENT serve)

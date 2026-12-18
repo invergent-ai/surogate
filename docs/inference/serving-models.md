@@ -9,7 +9,7 @@ surogate serve Qwen/Qwen3.6-27B --port 8080
 ```
 
 The examples below cover quantized models, models larger than GPU memory, several models across
-GPUs, and embeddings. See the [CLI reference](cli.md) for all options.
+GPUs, embeddings, and turn detection for voice agents. See the [CLI reference](cli.md) for all options.
 
 ## NVFP4 model
 
@@ -711,6 +711,23 @@ batch. Invalid dimensions, formats, token IDs or input lengths return HTTP `400`
 
 Use a GPU when embedding speed matters most and a card is free. CPU serving makes sense when
 the GPU is busy with text generation, on CPU-only hosts, or for modest retrieval workloads.
+
+## Turn detection for a voice agent
+
+`--turns` serves Fish Audio's Realtime1-Mini-ATD, which tells a voice agent when the caller takes, pauses and
+finishes a turn. The checkpoint is licensed under the Fish Audio Community License v1.1; read it before you deploy.
+
+```bash
+surogate serve --turns fishaudio/realtime1-mini-atd --device 0 \
+  --host 0.0.0.0 --port 9000 --api-key-file /run/secrets/turns-key \
+  --max-num-seqs 8 --served-model-name realtime1-mini-atd
+```
+
+The agent opens one WebSocket per call at `/v1/audio/turns`, streams the caller's 16 kHz PCM16 audio, sends
+`{"playing": true|false}` when its own reply starts and stops, and reads events such as
+`{"type": "end", "at": 7.055}`. Each call holds a context slot of about 0.55 GB on the GPU, reserved at startup
+for `--max-num-seqs` calls; one RTX 5090 keeps up with about 20 calls. See [Turn detection](turns.md) for the
+protocol, the two end rules and capacity.
 
 Next: the [OpenAI-compatible API](api.md) covers the requests these servers answer, and the
 [CLI reference](cli.md) lists every serving flag.
