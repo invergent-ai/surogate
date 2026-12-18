@@ -54,9 +54,9 @@ constexpr double kFixtureProb = 0.05, kFixtureLogit = 0.20;
 
 // Chunks allowed to differ end to end, by "<run> <pass>/<input>__<chain>" ("<pass>/..." for a
 // call run alone) and session chunk. A listed chunk must be a near-tie in the golden data (top-2
-// logit gap <= 0.25, or within 0.05 of an aggregator threshold; see score_margin), or follow one:
-// its raw and aggregated tokens equal the golden's, and the chunk before it differed and is
-// listed, whose decode-chain state it inherits. The test checks both. Calls run alone: none listed. Calls
+// logit gap <= 0.25, or an event score within 0.05 of its threshold; see score_margin), or follow one:
+// its raw and aggregated tokens equal the golden's, and the chunk before it is a listed near-tie
+// that differed, whose decode-chain state it inherits. The test checks both. Calls run alone: none listed. Calls
 // sharing steps: their GEMMs see other calls' rows, whose kernels round differently; these runs
 // are deterministic, so their flips are too.
 constexpr double kNearTieGap = 0.25, kNearTieScore = 0.05;
@@ -172,17 +172,20 @@ double top2_gap(const json& logits) {
     return v.size() > 1 ? v[0] - v[1] : 1e9;
 }
 
-// How close a golden row's events are to a threshold of the aggregator: the smallest |score -
-// theta| over the events, at each event's threshold, with and without the previous row's
-// probability (the aggregator forgets it at a reset), and |p - theta_ev| (an open event).
-double score_margin(const json& row, const json* prev, const AggregatorParams& agg) {
+// How close golden row k's events come to their thresholds: the smallest |score - theta| over
+// the events, each at its own threshold. The score adds the previous row's probability, except
+// at the first row; after a row with a context reset the aggregator may have forgotten it, so
+// both scores count there.
+double score_margin(const std::vector<json>& rows, std::size_t k, const AggregatorParams& agg) {
+    const json* prev = k > 0 ? &rows[k - 1] : nullptr;
+    const bool after_reset = prev && !prev->value("reset_reason", json()).is_null();
     double m = 1e9;
     for (int e = kTaken; e <= kEnd; ++e) {
         double theta = agg.theta;
         for (const auto& [event, t] : agg.label_theta)
             if (event == e) theta = t;
-        const double p = row["probs"][kTurnNames[e]].get<double>();
-        m = std::min({m, std::abs(p - theta), std::abs(p - agg.theta_ev)});
+        const double p = rows[k]["probs"][kTurnNames[e]].get<double>();
+        if (!prev || after_reset) m = std::min(m, std::abs(p - theta));
         if (prev) m = std::min(m, std::abs(p + (*prev)["probs"][kTurnNames[e]].get<double>() - theta));
     }
     return m;
@@ -198,7 +201,7 @@ struct RowCompare {
 RowCompare compare_rows(const std::string& label, const std::vector<ChunkOutput>& out, const std::vector<json>& rows,
                         const AggregatorParams& agg) {
     RowCompare c;
-    bool previous_listed = false;  // chunk k-1 differed, and is listed
+    bool previous_tie = false;  // chunk k-1 differed, and is a listed near-tie
     const std::size_t n = std::min(out.size(), rows.size());
     for (std::size_t k = 0; k < n; ++k) {
         const ChunkOutput& r = out[k];
@@ -219,15 +222,15 @@ RowCompare compare_rows(const std::string& label, const std::vector<ChunkOutput>
             rule_text(ev) == json_rule(g["event"]) && r.at == g["at"].get<double>() &&
             r.engine_chunk == g["engine_chunk"].get<int64_t>() && r.ctx_chunk == g["ctx_chunk"].get<int64_t>();
         if (same) {
-            previous_listed = false;
+            previous_tie = false;
             continue;
         }
-        const double gap = top2_gap(g["logits"]), score = score_margin(g, k > 0 ? &rows[k - 1] : nullptr, agg);
+        const double gap = top2_gap(g["logits"]), score = score_margin(rows, k, agg);
         const bool near_tie = gap <= kNearTieGap || score <= kNearTieScore;
-        const bool follows = previous_listed && r.chain.raw == turn_index(g["raw"]) &&
+        const bool follows = previous_tie && r.chain.raw == turn_index(g["raw"]) &&
                              r.chain.aggregated == turn_index(g["aggregated"]);
         const bool is_listed = kListedChunks.count({label, int64_t(k)}) != 0 && (near_tie || follows);
-        previous_listed = is_listed;
+        previous_tie = is_listed && near_tie;
         if (kListedChunks.count({label, int64_t(k)}) != 0 && !is_listed)
             std::cout << "  " << label << " chunk " << k << " is listed but neither a near-tie nor after one" << std::endl;
         (is_listed ? c.listed : c.bad) += 1;

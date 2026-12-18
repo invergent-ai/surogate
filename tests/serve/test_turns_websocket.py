@@ -290,45 +290,51 @@ NAMES = ["<|background_user_silent|>", "<|background_user_speak|>", "<|backgroun
 EVENTS = NAMES[3:]
 
 
-THETA, THETA_EV = 0.6, 0.2  # the model's event threshold, and the one that keeps an open event
+def _theta(model: Path) -> float:
+    """The model's event threshold, as the server reads it from config.json."""
+    config = json.loads((model / "config.json").read_text())
+    return config["turn_detection"].get("decode_defaults", {}).get("theta", 0.6)
 
 
-def _near_tie(row, previous, eager):
-    """The golden row's decision is a near-tie: top-2 logit gap <= 0.25, or within 0.05 of a
-    threshold: an event's score (its probability, plus the previous chunk's unless the aggregator
-    was just reset) against its threshold (`eager` for the eager event), or its probability against
-    THETA_EV."""
+def _near_tie(rows, k, theta, eager):
+    """Golden row k's decision is a near-tie: top-2 logit gap <= 0.25, or an event's score within
+    0.05 of its threshold (`eager` for the eager event, else `theta`). The score adds the previous
+    row's probability, except at the first row; after a row with a context reset the aggregator
+    may have forgotten it, so both scores count there."""
+    row, previous = rows[k], rows[k - 1] if k else None
     logits = sorted(row["logits"].values(), reverse=True)
     if logits[0] - logits[1] <= 0.25:
         return True
+    after_reset = previous is not None and previous["reset_reason"] is not None
     for e in EVENTS:
-        p, theta = row["probs"][e], eager if e == NAMES[5] else THETA
-        scores = [p] + ([p + previous["probs"][e]] if previous else [])
-        if any(abs(score - theta) <= 0.05 for score in scores) or abs(p - THETA_EV) <= 0.05:
+        p, threshold = row["probs"][e], eager if e == NAMES[5] else theta
+        scores = ([p] if previous is None or after_reset else []) + ([p + previous["probs"][e]] if previous else [])
+        if any(abs(score - threshold) <= 0.05 for score in scores):
             return True
     return False
 
 
-def _check_shared(server, manifest, name, input_, pcm, chain, rows):
+def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
     """A call whose steps other calls share: its tokens and events equal the golden ones, except at
-    near-ties and at the chunks right after a differing one whose raw token still agrees (the decode
-    chain's state differs). Returns the chunks that differed."""
+    near-ties and at the chunk right after a differing near-tie, if its raw token still agrees (the
+    decode chain's state differs). Returns the chunks that differed."""
     eager = manifest["wrapper_eager_theta"]
     query = "?probs=1" if chain == "released" else f"?probs=1&eager={eager}&end=eager"
     with server.connect_when_free(query) as connection:
         json.loads(connection.recv(timeout=60))
         chunks, events = _stream(connection, pcm, set(input_["playing_chunks"]), len(rows), seed=len(rows))
     assert len(chunks) == len(rows), (name, chain)
-    eager_theta = THETA if chain == "released" else eager
-    differed = []
+    eager_theta = theta if chain == "released" else eager
+    differed, ties = [], set()
     for k, (got, want) in enumerate(zip(chunks, rows)):
         assert got["chunk"] == want["chunk"] and got["at"] == want["at"], (name, chain, got)
         assert got["playing"] == (want["state"] == "<|asst_playing|>"), (name, chain, got["chunk"])
         if got["raw"] == want["raw"] and got["decoded"] == want["decoded"] and got["reset"] == want["reset_reason"]:
             continue
-        tie = _near_tie(want, rows[k - 1] if k else None, eager_theta)
-        follows = bool(differed) and differed[-1][2] == k - 1 and got["raw"] == want["raw"]
-        assert tie or follows, (name, chain, got, want)
+        if _near_tie(rows, k, theta, eager_theta):
+            ties.add(k)
+        else:
+            assert k - 1 in ties and got["raw"] == want["raw"], (name, chain, got, want)
         differed.append((name, chain, k))
     # The events of the chunks that agree are the golden ones.
     differing_at = {rows[k]["at"] for (_, _, k) in differed}
@@ -354,7 +360,8 @@ def test_calls_share_steps(tmp_path):
     server = Server(tmp_path, "--max-num-seqs", "8", "--max-batch", "8", "--step-threads", "1")
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
-            differed = [d for done in [pool.submit(_check_shared, server, manifest, *call) for call in calls]
+            theta = _theta(model)
+            differed = [d for done in [pool.submit(_check_shared, server, manifest, theta, *call) for call in calls]
                         for d in done.result()]
         metrics = _get(server.base, "/metrics")[1]
         most = int(re.search(r'surogate_turns_step_calls_max\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
