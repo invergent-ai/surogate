@@ -171,6 +171,12 @@ public:
         const auto it = graphs_.find(std::this_thread::get_id());
         return it == graphs_.end() ? nullptr : it->second.get();
     }
+    /// Some thread has graphs (a context of fewer than two chunks gets none).
+    bool any() {
+        std::lock_guard lock(mutex_);
+        return std::any_of(graphs_.begin(), graphs_.end(),
+                           [](const auto& entry) { return entry.second != nullptr && entry.second->max_batch() > 0; });
+    }
     /// The calling thread's graphs (none: drops them).
     void set_mine(std::unique_ptr<StepGraphs> graphs) {
         std::unique_ptr<StepGraphs> old;
@@ -186,12 +192,18 @@ private:
     std::map<std::thread::id, std::unique_ptr<StepGraphs>> graphs_;
 };
 
-/// Captures this thread's CUDA graphs on `pool` for steps of 1 .. `rows` calls, replacing its
-/// earlier ones. The capture runs each step once eagerly first; that working memory is left
-/// cached for the caller to release, since the steps then work in the graphs' pool.
+// Graphs cover steps of up to this many calls, which the default --max-batch allows; larger steps
+// run without them, in the graphs' memory. Each size's graphs take capture time and device memory.
+constexpr int kGraphCalls = 32;
+
+/// Captures this thread's CUDA graphs on `pool` for steps of 1 .. `rows` calls (at most
+/// kGraphCalls), replacing its earlier ones, and releases the cached memory of the capture's
+/// eager passes, so that the next thread's capture has it.
 void capture_graphs(const Model& model, LmPool& pool, int rows, ThreadGraphs& graphs) {
     graphs.set_mine(nullptr);  // the old graphs' memory first
-    graphs.set_mine(std::make_unique<StepGraphs>(model, pool, rows));
+    at::accelerator::emptyCache();
+    graphs.set_mine(std::make_unique<StepGraphs>(model, pool, std::min(rows, kGraphCalls)));
+    at::accelerator::emptyCache();
 }
 
 /// The calls' context slots: one pool, allocated once at startup.
@@ -556,13 +568,10 @@ int main(int argc, char** argv) {
             for (auto& d : done) d.wait();
             for (auto& d : done) d.get();
         };
-        // With `with_graphs`: every thread captures first, then the cache of their eager passes goes,
-        // so the warm-ups reserve only what the steps still need, in the graphs' pool.
+        // With `with_graphs`: every thread captures first, so the warm-ups reserve only what the
+        // steps still need, in the graphs' pool.
         const auto warm_every_thread = [&](int rows, bool with_graphs) {
-            if (with_graphs) {
-                on_every_thread([&] { capture_graphs(*model, *pool, rows, graphs); });
-                gpu.submit([] { at::accelerator::emptyCache(); }).get();
-            }
+            if (with_graphs) on_every_thread([&] { capture_graphs(*model, *pool, rows, graphs); });
             on_every_thread([&] { warm_up(*model, *pool, rows, true, with_graphs ? use_graphs : nullptr); });
         };
         // The graphs read the pool they were captured on: they go before it does.
@@ -579,10 +588,12 @@ int main(int argc, char** argv) {
                (void)at::empty({1}, at::TensorOptions().device(device));  // this thread's CUDA context
                memory = std::make_unique<GpuMemory>(device.index());
                model = std::make_unique<Model>(model_dir, device);
-               // The calls' shared start: the preroll's silent chunks, once.
-               preroll = Session::preroll_start(*model, defaults);
                at::accelerator::emptyCache();
                loaded = memory->sample();
+               // The calls' shared start: the preroll's silent chunks, once. What it holds, and the
+               // GPU libraries its steps set up, count as working memory, as the first warm-up's do.
+               preroll = Session::preroll_start(*model, defaults);
+               at::accelerator::emptyCache();
                if (budget_free(loaded.free, loaded.held, memory_limit) < kPlacementMargin)
                    throw std::invalid_argument("the weights and the CUDA context hold " + mib(loaded.held) +
                                                ", which leaves less than 1024 MiB free " + within);
@@ -700,7 +711,7 @@ int main(int argc, char** argv) {
                   << ": " << mib(model->weight_bytes()) << " of weights, " << limit << " call slots"
                   << (auto_slots ? " (auto)" : "") << " of " << defaults.chain.hard_reset_chunks << " chunks, "
                   << step_threads << " step threads of up to " << max_batch << " calls (about " << mib(working)
-                  << " of working memory" << (cuda_graphs ? ", with CUDA graphs" : "") << "); eager "
+                  << " of working memory" << (use_graphs != nullptr && graphs.any() ? ", with CUDA graphs" : "") << "); eager "
                   << server_policy.eager << ", end " << end_rule << '\n';
 
         sinfer::serve::audio::Metrics metrics(

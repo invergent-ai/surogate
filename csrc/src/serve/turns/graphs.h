@@ -18,9 +18,10 @@ namespace sinfer::turns {
 class StepGraphs {
 public:
     /// Captures the steps of `max_batch` down to 1 calls whose contexts are slots of `pool`, on
-    /// the current CUDA stream (not the default stream). Each size first runs once without a
-    /// graph, then is captured, then replayed once; the slots it runs on (the first `max_batch`,
-    /// or slot 0 of a warm-up pool) are left with unspecified contents. A pool whose contexts
+    /// the current CUDA stream (not the default stream). Every size first runs once without a
+    /// graph; the device's cached memory is then released (at::accelerator::emptyCache), and each
+    /// size is captured and replayed once. The slots it runs on (the first `max_batch`, or slot 0
+    /// of a warm-up pool) are left with unspecified contents. A pool whose contexts
     /// hold fewer than two chunks gets no graphs. The graphs share one memory pool: replay them
     /// only on this stream, from one thread at a time.
     StepGraphs(const Model& model, const LmPool& pool, int max_batch);

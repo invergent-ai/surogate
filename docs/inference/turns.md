@@ -56,9 +56,10 @@ working memory of the steps is already reserved.
 
 Each call begins with the model's preroll: `--preroll-chunks` chunks of silence (four, 1.28 s) before the caller's
 audio. The preroll is the same for every call, so the server runs it once at startup and copies its state into
-each new call's slot: the language model's caches, and the audio front end's and the decoder's state. A call started this way computes what
-it would compute after its own preroll, bit for bit. Only the last preroll chunk still runs per call: its
-window reaches 15 ms into the caller's audio.
+each new call's slot: the language model's caches, and the audio front end's and the decoder's state. The start
+runs in steps of one call, so every call starts from the state the reference computes for the preroll, bit for
+bit, whatever other calls are running. Only the last preroll chunk still runs per call: its window reaches 15 ms
+into the caller's audio.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -224,7 +225,7 @@ because steps that run at once slow each other down.
 A step runs about 2,000 GPU kernels, and launching them from the CPU takes longer than the GPU needs for a step of
 a few calls. So at startup each step thread captures CUDA graphs of a step's parts whose shapes don't change: the
 audio encoder, and the language model's layers between its 8 attention layers, for every step size from one call
-to its largest step. A step whose calls all continue their context replays these graphs, and runs each call's
+to its largest step, up to 32 calls (a larger `--max-batch` runs its larger steps without graphs). A step whose calls all continue their context replays these graphs, and runs each call's
 attention over its cache between them. A step with a call's first chunk replays the encoder's graph and runs the
 language model without graphs. Either way, the step computes the same operations on the same data as without
 graphs, and the results are the same, bit for bit. A step of one call then takes 18 ms instead of 30 ms on an
@@ -234,8 +235,9 @@ The capture and its measurement add about 10 seconds to the startup: 22 s instea
 `--max-num-seqs auto` on an RTX 5090. The steps' working memory and the graphs share one memory pool per step
 thread, since a step runs either its graphs or its other work at any one time, so the graphs add about 0.3 GiB
 to what the server holds for steps of 26 to 32 calls, and less for smaller steps: `auto` starts as many slots as
-without graphs on an RTX 5090, alone or beside the speech servers. `--cuda-graphs off` runs every step without
-graphs.
+without graphs on an RTX 5090, alone or beside the speech servers. Under a tight `--gpu-memory-limit-mib`, the
+graphs can cost a slot: with a limit of 24,700 MiB, `auto` starts 24 slots instead of 25, and a `--max-num-seqs`
+that only just fitted without graphs may be refused. `--cuda-graphs off` runs every step without graphs.
 
 Measured on one RTX 5090 with 6 CPU cores and [`surogate-turns-bench`](#measure-a-server): calls of continuous
 speech that send audio in real time in 40 ms pieces, each starting at a random point of a chunk, from the piece
@@ -279,7 +281,7 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 |---|---|
 | Weights | 7.9 GiB (8,046 MiB) |
 | CUDA context and GPU libraries | about 0.9 GiB |
-| Each step thread's working memory | about 0.3 to 0.4 GiB for steps of up to 8 calls, 1.5 GiB for 32 |
+| Each step thread's working memory | about 0.3 to 0.5 GiB for steps of up to 8 calls, 1.5 GiB for 32 |
 | Each call slot | about 0.55 GiB (550 MiB) |
 
 The smallest start, with one call slot and one step thread, holds 9.7 GiB (9,904 MiB). The defaults, 8 calls in
@@ -304,7 +306,7 @@ then hold at most that many calls; the startup line gives the size.
 At startup the server prints what it holds, for example:
 
 ```
-surogate-turns: holds 12568 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of 2000 chunks, 1 step threads of up to 5 calls (about 252 MiB of working memory, with CUDA graphs); ...
+surogate-turns: holds 12568 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of 2000 chunks, 1 step threads of up to 5 calls (about 336 MiB of working memory, with CUDA graphs); ...
 ```
 
 The server measures its own usage through NVML, as the LLM server does. Inside a container that hides host
@@ -402,7 +404,7 @@ call in steps of its own, and keeps it bit-exact.
 [CUDA graphs](#cuda-graphs) don't change these results: a replayed step computes the same operations on the same
 data as the step without graphs, and the tests require the same outputs from both, bit for bit, for steps of 1 to
 32 calls, and the same contexts after them. A call that starts from the server's shared preroll state holds the
-same state, bit for bit, as one that ran its own preroll.
+same state, bit for bit, as one that ran its own preroll in steps of its own.
 
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its

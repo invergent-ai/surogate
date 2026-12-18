@@ -14,6 +14,7 @@
 // working memory instead of holding their own copy of it.
 #include "graphs.h"
 
+#include <ATen/DeviceAccelerator.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -113,20 +114,29 @@ StepGraphs::StepGraphs(const Model& model, const LmPool& pool, int max_batch)
                                                       c.audio_pad, c.audio_pad, c.audio_end, c.idle};
     std::vector<LmState> warm;
     for (int r = 0; r < max_batch; ++r) warm.push_back(pool_state(pool, pool.shared_rows ? 0 : r));
-    // Largest first: the smaller sizes' captures reuse the memory the larger ones freed.
-    for (int64_t batch = max_batch; batch >= 1; --batch) {
-        std::vector<StepInput> inputs;
-        std::vector<LmState*> states;
+    const auto step = [&](int64_t batch, std::vector<StepInput>& inputs, std::vector<LmState*>& states) {
+        inputs.clear();
+        states.clear();
         for (int64_t r = 0; r < batch; ++r) {
             warm[std::size_t(r)].length = kTokensPerChunk;
             inputs.push_back(StepInput{window, ids, &warm[std::size_t(r)]});
             states.push_back(&warm[std::size_t(r)]);
         }
+    };
+    std::vector<StepInput> inputs;
+    std::vector<LmState*> states;
+    // Every size once without graphs, largest first: every kernel loaded and every library
+    // workspace made before the captures, and the hand-off buffers made in the eager layouts.
+    for (int64_t batch = max_batch; batch >= 1; --batch) {
+        step(batch, inputs, states);
         (void)g.upload(inputs, true);
-        // Once without graphs: every kernel loaded and every library workspace made before the
-        // capture, and the hand-off buffers made in the eager layouts.
         pass(batch, states, false);
-        for (LmState* s : states) s->length = kTokensPerChunk;
+    }
+    // Their cached memory goes now: while a capture runs, the allocator cannot release it.
+    at::accelerator::emptyCache();
+    // Largest first: the smaller sizes' captures reuse the memory the larger ones freed.
+    for (int64_t batch = max_batch; batch >= 1; --batch) {
+        step(batch, inputs, states);
         pass(batch, states, true);
         // Once replayed (a graph's first launch uploads it).
         (void)run(inputs);

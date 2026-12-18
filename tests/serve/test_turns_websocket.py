@@ -376,9 +376,11 @@ def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
     return differed + [(name, chain, k) for k in sorted(explained)], ties, moved
 
 
-def test_calls_share_steps(tmp_path):
-    """Calls streamed at once share model steps (--max-batch 8): each keeps its golden tokens and events
-    except at near-ties, and the server's steps held several calls."""
+@pytest.mark.parametrize("step_threads", [1, 2])
+def test_calls_share_steps(tmp_path, step_threads):
+    """Calls streamed at once share model steps (--max-batch 8), on one step thread or two, each with its
+    own CUDA graphs: each call keeps its golden tokens and events except at near-ties, and the server's
+    steps held several calls."""
     model, golden, _ = _paths()
     manifest = json.loads((golden / "manifest.json").read_text())
     calls = []
@@ -390,7 +392,7 @@ def test_calls_share_steps(tmp_path):
             rows = [json.loads(line) for line in
                     (golden / "sdpa" / f"{name}__{chain}" / "rows.jsonl").read_text().splitlines()]
             calls.append((name, input_, pcm, chain, rows))
-    server = Server(tmp_path, "--max-num-seqs", "8", "--max-batch", "8", "--step-threads", "1")
+    server = Server(tmp_path, "--max-num-seqs", "8", "--max-batch", "8", "--step-threads", str(step_threads))
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             theta = _theta(model)
@@ -405,7 +407,8 @@ def test_calls_share_steps(tmp_path):
                                  metrics).group(1))
     finally:
         server.stop()
-    print(f"{len(calls)} calls; steps held up to {most} calls, {in_steps / steps:.2f} on average; "
+    print(f"{len(calls)} calls on {step_threads} step threads; steps held up to {most} calls, "
+          f"{in_steps / steps:.2f} on average; "
           f"near-tie chunks that differed: {differed}; {ties} threshold near-ties, {moved} events moved")
     assert most > 1 and in_steps > steps
 

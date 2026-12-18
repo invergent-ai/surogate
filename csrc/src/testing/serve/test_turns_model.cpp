@@ -22,7 +22,8 @@
 //                          their chunks run in shared steps: the end-to-end gate per call; the
 //                          logit and probability differences from the golden data are logged
 //   preroll start          a call started from the shared preroll state: its slot state and its
-//                          first 50 chunks equal the call that ran its preroll, bit for bit
+//                          first 50 chunks equal the call that ran its preroll, bit for bit; with
+//                          another preroll length or initial state, the start is not used
 //   CUDA graphs            replay equals the eager step bit for bit (outputs and contexts) at
 //                          every batch size 1..32; the calls-sharing-steps runs and the long
 //                          context again with graphs: the same gates, and outputs equal eager.
@@ -596,8 +597,8 @@ void preroll_start_check(const Model& model, const GoldenCall& g) {
         gate(false, "preroll start " + g.label + ": no start state of " + std::to_string(preroll - 1) + " chunks");
         return;
     }
-    LmPool pool = model.lm().new_pool(3, hard * kTokensPerChunk);
-    LmState alone_state = pool_state(pool, 0), started_state = pool_state(pool, 1), other_state = pool_state(pool, 2);
+    LmPool pool = model.lm().new_pool(4, hard * kTokensPerChunk);
+    LmState alone_state = pool_state(pool, 0), started_state = pool_state(pool, 1);
     for (auto* group : {&started_state.conv, &started_state.rec, &started_state.k, &started_state.v})
         for (at::Tensor& t : *group) t.fill_(1.5);
     Session alone(model, settings, alone_state), started(model, settings, started_state, start.get());
@@ -625,22 +626,48 @@ void preroll_start_check(const Model& model, const GoldenCall& g) {
     int differ = 0;
     for (std::size_t k = 0; k < std::min(a.size(), b.size()); ++k) differ += !same_output(a[k], b[k]);
     const bool same_after = same_state(alone_state, started_state, alone_state.length);
-    // Another preroll length: the start does not fit, so the session runs all its preroll chunks.
+    // Settings the start does not fit (another preroll length, another initial state): a session
+    // given the start runs its own preroll, as one given none does. The two give the same outputs
+    // and states over the call's first chunks; a wrongly used start would not.
+    constexpr std::size_t kOwnChunks = 10;
+    const auto computes_own = [&](const SessionSettings& other) {
+        LmState with_state = pool_state(pool, 2), without_state = pool_state(pool, 3);
+        for (auto* group : {&with_state.conv, &with_state.rec, &with_state.k, &with_state.v})
+            for (at::Tensor& t : *group) t.fill_(1.5);
+        Session with(model, other, with_state, start.get()), without(model, other, without_state);
+        std::vector<ChunkOutput> x, y;
+        std::size_t at = 0;
+        for (int64_t chunk = 0; y.size() < kOwnChunks && at < g.pcm.size(); ++chunk) {
+            const std::size_t end = std::min<std::size_t>(g.pcm.size(), std::size_t(chunk_available_at_samples(chunk)));
+            for (Session* s : {&with, &without}) s->append_pcm16(g.pcm.data() + at, end - at);
+            at = end;
+            while (with.due())
+                if (auto r = with.step()) x.push_back(*r);
+            while (without.due())
+                if (auto r = without.step()) y.push_back(*r);
+        }
+        bool same = y.size() >= kOwnChunks && x.size() == y.size() && with.preroll_tokens() == without.preroll_tokens() &&
+                    same_state(with_state, without_state, without_state.length);
+        for (std::size_t k = 0; same && k < x.size(); ++k) same = same_output(x[k], y[k]);
+        return same;
+    };
     bool fallback = true;
     if (preroll + 1 < hard) {
         SessionSettings longer = settings;
         longer.preroll_chunks = int(preroll + 1);
-        Session other(model, longer, other_state, start.get());
-        while (other.due()) (void)other.step();
-        fallback = other.engine_chunk() == preroll && other.preroll_tokens().size() == std::size_t(preroll);
+        fallback = computes_own(longer);
     }
+    SessionSettings other_start = settings;
+    other_start.chain.initial_state = settings.chain.initial_state == kSilent ? kSpeak : kSilent;
+    fallback = fallback && computes_own(other_start);
     gate(same_start && b.size() >= kCompared && a.size() == b.size() && differ == 0 && same_after && fallback,
          "preroll start " + g.label + ": " + std::to_string(start->chunks) + " of " + std::to_string(preroll) +
              " preroll chunks from the start state; slot state " + (same_start ? "equal" : "DIFFERS") +
              " (GDN states, K/V of " + std::to_string(tokens) + " tokens); first " + std::to_string(b.size()) +
              " chunks: " + std::to_string(differ) + " differ, states after them " +
-             (same_after ? "equal" : "DIFFER") + "; another preroll length " +
-             (fallback ? "computes its own" : "USED THE START"));
+             (same_after ? "equal" : "DIFFER") + "; another preroll length and another initial state " +
+             (fallback ? "compute their own (" + std::to_string(kOwnChunks) + " chunks equal to a call without the start)"
+                       : "DIFFER from a call without the start"));
 }
 
 // Reported, not gated: the device memory that steps of up to N calls keep on one stream, as the
