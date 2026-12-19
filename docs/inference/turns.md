@@ -69,7 +69,7 @@ into the caller's audio.
 | `--served-model-name NAME` | model argument | Model ID that `/v1/models` lists and `ready` messages carry |
 | `--api-key KEY` | none | Require `Authorization: Bearer KEY` on every endpoint |
 | `--api-key-file PATH` | none | Read the key from a file, which keeps it off the process's command line |
-| `--max-num-seqs N\|auto` | 8 | Concurrent calls, 1 to 1024. `auto` admits as many as the K/V blocks that fit hold, with a margin; see [Context memory](#context-memory) |
+| `--max-num-seqs N\|auto` | 8 | Concurrent calls, 1 to 1024. `auto` admits as many as the K/V blocks that fit hold, with a margin: a memory bound, not a latency bound; see [Context memory](#context-memory) and [Calls a card serves](#calls-a-card-serves) |
 | `--kv-cache-dtype auto\|fp8\|bf16` | `auto` (`bf16`) | Storage of the attention keys and values: BF16, or e4m3 with a power-of-two scale per token and head; see [Context memory](#context-memory). `fp8_e4m3` is the same as `fp8` |
 | `--kv-blocks N` | see [Context memory](#context-memory) | K/V blocks of 64 chunks that the calls share |
 | `--gpu-memory-limit-mib N` | whole card | Cap everything the server holds on its GPU; see [Placement](#placement) |
@@ -255,8 +255,8 @@ without waiting. For that call, turn detection ends; a new call starts with an e
 admits it.
 
 The pool holds every block that fits beside the calls' state, the steps' working memory and the 1024 MiB margin,
-up to the blocks of every call at the hard reset: no call could use more. With a number of calls and room for
-those, no call is closed for memory. `--kv-blocks N` sets the pool to N blocks.
+up to the blocks of every call at the hard reset: no call could use more. With a fixed `--max-num-seqs` whose whole
+contexts fit the pool, no call is closed for memory. `--kv-blocks N` sets the pool to N blocks.
 
 `auto` admits as many calls as the pool holds at their expected ages, with a margin. A call whose age is equally
 likely anywhere from 0 to the hard reset, 2,000 chunks, holds 16.1 blocks on average, with a standard deviation
@@ -265,6 +265,7 @@ admits the largest n for which the pool holds 16.1 × n + 4 × 9.0 × √n block
 calls if they take fewer (as for a few calls), and at least one block a call.
 In simulations of calls that open and close continuously at such ages, 50 to 150 calls, the most blocks held over
 a whole 2,000-chunk cycle exceeded the average by 3.4 standard deviations in 1 % of 600 runs, and by 4.3 at most.
+So under `auto`, a call is still closed with 4429 in the rare cycles whose peak passes 4 standard deviations.
 Calls that end or reset before the hard reset hold fewer blocks. With another `--hard-reset-chunks`, the average
 and the deviation are those of its ages.
 
@@ -277,9 +278,12 @@ first quiet pause after 906 chunks (15 blocks), so only calls without such a pau
 When a number of calls gets fewer blocks than this rule asks for them, as with a tight `--kv-blocks` or a large
 `--max-num-seqs` on a small card, the server starts and prints a warning with the blocks the rule asks for.
 
-On an RTX 5090 of its own, `auto` admits 53 calls with BF16 storage (1,120 blocks, 17.5 GiB) and 98 with FP8
-(1,940 blocks); before the blocks, each call held its whole context from startup, and 37 calls fitted. There, the
-GPU's compute limits the calls before memory does; see [Churn soak](#churn-soak).
+`auto` is a memory bound: it admits as many calls as the card's memory holds, whatever the latency at which the
+GPU then serves them. On an RTX 5090 of its own, it admits 53 calls with BF16 storage (1,120 blocks, 17.5 GiB),
+which the GPU serves at a 99th percentile of 64 ms in the [churn soak](#churn-soak), and 98 with FP8 (1,940
+blocks), more than the GPU serves within 100 ms: 64 calls with FP8 had 126 ms. For a latency bound, set
+`--max-num-seqs` to the number of calls the card serves at that latency; see
+[Calls a card serves](#calls-a-card-serves).
 
 ### CUDA graphs
 
@@ -314,7 +318,8 @@ reports it, while all the calls stream. One step thread, the default:
 These calls lasted 20 seconds, so their context stayed short. Over whole 11-minute calls, whose context grows to
 the 16,000 tokens of the hard reset, 32 calls had a 99th percentile of 45 ms (median 32 ms, largest
 58 ms), with the GPU 96 % busy; without CUDA graphs, 64 ms (median 44 ms, largest 103 ms) with the GPU 79 %
-busy. So one RTX 5090 serves 32 calls. With graphs the GPU is busier at the same load: each step takes less
+busy. So one RTX 5090 serves 32 calls well within 100 ms; for how many more, see
+[Calls a card serves](#calls-a-card-serves). With graphs the GPU is busier at the same load: each step takes less
 time, so steps run fewer calls each (2.2 on average over the whole calls, against 3.0 without graphs), and more
 of them. Each step thread keeps a CPU core busy while the server is loaded.
 
@@ -322,8 +327,8 @@ of them. Each step thread keeps a CPU core busy while the server is loaded.
 
 In calls with pauses, a context resets at its first quiet pause after 906 chunks (the default
 `--soft-reset-chunks`), well before the hard reset. A churn soak, as in the model's technical report, keeps calls
-at every age up to the hard reset. Each call starts at an age drawn
-evenly from 0 to 1,990 chunks, and a new call replaces it when it reaches 1,990 chunks. The server runs with
+at every age up to the hard reset. Each call starts at an age drawn evenly from 0 to 1,990 chunks, and a new call
+replaces it when it reaches 1,990 chunks. The server runs with
 `--soft-reset-chunks 1999`, so that each call's context holds its whole age. See
 [Measure a server](#measure-a-server).
 
@@ -331,25 +336,42 @@ Measured over 10 minutes on an RTX 5090 of its own, with 6 CPU cores and the oth
 
 | Calls | Storage | Median | 95th percentile | 99th percentile | Largest | GPU busy | Closed (4429) |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 32 | BF16 | 40 ms | 51 ms | 53 ms | 62 ms | 93 % | 0 |
-| 40 | BF16 | 41 ms | 55 ms | 60 ms | 64 ms | 88 % | 0 |
-| 48 | BF16 | 50 ms | 86 ms | 94 ms | 113 ms | 92 % | 0 |
-| 56 | BF16 | 55 ms | 129 ms | 133 ms | 142 ms | 92 % | 1 |
-| 32 | FP8 | 47 ms | 84 ms | 88 ms | 92 ms | 89 % | 0 |
-| 40 | FP8 | 51 ms | 75 ms | 79 ms | 86 ms | 91 % | 0 |
-| 48 | FP8 | 67 ms | 121 ms | 127 ms | 133 ms | 87 % | 0 |
+| 40 | BF16 | 38 ms | 51 ms | 55 ms | 62 ms | 97 % | 0 |
+| 44 | BF16 | 40 ms | 56 ms | 60 ms | 65 ms | 94 % | 0 |
+| 48 | BF16 | 39 ms | 53 ms | 57 ms | 68 ms | 97 % | 0 |
+| 53 (`auto`) | BF16 | 43 ms | 59 ms | 64 ms | 75 ms | 97 % | 0 |
+| 56 | BF16 | 48 ms | 74 ms | 81 ms | 94 ms | 96 % | 2 |
+| 48 | FP8 | 45 ms | 62 ms | 68 ms | 81 ms | 96 % | 0 |
+| 64 | FP8 | 63 ms | 105 ms | 126 ms | 157 ms | 96 % | 0 |
 
-So an RTX 5090 of its own serves 40 calls in this soak with a 99th percentile of 60 ms, and 48 at the edge of
-100 ms: another run at 48 calls had a 99th percentile of 109 ms.
+In every run the calls streamed the whole time (`chunks_streamed_share` 1.0), and each new call had its `ready`
+message within 0.13 s. A second run at 48 calls with BF16 had a 99th percentile of 59 ms.
 
-The GPU's compute limits the calls before memory does: with BF16 storage, the pool would hold the 53 calls that
-`auto` admits. At 56 calls, beyond what `auto` admits, one call was closed with code 4429 in the 10 minutes
-(0.11 a call-hour), and the other calls went on. Give `--max-num-seqs` the number of calls the card serves at the
-latency you need.
+With BF16 storage, memory limits the calls before the GPU's compute does: the GPU serves the 53 calls that `auto`
+admits at 64 ms. At 56 calls, beyond what `auto` admits, two calls were closed with code 4429 in the 10 minutes
+(0.21 a call-hour), and the other calls went on. With FP8 storage, compute limits the calls first: a step takes
+longer (29.4 ms on average at 48 calls, against 25.3 ms with BF16), and the 99th percentile passes 100 ms
+between 48 and 64 calls.
 
 On an RTX 5090 shared with the speech servers, with synthesis kept busy (see
 [A GPU shared with speech recognition and synthesis](#a-gpu-shared-with-speech-recognition-and-synthesis)), the
-same soak at 16, 24 and 32 calls had 99th percentiles of 69, 69 and 85 ms, with no call closed.
+same soak at 32 and 36 calls had 99th percentiles of 67 and 72 ms, with no call closed.
+
+### Calls a card serves
+
+`--max-num-seqs auto` sets the calls by memory: as many as the card's memory holds. How many calls the GPU serves
+at a given latency depends on the card, the K/V storage and what else runs on the card. The
+[churn soak](#churn-soak) measured:
+
+| Card | Storage | `auto` admits (memory bound) | 99th percentile by calls | Calls at a 99th percentile under 100 ms |
+|---|---|---:|---|---|
+| RTX 5090 of its own | BF16 | 53 | 40: 55 ms, 48: 57 ms, 53: 64 ms, 56: 81 ms | 53, all that `auto` admits |
+| RTX 5090 of its own | FP8 | 98 | 48: 68 ms, 64: 126 ms | 48 (56 not measured) |
+| RTX 5090 with the speech servers, synthesis busy | BF16 | 36 | 32: 67 ms, 36: 72 ms | 36, all that `auto` admits |
+
+Where the last column is below what `auto` admits, set `--max-num-seqs` to it for a latency bound, or measure the
+card in its own setting with `surogate-turns-bench --soak` (see [Measure a server](#measure-a-server)). The server
+then refuses the next call with HTTP 429 instead of falling behind.
 
 ### Measure a server
 
@@ -374,15 +396,31 @@ its place at age 0, so the ages stay spread evenly while calls keep opening and 
 reached its starting age, the tool measures for MINUTES and prints a JSON line: the latency percentiles
 (`p50_ms`, `p95_ms`, `p99_ms`, `max_ms`), the calls the server closed with code 4429 in that time
 (`closed_4429`, and `closed_4429_per_call_hour`), the GPU's busy share and the steps. A new call replaces each
-closed one. Three fields check the load itself: the share of the chunks that the calls should have sent in the time
-that were answered (`chunks_streamed_share`), the seconds each call spent between one call's end and the next
-call's start (`gap_s_per_call`), and the most a piece of audio was sent after its time (`late_max_ms`). Run the server with a `--soft-reset-chunks` above `--cap-chunks`, so that a call's context holds its
-whole age:
+closed one. More fields check the load itself, over the same time:
+
+- `chunks_streamed_share`: the chunks answered, as a share of those the calls would send if each streamed the
+  whole time;
+- `audio_sent_share` and `audio_received_share`: the audio the tool sent and the audio the server counted
+  (`surogate_audio_seconds_total`), as shares of the same;
+- `unanswered`: chunks sent and never answered;
+- `gap_s_per_call` and `gap_s_max`: the seconds a call's place in the tool stayed empty between one call's end and
+  the next call's start, summed and divided by the calls, and the longest;
+- `late_max_ms`: the most a piece of audio was sent after its time; `send_ms_max`: the longest a send took (a
+  server that does not read its sockets holds the sends); `close_s_max`: the longest from a call's close to the
+  server's;
+- for the calls that replace others, the longest times from the previous call's end to the new connection
+  (`reopen_s_max`), from there to the WebSocket upgrade (`connect_s_max`), and from the upgrade to the `ready`
+  message (`ready_s_max`).
+
+A soak whose calls stream less than the whole time (`chunks_streamed_share` below 1) loads the server less than
+its number of calls says, and its latencies read low.
+
+Run the server with a `--soft-reset-chunks` above `--cap-chunks`, so that a call's context holds its whole age:
 
 ```bash
-surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 64 --soft-reset-chunks 1999 ...
+surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 40 --soft-reset-chunks 1999 ...
 csrc/build-turns/surogate-turns-bench 127.0.0.1:9000 --audio call.s16 --api-key-file KEY_FILE --soak 10 \
-  --calls 64 --gpu 0
+  --calls 40 --gpu 0
 ```
 
 ## Placement
@@ -433,14 +471,15 @@ compete with the other servers' work, so turn detection serves fewer calls there
 ### A GPU of its own
 
 ```bash
-surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 40
+surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs auto
 ```
 
-On an RTX 5090, `auto` admits 53 calls with BF16 storage. The card serves 40 calls at a 99th percentile of 60 ms
-in the [churn soak](#churn-soak), and 48 at about 100 ms. Give `--max-num-seqs` the number of calls the card serves
-at the latency you need, so the server refuses the next call with HTTP 429 instead of falling behind. With 40
-calls and no limit, the pool takes the 1,160 blocks that fit (40 whole contexts would need 1,280), and the server
-holds 30.3 GiB.
+On an RTX 5090, `auto` admits 53 calls with BF16 storage, and the card serves them at a 99th percentile of 64 ms
+in the [churn soak](#churn-soak). The server holds 30.3 GiB, 1,120 K/V blocks among them. With
+`--kv-cache-dtype fp8`, `auto` admits 98 calls, more than the GPU serves within 100 ms; there, give
+`--max-num-seqs` the number of calls the card serves at the latency you need (see
+[Calls a card serves](#calls-a-card-serves)), so the server refuses the next call with HTTP 429 instead of falling
+behind.
 
 ### A GPU shared with speech recognition and synthesis
 
@@ -453,9 +492,11 @@ Measured on one RTX 5090 with the Romanian speech recognition server (about 1 Gi
 other flags at their defaults, then held 24.6 GiB and admitted 36 calls (804 K/V blocks; 68 with
 `--kv-cache-dtype fp8`), and 1.0 GiB of the device stayed free: the 1 GiB margin. The speech servers and turn
 detection shared 6 CPU cores. Synthesis was kept busy with two requests at a time, so the GPU was 99 % busy. In the
-[churn soak](#churn-soak), 32 calls had a 99th percentile of 85 ms (median 47 ms, largest 126 ms), 24 calls 69 ms,
-and no call was closed; each synthesis request took 6.1 s on average. So a card shared with busy speech synthesis
-serves 32 calls at a 99th percentile under 100 ms, even with every context near the hard reset.
+[churn soak](#churn-soak), 32 calls had a 99th percentile of 67 ms (median 43 ms, largest 96 ms), and the 36
+calls that `auto` admits had 72 ms (median 45 ms, largest 106 ms), with no call closed. Each synthesis request
+took 9.3 s on average in these runs: synthesis shares the GPU, so it slows as turn detection's load grows. So a
+card shared with busy speech synthesis serves all the calls that `auto` admits at a 99th percentile under 100 ms,
+with contexts spread evenly up to the hard reset.
 
 ### A GPU shared with an LLM
 
@@ -471,10 +512,11 @@ On an RTX 5090, this limit gives turn detection 6 calls with BF16 storage, in st
 with `--kv-cache-dtype fp8`.
 
 The arithmetic for an RTX 5090: the card has 31.8 GiB (32,607 MiB), and about 0.5 GiB of it is reserved, so 31.3
-GiB can be shared. Turn detection needs a limit of at least 10.8 GiB: 9.8 GiB for one call and one step thread,
-plus the 1 GiB the limit keeps free. Each further call adds 49.5 MiB and the blocks `auto` counts for it, about
-0.3 to 0.5 GiB with BF16 storage, and each further step thread 0.3 to 1.5 GiB. That leaves an LLM at most 20.6 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
-weights take about 19 GiB or more therefore leaves no room for turn detection on a 32 GB card, and one with 22 GiB
+GiB can be shared. Turn detection needs a limit of at least 10.8 GiB: 9.8 GiB for one call with its whole context
+and one step thread, plus the 1 GiB the limit keeps free. Each further call adds 49.5 MiB and the blocks `auto`
+counts for it, about 0.3 to 0.5 GiB with BF16 storage, and each further step thread 0.3 to 1.5 GiB. That leaves an
+LLM at most 20.6 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose weights take
+about 19 GiB or more therefore leaves no room for turn detection on a 32 GB card, and one with 22 GiB
 of weights, such as a 35B mixture-of-experts model in NVFP4, does not fit beside it at all. Put such a model and
 turn detection on different cards.
 
@@ -543,7 +585,7 @@ decisions:
 | Calls | Chunks | Top token differs | Events, BF16 / FP8 | Moved one chunk | Changed at a near-tie | Changed otherwise |
 |---|---:|---:|---:|---:|---:|---:|
 | The golden calls, each in steps of its own | 1,500 | 0 | 92 / 92 | 1 | 0 | 0 |
-| 32 golden calls sharing steps | 3,000 | 1 (0.03 %) | 184 / 184 | 1 | 0 | 0 |
+| 32 golden calls sharing steps, starts staggered | 3,000 | 1 (0.03 %) | 184 / 184 | 1 | 0 | 0 |
 | 4 calls of 1,990 chunks, two to a step | 7,960 | 10 (0.13 %) | 484 / 483 | 4 | 2 | 1 |
 
 Every chunk whose top token differed was a logit near-tie. Over the golden calls and the long calls, 0.11 % of the
@@ -555,9 +597,10 @@ therefore stays the default.
 
 FP8 also makes each step slower today. Before its attention, a step copies each call's cached keys and values out
 of their blocks into one tensor, with either storage; with FP8 it also converts them back to BF16. In the churn
-soak with 32 calls on an RTX 5090, a step took 28.2 ms on average instead of 24.7 ms, and the 99th percentile was
-88 ms instead of 53 ms. On a card of its own, the GPU's compute runs out before BF16's
-memory does (see [Capacity](#capacity)), so FP8 adds no calls there. It holds twice the context in the same
-memory, which can help on a card that is short of memory.
+soak with 48 calls on an RTX 5090, a step took 29.4 ms on average instead of 25.3 ms, and the 99th percentile was
+68 ms instead of 57 ms. On a card of its own, BF16 serves the 53 calls its memory holds at 64 ms; FP8 holds 98,
+but its 99th percentile passes 100 ms between 48 and 64 calls, so today it adds few calls there, if any (see
+[Calls a card serves](#calls-a-card-serves)). It holds twice the context in the same memory, which helps on a card
+that is short of memory.
 
 See also: [Romanian speech recognition](speech.md), which streams audio over a WebSocket the same way.
