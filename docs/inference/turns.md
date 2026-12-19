@@ -269,8 +269,8 @@ Calls that end or reset before the hard reset hold fewer blocks. With another `-
 and the deviation are those of its ages.
 
 The rule assumes calls of independent ages. Calls that start together grow together: after a restart, or under
-`surogate-turns-bench --calls N` without `--soak`, their contexts reach the end of the pool at the same time, and
-calls are closed with 4429 until enough have ended or reset. With BF16 on an RTX 5090, 53 such calls share 1,120
+`surogate-turns-bench --calls N` without `--soak` if the calls last long enough, their contexts reach the end of the
+pool at the same time, and calls are closed with 4429 until enough have ended or reset. With BF16 on an RTX 5090, 53 such calls share 1,120
 blocks, 21 each: 1,344 chunks, or about 7 minutes. With the default `--soft-reset-chunks`, a context resets at its
 first quiet pause after 906 chunks (15 blocks), so only calls without such a pause by then reach that point.
 
@@ -554,8 +554,9 @@ above it with FP8, a threshold near-tie, but a move of more than one chunk is ou
 therefore stays the default.
 
 FP8 also makes each step slower today. Before its attention, a step copies each call's cached keys and values out
-of their blocks into one tensor, with either storage; with FP8 it also converts them back to BF16. In the churn soak with 32 calls on an RTX 5090, a step took 28.2 ms on average instead of 24.7 ms, and
-the 99th percentile was 88 ms instead of 53 ms. On a card of its own, the GPU's compute runs out before BF16's
+of their blocks into one tensor, with either storage; with FP8 it also converts them back to BF16. In the churn
+soak with 32 calls on an RTX 5090, a step took 28.2 ms on average instead of 24.7 ms, and the 99th percentile was
+88 ms instead of 53 ms. On a card of its own, the GPU's compute runs out before BF16's
 memory does (see [Capacity](#capacity)), so FP8 adds no calls there. It holds twice the context in the same
 memory, which can help on a card that is short of memory.
 

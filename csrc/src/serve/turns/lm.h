@@ -59,7 +59,8 @@ struct LmPool {
 };
 
 /// One call's context: views of its slot's rows in a pool, and the K/V blocks it holds. Moved, not
-/// copied: two copies would give back the same blocks.
+/// copied: two copies would give back the same blocks. Move-assign only to a state that holds no
+/// blocks: the blocks it holds would not go back to the pool.
 struct LmState {
     LmState() = default;
     LmState(LmState&&) = default;

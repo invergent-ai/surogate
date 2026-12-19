@@ -519,8 +519,8 @@ def test_context_reset_frees_blocks(tmp_path):
     """A call's context takes a second block after 64 chunks and gives it back when it resets (at a
     quiet pause after 70 chunks, at the latest at 80), keeping the first: after a reset the call
     holds one block. With two blocks, a 70-second call (over 200 chunks, several resets) runs to its
-    end. The audio goes in 2-second pieces, the next once the server has answered the last, so
-    that the blocks are counted while the server waits for audio."""
+    end. The audio goes in 2-second pieces, the next once the server has answered every chunk final
+    in the audio sent, so that the blocks are counted while the server waits for audio."""
     server = Server(tmp_path, "--max-num-seqs", "1", "--kv-blocks", "2", "--soft-reset-chunks", "70",
                     "--hard-reset-chunks", "80")
     pcm = _long_pcm(server, 70)
@@ -532,12 +532,11 @@ def test_context_reset_frees_blocks(tmp_path):
             chunks = []
             for at in range(0, len(pcm), 64000):
                 connection.send(pcm[at:at + 64000])
+                sent = min(len(pcm), at + 64000) // 2
+                final = (sent - FIRST_CHUNK_SAMPLES) // CHUNK_SAMPLES + 1 if sent >= FIRST_CHUNK_SAMPLES else 0
                 reset = False
-                while True:
-                    try:
-                        message = json.loads(connection.recv(timeout=1.0))
-                    except TimeoutError:
-                        break
+                while len(chunks) < final:
+                    message = json.loads(connection.recv(timeout=120))
                     assert message["type"] != "error", message
                     if message["type"] == "chunk":
                         chunks.append(message)

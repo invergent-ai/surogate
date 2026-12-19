@@ -1053,10 +1053,6 @@ void preroll_start_check(const Model& model, const GoldenCall& g) {
                        : "DIFFER from a call without the start"));
 }
 
-// Reported, not gated: the device memory that steps of up to N calls keep on one stream, as the
-// server's warm-up leaves it: continuing and fresh steps of N .. 1 calls, eagerly; and with CUDA
-// graphs, captured first, their eager pass's cache released, then the same steps through them
-// (whose eager work then takes the graphs' memory).
 // K/V block accounting of calls sharing a pool: two slots, three blocks, contexts of up to 80
 // chunks (the quiet reset from 72). A context takes its second block at its 65th chunk and gives it
 // back at its reset, keeping the first; a call whose context needs a block when none is free gets
@@ -1138,6 +1134,10 @@ void kv_block_accounting(const Model& model, const GoldenCall& g) {
     gate(all_back && graphs_back, "K/V blocks: every block free once the calls end and after a CUDA graph capture");
 }
 
+// Reported, not gated: the device memory that steps of up to N calls keep on one stream, as the
+// server's warm-up leaves it: continuing and fresh steps of N .. 1 calls, eagerly; and with CUDA
+// graphs, captured first, their eager pass's cache released, then the same steps through them
+// (whose eager work then takes the graphs' memory).
 void graph_memory(const Model& model) {
     const auto reserved = [&] {
         return int64_t(at::accelerator::getDeviceStats(model.device().index()).reserved_bytes[0].current);
