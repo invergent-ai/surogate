@@ -282,9 +282,8 @@ When a number of calls gets fewer blocks than this rule asks for them, as with a
 
 `auto` is a memory bound: it admits as many calls as the card's memory holds, whatever the latency at which the
 GPU then serves them. On an RTX 5090 of its own, it admits 53 calls with BF16 storage (1,120 blocks, 17.5 GiB),
-which the GPU serves at a 99th percentile of 54 ms in the [churn soak](#churn-soak), and 98 with FP8 (1,940
-blocks), which it served at 97 ms, with 25 calls closed for memory in a soak whose ages had bunched (see
-[Churn soak](#churn-soak)). For a latency bound, set
+which the GPU serves at a 99th percentile of 52 ms in the [churn soak](#churn-soak), and 98 with FP8 (1,940
+blocks), which it serves at 85 ms. For a latency bound, set
 `--max-num-seqs` to the number of calls the card serves at that latency; see
 [Calls a card serves](#calls-a-card-serves).
 
@@ -339,27 +338,31 @@ Measured over 10 minutes on an RTX 5090 of its own, with 6 CPU cores and the oth
 
 | Calls | Storage | Median | 95th percentile | 99th percentile | Largest | GPU busy | Closed (4429) |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 53 (`auto`) | BF16 | 38 ms | 50 ms | 54 ms | 63 ms | 97 % | 0 |
-| 53 | FP8 | 39 ms | 53 ms | 57 ms | 66 ms | 95 % | 0 |
-| 64 | FP8 | 39 ms | 51 ms | 55 ms | 89 ms | 96 % | 0 |
-| 80 | FP8 | 44 ms | 63 ms | 69 ms | 85 ms | 97 % | 0 |
-| 98 (`auto`) | FP8 | 56 ms | 84 ms | 97 ms | 127 ms | 97 % | 25 |
+| 53 (`auto`) | BF16 | 37 ms | 48 ms | 52 ms | 57 ms | 97 % | 0 |
+| 53 | FP8 | 37 ms | 48 ms | 52 ms | 61 ms | 97 % | 0 |
+| 98 (`auto`) | FP8 | 54 ms | 78 ms | 85 ms | 101 ms | 97 % | 0 |
 
-In every run the calls streamed the whole time (`chunks_streamed_share` 1.0), and every call that replaced
-another had its `ready` message within 0.1 s.
+The calls streamed the whole time (`chunks_streamed_share` 0.999: these runs began measuring as the calls went
+live, up to 0.64 s before each call's first live chunk; the soak now begins 0.7 s later), and every call that
+replaced another had its `ready` message within 0.1 s. A replacement call was refused with 429 at most twice in a
+run, while the call before it still held its slot, and tried again. At most, the calls held 985 of the 1,120 blocks with BF16 at 53
+calls and 1,702 of the 1,940 with FP8 at 98.
 
 With BF16 storage, memory limits the calls before the GPU's compute does: the GPU serves the 53 calls that `auto`
-admits at 54 ms. With FP8 storage, a step takes a little longer (24.9 ms on average at 53 calls, against 24.0 ms
-with BF16), and the 98 calls that `auto` admits were served at 97 ms; 25 of them were closed with code 4429 in the
-10 minutes (1.5 a call-hour), and the other calls went on. Those closures came from the soak's start rather than
-from `auto`'s margin: a call that had reached its starting age streamed on in real time while the others were still
-taking theirs (383 seconds for 98 calls), so the ages bunched, and the calls held up to all 1,940 blocks, where
-ages spread evenly hold about 1,580. Before the attention kernel of steps of several calls
-(see [Capacity](#capacity)), the 99th percentile was 64 ms with BF16 at 53 calls and 126 ms with FP8 at 64.
+admits at 52 ms. With FP8 storage, a step takes as long as with BF16 (23.8 ms on average at 53 calls, against
+23.7 ms), and the GPU serves the 98 calls that `auto` admits at 85 ms.
+
+Earlier soaks let each call stream in real time as soon as it had reached its starting age, while the others were
+still taking theirs (383 seconds for 98 calls). The ages bunched, and the calls held more blocks than
+evenly spread ages do, up to all 1,940 with FP8 at 98 calls, where two runs closed 25 and 18 calls with 4429 in the
+10 minutes. With that start and the attention kernel of steps of several calls (see [Capacity](#capacity)), the
+99th percentile was 54 ms with BF16 at 53 calls, and with FP8 55 ms at 64 calls, 69 ms at 80, and 81 and 97 ms at
+98 in the two runs. Before the attention kernel, with that start, BF16 had 64 ms at 53 calls and FP8 126 ms at 64.
 
 On an RTX 5090 shared with the speech servers, with synthesis kept busy (see
 [A GPU shared with speech recognition and synthesis](#a-gpu-shared-with-speech-recognition-and-synthesis)), the
-same soak at 32 and 36 calls had 99th percentiles of 67 and 72 ms, with no call closed.
+soak with the earlier start, before the attention kernel, had 99th percentiles of 67 and 72 ms at 32 and 36 calls,
+with no call closed.
 
 ### Calls a card serves
 
@@ -369,12 +372,13 @@ at a given latency depends on the card, the K/V storage and what else runs on th
 
 | Card | Storage | `auto` admits (memory bound) | Calls: 99th percentile | Calls at a 99th percentile under 100 ms |
 |---|---|---:|---|---|
-| RTX 5090 of its own | BF16 | 53 | 53: 54 ms | 53, all that `auto` admits |
-| RTX 5090 of its own | FP8 | 98 | 53: 57 ms, 64: 55 ms, 80: 69 ms, 98: 97 ms | 98, all that `auto` admits, but 25 calls were closed with 4429 in the 10 minutes at 98 |
-| RTX 5090 with the speech servers, synthesis busy, before the attention kernel | BF16 | 36 | 32: 67 ms, 36: 72 ms | 36, all that `auto` admits |
+| RTX 5090 of its own | BF16 | 53 | 53: 52 ms | 53, all that `auto` admits |
+| RTX 5090 of its own | FP8 | 98 | 53: 52 ms, 98: 85 ms | 98, all that `auto` admits |
+| RTX 5090 with the speech servers, synthesis busy, before the attention kernel and the soak's even start | BF16 | 36 | 32: 67 ms, 36: 72 ms | 36, all that `auto` admits |
 
 On the card of its own, the attention kernel of steps of several calls (see [Capacity](#capacity)) lowered the 99th
-percentile from 64 to 54 ms with BF16 at 53 calls, and from 126 to 55 ms with FP8 at 64 calls.
+percentile from 64 ms with BF16 at 53 calls and 126 ms with FP8 at 64 calls, measured with the soak's earlier
+start, to 54 and 55 ms with that start; see [Churn soak](#churn-soak).
 
 Where the last column is below what `auto` admits, set `--max-num-seqs` to it for a latency bound, or measure the
 card in its own setting with `surogate-turns-bench --soak` (see [Measure a server](#measure-a-server)). The server
@@ -397,8 +401,9 @@ from the server's metrics, the steps it ran (`steps`, `calls_per_step`, `step_ms
 has run since the server started (`calls_per_step_max`).
 
 `--soak MINUTES` runs a churn soak instead, like the one in the model's technical report. Each call starts at an
-age drawn evenly from 0 to `--cap-chunks` (1,990 by default): it sends that much audio at once, waits for its
-answers, and then streams in real time. A call that reaches `--cap-chunks` chunks closes, and a new call opens in
+age drawn evenly from 0 to `--cap-chunks` (1,990 by default): it sends that much audio at once and waits for its
+answers. It stays at that age until every call has reached its own, and then streams in real time, from a random
+point of a chunk. A call that reaches `--cap-chunks` chunks closes, and a new call opens in
 its place at age 0, so the ages stay spread evenly while calls keep opening and closing. Once every call has
 reached its starting age, the tool measures for MINUTES and prints a JSON line: the latency percentiles
 (`p50_ms`, `p95_ms`, `p99_ms`, `max_ms`), the calls the server closed with code 4429 in that time
@@ -481,10 +486,9 @@ compete with the other servers' work, so turn detection serves fewer calls there
 surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs auto
 ```
 
-On an RTX 5090, `auto` admits 53 calls with BF16 storage, and the card serves them at a 99th percentile of 54 ms
+On an RTX 5090, `auto` admits 53 calls with BF16 storage, and the card serves them at a 99th percentile of 52 ms
 in the [churn soak](#churn-soak). The server holds 30.3 GiB, 1,120 K/V blocks among them. With
-`--kv-cache-dtype fp8`, `auto` admits 98 calls, which the card served at 97 ms (see [Churn soak](#churn-soak) for
-the calls closed in that soak); for a tighter bound, give
+`--kv-cache-dtype fp8`, `auto` admits 98 calls, which the card serves at 85 ms; for a tighter bound, give
 `--max-num-seqs` the number of calls the card serves at the latency you need (see
 [Calls a card serves](#calls-a-card-serves)), so the server refuses the next call with HTTP 429 instead of falling
 behind.
@@ -503,8 +507,9 @@ detection shared 6 CPU cores. Synthesis was kept busy with two requests at a tim
 [churn soak](#churn-soak), 32 calls had a 99th percentile of 67 ms (median 43 ms, largest 96 ms), and the 36
 calls that `auto` admits had 72 ms (median 45 ms, largest 106 ms), with no call closed. Each synthesis request
 took 9.3 s on average in these runs, against 6.1 s in the runs before the step-job fix of December 19, whose calls streamed only part of the time. So a
-card shared with busy speech synthesis serves all the calls that `auto` admits at a 99th percentile under 100 ms,
-with contexts spread evenly up to the hard reset.
+card shared with busy speech synthesis serves all the calls that `auto` admits at a 99th percentile under 100 ms.
+These runs came before the attention kernel of steps of several calls, and with the soak's earlier start, whose
+ages bunched above an even spread (see [Churn soak](#churn-soak)).
 
 ### A GPU shared with an LLM
 
@@ -632,9 +637,9 @@ threshold; with FP8 it was 0.0001 above it there, so the model's own end of turn
 in the same silence.
 
 BF16 stays the default. The attention kernel of steps of several calls reads the e4m3 blocks in place and converts
-them to BF16 as it goes, which makes an FP8 step a little slower than a BF16 one: in the churn soak with 53 calls
-on an RTX 5090, a step took 24.9 ms on average instead of 24.0 ms, and the 99th percentile was 56.5 ms instead of
-54.3 ms. FP8 holds 98 calls on that card, where BF16 holds 53, and served them at a 99th percentile of 97 ms (see
+them to BF16 as it goes, and an FP8 step takes about as long as a BF16 one: in the churn soak with 53 calls on an
+RTX 5090, 23.8 ms on average against 23.7 ms, with 99th percentiles of 51.8 and 52.1 ms. FP8 holds 98 calls on
+that card, where BF16 holds 53, and the GPU serves them at a 99th percentile of 85 ms (see
 [Calls a card serves](#calls-a-card-serves)). It holds twice the context in the same memory, which also helps on a
 card that is short of memory.
 
