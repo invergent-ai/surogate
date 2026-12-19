@@ -143,6 +143,8 @@ if(SUROGATE_SERVE_TESTS)
     # The paged attention kernel against the matrix products it replaces. Needs a CUDA GPU.
     add_executable(test_turns_attention EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_attention.cpp)
     target_link_libraries(test_turns_attention PRIVATE sinfer_turns)
+    # It calls nothing of libtorch_cuda itself, which registers PyTorch's CUDA backend when loaded.
+    target_link_options(test_turns_attention PRIVATE "LINKER:--no-as-needed")
     target_include_directories(test_turns_attention PRIVATE ${SUROGATE_TURNS_CUDA_INCLUDE})
     set_target_properties(test_turns_attention PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
         INSTALL_RPATH "$ORIGIN/../../../torch/lib")
