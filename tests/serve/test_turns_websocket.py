@@ -293,23 +293,30 @@ NAMES = ["<|background_user_silent|>", "<|background_user_speak|>", "<|backgroun
 EVENTS = NAMES[3:]
 
 
-def _theta(model: Path) -> float:
-    """The model's event threshold, as the server reads it from config.json."""
-    config = json.loads((model / "config.json").read_text())
-    return config["turn_detection"].get("decode_defaults", {}).get("theta", 0.6)
+VOICE = {NAMES[1], NAMES[3], NAMES[4], NAMES[6]}
+
+
+def _decode(model: Path) -> dict:
+    """The model's decode settings that the near-tie classes read, as the server reads them from
+    config.json: the event threshold and the state machine's timers."""
+    config = json.loads((model / "config.json").read_text())["turn_detection"].get("decode_defaults", {})
+    defaults = {"theta": 0.6, "k_confirm": 2, "max_silent_chunks": 6, "confirm_extra_chunks": 1}
+    return {key: config.get(key, value) for key, value in defaults.items()}
 
 
 # Near-tie classes of a call that shares its steps, as the engine's C++ test defines them
 # (test_turns_model.cpp): logit near-ties, where the golden top-2 logit gap is <= 0.25 and the chunk
-# may differ in any token; and threshold near-ties, where the score of an event class is within
+# may differ in any token; threshold near-ties, where the score of an event class is within
 # THRESHOLD_TIE of its threshold, the raw tokens stay unchanged and that event may move by exactly
-# one chunk. THRESHOLD_TIE is the largest probability difference from the call run alone measured in
-# shared steps. Every other chunk is exact; no event is added or lost. What differs from the C++
+# one chunk; and turn ends within the same silent run (_same_silent_run). THRESHOLD_TIE is
+# kThresholdTie, the largest measured drift of an event class's score from the reference's in any
+# configuration but BF16 alone (0.0637, BF16 in steps of one against steps of two, 2026-12-19, rounded
+# up; see test_turns_model.cpp). Every other chunk is exact; no event is added or lost. What differs from the C++
 # test is what the WebSocket shows: the steps depend on timing, so the logit near-ties are found in
 # the golden data rather than listed; the chunk messages carry no aggregated token and no rule
 # fields, so a moved event's class is the golden aggregated token where the golden data fires it,
 # and the chunk after a logit near-tie, which may differ only in rule fields, looks exact here.
-LOGIT_TIE, THRESHOLD_TIE = 0.25, 0.0541
+LOGIT_TIE, THRESHOLD_TIE = 0.25, 0.0638
 
 
 def _logit_tie(rows, k):
@@ -333,11 +340,97 @@ def _score_margin(rows, k, theta, eager):
     return min(_event_margin(rows, k, event, theta, eager) for event in EVENTS)
 
 
-def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
+def _same_silent_run(rows, ref_at, run_at, theta, eager, decode):
+    """The "same silent run" near-tie class, by the rule of test_turns_model.cpp's same_silent_run.
+    The decode chain ends a turn with the model's own end or with the state machine's timer (the
+    silence timeout, or the confirmation of a pending eager end); when the model's end score is within
+    THRESHOLD_TIE of its threshold inside a silent run that the timer ends, either may end the turn.
+    Decided from the golden rows for a golden end at ref_at and a run's end at run_at: the golden data
+    ends the turn later with its timer and the run earlier, or earlier with the model's end and the
+    run later; the golden end score at lo is within THRESHOLD_TIE; no golden voice from lo to hi and
+    no context reset before hi; hi - lo at most max_silent_chunks - 1, or k_confirm +
+    confirm_extra_chunks - 1 with an eager end pending at lo. The caller checks the rest."""
+    end = NAMES[7]
+    if ref_at == run_at or rows[ref_at]["decoded"] != end:
+        return False
+    rule = rows[ref_at]["state_machine_rule"]
+    timeout, confirm = rule == "silence_timeout_turn_end", rule == "eager_confirm_turn_end"
+    model_end = rows[ref_at]["aggregated"] == end and rule is None
+    if not ((timeout or confirm) if run_at < ref_at else model_end):
+        return False
+    lo, hi = min(ref_at, run_at), max(ref_at, run_at)
+    if _event_margin(rows, lo, end, theta, eager) > THRESHOLD_TIE:
+        return False
+    if any(rows[j]["aggregated"] in VOICE or (j < hi and rows[j]["reset_reason"] is not None)
+           for j in range(lo, hi + 1)):
+        return False
+    pending = False
+    for j in range(lo - 1, -1, -1):  # the last decoded eager, end or voice before lo
+        if rows[j]["reset_reason"] is not None:
+            return False
+        if rows[j]["aggregated"] in VOICE or rows[j]["decoded"] == end:
+            break
+        if rows[j]["decoded"] == NAMES[5]:
+            pending = True
+            break
+    if (timeout and pending) or (confirm and not pending):
+        return False
+    bound = decode["k_confirm"] + decode["confirm_extra_chunks"] - 1 if pending else decode["max_silent_chunks"] - 1
+    return hi - lo <= bound
+
+
+def test_same_silent_run_rule():
+    """_same_silent_run on made-up rows, the cases and rows of test_turns_model.cpp's
+    silent_run_rule_check, so the two implementations of the rule agree. Voice at chunks 0-2, silence
+    after; the model's end score 0.5865 at 5, 0.0135 under the threshold 0.6; the silence timeout ends
+    the turn at 8."""
+    speak, silent, eager, end = NAMES[1], NAMES[0], NAMES[5], NAMES[7]
+    p_end = [0, 0, 0, 0.01, 0.3, 0.2865, 0.05, 0.01, 0.01, 0, 0, 0, 0]
+
+    def row(agg, dec, rule, p):
+        return {"aggregated": agg, "decoded": dec, "state_machine_rule": rule, "reset_reason": None,
+                "probs": {**{name: 0.0 for name in NAMES}, end: p}}
+
+    def base():
+        rows = [row(speak if k < 3 else silent, speak if k < 3 else silent, None, p_end[k]) for k in range(13)]
+        rows[8] = row(silent, end, "silence_timeout_turn_end", p_end[8])
+        return rows
+
+    decode = {"theta": 0.6, "k_confirm": 2, "max_silent_chunks": 6, "confirm_extra_chunks": 1}
+
+    def fits(rows, ref_at, run_at):
+        return _same_silent_run(rows, ref_at, run_at, 0.6, 0.6, decode)
+
+    far = base()
+    far[5]["probs"][end] = 0.22
+    voiced = base()
+    voiced[6]["aggregated"] = speak
+    reset = base()
+    reset[6]["reset_reason"] = "soft"
+    reverse = base()
+    reverse[5], reverse[8] = row(end, end, None, p_end[5]), row(silent, silent, None, p_end[8])
+    pending = base()
+    pending[4] = row(eager, eager, None, p_end[4])
+    pending[7], pending[8] = row(silent, end, "eager_confirm_turn_end", p_end[7]), row(silent, silent, None, p_end[8])
+    pending_late = [dict(r) for r in pending]
+    pending_late[7], pending_late[8] = row(silent, silent, None, p_end[7]), row(silent, end, "eager_confirm_turn_end", p_end[8])
+    timeout_pending = base()
+    timeout_pending[4] = row(eager, eager, None, p_end[4])
+    early = base()
+    early[3]["probs"][end] = 0.5865
+    too_early = [dict(r) for r in early]
+    too_early[2] = row(silent, silent, None, 0.5865)
+    assert fits(base(), 8, 5) and fits(early, 8, 3) and not fits(too_early, 8, 2) and not fits(base(), 8, 6)
+    assert not fits(far, 8, 5) and not fits(voiced, 8, 5) and not fits(reset, 8, 5)
+    assert fits(reverse, 5, 8) and not fits(reverse, 5, 11) and not fits(reverse, 8, 5)
+    assert fits(pending, 7, 5) and not fits(pending_late, 8, 5) and not fits(timeout_pending, 8, 5)
+
+
+def _check_shared(server, manifest, decode, name, input_, pcm, chain, rows):
     """A call whose steps other calls share: its tokens and events equal the golden ones except in
-    the near-tie classes above. Returns the chunks that differed, the threshold near-ties and the
-    events that moved."""
-    eager = manifest["wrapper_eager_theta"]
+    the near-tie classes above. Returns the chunks that differed, the threshold near-ties, the
+    events that moved one chunk and the turn ends that moved within a silent run."""
+    theta, eager = decode["theta"], manifest["wrapper_eager_theta"]
     query = "?probs=1" if chain == "released" else f"?probs=1&eager={eager}&end=eager"
     with server.connect_when_free(query) as connection:
         json.loads(connection.recv(timeout=60))
@@ -368,6 +461,24 @@ def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
         if fired in EVENTS and _event_margin(rows, t, fired, theta, eager_theta) <= THRESHOLD_TIE:
             explained.update((t, t + 1))
             moved += 1
+    reach = max(0, decode["max_silent_chunks"] - 1, decode["k_confirm"] + decode["confirm_extra_chunks"] - 1)
+    silent_run = 0
+    for k in range(len(rows)):
+        if want_event.get(k) != "end" or got_event.get(k) == "end" or k in explained:
+            continue
+        for j in range(max(0, k - reach), min(len(rows), k + reach + 1)):
+            lo, hi = min(j, k), max(j, k)
+            if hi - lo < 2 or got_event.get(j) != "end" or want_event.get(j):
+                continue
+            span = range(lo, hi + 1)
+            if not _same_silent_run(rows, k, j, theta, eager_theta, decode) or \
+                    not all(same_raw[i] and i not in explained for i in span):
+                continue
+            explained.update(span)
+            silent_run += 1
+            print(f"{name} {chain}: turn end moved {hi - lo} chunks within a silent run, golden {k} "
+                  f"({rows[k]['state_machine_rule']}), here {j}")
+            break
     differed = []
     for k in range(len(rows)):
         if same[k] or k in explained:
@@ -375,7 +486,7 @@ def _check_shared(server, manifest, theta, name, input_, pcm, chain, rows):
         assert _logit_tie(rows, k), (name, chain, chunks[k], rows[k])
         differed.append((name, chain, k))
     assert len(events) == len(want_event), (name, chain, events)
-    return differed + [(name, chain, k) for k in sorted(explained)], ties, moved
+    return differed + [(name, chain, k) for k in sorted(explained)], ties, moved, silent_run
 
 
 @pytest.mark.parametrize("step_threads", [1, 2])
@@ -398,11 +509,12 @@ def test_calls_share_steps(tmp_path, step_threads):
                     "--kv-cache-dtype", "bf16")
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
-            theta = _theta(model)
-            results = [done.result() for done in [pool.submit(_check_shared, server, manifest, theta, *call)
+            decode = _decode(model)
+            results = [done.result() for done in [pool.submit(_check_shared, server, manifest, decode, *call)
                                                    for call in calls]]
         differed = [d for result in results for d in result[0]]
         ties, moved = sum(result[1] for result in results), sum(result[2] for result in results)
+        silent_run = sum(result[3] for result in results)
         metrics = _get(server.base, "/metrics")[1]
         most = int(re.search(r'surogate_turns_step_calls_max\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
         steps = int(re.search(r'surogate_turns_steps_total\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
@@ -412,7 +524,8 @@ def test_calls_share_steps(tmp_path, step_threads):
         server.stop()
     print(f"{len(calls)} calls on {step_threads} step threads; steps held up to {most} calls, "
           f"{in_steps / steps:.2f} on average; "
-          f"near-tie chunks that differed: {differed}; {ties} threshold near-ties, {moved} events moved")
+          f"near-tie chunks that differed: {differed}; {ties} threshold near-ties, {moved} events moved one chunk, "
+          f"{silent_run} turn ends within a silent run")
     assert most > 1 and in_steps > steps
 
 
