@@ -32,7 +32,9 @@ namespace sinfer::turns {
 ///
 /// No chunk waits for another chunk to arrive: a chunk that becomes due when every queued job has
 /// started gets a job of its own, and a job that leaves chunks beyond `max_batch` queues one for
-/// them.
+/// them. (Unless `submit` throws, which the server's worker does only when it cannot allocate: then
+/// the chunk whose job failed is withdrawn and its caller gets the exception, but chunks left
+/// beyond `max_batch`, or queued while that job was counted, wait for the next chunk's job.)
 template <class In, class Out>
 class StepBatcher {
 public:
@@ -132,15 +134,15 @@ private:
             schedule();
         } catch (...) {
         }
-        std::vector<In> inputs;
-        inputs.reserve(batch.size());
-        for (const auto& w : batch) inputs.push_back(w->input);
         const auto started = std::chrono::steady_clock::now();
         const auto count_time = [&] {
             std::lock_guard lock(mutex_);
             stats_.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         };
         try {
+            std::vector<In> inputs;
+            inputs.reserve(batch.size());
+            for (const auto& w : batch) inputs.push_back(w->input);
             std::vector<Out> outs = step_(inputs);
             if (outs.size() != batch.size()) throw std::logic_error("step batcher: a step returned a wrong number of outputs");
             count_time();

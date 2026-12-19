@@ -45,19 +45,23 @@ constexpr auto kTimeout = 10s;
     std::_Exit(1);
 }
 
-/// Runs jobs on `threads` threads in the order submitted, as the server's GpuWorker does.
+/// Runs jobs on `threads` threads in the order submitted, as the server's GpuWorker does. A test
+/// joins it before its batcher goes: queued step jobs call into the batcher, as in the server.
 class Worker {
 public:
     explicit Worker(int threads) {
         for (int i = 0; i < threads; ++i) threads_.emplace_back([this] { serve(); });
     }
-    ~Worker() {
+    ~Worker() { join(); }
+    /// Runs the jobs queued, then stops the threads.
+    void join() {
         {
             std::lock_guard lock(mutex_);
             stop_ = true;
         }
         ready_.notify_all();
-        for (auto& thread : threads_) thread.join();
+        for (auto& thread : threads_)
+            if (thread.joinable()) thread.join();
     }
     void submit(std::function<void()> job) {
         {
@@ -72,6 +76,11 @@ public:
         std::lock_guard lock(mutex_);
         return most_queued_;
     }
+    /// Jobs started so far.
+    std::size_t started() {
+        std::lock_guard lock(mutex_);
+        return started_;
+    }
     int threads() const { return int(threads_.size()); }
 
 private:
@@ -84,6 +93,7 @@ private:
                 if (jobs_.empty()) return;
                 job = std::move(jobs_.front());
                 jobs_.pop_front();
+                ++started_;
             }
             job();
         }
@@ -91,7 +101,7 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     std::deque<std::function<void()>> jobs_;
-    std::size_t most_queued_ = 0;
+    std::size_t most_queued_ = 0, started_ = 0;
     bool stop_ = false;
     std::vector<std::thread> threads_;
 };
@@ -159,6 +169,15 @@ void wait_waiting(Batcher& batcher, std::size_t count, const std::string& what) 
     }
 }
 
+// A chunk's schedule() raises the count after the chunk is queued: wait for it.
+void wait_queued_jobs(Batcher& batcher, int count, const std::string& what) {
+    const auto until = std::chrono::steady_clock::now() + kTimeout;
+    while (batcher.queued_jobs() != count) {
+        if (std::chrono::steady_clock::now() > until) fail_now(what);
+        std::this_thread::sleep_for(1ms);
+    }
+}
+
 int result(std::future<int>& future, const std::string& what) {
     if (future.wait_for(kTimeout) != std::future_status::ready) fail_now(what);
     return future.get();
@@ -176,13 +195,14 @@ void test_lost_wakeup_one_thread() {
     steps.wait_started(1, "A's step did not start");
     auto b = call(*batcher, 2);
     wait_waiting(*batcher, 1, "B's chunk did not wait");
-    CHECK(batcher->queued_jobs() == 1);  // B's job, behind A's step
+    wait_queued_jobs(*batcher, 1, "B's chunk queued no job behind A's step");
     steps.release(0);
     CHECK(result(a, "A's chunk did not finish") == 10);
     CHECK((steps.wait_started(2, "B's chunk got no step (lost wakeup, one thread)") == Steps{{1}, {2}}));
     steps.release(1);
     CHECK(result(b, "B's chunk did not finish") == 20);
     CHECK(batcher->stats().steps == 2);
+    worker.join();
 }
 
 // Two step threads, two calls: A's next chunk becomes due while B's step runs on the other
@@ -204,6 +224,7 @@ void test_lost_wakeup_two_threads() {
     CHECK(result(a2, "A's next chunk did not finish") == 30);
     CHECK(result(b1, "B's chunk did not finish") == 20);
     CHECK(worker.most_queued() <= 2);
+    worker.join();
 }
 
 // --max-batch 2, one step thread. While A's step runs, B, C and D become due: the next step takes
@@ -221,6 +242,7 @@ void test_max_batch_boundary() {
     wait_waiting(*batcher, 2, "C's chunk did not wait");
     auto d = call(*batcher, 4);
     wait_waiting(*batcher, 3, "D's chunk did not wait");
+    wait_queued_jobs(*batcher, 1, "B, C and D queued no job");
     CHECK(batcher->queued_jobs() == 1);  // one job for the three
     steps.release(0);
     CHECK((steps.wait_started(2, "B and C got no step") == Steps{{1}, {2, 3}}));
@@ -234,7 +256,7 @@ void test_max_batch_boundary() {
            Steps{{1}, {2, 3}, {4, 5}}));
     auto f = call(*batcher, 6);
     wait_waiting(*batcher, 1, "F's chunk did not wait");
-    CHECK(batcher->queued_jobs() == 1);  // F's own job: D and E's had started
+    wait_queued_jobs(*batcher, 1, "F's chunk queued no job of its own (D and E's had started)");
     steps.release(2);
     CHECK((steps.wait_started(4, "F got no step after a full step (lost wakeup at the boundary)") ==
            Steps{{1}, {2, 3}, {4, 5}, {6}}));
@@ -246,10 +268,11 @@ void test_max_batch_boundary() {
     CHECK(result(e, "E") == 50);
     CHECK(result(f, "F") == 60);
     CHECK(batcher->stats().largest == 2);
+    worker.join();
 }
 
 // Twenty calls' chunks become due during one step: they queue one step job, not twenty, so a new
-// call's start submitted after them runs right after that one step.
+// call's start submitted after them is the third job to run (after A's step job and theirs).
 void test_no_pile_up() {
     Worker worker(1);
     HeldSteps steps;
@@ -261,17 +284,19 @@ void test_no_pile_up() {
         calls.push_back(call(*batcher, 100 + i));
         wait_waiting(*batcher, std::size_t(i + 1), "a chunk did not wait");
     }
+    wait_queued_jobs(*batcher, 1, "the twenty chunks queued no job");
     CHECK(batcher->queued_jobs() == 1);
     CHECK(worker.most_queued() == 1);
     std::promise<std::size_t> start;
-    worker.submit([&] { start.set_value(steps.started().size()); });
+    worker.submit([&] { start.set_value(worker.started()); });
     steps.open();
     auto started = start.get_future();
     if (started.wait_for(kTimeout) != std::future_status::ready) fail_now("the call's start did not run");
-    CHECK(started.get() == 2);  // A's step and the twenty calls' step
+    CHECK(started.get() == 3);  // A's step job, the twenty calls' step job, then the start
     CHECK(result(a, "A") == 10);
     for (int i = 0; i < 20; ++i) CHECK(result(calls[std::size_t(i)], "a call") == 10 * (100 + i));
     CHECK(batcher->stats().steps == 2);
+    worker.join();
 }
 
 // A step that fails fails each of its calls; the next steps run.
@@ -297,6 +322,7 @@ void test_step_failure() {
     CHECK(threw);
     auto b = call(batcher, 2);
     CHECK(result(b, "the next step did not run") == 20);
+    worker.join();
 }
 
 // A job that cannot be queued: the chunk is withdrawn and the call learns of it.
@@ -321,6 +347,7 @@ void test_submit_failure() {
     CHECK(batcher.queued_jobs() == 0);
     refuse = false;
     CHECK(batcher.run(2) == 2);
+    worker.join();
 }
 
 // Calls each running many chunks back to back, with steps of random length: every chunk gets its
@@ -353,6 +380,7 @@ void test_many_calls(int threads, int max_batch) {
     CHECK(stats.chunks == uint64_t(kCalls * kChunks));
     CHECK(stats.largest <= max_batch);
     CHECK(worker.most_queued() <= std::size_t(threads));
+    worker.join();
 }
 
 }  // namespace

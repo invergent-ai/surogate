@@ -344,8 +344,8 @@ Measured over 10 minutes on an RTX 5090 of its own, with 6 CPU cores and the oth
 | 48 | FP8 | 45 ms | 62 ms | 68 ms | 81 ms | 96 % | 0 |
 | 64 | FP8 | 63 ms | 105 ms | 126 ms | 157 ms | 96 % | 0 |
 
-In every run the calls streamed the whole time (`chunks_streamed_share` 1.0), and each new call had its `ready`
-message within 0.13 s. A second run at 48 calls with BF16 had a 99th percentile of 59 ms.
+In every run the calls streamed the whole time (`chunks_streamed_share` 1.0), and every call that replaced
+another had its `ready` message within 0.13 s. A second run at 48 calls with BF16 had a 99th percentile of 59 ms.
 
 With BF16 storage, memory limits the calls before the GPU's compute does: the GPU serves the 53 calls that `auto`
 admits at 64 ms. At 56 calls, beyond what `auto` admits, two calls were closed with code 4429 in the 10 minutes
@@ -403,13 +403,13 @@ closed one. More fields check the load itself, over the same time:
 - `audio_sent_share` and `audio_received_share`: the audio the tool sent and the audio the server counted
   (`surogate_audio_seconds_total`), as shares of the same;
 - `unanswered`: chunks sent and never answered;
-- `gap_s_per_call` and `gap_s_max`: the seconds a call's place in the tool stayed empty between one call's end and
-  the next call's start, summed and divided by the calls, and the longest;
+- `gap_s_per_call` and `gap_s_max`: the seconds a call's place in the tool stayed empty between one call's last
+  piece of audio and the next call's first, summed and divided by the calls, and the longest;
 - `late_max_ms`: the most a piece of audio was sent after its time; `send_ms_max`: the longest a send took (a
   server that does not read its sockets holds the sends); `close_s_max`: the longest from a call's close to the
   server's;
-- for the calls that replace others, the longest times from the previous call's end to the new connection
-  (`reopen_s_max`), from there to the WebSocket upgrade (`connect_s_max`), and from the upgrade to the `ready`
+- for the calls that replace others, the longest times from the previous call's last piece of audio to the new
+  connection (`reopen_s_max`, which includes waiting up to 2 s for its last answers and its close), from there to the WebSocket upgrade (`connect_s_max`), and from the upgrade to the `ready`
   message (`ready_s_max`).
 
 A soak whose calls stream less than the whole time (`chunks_streamed_share` below 1) loads the server less than
@@ -494,7 +494,7 @@ other flags at their defaults, then held 24.6 GiB and admitted 36 calls (804 K/V
 detection shared 6 CPU cores. Synthesis was kept busy with two requests at a time, so the GPU was 99 % busy. In the
 [churn soak](#churn-soak), 32 calls had a 99th percentile of 67 ms (median 43 ms, largest 96 ms), and the 36
 calls that `auto` admits had 72 ms (median 45 ms, largest 106 ms), with no call closed. Each synthesis request
-took 9.3 s on average in these runs: synthesis shares the GPU, so it slows as turn detection's load grows. So a
+took 9.3 s on average in these runs, against 6.1 s in earlier runs whose calls streamed only part of the time. So a
 card shared with busy speech synthesis serves all the calls that `auto` admits at a 99th percentile under 100 ms,
 with contexts spread evenly up to the hard reset.
 

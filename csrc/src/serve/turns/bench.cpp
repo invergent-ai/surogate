@@ -508,6 +508,7 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
             if (!closed) ws->close();
         } catch (const std::exception&) {
             // The server closed the call while it was sending: its code tells why.
+            ended = Clock::now();
         }
         const auto closing = Clock::now();
         reader.join();

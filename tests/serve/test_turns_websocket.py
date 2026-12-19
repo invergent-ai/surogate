@@ -22,6 +22,7 @@ import random
 import re
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -517,37 +518,51 @@ def test_context_memory_full(tmp_path):
 
 def test_new_call_starts_under_load(tmp_path):
     """While 8 calls send two minutes of audio each at once, so that steps run back to back, a new
-    call's ready message comes within a few steps: its start does not wait behind the queued steps.
-    The 8 calls are still running chunks when it comes."""
+    call's ready message comes within 2 s: its start does not wait behind the queued steps. The new
+    call opens once each of the 8 has 20 chunks answered, and they are all still running chunks when
+    its ready comes."""
     server = Server(tmp_path, "--max-num-seqs", "9", "--step-threads", "1")
     pcm = _long_pcm(server, 120)
     chunks_in_call = 374  # session chunks final in 120 s
-    done_at = []
+    answered = [0] * 8
+    lock = threading.Lock()
 
-    def burst(_):
+    def burst(c):
         with server.connect("?probs=1") as connection:
             assert json.loads(connection.recv(timeout=60))["type"] == "ready"
             for at in range(0, len(pcm), 64000):
                 connection.send(pcm[at:at + 64000])
-            chunks = 0
-            while chunks < chunks_in_call:
+            while True:
+                with lock:
+                    if answered[c] >= chunks_in_call:
+                        return
                 message = json.loads(connection.recv(timeout=120))
                 assert message["type"] != "error", message
-                chunks += message["type"] == "chunk"
-            done_at.append(time.monotonic())
+                if message["type"] == "chunk":
+                    with lock:
+                        answered[c] += 1
 
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             calls = [pool.submit(burst, c) for c in range(8)]
-            time.sleep(3)
+            deadline = time.monotonic() + 120
+            while True:
+                with lock:
+                    if min(answered) >= 20:
+                        break
+                assert time.monotonic() < deadline, answered
+                assert not any(call.done() for call in calls), [call.exception() for call in calls if call.done()]
+                time.sleep(0.01)
             opened = time.monotonic()
             with server.connect() as connection:
                 assert json.loads(connection.recv(timeout=120))["type"] == "ready"
                 ready = time.monotonic() - opened
+                with lock:
+                    at_ready = list(answered)
             for call in calls:
                 call.result()
-        assert ready < 2.0, (ready, [t - opened for t in done_at])
-        assert min(done_at) - opened > ready + 1.0, (ready, [t - opened for t in done_at])
+        assert ready < 2.0, (ready, at_ready)
+        assert max(at_ready) < chunks_in_call, at_ready
     finally:
         server.stop()
 
