@@ -365,6 +365,9 @@ struct Soak {
     std::mutex mutex;
     std::atomic<int> aged{0};  // calls that have reached their starting age
     std::atomic<int> closed_in_window{0}, closed_before{0}, refused{0}, opened{0};
+    // In the window: the time between a call's last piece and its successor's first, summed over the
+    // calls, and the most a piece was sent after its time.
+    std::atomic<int64_t> gap_us{0}, late_max_us{0};
     std::atomic<bool> stop{false};
     std::atomic<int64_t> window_start{0}, window_end{0};  // steady clock ticks; 0: not yet
     bool in_window(Clock::time_point t) const {
@@ -380,6 +383,7 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
     std::uniform_int_distribution<int64_t> offset_of(0, int64_t(pcm.size()) - 1);
     int64_t age = first_age;
     bool first = true;
+    std::optional<Clock::time_point> ended;  // the previous call's last piece
     const int64_t length = int64_t(pcm.size());
     while (!soak.stop) {
         std::unique_ptr<WebSocket> ws;
@@ -452,16 +456,25 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
             while (k < cap && !closed && !soak.stop) {
                 const int64_t n = kPiece;
                 fill(fed, n);
-                std::this_thread::sleep_until(start + std::chrono::duration_cast<Clock::duration>(
-                                                          std::chrono::duration<double>(double(fed + n) / kSampleRate)));
+                const auto due = start + std::chrono::duration_cast<Clock::duration>(
+                                             std::chrono::duration<double>(double(fed + n) / kSampleRate));
+                std::this_thread::sleep_until(due);
                 {
                     const auto now = Clock::now();
+                    if (soak.in_window(now)) {
+                        const int64_t late = std::chrono::duration_cast<std::chrono::microseconds>(now - due).count();
+                        for (int64_t m = soak.late_max_us; late > m && !soak.late_max_us.compare_exchange_weak(m, late);) {
+                        }
+                        if (ended) soak.gap_us += std::chrono::duration_cast<std::chrono::microseconds>(now - *ended).count();
+                    }
+                    ended.reset();
                     std::lock_guard lock(sent_mutex);
                     while (k < cap && chunk_final(k) <= fed + n) sent_at[k++] = now;
                 }
                 ws->send(0x2, piece.data(), piece.size() * 2);
                 fed += n;
             }
+            ended = Clock::now();
             wait_for(k - 1, 2);
             if (!closed) ws->close();
         } catch (const std::exception&) {
@@ -591,7 +604,11 @@ int main(int argc, char** argv) {
                              {"closed_4429_ageing", soak.closed_before.load()},
                              {"calls_opened", soak.opened.load()},
                              {"refused_429", soak.refused.load()},
-                             {"errors", soak.errors.size()}};
+                             {"errors", soak.errors.size()},
+                             {"chunks_streamed_share",
+                              rounded(double(soak.latency_ms.size()) / (n * soak_minutes * 60 / 0.32), 3)},
+                             {"gap_s_per_call", rounded(soak.gap_us / 1e6 / n, 2)},
+                             {"late_max_ms", rounded(soak.late_max_us / 1e3, 1)}};
                 if (!busy.empty()) {
                     double sum = 0;
                     for (unsigned b : busy) sum += b;

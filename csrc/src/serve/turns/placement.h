@@ -57,7 +57,8 @@ struct PoolPlan {
 /// slots and the most K/V blocks that fit, up to `at_most` if positive (`blocks` > 0: that many,
 /// if they fit), no plan ({0, 0}) if fewer blocks than slots fit. `slots` == 0 (auto): the most
 /// slots, at most `most`, whose calls' block use at ages uniform up to `cap_chunks` stays within
-/// the blocks that fit with them (or `blocks`) at kAutoMarginSd, and those blocks.
+/// the blocks that fit with them (or `blocks`) at kAutoMarginSd, or that hold every call at the
+/// cap, and those blocks.
 PoolPlan plan_pool(std::size_t room, int cap_chunks, KvDtype dtype, int slots, std::int64_t blocks, int most,
                    std::int64_t at_most = -1);
 /// What the server may still allocate: the device's free memory, and under a limit (non-zero) no

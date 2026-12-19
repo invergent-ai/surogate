@@ -128,10 +128,13 @@ PoolPlan plan_pool(std::size_t room, int cap_chunks, KvDtype dtype, int slots, s
         return fit >= slots ? PoolPlan{slots, fit} : PoolPlan{};
     }
     const BlockUse use = block_use(cap_chunks);
+    const double whole = double(kv_blocks_for(std::int64_t(cap_chunks) * kTokensPerChunk));  // a call at the cap
     PoolPlan plan;
     for (int n = 1; n <= most; ++n) {
         const std::int64_t fit = blocks_with(n);
-        const double need = std::max(double(n), std::ceil(n * use.mean + kAutoMarginSd * use.sd * std::sqrt(double(n))));
+        // Never more than every call at the cap: a few calls' margin would exceed it.
+        const double need = std::max(double(n), std::min(n * whole, std::ceil(n * use.mean + kAutoMarginSd * use.sd *
+                                                                                                std::sqrt(double(n)))));
         if (double(fit) < need) break;  // fewer blocks fit with more slots, and more are needed
         plan = {n, fit};
     }

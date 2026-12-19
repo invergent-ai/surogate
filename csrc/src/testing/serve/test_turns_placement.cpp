@@ -95,6 +95,11 @@ void test_plan_pool() {
     CHECK(double(a.blocks) >= need(a.slots));
     CHECK(double(plan_pool(card, 2000, fp8, a.slots + 1, -1, 1024).blocks) < need(a.slots + 1));
     CHECK(plan_pool(card, 2000, fp8, 0, -1, 50).slots == 50);  // at most `most`
+    // A few calls need no more than their whole contexts: one call with 32 blocks.
+    const std::size_t one_call = kPlacementMargin + pool_bytes(1, 32, fp8);
+    const PoolPlan one = plan_pool(one_call, 2000, fp8, 0, -1, 1024);
+    CHECK(one.slots == 1 && one.blocks >= 32);
+    CHECK(plan_pool(one_call, 2000, fp8, 0, 31, 1024).slots == 0);  // 31 blocks: short of one whole context
     // Short contexts never leave their first block: one block a call, and the margin.
     const PoolPlan short_calls = plan_pool(card, 30, fp8, 0, -1, 1024);
     CHECK(short_calls.slots > a.slots && double(short_calls.blocks) >= short_calls.slots);

@@ -270,7 +270,9 @@ a whole 2,000-chunk cycle exceeded the average by 3.4 standard deviations in 1 %
 Calls that end or reset before the hard reset hold fewer blocks. With another `--hard-reset-chunks`, the average
 and the deviation are those of its ages.
 
-@@AUTO@@
+On an RTX 5090 of its own, `auto` admits 53 calls with BF16 storage (1,120 blocks, 17.5 GiB) and 98 with FP8
+(1,940 blocks); before the blocks, each call held its whole context from startup, and 37 calls fitted. There, the
+GPU's compute limits the calls before memory does; see [Churn soak](#churn-soak).
 
 ### CUDA graphs
 
@@ -309,6 +311,37 @@ busy. So one RTX 5090 serves 32 calls. With graphs the GPU is busier at the same
 time, so steps run fewer calls each (2.2 on average over the whole calls, against 3.0 without graphs), and more
 of them. Each step thread keeps a CPU core busy while the server is loaded.
 
+### Churn soak
+
+In whole calls of continuous speech, the quiet reset keeps most contexts below 906 chunks. A churn soak, as in
+the model's technical report, keeps calls at every age up to the hard reset. Each call starts at an age drawn
+evenly from 0 to 1,990 chunks, and a new call replaces it when it reaches 1,990 chunks. The server runs with
+`--soft-reset-chunks 1999`, so that each call's context holds its whole age. See
+[Measure a server](#measure-a-server).
+
+Measured over 10 minutes on an RTX 5090 of its own, with 6 CPU cores and the other flags at their defaults:
+
+| Calls | Storage | Median | 95th percentile | 99th percentile | Largest | GPU busy | Closed (4429) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 32 | BF16 | 40 ms | 51 ms | 53 ms | 62 ms | 93 % | 0 |
+| 40 | BF16 | 41 ms | 55 ms | 60 ms | 64 ms | 88 % | 0 |
+| 48 | BF16 | 50 ms | 86 ms | 94 ms | 113 ms | 92 % | 0 |
+| 56 | BF16 | 55 ms | 129 ms | 133 ms | 142 ms | 92 % | 1 |
+| 32 | FP8 | 47 ms | 84 ms | 88 ms | 92 ms | 89 % | 0 |
+| 40 | FP8 | 51 ms | 75 ms | 79 ms | 86 ms | 91 % | 0 |
+| 48 | FP8 | 67 ms | 121 ms | 127 ms | 133 ms | 87 % | 0 |
+
+So an RTX 5090 of its own serves 40 calls in this soak with a 99th percentile of 60 ms, and 48 at the edge of
+100 ms: another run at 48 calls had a 99th percentile of 109 ms.
+
+The GPU's compute limits the calls before memory does: with BF16 storage, the pool would hold the 53 calls that
+`auto` admits. At 56 calls, beyond what `auto` admits, one call was closed with code 4429 in the 10 minutes
+(0.11 a call-hour), and the other calls went on. Give `--max-num-seqs` the number of calls the card serves at the
+latency you need.
+
+On an RTX 5090 shared with the speech servers, with synthesis kept busy (see
+[A GPU shared with speech recognition and synthesis](#a-gpu-shared-with-speech-recognition-and-synthesis)), the
+same soak at 16, 24 and 32 calls had 99th percentiles of 69, 69 and 85 ms, with no call closed.
 ### Measure a server
 
 `make serve-turns-build` also builds `surogate-turns-bench`, which loads a running server with calls:
@@ -332,7 +365,9 @@ its place at age 0, so the ages stay spread evenly while calls keep opening and 
 reached its starting age, the tool measures for MINUTES and prints a JSON line: the latency percentiles
 (`p50_ms`, `p95_ms`, `p99_ms`, `max_ms`), the calls the server closed with code 4429 in that time
 (`closed_4429`, and `closed_4429_per_call_hour`), the GPU's busy share and the steps. A new call replaces each
-closed one. Run the server with a `--soft-reset-chunks` above `--cap-chunks`, so that a call's context holds its
+closed one. Three fields check the load itself: the share of the chunks that the calls should have sent in the time
+that were answered (`chunks_streamed_share`), the seconds each call spent between one call's end and the next
+call's start (`gap_s_per_call`), and the most a piece of audio was sent after its time (`late_max_ms`). Run the server with a `--soft-reset-chunks` above `--cap-chunks`, so that a call's context holds its
 whole age:
 
 ```bash
@@ -350,10 +385,11 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 | Weights | 7.9 GiB (8,046 MiB) |
 | CUDA context and GPU libraries | about 0.9 GiB |
 | Each step thread's working memory | about 0.3 to 0.4 GiB for steps of up to 8 calls, 1.5 GiB for 32 |
-| Each call slot | about 0.55 GiB (550 MiB) |
+| Each call | 49.5 MiB of state, and its context: 16 MiB (BF16) or 8.06 MiB (FP8) for each 64 chunks, up to 512 MiB or 258 MiB at the hard reset |
 
-The smallest start, with one call slot and one step thread, holds 9.7 GiB (9,904 MiB). The defaults, 8 calls in
-steps of up to 8 calls on one step thread, hold about 13.5 GiB.
+The smallest start, with one call and one step thread, holds 9.8 GiB (9,984 MiB). The defaults, 8 calls in steps of
+up to 8 calls on one step thread, hold about 13.6 GiB: with a number of calls and no limit, the pool holds every
+call's whole context.
 
 Two flags control the memory:
 
@@ -361,9 +397,10 @@ Two flags control the memory:
   [LLM server](cli.md#sharing-a-gpu): weights, call slots, working memory and the CUDA context, as `nvidia-smi`
   reports the process. 1024 MiB of the limit stay free for working buffers that grow later. A limit below the
   weights is refused before they load.
-- `--max-num-seqs auto` starts as many call slots as fit, up to 256: within the limit, or without one, within the
-  device's free memory at startup, again with 1024 MiB left free. A number of calls that doesn't fit is refused,
-  and the message gives the most that fit.
+- `--max-num-seqs auto` admits as many calls as the K/V blocks that fit hold, by the rule in
+  [Context memory](#context-memory), up to 1024: within the limit, or without one, within the device's free memory
+  at startup, again with 1024 MiB left free. A number of calls fits if each has its state and one block; one that
+  doesn't is refused, and the message gives the most that fit.
 
 The warm-up first measures the working memory of steps of `--max-batch` calls, and halves the steps until that
 fits. If fewer slots fit than a step would hold, the server measures the working memory of steps as large as the
@@ -374,7 +411,7 @@ then hold at most that many calls; the startup line gives the size.
 At startup the server prints what it holds, for example:
 
 ```
-surogate-turns: holds 12568 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of 2000 chunks, 1 step threads of up to 5 calls (about 286 MiB of working memory, with CUDA graphs); ...
+surogate-turns: holds 12968 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of up to 2000 chunks sharing 212 K/V blocks of 64 chunks (bf16, 3392 MiB), 1 step threads of up to 5 calls (about 274 MiB of working memory, with CUDA graphs); ...
 ```
 
 The server measures its own usage through NVML, as the LLM server does. Inside a container that hides host
@@ -387,12 +424,14 @@ compete with the other servers' work, so turn detection serves fewer calls there
 ### A GPU of its own
 
 ```bash
-surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 32
+surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 40
 ```
 
-On an RTX 5090, `auto` starts 37 call slots. The card serves 32 calls at a 99th percentile of 45 ms over whole
-calls (see [Capacity](#capacity)). Give `--max-num-seqs` the number of calls the card serves at the latency you
-need, so the server refuses the next call with HTTP 429 instead of falling behind.
+On an RTX 5090, `auto` admits 53 calls with BF16 storage. The card serves 40 calls at a 99th percentile of 60 ms
+in the [churn soak](#churn-soak), and 48 at about 100 ms. Give `--max-num-seqs` the number of calls the card serves
+at the latency you need, so the server refuses the next call with HTTP 429 instead of falling behind. With 40
+calls and no limit, the pool takes the 1,160 blocks that fit (40 whole contexts would need 1,280), and the server
+holds 30.3 GiB.
 
 ### A GPU shared with speech recognition and synthesis
 
@@ -402,13 +441,12 @@ server started later, or one that grows, can run out.
 
 Measured on one RTX 5090 with the Romanian speech recognition server (about 1 GiB) and the
 [text-to-speech](tts.md) server with two workers (2.4 GiB each). Turn detection, with `--max-num-seqs auto` and the
-other flags at their defaults, then held 24.5 GiB in 27 slots, and 1.0 GiB of the device stayed free: the 1 GiB
-margin. The speech servers and turn detection shared 6 CPU cores. Synthesis was kept busy with two requests at a
-time, so the GPU was 99 % busy. Over whole 11-minute calls, whose context grows to 16,000 tokens, the 27 calls had a
-99th percentile of 58 ms (median 36 ms, largest 85 ms), and each synthesis request took 6.7 s on average. Without
-CUDA graphs, the same run had a 99th percentile of 74 ms (median 51 ms, largest 108 ms), with the GPU 89 % busy,
-and synthesis took 7.3 s. So a card shared with busy speech synthesis serves the 27 calls that fit at a 99th
-percentile under 60 ms.
+other flags at their defaults, then held 24.6 GiB and admitted 36 calls (804 K/V blocks; 68 with
+`--kv-cache-dtype fp8`), and 1.0 GiB of the device stayed free: the 1 GiB margin. The speech servers and turn
+detection shared 6 CPU cores. Synthesis was kept busy with two requests at a time, so the GPU was 99 % busy. In the
+[churn soak](#churn-soak), 32 calls had a 99th percentile of 85 ms (median 47 ms, largest 126 ms), 24 calls 69 ms,
+and no call was closed; each synthesis request took 6.1 s on average. So a card shared with busy speech synthesis
+serves 32 calls at a 99th percentile under 100 ms, even with every context near the hard reset.
 
 ### A GPU shared with an LLM
 
@@ -420,12 +458,13 @@ surogate serve MODEL --device 0 --gpu-memory-limit-mib 17500 ...
 surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --gpu-memory-limit-mib 14000 --max-num-seqs auto
 ```
 
-On an RTX 5090, this limit gives turn detection 6 calls, in steps of up to 5 calls.
+On an RTX 5090, this limit gives turn detection 6 calls with BF16 storage, in steps of up to 5 calls, and 13 calls
+with `--kv-cache-dtype fp8`.
 
 The arithmetic for an RTX 5090: the card has 31.8 GiB (32,607 MiB), and about 0.5 GiB of it is reserved, so 31.3
-GiB can be shared. Turn detection needs a limit of at least 10.7 GiB: 9.7 GiB for one call slot and one step
-thread, plus the 1 GiB the limit keeps free. Each further call adds 0.55 GiB, and each further step thread 0.3 to
-1.5 GiB. That leaves an LLM at most 20.6 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
+GiB can be shared. Turn detection needs a limit of at least 10.8 GiB: 9.8 GiB for one call and one step thread,
+plus the 1 GiB the limit keeps free. Each further call adds 49.5 MiB and the blocks `auto` counts for it, about
+0.3 to 0.5 GiB with BF16 storage, and each further step thread 0.3 to 1.5 GiB. That leaves an LLM at most 20.6 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose
 weights take about 19 GiB or more therefore leaves no room for turn detection on a 32 GB card, and one with 22 GiB
 of weights, such as a 35B mixture-of-experts model in NVFP4, does not fit beside it at all. Put such a model and
 turn detection on different cards.
@@ -505,7 +544,10 @@ came three chunks (0.96 s) earlier with FP8. Its score was 0.0135 below the thre
 above it with FP8, a threshold near-tie, but a move of more than one chunk is outside what the tests allow. BF16
 therefore stays the default.
 
-On an RTX 5090 alone, FP8 doesn't add calls today: the GPU's compute runs out first (see [Capacity](#capacity)).
-It lets a card that is short of memory, such as one shared with other servers, hold about twice the context.
+FP8 also makes each step slower today: a step converts each call's cached keys and values back to BF16 before its
+attention. In the churn soak with 32 calls on an RTX 5090, a step took 28.2 ms on average instead of 24.7 ms, and
+the 99th percentile was 88 ms instead of 53 ms. On a card of its own, the GPU's compute runs out before BF16's
+memory does (see [Capacity](#capacity)), so FP8 adds no calls there. It holds twice the context in the same
+memory, which can help on a card that is short of memory.
 
 See also: [Romanian speech recognition](speech.md), which streams audio over a WebSocket the same way.
