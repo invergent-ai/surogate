@@ -1749,9 +1749,10 @@ else()
   endif()
 endif()
 add_subdirectory(${SERVE_ROOT}/tts)
-# The turn-detection server (Realtime1-Mini-ATD) is LibTorch-only like the speech server, and
-# needs neither FFmpeg nor the CUDA toolkit: its CUDA backend is the installed PyTorch's. It is
-# built when the configuring Python imports torch; otherwise it drops out like the speech server.
+# The turn-detection server (Realtime1-Mini-ATD) is a LibTorch build like the speech server, and
+# needs no FFmpeg: its CUDA backend is the installed PyTorch's, and its one kernel (attention.cu)
+# compiles with the engine's CUDA toolkit. It is built when the configuring Python imports torch;
+# otherwise it drops out like the speech server.
 option(SUROGATE_BUILD_TURNS "Serve: build the turn-detection server; needs PyTorch in the configuring Python" ON)
 # The probe runs in a function, so a second FindPython call does not reset the top-level
 # Python_*_FOUND variables that the Python bindings rely on.

@@ -114,7 +114,7 @@ serve-turns-build:
 
 serve-turns-test: serve-turns-build
 	cmake --build csrc/build-turns --parallel $(PARALLEL_JOBS) \
-		--target test_turns_decode_chain test_turns_placement test_turns_mel test_turns_model
+		--target test_turns_decode_chain test_turns_placement test_turns_mel test_turns_attention test_turns_model
 	cd csrc/build-turns && ctest --output-on-failure -R turns
 
 .PHONY: serve-stt-build serve-tts-build serve-turns-build serve-turns-test

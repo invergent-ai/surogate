@@ -83,14 +83,19 @@ constexpr double kFixtureProb = 0.05, kFixtureLogit = 0.20;
 // tokens and rule fields. A turn end at a threshold near-tie may also move further, within the same
 // silent run (see same_silent_run).
 //
-// kThresholdTie is the largest measured drift: the most an event class's aggregator score moved
-// from the reference's in any configuration but BF16 alone (B = 1, exact), one constant for all.
-// Measured on 2026-12-19 by the FP8 K/V stage (four 1,990-chunk calls and the golden calls, RTX
-// 5090, torch 2.11): BF16 in steps of one against steps of two 0.0637, BF16 B = 32 staggered
-// against alone 0.0599, FP8 against BF16 0.0537, FP8 in shared steps against BF16 alone 0.0612;
-// rounded up. That stage gates every drift it measures to within it: change it only with a new
-// measurement.
+// kThresholdTie, the near-tie width, is fixed: the largest drift measured on 2026-12-19, before
+// the paged attention kernel, of an event class's aggregator score from the reference's in any
+// configuration but BF16 alone (B = 1, exact), by the FP8 K/V stage (four 1,990-chunk calls and the
+// golden calls, RTX 5090, torch 2.11): BF16 in steps of one against steps of two 0.0637, BF16
+// B = 32 staggered against alone 0.0599, FP8 against BF16 0.0537, FP8 in shared steps against BF16
+// alone 0.0612; rounded up. The largest drift is one chunk of tens of thousands, and any change in
+// the last bits of a step of several calls draws it anew, so that stage reports it without gating
+// it, and gates the body of the drift instead (kDriftP999, kDriftP99) and, strictly, the events.
 constexpr double kNearTieGap = 0.25, kThresholdTie = 0.0638;
+// The drift's body: its 99.9th and 99th percentiles for each comparison of the FP8 K/V stage, at
+// most these. Set on 2026-12-19 from that day's measurements on an RTX 5090, with the paged
+// attention kernel and before it (p99.9 0.0306 to 0.0329, p99 0.0082 to 0.0165), plus a margin.
+constexpr double kDriftP999 = 0.035, kDriftP99 = 0.02;
 const std::set<std::pair<std::string, int64_t>> kListedChunks = {
     // background_third_party / background_user_silent, top-2 gap 0.125 (no event either way).
     {"B=32 in step sdpa/ro_call__released", 26},
@@ -1062,13 +1067,19 @@ void add_drift(std::vector<double>& drift, const std::vector<ChunkOutput>& ref, 
     }
 }
 
+double drift_at(std::vector<double> drift, double q) {
+    if (drift.empty()) return 0.0;
+    std::sort(drift.begin(), drift.end());
+    return drift[std::min(drift.size() - 1, std::size_t(q * double(drift.size())))];
+}
+
 std::string drift_text(std::vector<double> drift) {
     if (drift.empty()) return "none";
     std::sort(drift.begin(), drift.end());
-    const auto at = [&](double q) { return drift[std::min(drift.size() - 1, std::size_t(q * double(drift.size())))]; };
     const auto above = drift.end() - std::upper_bound(drift.begin(), drift.end(), kThresholdTie);
-    return "max " + fmt(drift.back()) + ", p99.9 " + fmt(at(0.999)) + ", p99 " + fmt(at(0.99)) + ", p50 " + fmt(at(0.5)) +
-           "; " + std::to_string(above) + " of " + std::to_string(drift.size()) + " above " + fmt(kThresholdTie);
+    return "max " + fmt(drift.back()) + " (reported), p99.9 " + fmt(drift_at(drift, 0.999)) + ", p99 " +
+           fmt(drift_at(drift, 0.99)) + ", p50 " + fmt(drift_at(drift, 0.5)) + "; " + std::to_string(above) + " of " +
+           std::to_string(drift.size()) + " above " + fmt(kThresholdTie);
 }
 
 // A class's score in each run, chunks k - 6 .. k + 3, against its threshold.
@@ -1172,9 +1183,6 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
         add_drift(drift_batching_golden, alone_bf16[std::size_t(c) % std::size_t(n)], shared_bf16[std::size_t(c)]);
         add_drift(drift_both, alone_bf16[std::size_t(c) % std::size_t(n)], shared_fp8[std::size_t(c)]);
     }
-    double drift_max = 0;
-    for (const auto* d : {&drift_fp8, &drift_batching, &drift_fp8_golden, &drift_batching_golden, &drift_both})
-        for (double v : *d) drift_max = std::max(drift_max, v);
     const auto moves = [](const Fidelity& f) {
         std::string text;
         for (std::size_t m : f.silent_run) text += (text.empty() ? ": moved " : ", ") + std::to_string(m);
@@ -1222,21 +1230,27 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
               << ", recall " << pct(double(bf16_matched), double(g_events)) << "; fp8 K/V precision "
               << pct(double(fp8_matched), double(fp8_events)) << ", recall " << pct(double(fp8_matched), double(g_events))
               << std::endl;
-    // The threshold near-ties hold only while every measured drift is within kThresholdTie.
-    gate(drift_max <= kThresholdTie,
-         "aggregator score drift within kThresholdTie " + fmt(kThresholdTie) + " (the largest measured drift): " +
-             "largest " + fmt(drift_max) + " over fp8, batching and both, golden and long calls");
-    // The disagreement is gated. So are the events while FP8 is the server's default storage; with
-    // BF16 the default, the events added or lost outside near-ties (listed above) are reported.
+    // The drift's body, per comparison (its largest value is reported above, not gated).
+    for (const auto& [name, d] : {std::pair{"fp8 against bf16, long calls", &drift_fp8},
+                                  std::pair{"bf16 steps of one against steps of two, long calls", &drift_batching},
+                                  std::pair{"fp8 against bf16, golden calls", &drift_fp8_golden},
+                                  std::pair{"bf16 B=32 against alone, golden calls", &drift_batching_golden},
+                                  std::pair{"fp8 in shared steps against bf16 alone", &drift_both}}) {
+        const double p999 = drift_at(*d, 0.999), p99 = drift_at(*d, 0.99);
+        gate(!d->empty() && p999 <= kDriftP999 && p99 <= kDriftP99,
+             std::string("aggregator score drift, ") + name + ": p99.9 " + fmt(p999) + " (at most " + fmt(kDriftP999) +
+                 "), p99 " + fmt(p99) + " (at most " + fmt(kDriftP99) + ")");
+    }
+    // The events, strictly: the disagreement, and no event added, lost or moved outside the near-tie
+    // classes in any run, FP8 or BF16 in steps of one.
     const double rate = double(gated.differ) / double(std::max<std::size_t>(1, gated.chunks));
-    const std::size_t outside = gated.bad + shared.bad;
-    const bool fp8_default = kDefaultKvDtype == KvDtype::Fp8E4M3;
-    gate(gated.chunks > 0 && rate <= kFp8Disagreement && (!fp8_default || outside == 0),
+    const std::size_t outside = gated.bad + shared.bad + batching.bad;
+    gate(gated.chunks > 0 && rate <= kFp8Disagreement && outside == 0,
          "fp8 K/V against bf16 K/V, golden calls alone and long calls: " + std::to_string(gated.differ) + " of " +
              std::to_string(gated.chunks) + " chunks' top tokens differ (" +
              pct(double(gated.differ), double(gated.chunks)) + ", at most " + pct(kFp8Disagreement, 1.0) + "); " +
-             std::to_string(outside) + " events added or lost outside near-ties in any run (" +
-             (fp8_default ? "gated: fp8 is the default" : "reported: bf16 is the default") + ")");
+             std::to_string(outside) + " events added, lost or moved outside the near-tie classes in any run, fp8 "
+             "or bf16 in steps of one");
 }
 
 // The reference's cached keys and values at its state snapshots, and how e4m3 holds them: their

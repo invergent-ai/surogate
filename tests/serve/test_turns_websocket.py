@@ -309,9 +309,10 @@ def _decode(model: Path) -> dict:
 # may differ in any token; threshold near-ties, where the score of an event class is within
 # THRESHOLD_TIE of its threshold, the raw tokens stay unchanged and that event may move by exactly
 # one chunk; and turn ends within the same silent run (_same_silent_run). THRESHOLD_TIE is
-# kThresholdTie, the largest measured drift of an event class's score from the reference's in any
-# configuration but BF16 alone (0.0637, BF16 in steps of one against steps of two, 2026-12-19, rounded
-# up; see test_turns_model.cpp). Every other chunk is exact; no event is added or lost. What differs from the C++
+# kThresholdTie, fixed: the largest drift of an event class's score from the reference's in any
+# configuration but BF16 alone measured before the paged attention kernel (0.0637, BF16 in steps of
+# one against steps of two, 2026-12-19, rounded up; see test_turns_model.cpp). Every other chunk is
+# exact; no event is added or lost. What differs from the C++
 # test is what the WebSocket shows: the steps depend on timing, so the logit near-ties are found in
 # the golden data rather than listed; the chunk messages carry no aggregated token and no rule
 # fields, so a moved event's class is the golden aggregated token where the golden data fires it,

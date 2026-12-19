@@ -53,6 +53,9 @@ endif()
 add_library(sinfer_turns STATIC EXCLUDE_FROM_ALL config.cpp weights.cpp mel.cpp encoder.cpp lm.cpp session.cpp
     graphs.cpp placement.cpp attention.cu)
 set_target_properties(sinfer_turns PROPERTIES CUDA_RUNTIME_LIBRARY None)
+if(DEFINED SUROGATE_SERVE_CUDA_ARCHS)  # in the engine's build: the serve targets' architectures
+    set_target_properties(sinfer_turns PROPERTIES CUDA_ARCHITECTURES "${SUROGATE_SERVE_CUDA_ARCHS}")
+endif()
 target_include_directories(sinfer_turns PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     "${TURNS_TORCH_ROOT}/include" "${TURNS_TORCH_ROOT}/include/torch/csrc/api/include"
     ${SINFER_JSON_INCLUDE})
@@ -64,9 +67,11 @@ target_link_libraries(sinfer_turns PUBLIC sinfer_turns_chain torch_cuda c10_cuda
 add_executable(surogate-turns EXCLUDE_FROM_ALL server.cpp)
 target_include_directories(surogate-turns PRIVATE ${SUROGATE_VENDOR_DIR}/cpp-httplib)
 target_link_libraries(surogate-turns PRIVATE sinfer_turns)
+# Installed under surogate/serve/_bin: PyTorch's libraries, and the CUDA runtime from the nvidia
+# wheels (cu13 keeps every library in nvidia/cu13/lib, cu12 in one directory per library).
 set_target_properties(surogate-turns PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-    INSTALL_RPATH "$ORIGIN/../../../torch/lib")
+    INSTALL_RPATH "$ORIGIN/../../../torch/lib;$ORIGIN/../../../nvidia/cu13/lib;$ORIGIN/../../../nvidia/cuda_runtime/lib")
 
 # The capacity bench: a WebSocket client of a running server; neither Torch nor a GPU library
 # (NVML is loaded at run time).
