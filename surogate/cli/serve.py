@@ -140,7 +140,7 @@ _VALUE_OPTIONS = {
     "turns": frozenset("""
         --host --port --device --served-model-name --api-key --api-key-file --max-num-seqs --threads
         --step-threads --eager-theta --end-rule --soft-reset-chunks --hard-reset-chunks --preroll-chunks
-        --gpu-memory-limit-mib --max-batch --cuda-graphs
+        --gpu-memory-limit-mib --max-batch --cuda-graphs --kv-cache-dtype --kv-blocks
     """.split()),
 }
 _SWITCH_OPTIONS = {

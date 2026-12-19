@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <cstdlib>
 #include <map>
 #include <random>
@@ -161,16 +162,34 @@ int count_differ(const std::vector<std::vector<ChunkOutput>>& a, const std::vect
     return differ;
 }
 
-// Every tensor of two contexts' states is equal (K/V over the first `tokens` positions).
+// Two tensors hold the same bits (at::equal does not take e4m3).
+bool same_bits(const at::Tensor& a, const at::Tensor& b) {
+    if (a.defined() != b.defined()) return false;
+    if (!a.defined()) return true;
+    if (a.scalar_type() != b.scalar_type() || a.sizes() != b.sizes()) return false;
+    if (a.scalar_type() == at::kFloat8_e4m3fn)
+        return at::equal(a.contiguous().view(at::kByte), b.contiguous().view(at::kByte));
+    return at::equal(a, b);
+}
+
+// Every tensor of two contexts' states is equal (K/V, as stored, over the first `tokens` positions).
 bool same_state(const LmState& a, const LmState& b, int64_t tokens) {
     bool same = a.length == b.length;
     for (std::size_t i = 0; i < a.conv.size(); ++i)
         same = same && at::equal(a.conv[i], b.conv[i]) && at::equal(a.rec[i], b.rec[i]);
-    for (std::size_t i = 0; i < a.k.size(); ++i) {
-        same = same && at::equal(a.k[i].slice(2, 0, tokens), b.k[i].slice(2, 0, tokens)) &&
-               at::equal(a.v[i].slice(2, 0, tokens), b.v[i].slice(2, 0, tokens));
+    for (int i = 0; same && tokens > 0 && i < kAttentionLayers; ++i) {
+        for (bool values : {false, true}) {
+            same = same && same_bits(cached_kv(a, i, values, tokens), cached_kv(b, i, values, tokens)) &&
+                   same_bits(cached_kv_scales(a, i, values, tokens), cached_kv_scales(b, i, values, tokens));
+        }
     }
     return same;
+}
+
+// Fills a pool's every state tensor and K/V block with `value`: what a slot held before.
+void fill_pool(LmPool& pool, double value) {
+    for (auto* group : {&pool.conv, &pool.rec, &pool.k, &pool.v})
+        for (at::Tensor& t : *group) t.fill_(value);
 }
 
 SessionSettings settings_for(const Model& model, const json& input, bool wrapper, double eager) {
@@ -380,12 +399,18 @@ struct GoldenCall {
 // (tokens, rules, resets and events exact except listed chunks); the logit and probability
 // differences from the golden data (= from the call run alone, when the golden PyTorch is this
 // one) are logged as the batch's variance.
+//
+// `dtype` and `blocks` set the pool's K/V storage and size (-1: every call's whole context). With
+// `gated` false the run is not held to the golden data: kv_fp8_fidelity compares its FP8 and BF16
+// runs with each other.
 std::vector<std::vector<ChunkOutput>> batched(const Model& model, const std::vector<GoldenCall>& golden, int calls,
                                               int max_batch, const std::function<int64_t(int)>& phase,
-                                              const std::string& name, bool graphs) {
+                                              const std::string& name, bool graphs,
+                                              KvDtype dtype = KvDtype::BFloat16, int64_t blocks = -1,
+                                              bool gated = true) {
     // The earlier runs' cached blocks go first: a capture cannot release them.
     at::accelerator::emptyCache();
-    LmPool pool = model.lm().new_pool(calls, int64_t(kMaxChunks) * kTokensPerChunk);
+    LmPool pool = model.lm().new_pool(calls, int64_t(kMaxChunks) * kTokensPerChunk, dtype, blocks);
     // Captured on this pool (leaving its slots' contents unspecified: each call starts fresh).
     std::unique_ptr<StepGraphs> step_graphs = graphs ? std::make_unique<StepGraphs>(model, pool, max_batch) : nullptr;
     int replayed = 0;
@@ -456,6 +481,11 @@ std::vector<std::vector<ChunkOutput>> batched(const Model& model, const std::vec
         }
         drain();
         if (!feeding) break;
+    }
+    if (!gated) {
+        std::vector<std::vector<ChunkOutput>> outs;
+        for (Live& l : live) outs.push_back(std::move(l.out));
+        return outs;
     }
     int bad = 0, listed = 0, threshold_ties = 0, moved = 0, short_calls = 0;
     double max_logit = 0, max_prob = 0;
@@ -584,6 +614,340 @@ std::vector<std::vector<ChunkOutput>> long_context(const Model& model, const Gol
     return {a, b};
 }
 
+// FP8 K/V against BF16 K/V: the same calls run with either storage, and the FP8 run's chunks held
+// to the BF16 run's: the golden calls alone, four long calls in steps of two, and 32 golden calls in
+// shared steps. Over the golden calls and the long calls, the top token of at most 0.15 % of the
+// chunks may differ (Fish's figure for its server: at most 0.15 %); in every run, no event may be
+// added or lost except at a near-tie of either run: a top-2 logit gap within kNearTieGap at the
+// chunk, or an event class's score within kThresholdTie of its threshold there or at the chunk
+// before (an event one chunk earlier or later there counts as moved). Reported: the event
+// precision and recall of either run against the golden events (an event matches the same event
+// at the same chunk or one chunk off), and of the FP8 run against the BF16 run.
+constexpr double kFp8Disagreement = 0.0015;
+
+double out_top2_gap(const ChunkOutput& o) {
+    std::array<double, kTurnClasses> v = o.step.logits;
+    std::sort(v.rbegin(), v.rend());
+    return v[0] - v[1];
+}
+
+// event_margin for a run's chunk k.
+double out_event_margin(const std::vector<ChunkOutput>& out, std::size_t k, const AggregatorParams& agg, int e) {
+    const ChunkOutput* prev = k > 0 ? &out[k - 1] : nullptr;
+    const bool after_reset = prev && prev->chain.reset.has_value();
+    double theta = agg.theta;
+    for (const auto& [event, t] : agg.label_theta)
+        if (event == e) theta = t;
+    const double p = out[k].step.probs[std::size_t(e)];
+    double m = 1e9;
+    if (!prev || after_reset) m = std::min(m, std::abs(p - theta));
+    if (prev) m = std::min(m, std::abs(p + prev->step.probs[std::size_t(e)] - theta));
+    return m;
+}
+
+bool is_event(int token) { return token >= kTaken && token <= kEnd; }
+
+struct Fidelity {
+    // top tokens: compared, at near-ties in bf16 (the base rate), differing, of them at near-ties
+    std::size_t chunks = 0, near_ties = 0, differ = 0, differ_near = 0;
+    std::size_t events_ref = 0, events_x = 0, matched = 0, moved = 0, near = 0, bad = 0;
+    void add(const Fidelity& o) {
+        chunks += o.chunks, near_ties += o.near_ties, differ += o.differ, differ_near += o.differ_near, events_ref += o.events_ref;
+        events_x += o.events_x, matched += o.matched, moved += o.moved, near += o.near, bad += o.bad;
+    }
+};
+
+// Chunks `from` .. `to` (exclusive) of `x` (FP8) against `ref` (BF16). With `notes`, each event
+// added or lost outside near-ties is described there, with the chunks around it.
+Fidelity agree(const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutput>& x, const AggregatorParams& agg,
+               std::size_t from = 0, std::size_t to = std::numeric_limits<std::size_t>::max(),
+               std::vector<std::string>* notes = nullptr, const std::string& label = "") {
+    Fidelity f;
+    const std::size_t n = std::min({ref.size(), x.size(), to});
+    const auto near_tie = [&](std::size_t k) {
+        for (std::size_t j = k > 0 ? k - 1 : 0; j <= k && j < n; ++j) {
+            for (int e = kTaken; e <= kEnd; ++e)
+                if (out_event_margin(ref, j, agg, e) <= kThresholdTie || out_event_margin(x, j, agg, e) <= kThresholdTie)
+                    return true;
+        }
+        return out_top2_gap(ref[k]) <= kNearTieGap || out_top2_gap(x[k]) <= kNearTieGap;
+    };
+    const auto min_margin = [&](const std::vector<ChunkOutput>& out, std::size_t j) {
+        double m = 1e9;
+        for (int e = kTaken; e <= kEnd; ++e) m = std::min(m, out_event_margin(out, j, agg, e));
+        return m;
+    };
+    const auto note = [&](std::size_t k, const char* what) {
+        if (notes == nullptr) return;
+        std::string text = label + " chunk " + std::to_string(k) + ": event " + what + " outside near-ties;";
+        std::size_t diverged = k;
+        while (diverged > from && (ref[diverged].step.raw != x[diverged].step.raw ||
+                                   ref[diverged].chain.decoded != x[diverged].chain.decoded || diverged == k))
+            --diverged;
+        text += " outputs equal up to chunk " + std::to_string(diverged) + ";";
+        for (std::size_t j = (k >= 6 ? k - 6 : 0); j < std::min(n, k + 3); ++j)
+            text += " [" + std::to_string(j) + " raw " + std::to_string(ref[j].step.raw) + "/" +
+                    std::to_string(x[j].step.raw) + " dec " + rule_text(event_name(ref[j].chain.decoded)) + "/" +
+                    rule_text(event_name(x[j].chain.decoded)) + " gap " + fmt(out_top2_gap(ref[j])) + "/" +
+                    fmt(out_top2_gap(x[j])) + " margin " + fmt(min_margin(ref, j)) + "/" + fmt(min_margin(x, j)) + "]";
+        notes->push_back(text);
+    };
+    std::vector<char> used(n);
+    for (std::size_t k = from; k < n; ++k) {
+        ++f.chunks;
+        f.near_ties += out_top2_gap(ref[k]) <= kNearTieGap;
+        if (ref[k].step.raw != x[k].step.raw) {
+            ++f.differ;
+            f.differ_near += out_top2_gap(ref[k]) <= kNearTieGap;
+        }
+        f.events_ref += is_event(ref[k].chain.decoded);
+        f.events_x += is_event(x[k].chain.decoded);
+    }
+    for (std::size_t k = from; k < n; ++k) {
+        const int e = ref[k].chain.decoded;
+        if (!is_event(e)) continue;
+        if (x[k].chain.decoded == e && !used[k]) {
+            used[k] = 1;
+            ++f.matched;
+            continue;
+        }
+        bool found = false;
+        for (std::size_t j : {k - 1, k + 1}) {
+            if (j < from || j >= n || used[j] || x[j].chain.decoded != e) continue;
+            used[j] = 1;
+            found = true;
+            ++f.matched;
+            ++f.moved;
+            if (!near_tie(std::min(j, k) + 1) && !near_tie(std::min(j, k))) {
+                ++f.bad;
+                note(k, "moved");
+            }
+            break;
+        }
+        if (found) continue;
+        if (near_tie(k)) ++f.near;  // lost
+        else {
+            ++f.bad;
+            note(k, "lost");
+        }
+    }
+    for (std::size_t k = from; k < n; ++k) {
+        if (!is_event(x[k].chain.decoded) || used[k]) continue;
+        if (near_tie(k)) ++f.near;  // added
+        else {
+            ++f.bad;
+            note(k, "added");
+        }
+    }
+    return f;
+}
+
+// Precision and recall of a run's events against the golden rows' (same event, same chunk or one off).
+std::size_t golden_matches(const std::vector<ChunkOutput>& out, const std::vector<json>& rows,
+                           std::size_t* golden_events, std::size_t* out_events) {
+    const std::size_t n = std::min(out.size(), rows.size());
+    std::vector<int> g(n, -1);
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::string ev = json_rule(rows[k]["event"]);
+        for (int e = kTaken; e <= kEnd; ++e)
+            if (ev == rule_text(event_name(e))) g[k] = e;
+    }
+    std::vector<char> used(n);
+    std::size_t matched = 0;
+    for (std::size_t k = 0; k < n; ++k) {
+        *golden_events += g[k] >= 0;
+        *out_events += is_event(out[k].chain.decoded);
+    }
+    for (std::size_t k = 0; k < n; ++k) {
+        if (g[k] < 0) continue;
+        for (std::size_t j : {k, k - 1, k + 1}) {
+            if (j >= n || used[j] || out[j].chain.decoded != g[k]) continue;
+            used[j] = 1;
+            ++matched;
+            break;
+        }
+    }
+    return matched;
+}
+
+std::string pct(double part, double whole) { return fmt(whole > 0 ? 100.0 * part / whole : 0.0) + " %"; }
+
+// Two long calls: the golden recordings end to end, in order and reversed, starting from
+// recording 0 (`shift` 0) or from another, to kLongChunks chunks (the hard reset at kMaxChunks, no
+// soft reset), run in steps of two calls with CUDA graphs.
+constexpr int64_t kLongChunks = kMaxChunks - 10;
+
+std::vector<std::vector<ChunkOutput>> long_pair(const Model& model, const std::vector<GoldenCall>& golden, KvDtype dtype,
+                                                std::size_t shift) {
+    SessionSettings settings = golden.front().settings;
+    settings.chain.hard_reset_chunks = kMaxChunks;
+    settings.chain.soft_reset_chunks = kMaxChunks - 1;
+    std::array<std::vector<int16_t>, 2> pcm;
+    for (int c = 0; c < 2; ++c) {
+        while (int64_t(pcm[c].size()) < (kLongChunks + 8) * kChunkSamples) {
+            for (std::size_t i = 0; i < golden.size(); i += 2) {  // each recording once
+                const std::size_t at = (i + 2 * shift) % golden.size();
+                const GoldenCall& g = golden[c == 0 ? at : golden.size() - 1 - at];
+                pcm[c].insert(pcm[c].end(), g.pcm.begin(), g.pcm.end());
+            }
+        }
+    }
+    at::accelerator::emptyCache();
+    LmPool pool = model.lm().new_pool(2, int64_t(kMaxChunks) * kTokensPerChunk, dtype);
+    StepGraphs step_graphs(model, pool, 2);
+    std::array<LmState, 2> states = {pool_state(pool, 0), pool_state(pool, 1)};
+    std::array<std::unique_ptr<Session>, 2> sessions;
+    std::vector<std::vector<ChunkOutput>> out(2);
+    for (int c = 0; c < 2; ++c) sessions[c] = std::make_unique<Session>(model, settings, states[c]);
+    for (int64_t fed = 0; int64_t(out[0].size()) < kLongChunks; fed += kChunkSamples) {
+        for (int c = 0; c < 2; ++c) sessions[c]->append_pcm16(pcm[c].data() + fed, kChunkSamples);
+        for (;;) {
+            std::vector<int> due;
+            for (int c = 0; c < 2; ++c)
+                if (sessions[c]->due()) due.push_back(c);
+            if (due.empty()) break;
+            std::vector<StepInput> inputs;
+            for (int c : due) inputs.push_back(sessions[c]->begin());
+            const auto outs = model.run_batch(inputs, nullptr, &step_graphs);
+            for (std::size_t i = 0; i < due.size(); ++i)
+                if (auto r = sessions[due[i]]->finish(outs[i])) out[std::size_t(due[i])].push_back(*r);
+        }
+    }
+    return out;
+}
+
+void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) {
+    const auto in_step = [](int) { return int64_t(0); };
+    // The golden calls alone: steps of one call, each call's pool blocks for its own context.
+    int64_t blocks = 0;
+    for (const GoldenCall& g : golden)
+        blocks += kv_blocks_for((int64_t(g.rows.size()) + g.settings.preroll_chunks + 1) * kTokensPerChunk);
+    const int n = int(golden.size());
+    const auto alone_bf16 =
+        batched(model, golden, n, 1, in_step, "fp8 reference, alone", true, KvDtype::BFloat16, blocks, false);
+    const auto alone_fp8 = batched(model, golden, n, 1, in_step, "fp8, alone", true, KvDtype::Fp8E4M3, blocks, false);
+    // 32 calls in shared steps, staggered.
+    std::mt19937 rng(20261219u);
+    std::uniform_int_distribution<int64_t> chunks_late(0, 23), within_tick(0, 639);
+    std::vector<int64_t> phases;
+    for (int c = 0; c < 32; ++c) phases.push_back(chunks_late(rng) * kChunkSamples + within_tick(rng));
+    int64_t shared_blocks = 0;
+    for (int c = 0; c < 32; ++c) {
+        const GoldenCall& g = golden[std::size_t(c) % golden.size()];
+        shared_blocks += kv_blocks_for((int64_t(g.rows.size()) + g.settings.preroll_chunks + 1) * kTokensPerChunk);
+    }
+    const auto staggered = [&](int c) { return phases[std::size_t(c)]; };
+    const auto shared_bf16 = batched(model, golden, 32, 32, staggered, "fp8 reference, B=32 staggered", true,
+                                     KvDtype::BFloat16, shared_blocks, false);
+    const auto shared_fp8 = batched(model, golden, 32, 32, staggered, "fp8, B=32 staggered", true, KvDtype::Fp8E4M3,
+                                    shared_blocks, false);
+    std::vector<std::vector<ChunkOutput>> long_bf16, long_fp8;
+    for (std::size_t shift : {std::size_t(0), golden.size() / 4}) {
+        for (auto& out : long_pair(model, golden, KvDtype::BFloat16, shift)) long_bf16.push_back(std::move(out));
+        for (auto& out : long_pair(model, golden, KvDtype::Fp8E4M3, shift)) long_fp8.push_back(std::move(out));
+    }
+
+    Fidelity alone, shared, longer, first500, last500;
+    std::vector<std::string> notes;
+    std::size_t g_events = 0, bf16_events = 0, fp8_events = 0, bf16_matched = 0, fp8_matched = 0, g_events2 = 0;
+    for (int c = 0; c < n; ++c) {
+        const GoldenCall& g = golden[std::size_t(c)];
+        alone.add(agree(alone_bf16[std::size_t(c)], alone_fp8[std::size_t(c)], g.settings.chain.aggregator, 0,
+                        std::numeric_limits<std::size_t>::max(), &notes, "alone " + g.label));
+        bf16_matched += golden_matches(alone_bf16[std::size_t(c)], g.rows, &g_events, &bf16_events);
+        fp8_matched += golden_matches(alone_fp8[std::size_t(c)], g.rows, &g_events2, &fp8_events);
+    }
+    for (int c = 0; c < 32; ++c) {
+        const GoldenCall& g = golden[std::size_t(c) % golden.size()];
+        shared.add(agree(shared_bf16[std::size_t(c)], shared_fp8[std::size_t(c)], g.settings.chain.aggregator, 0,
+                         std::numeric_limits<std::size_t>::max(), &notes, "shared " + g.label));
+    }
+    const AggregatorParams& agg = golden.front().settings.chain.aggregator;
+    for (std::size_t c = 0; c < long_bf16.size(); ++c) {
+        longer.add(agree(long_bf16[c], long_fp8[c], agg, 0, std::numeric_limits<std::size_t>::max(), &notes,
+                         "long call " + std::to_string(c)));
+        first500.add(agree(long_bf16[c], long_fp8[c], agg, 0, 500));
+        last500.add(agree(long_bf16[c], long_fp8[c], agg, std::size_t(kLongChunks) - 500));
+    }
+    const auto line = [](const std::string& name, const Fidelity& f) {
+        return name + ": " + std::to_string(f.differ) + " of " + std::to_string(f.chunks) + " chunks' top tokens differ (" +
+               pct(double(f.differ), double(f.chunks)) + ", " + std::to_string(f.differ_near) + " at near-ties, which are " +
+               pct(double(f.near_ties), double(f.chunks)) + " of the chunks); events " +
+               std::to_string(f.events_x) + " (bf16 " + std::to_string(f.events_ref) + "), " + std::to_string(f.matched) +
+               " matched (" + std::to_string(f.moved) + " one chunk off), " + std::to_string(f.near) +
+               " added or lost at near-ties, " + std::to_string(f.bad) + " outside them; precision " +
+               pct(double(f.matched), double(f.events_x)) + ", recall " + pct(double(f.matched), double(f.events_ref)) +
+               " against bf16";
+    };
+    for (const std::string& n : notes) std::cout << "  " << n << std::endl;
+    Fidelity gated = alone;
+    gated.add(longer);
+    std::cout << "  " << line("fp8 K/V, golden calls alone", alone) << std::endl;
+    std::cout << "  " << line("fp8 K/V, 32 calls in shared steps", shared) << std::endl;
+    std::cout << "  " << line("fp8 K/V, " + std::to_string(long_bf16.size()) + " calls of " + std::to_string(kLongChunks) +
+                                      " chunks",
+                              longer)
+              << std::endl;
+    std::cout << "  long calls, first 500 chunks: " << pct(double(first500.differ), double(first500.chunks))
+              << " differ; last 500 chunks: " << pct(double(last500.differ), double(last500.chunks)) << " differ"
+              << std::endl;
+    std::cout << "  golden events " << g_events << ": bf16 K/V precision " << pct(double(bf16_matched), double(bf16_events))
+              << ", recall " << pct(double(bf16_matched), double(g_events)) << "; fp8 K/V precision "
+              << pct(double(fp8_matched), double(fp8_events)) << ", recall " << pct(double(fp8_matched), double(g_events))
+              << std::endl;
+    // The disagreement is gated. So are the events while FP8 is the server's default storage; with
+    // BF16 the default, the events added or lost outside near-ties (listed above) are reported.
+    const double rate = double(gated.differ) / double(std::max<std::size_t>(1, gated.chunks));
+    const std::size_t outside = gated.bad + shared.bad;
+    const bool fp8_default = kDefaultKvDtype == KvDtype::Fp8E4M3;
+    gate(gated.chunks > 0 && rate <= kFp8Disagreement && (!fp8_default || outside == 0),
+         "fp8 K/V against bf16 K/V, golden calls alone and long calls: " + std::to_string(gated.differ) + " of " +
+             std::to_string(gated.chunks) + " chunks' top tokens differ (" +
+             pct(double(gated.differ), double(gated.chunks)) + ", at most " + pct(kFp8Disagreement, 1.0) + "); " +
+             std::to_string(outside) + " events added or lost outside near-ties in any run (" +
+             (fp8_default ? "gated: fp8 is the default" : "reported: bf16 is the default") + ")");
+}
+
+// The reference's cached keys and values at its state snapshots, and how e4m3 holds them: their
+// largest magnitudes, the share below e4m3's smallest normal (2^-6) and above its largest (448)
+// as they are, and the relative error of the round trip with one scale of 1 and with the
+// power-of-two scale per token and head that the fp8 cache uses. Reported.
+void kv_scale_report(const std::vector<fs::path>& snapshots) {
+    if (snapshots.empty()) return;
+    for (const char* kind : {"k", "v"}) {
+        double amax = 0, rel_unit = 0, rel_row = 0;
+        int64_t values = 0, small = 0, large = 0;
+        for (const fs::path& path : snapshots) {
+            const Checkpoint st(path.string());
+            for (int l = 0; l < kLayers; ++l) {
+                if (!is_attention_layer(l)) continue;
+                char name[24];
+                std::snprintf(name, sizeof name, "layer%02d/%s", l, kind);
+                if (!st.has(name)) continue;
+                const at::Tensor x = st.tensor(name).to(at::kFloat);  // [1, 4, T, 256]
+                const at::Tensor a = x.abs();
+                amax = std::max(amax, a.max().item<double>());
+                values += x.numel();
+                small += at::logical_and(at::gt(a, 0), at::lt(a, std::ldexp(1.0, -6))).sum().item<int64_t>();
+                large += at::gt(a, 448.0).sum().item<int64_t>();
+                const at::Tensor unit = x.to(at::kFloat8_e4m3fn).to(at::kFloat);
+                const at::Tensor row_max = a.amax(-1, true);
+                at::Tensor sc = at::exp2(at::ceil(at::log2(at::clamp_min(at::div(row_max, 448.0), std::ldexp(1.0, -126)))));
+                sc = at::where(at::gt(row_max, at::mul(sc, 448.0)), at::mul(sc, 2.0), sc);
+                const at::Tensor row = at::mul(at::div(x, sc).to(at::kFloat8_e4m3fn).to(at::kFloat), sc);
+                const double norm = x.norm().item<double>();
+                rel_unit = std::max(rel_unit, (unit - x).norm().item<double>() / norm);
+                rel_row = std::max(rel_row, (row - x).norm().item<double>() / norm);
+            }
+        }
+        std::cout << "  cached " << (std::string(kind) == "k" ? "keys" : "values") << " at " << snapshots.size()
+                  << " snapshots: max |x| " << fmt(amax) << ", " << pct(double(small), double(values))
+                  << " below 2^-6 and " << pct(double(large), double(values))
+                  << " above 448 as they are; e4m3 round trip, worst layer rel L2: scale 1 " << fmt(rel_unit)
+                  << ", per-token power of two " << fmt(rel_row) << std::endl;
+    }
+}
+
 // A call started from the shared preroll state against the same call running its preroll, both
 // alone in their steps: the slot state where the start state ends (the started slot held other
 // values before), then the first 50 session chunks and the states after them, bit for bit. A
@@ -598,9 +962,10 @@ void preroll_start_check(const Model& model, const GoldenCall& g) {
         return;
     }
     LmPool pool = model.lm().new_pool(4, hard * kTokensPerChunk);
+    fill_pool(pool, 1.5);  // the start must replace whatever the slot held
     LmState alone_state = pool_state(pool, 0), started_state = pool_state(pool, 1);
-    for (auto* group : {&started_state.conv, &started_state.rec, &started_state.k, &started_state.v})
-        for (at::Tensor& t : *group) t.fill_(1.5);
+    for (auto* group : {&alone_state.conv, &alone_state.rec})
+        for (at::Tensor& t : *group) t.zero_();
     Session alone(model, settings, alone_state), started(model, settings, started_state, start.get());
     while (alone.due()) (void)alone.step();
     const int64_t tokens = start->chunks * kTokensPerChunk;
@@ -632,8 +997,16 @@ void preroll_start_check(const Model& model, const GoldenCall& g) {
     constexpr std::size_t kOwnChunks = 10;
     const auto computes_own = [&](const SessionSettings& other) {
         LmState with_state = pool_state(pool, 2), without_state = pool_state(pool, 3);
-        for (auto* group : {&with_state.conv, &with_state.rec, &with_state.k, &with_state.v})
-            for (at::Tensor& t : *group) t.fill_(1.5);
+        struct Release {  // the slots' K/V blocks go back for the next check
+            LmState& a;
+            LmState& b;
+            ~Release() {
+                release_kv(a);
+                release_kv(b);
+            }
+        } release{with_state, without_state};
+        for (auto* group : {&without_state.conv, &without_state.rec})
+            for (at::Tensor& t : *group) t.zero_();
         Session with(model, other, with_state, start.get()), without(model, other, without_state);
         // A session that ran or copied nothing yet: a used start would show here.
         if (with.engine_chunk() != 0 || with_state.length != 0 || !with.preroll_tokens().empty()) return false;
@@ -680,6 +1053,87 @@ void preroll_start_check(const Model& model, const GoldenCall& g) {
                        : "DIFFER from a call without the start"));
 }
 
+// K/V block accounting of calls sharing a pool: two slots, three blocks, contexts of up to 80
+// chunks (the quiet reset from 72). A context takes its second block at its 65th chunk and gives it
+// back at its reset, keeping the first; a call whose context needs a block when none is free gets
+// KvPoolEmpty, its context unchanged, and the other call goes on; CUDA graph capture gives back
+// the blocks of its dry passes.
+void kv_block_accounting(const Model& model, const GoldenCall& g) {
+    SessionSettings settings = g.settings;
+    settings.chain.soft_reset_chunks = 72;
+    settings.chain.hard_reset_chunks = 80;
+    std::vector<int16_t> pcm;
+    while (pcm.size() < std::size_t(kSampleRate) * 120) pcm.insert(pcm.end(), g.pcm.begin(), g.pcm.end());
+    LmPool pool = model.lm().new_pool(2, int64_t(80) * kTokensPerChunk, KvDtype::BFloat16, 3);
+    const KvBlockList& list = *pool.free_blocks;
+    LmState a = pool_state(pool, 0), b = pool_state(pool, 1);
+    const OnExit release([&] {
+        release_kv(a);
+        release_kv(b);
+    });
+    struct Feed {
+        Session& session;
+        std::size_t at = 0;
+        int64_t chunk = 0;
+    };
+    // The audio of the next session chunk, then every due step.
+    const auto next = [&](Feed& f) {
+        const std::size_t end = std::min(pcm.size(), std::size_t(chunk_available_at_samples(f.chunk++)));
+        f.session.append_pcm16(pcm.data() + f.at, end - f.at);
+        f.at = end;
+        std::vector<ChunkOutput> out;
+        while (f.session.due())
+            if (auto r = f.session.step()) out.push_back(*r);
+        return out;
+    };
+    Session first(model, settings, a), second(model, settings, b);
+    Feed fa{first}, fb{second};
+    std::size_t most = 0;
+    bool reset = false, kept_first = false;
+    for (int i = 0; i < 200 && !reset; ++i) {
+        for (const ChunkOutput& r : next(fa)) {
+            most = std::max(most, a.blocks.size());
+            if (r.chain.reset && !reset) {
+                reset = true;
+                kept_first = a.blocks.size() == 1 && list.free() == 2;
+            }
+        }
+    }
+    gate(reset && most == 2 && kept_first,
+         "K/V blocks: a context takes its second block past 64 chunks and gives it back at its reset, keeping the "
+         "first (most " + std::to_string(most) + ", " + std::to_string(list.free()) + " of 3 free after the reset)");
+    // The second call takes the last free block, then the first call's new context needs one.
+    for (int i = 0; i < 200 && b.blocks.size() < 2; ++i) (void)next(fb);
+    const bool second_grew = b.blocks.size() == 2 && list.free() == 0;
+    bool full = false;
+    int64_t length = -1;
+    for (int i = 0; i < 200 && !full; ++i) {
+        try {
+            (void)next(fa);
+        } catch (const KvPoolEmpty&) {
+            full = true;
+            length = a.length;
+        }
+    }
+    bool second_reset = false;
+    for (int i = 0; i < 200 && !second_reset; ++i)
+        for (const ChunkOutput& r : next(fb)) second_reset = second_reset || r.chain.reset;
+    gate(second_grew && full && length == kKvBlockTokens && a.blocks.size() == 1 && second_reset &&
+             b.blocks.size() == 1 && list.free() == 1,
+         "K/V blocks: a call whose context needs a block when none is free gets KvPoolEmpty at 64 chunks, holding "
+         "its first block; the other call goes on to its reset");
+    release_kv(a);
+    release_kv(b);
+    const bool all_back = list.free() == 3;
+    LmPool graph_pool = model.lm().new_pool(4, 16 * kTokensPerChunk);
+    bool graphs_back = false;
+    {
+        StepGraphs graphs(model, graph_pool, 4);
+        graphs_back = graph_pool.free_blocks->free() == graph_pool.blocks;
+    }
+    gate(all_back && graphs_back, "K/V blocks: every block free once the calls end and after a CUDA graph capture");
+}
+
 // Reported, not gated: the device memory that steps of up to N calls keep on one stream, as the
 // server's warm-up leaves it: continuing and fresh steps of N .. 1 calls, eagerly; and with CUDA
 // graphs, captured first, their eager pass's cache released, then the same steps through them
@@ -711,6 +1165,7 @@ void graph_memory(const Model& model) {
         int64_t base = reserved();
         steps(nullptr);
         const int64_t eager = reserved() - base;
+        for (LmState& s : states) release_kv(s);  // the capture's dry pass takes a block a call
         at::accelerator::emptyCache();
         base = reserved();
         int64_t graphs = 0;
@@ -913,6 +1368,7 @@ int main() {
 
         std::vector<double> step_ms;
         std::vector<GoldenCall> golden_calls;
+        std::vector<fs::path> kv_snapshots;  // the gating pass's state snapshots
         for (const char* pass : {"sdpa", "default"}) {
             const bool gating = std::string(pass) == "sdpa" || !fs::exists(golden / "sdpa");
             const int failures_before = failures;
@@ -980,6 +1436,7 @@ int main() {
                 for (const auto& entry : fs::directory_iterator(dir)) {
                     const std::string f = entry.path().filename().string();
                     if (f.rfind("state_ec", 0) == 0) snapshots[std::stoll(f.substr(8, 4))] = entry.path();
+                    if (f.rfind("state_ec", 0) == 0 && gating) kv_snapshots.push_back(entry.path());
                 }
                 struct GdnCopy {
                     std::vector<at::Tensor> conv, rec;
@@ -1038,8 +1495,8 @@ int main() {
                                     continue;
                                 }
                                 const at::Tensor k = st.tensor(std::string(p) + "k");
-                                kv_abs = std::max(kv_abs, compare(state.k[att].slice(2, 0, state.length), k).max_abs);
-                                kv_abs = std::max(kv_abs, compare(state.v[att].slice(2, 0, state.length),
+                                kv_abs = std::max(kv_abs, compare(read_kv(state, att, false, state.length).unsqueeze(0).cpu(), k).max_abs);
+                                kv_abs = std::max(kv_abs, compare(read_kv(state, att, true, state.length).unsqueeze(0).cpu(),
                                                                   st.tensor(std::string(p) + "v")).max_abs);
                                 ++att;
                             }
@@ -1082,8 +1539,8 @@ int main() {
                         std::snprintf(p, sizeof p, "layer%02d/", l);
                         if (is_attention_layer(l)) {
                             const at::Tensor k = st.tensor(std::string(p) + "k", device);
-                            state.k[att].slice(2, 0, k.size(2)).copy_(k);
-                            state.v[att].slice(2, 0, k.size(2)).copy_(st.tensor(std::string(p) + "v", device));
+                            if (!reserve_kv(state, k.size(2))) throw std::runtime_error("no K/V block for a snapshot");
+                            write_kv(state, att, k, st.tensor(std::string(p) + "v", device), 0);
                             state.length = k.size(2);
                             ++att;
                         } else if (st.has(std::string(p) + "conv") && st.has(std::string(p) + "rec")) {
@@ -1176,11 +1633,17 @@ int main() {
             same_as_eager("long context", long_eager, long_graphs);
             graph_sweep(model);
             graph_memory(model);
+            kv_block_accounting(model, *std::max_element(golden_calls.begin(), golden_calls.end(),
+                                                         [](const GoldenCall& x, const GoldenCall& y) {
+                                                             return x.pcm.size() < y.pcm.size();
+                                                         }));
             const auto with_preroll = std::find_if(golden_calls.begin(), golden_calls.end(), [](const GoldenCall& g) {
                 return g.settings.preroll_chunks >= 2 && g.rows.size() >= 50;
             });
             if (with_preroll != golden_calls.end()) preroll_start_check(model, *with_preroll);
             else gate(false, "preroll start: no golden call of 50 chunks has a preroll of two chunks or more");
+            kv_scale_report(kv_snapshots);
+            kv_fp8_fidelity(model, golden_calls);
         }
         if (!step_ms.empty()) {
             std::sort(step_ms.begin(), step_ms.end());

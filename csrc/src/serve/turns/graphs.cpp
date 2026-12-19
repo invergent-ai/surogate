@@ -114,6 +114,10 @@ StepGraphs::StepGraphs(const Model& model, const LmPool& pool, int max_batch)
                                                       c.audio_pad, c.audio_pad, c.audio_end, c.idle};
     std::vector<LmState> warm;
     for (int r = 0; r < max_batch; ++r) warm.push_back(pool_state(pool, pool.shared_rows ? 0 : r));
+    // The K/V blocks the warm-up contexts take go back at the end, also if a capture throws.
+    const OnExit release([&] {
+        for (LmState& state : warm) release_kv(state);
+    });
     const auto step = [&](int64_t batch, std::vector<StepInput>& inputs, std::vector<LmState*>& states) {
         inputs.clear();
         states.clear();
