@@ -903,7 +903,7 @@ Serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU: a voice agent streams the 
 | `--device N` | `0` | CUDA device |
 | `--served-model-name NAME` | model argument | Model ID that `/v1/models` lists |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` on every endpoint |
-| `--max-num-seqs N\|auto` | 8 | Concurrent calls (1-1024). Each holds 49.5 MiB of state from startup and takes K/V blocks as its context grows. `auto`: as many as the blocks that fit hold at contexts spread evenly up to the hard reset, with a margin; see [Context memory](turns.md#context-memory) |
+| `--max-num-seqs N\|auto` | 8 | Concurrent calls (1-1024). Each holds 49.5 MiB of state from startup and takes K/V blocks as its context grows. `auto`: as many as the blocks that fit hold at contexts spread evenly up to the hard reset, with a margin. This is a memory bound: for a latency bound, set a number; see [Calls a card serves](turns.md#calls-a-card-serves) |
 | `--kv-cache-dtype auto\|fp8\|bf16` | `auto` (`bf16`) | Attention K/V storage: e4m3 with a power-of-two scale per token and head, or BF16. `fp8_e4m3` is the same as `fp8` |
 | `--kv-blocks N` | as many as fit | K/V blocks of 64 chunks that the calls share. Without it, as many as fit, up to the blocks of every call's whole context |
 | `--gpu-memory-limit-mib N` | whole card | Cap everything the server holds on its GPU, as for the LLM server (see [Sharing a GPU](#sharing-a-gpu)); 1024 MiB of it stay free |

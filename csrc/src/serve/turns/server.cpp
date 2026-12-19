@@ -9,6 +9,7 @@
 #include "graphs.h"
 #include "placement.h"
 #include "session.h"
+#include "step_batcher.h"
 #include "weights.h"
 #include "../serve/api_key_file.h"
 #include "../serve/audio_http.h"
@@ -104,6 +105,8 @@ public:
     }
     GpuWorker(const GpuWorker&) = delete;
     GpuWorker& operator=(const GpuWorker&) = delete;
+
+    int threads() const { return int(threads_.size()); }
 
     template <class F>
     auto submit(F job) -> std::future<decltype(job())> {
@@ -262,99 +265,34 @@ private:
     std::mutex mutex_;
 };
 
-/// The calls' due chunks, run together: a step takes every chunk waiting when a step thread is
-/// free, up to --max-batch, in the order they became due. Each call has at most one chunk
-/// waiting or running.
-class StepBatcher {
-public:
-    StepBatcher(GpuWorker& gpu, const Model& model, int max_batch, ThreadGraphs* graphs)
-        : gpu_(gpu), model_(model), max_batch_(max_batch), graphs_(graphs) {}
-
-    /// Runs `input` in a step shared with the other calls' due chunks; blocks until it is done.
-    StepOutput run(const StepInput& input) {
-        auto waiting = std::make_shared<Waiting>(Waiting{input, {}});
-        auto result = waiting->done.get_future();
-        {
-            std::lock_guard lock(mutex_);
-            queue_.push_back(waiting);
-        }
-        // One step job per chunk: a job that finds the queue empty (an earlier job took its chunk)
-        // does nothing.
-        (void)gpu_.submit([this] { drain(); });
-        return result.get();
-    }
-
-    struct Stats {
-        uint64_t steps = 0, chunks = 0;
-        double seconds = 0;
-        int largest = 0;
-    };
-    Stats stats() {
-        std::lock_guard lock(mutex_);
-        return stats_;
-    }
-
-private:
-    struct Waiting {
-        StepInput input;
-        std::promise<StepOutput> done;
-    };
-    void drain() {
-        std::vector<std::shared_ptr<Waiting>> batch;
-        {
-            std::lock_guard lock(mutex_);
-            while (!queue_.empty() && int(batch.size()) < max_batch_) {
-                batch.push_back(std::move(queue_.front()));
-                queue_.pop_front();
-            }
-            if (batch.empty()) return;
-            ++stats_.steps;
-            stats_.chunks += batch.size();
-            stats_.largest = std::max(stats_.largest, int(batch.size()));
-        }
-        std::vector<StepInput> inputs;
-        for (const auto& w : batch) inputs.push_back(w->input);
-        const auto started = std::chrono::steady_clock::now();
-        const auto count_time = [&] {
-            std::lock_guard lock(mutex_);
-            stats_.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        };
+/// One model step of the calls' due chunks, on this step thread's stream and with its graphs.
+std::vector<StepOutput> run_step(const Model& model, const std::vector<StepInput>& inputs, ThreadGraphs* graphs) {
+    try {
+        // Returns once the step's results are on the host, after every write to the calls'
+        // contexts: a call's next chunk may run on another stream.
+        return model.run_batch(inputs, nullptr, graphs != nullptr ? graphs->mine() : nullptr);
+    } catch (...) {
+        // The step's GPU work ends before its calls learn of the failure and give back their slots.
+        auto error = std::current_exception();
+        // Each call takes the K/V blocks of its chunk before the step (Session::begin): a step
+        // that finds none free is a fault, and its calls are not closed as if their context
+        // memory were full.
         try {
-            // Returns once the step's results are on the host, after every write to the calls'
-            // contexts: a call's next chunk may run on another stream.
-            const std::vector<StepOutput> outs =
-                model_.run_batch(inputs, nullptr, graphs_ != nullptr ? graphs_->mine() : nullptr);
-            count_time();
-            for (std::size_t i = 0; i < batch.size(); ++i) batch[i]->done.set_value(outs[i]);
+            std::rethrow_exception(error);
+        } catch (const KvPoolEmpty&) {
+            error = std::make_exception_ptr(std::logic_error("turns: a step needed K/V blocks its calls had not taken"));
         } catch (...) {
-            // The step's GPU work ends before its calls learn of the failure and give back their slots.
-            auto error = std::current_exception();
-            // Each call takes the K/V blocks of its chunk before the step (Session::begin): a step
-            // that finds none free is a fault, and its calls are not closed as if their context
-            // memory were full.
-            try {
-                std::rethrow_exception(error);
-            } catch (const KvPoolEmpty&) {
-                error = std::make_exception_ptr(std::logic_error("turns: a step needed K/V blocks its calls had not taken"));
-            } catch (...) {
-            }
-            try {
-                c10::impl::VirtualGuardImpl impl(model_.device().type());
-                impl.getStream(model_.device()).synchronize();
-            } catch (...) {
-            }
-            count_time();
-            for (const auto& w : batch) w->done.set_exception(error);
         }
+        try {
+            c10::impl::VirtualGuardImpl impl(model.device().type());
+            impl.getStream(model.device()).synchronize();
+        } catch (...) {
+        }
+        std::rethrow_exception(error);
     }
-    GpuWorker& gpu_;
-    const Model& model_;
-    const int max_batch_;
-    ThreadGraphs* graphs_;
-    std::mutex mutex_;
-    std::deque<std::shared_ptr<Waiting>> queue_;
-    Stats stats_;
-};
+}
+
+using CallSteps = StepBatcher<StepInput, StepOutput>;
 
 std::string seconds_text(double seconds) {
     char text[32];
@@ -592,7 +530,7 @@ int main(int argc, char** argv) {
         std::unique_ptr<GpuMemory> memory;
         std::unique_ptr<LmPool> pool;
         // Declared before the step threads too: their queued step jobs call into it until they are joined.
-        std::unique_ptr<StepBatcher> batcher;
+        std::unique_ptr<CallSteps> batcher;
         ThreadGraphs graphs;
         ThreadGraphs* const use_graphs = cuda_graphs ? &graphs : nullptr;
         GpuWorker gpu(step_threads, device);
@@ -782,7 +720,9 @@ int main(int argc, char** argv) {
                                      within + " (another process took device memory during startup?); start " +
                                      "again, or give --max-num-seqs a number");
         slots = std::make_unique<Slots>(std::move(pool));
-        batcher = std::make_unique<StepBatcher>(gpu, *model, max_batch, use_graphs);
+        batcher = std::make_unique<CallSteps>(
+            gpu.threads(), max_batch, [&gpu](std::function<void()> job) { (void)gpu.submit(std::move(job)); },
+            [&model, use_graphs](const std::vector<StepInput>& inputs) { return run_step(*model, inputs, use_graphs); });
         const CallPolicy server_policy{eager_flag.value_or(defaults.chain.aggregator.theta), end_rule == "eager", false};
         if (!held.attributed)
             std::cerr << "surogate-turns: NVML cannot attribute this process's GPU memory (" << memory->note()

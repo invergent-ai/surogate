@@ -274,7 +274,8 @@ std::map<std::string, double> step_counters(const std::string& host, const std::
         std::string line;
         while (std::getline(lines, line)) {
             for (const char* name : {"surogate_turns_steps_total", "surogate_turns_step_calls_total",
-                                     "surogate_turns_step_seconds_total", "surogate_turns_step_calls_max"}) {
+                                     "surogate_turns_step_seconds_total", "surogate_turns_step_calls_max",
+                                     "surogate_audio_seconds_total"}) {
                 if (line.rfind(name, 0) == 0) out[name] = std::strtod(line.substr(line.rfind(' ') + 1).c_str(), nullptr);
             }
         }
@@ -366,8 +367,14 @@ struct Soak {
     std::atomic<int> aged{0};  // calls that have reached their starting age
     std::atomic<int> closed_in_window{0}, closed_before{0}, refused{0}, opened{0};
     // In the window: the time between a call's last piece and its successor's first, summed over the
-    // calls, and the most a piece was sent after its time.
-    std::atomic<int64_t> gap_us{0}, late_max_us{0};
+    // calls and the longest; the most a piece was sent after its time; the longest a send took (the
+    // server not reading holds it); the longest from a call's close to the server's; the audio
+    // samples sent; the chunks sent and never answered.
+    std::atomic<int64_t> gap_us{0}, gap_max_us{0}, late_max_us{0}, send_max_us{0}, close_max_us{0};
+    std::atomic<int64_t> samples_sent{0}, unanswered{0};
+    // A replacement call's start, in the window, the longest: from its predecessor's last piece to its
+    // connection attempt, the connection and upgrade, and from the upgrade to the server's ready.
+    std::atomic<int64_t> reopen_max_us{0}, connect_max_us{0}, ready_max_us{0};
     std::atomic<bool> stop{false};
     std::atomic<int64_t> window_start{0}, window_end{0};  // steady clock ticks; 0: not yet
     bool in_window(Clock::time_point t) const {
@@ -377,6 +384,11 @@ struct Soak {
 };
 
 /// One soak lane: a call at `first_age` chunks, then calls from age 0, each closed at `cap`.
+void raise_to(std::atomic<int64_t>& most, int64_t value) {
+    for (int64_t m = most; value > m && !most.compare_exchange_weak(m, value);) {
+    }
+}
+
 void soak_lane(const std::string& host, const std::string& port, const std::string& key,
                const std::vector<int16_t>& pcm, int64_t cap, int64_t first_age, unsigned seed, Soak& soak) {
     std::mt19937 rng(seed);
@@ -388,9 +400,19 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
     while (!soak.stop) {
         std::unique_ptr<WebSocket> ws;
         try {
+            const auto opening = Clock::now();
             ws = std::make_unique<WebSocket>(host, port, "/v1/audio/turns?probs=1", key);
+            const auto connected = Clock::now();
             const auto ready = ws->receive_text();
             if (!ready || json::parse(*ready).value("type", "") != "ready") throw std::runtime_error("no ready message");
+            if (ended && soak.in_window(opening)) {
+                const auto us = [](Clock::duration d) {
+                    return std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+                };
+                raise_to(soak.reopen_max_us, us(opening - *ended));
+                raise_to(soak.connect_max_us, us(connected - opening));
+                raise_to(soak.ready_max_us, us(Clock::now() - connected));
+            }
         } catch (const std::exception& e) {
             // A replacement call can arrive before the server has seen its predecessor's close.
             if (refused_at_capacity(e)) ++soak.refused;
@@ -459,19 +481,26 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
                 const auto due = start + std::chrono::duration_cast<Clock::duration>(
                                              std::chrono::duration<double>(double(fed + n) / kSampleRate));
                 std::this_thread::sleep_until(due);
+                const auto now = Clock::now();
+                const bool in_window = soak.in_window(now);
                 {
-                    const auto now = Clock::now();
-                    if (soak.in_window(now)) {
-                        const int64_t late = std::chrono::duration_cast<std::chrono::microseconds>(now - due).count();
-                        for (int64_t m = soak.late_max_us; late > m && !soak.late_max_us.compare_exchange_weak(m, late);) {
+                    if (in_window) {
+                        raise_to(soak.late_max_us, std::chrono::duration_cast<std::chrono::microseconds>(now - due).count());
+                        if (ended) {
+                            const int64_t gap = std::chrono::duration_cast<std::chrono::microseconds>(now - *ended).count();
+                            soak.gap_us += gap;
+                            raise_to(soak.gap_max_us, gap);
                         }
-                        if (ended) soak.gap_us += std::chrono::duration_cast<std::chrono::microseconds>(now - *ended).count();
+                        soak.samples_sent += n;
                     }
                     ended.reset();
                     std::lock_guard lock(sent_mutex);
                     while (k < cap && chunk_final(k) <= fed + n) sent_at[k++] = now;
                 }
                 ws->send(0x2, piece.data(), piece.size() * 2);
+                if (in_window)
+                    raise_to(soak.send_max_us,
+                             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - now).count());
                 fed += n;
             }
             ended = Clock::now();
@@ -479,8 +508,16 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
             if (!closed) ws->close();
         } catch (const std::exception&) {
             // The server closed the call while it was sending: its code tells why.
+            ended = Clock::now();
         }
+        const auto closing = Clock::now();
         reader.join();
+        if (soak.in_window(closing))
+            raise_to(soak.close_max_us, std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - closing).count());
+        {
+            std::lock_guard lock(sent_mutex);
+            for (const auto& [chunk, at] : sent_at) soak.unanswered += soak.in_window(at);
+        }
         if (ws->close_code() == 4429) ++(soak.in_window(Clock::now()) ? soak.closed_in_window : soak.closed_before);
         else if (k < cap && !soak.stop && ws->close_code() != 1000) {
             std::lock_guard lock(soak.mutex);
@@ -629,7 +666,14 @@ int main(int argc, char** argv) {
                              {"chunks_streamed_share",
                               rounded(double(soak.latency_ms.size()) / (n * soak_minutes * 60 / 0.32), 3)},
                              {"gap_s_per_call", rounded(soak.gap_us / 1e6 / n, 2)},
-                             {"late_max_ms", rounded(soak.late_max_us / 1e3, 1)}};
+                             {"gap_s_max", rounded(soak.gap_max_us / 1e6, 2)},
+                             {"late_max_ms", rounded(soak.late_max_us / 1e3, 1)},
+                             {"send_ms_max", rounded(soak.send_max_us / 1e3, 1)},
+                             {"close_s_max", rounded(soak.close_max_us / 1e6, 2)},
+                             {"reopen_s_max", rounded(soak.reopen_max_us / 1e6, 2)},
+                             {"connect_s_max", rounded(soak.connect_max_us / 1e6, 2)},
+                             {"ready_s_max", rounded(soak.ready_max_us / 1e6, 2)},
+                             {"unanswered", soak.unanswered.load()}};
                 if (!busy.empty()) {
                     double sum = 0;
                     for (unsigned b : busy) sum += b;
@@ -639,6 +683,13 @@ int main(int argc, char** argv) {
                     const auto a = after.find(name), b = before.find(name);
                     return a == after.end() || b == before.end() ? std::nan("") : a->second - b->second;
                 };
+                // The audio the calls sent in the window, and what the server received, as shares of
+                // all the calls streaming the whole window.
+                const double call_seconds =
+                    n * std::chrono::duration<double>(Clock::duration(soak.window_end - soak.window_start)).count();
+                line["audio_sent_share"] = rounded(double(soak.samples_sent) / kSampleRate / call_seconds, 3);
+                if (const double received = delta("surogate_audio_seconds_total"); std::isfinite(received))
+                    line["audio_received_share"] = rounded(received / call_seconds, 3);
                 const double steps = delta("surogate_turns_steps_total");
                 if (std::isfinite(steps) && steps > 0) {
                     line["steps"] = steps;
