@@ -471,10 +471,12 @@ at::Tensor LanguageModel::gdn(const at::Tensor& x, const Linear& w, Batch& calls
     at::Tensor core;
     if (calls.size > 1 && seq == kDeltaRuleSeq && delta_rule_on() && x.is_cuda() && delta_rule_supported()) {
         // Several calls: the recurrence in one launch, on the states in their pool slots.
-        TORCH_CHECK(mixed.scalar_type() == at::kBFloat16 && g.scalar_type() == at::kFloat && g.is_contiguous() &&
-                        beta.scalar_type() == at::kBFloat16 && beta.is_contiguous() && calls.by_index,
-                    "turns: the delta rule kernel's inputs");
         const at::Tensor& state = calls.pool->rec[std::size_t(slot)];
+        TORCH_CHECK(mixed.scalar_type() == at::kBFloat16 && g.scalar_type() == at::kFloat && g.is_contiguous() &&
+                        beta.scalar_type() == at::kBFloat16 && beta.is_contiguous() && calls.by_index &&
+                        calls.index.scalar_type() == at::kLong && calls.index.is_contiguous() &&
+                        state.scalar_type() == at::kFloat && state.is_contiguous(),
+                    "turns: the delta rule kernel's inputs");
         core = at::empty({batch, seq, kLinValueHeads, kLinValueDim}, mixed.options());
         DeltaRule d;
         d.mixed = mixed.data_ptr();

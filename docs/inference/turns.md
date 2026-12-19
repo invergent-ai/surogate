@@ -213,7 +213,7 @@ With an API key set, every endpoint needs it.
 Each call holds 49.5 MiB of DeltaNet state for the whole connection, and the keys and values of its context in
 blocks that it takes as the context grows; see [Context memory](#context-memory). The warm-up also reserves the
 working memory of the largest step at the longest context, so a step doesn't need more GPU memory later: about
-1.5 GiB for steps of 32 calls, which the default `--max-batch 32` allows once `--max-num-seqs` is 32 or more.
+1.3 GiB for steps of 32 calls, which the default `--max-batch 32` allows once `--max-num-seqs` is 32 or more.
 
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. The server
 runs the due chunks together: a step takes every call with a chunk waiting, up to `--max-batch` calls in the order
@@ -222,7 +222,11 @@ on an RTX 5090, and a step of a few calls takes little more. In a step of severa
 server's own runs every continuing call's attention in one set of launches per attention layer, reading the keys and
 values in place from the calls' blocks, so a long call adds little to a step. `SUROGATE_TURNS_ATTENTION=gemm`
 selects the matrix products the server used before, which first copy each call's keys and values out of its blocks;
-a GPU that the kernel has no code for uses them too. As the load grows, each step runs more calls. `--step-threads` runs
+a GPU that the kernel has no code for uses them too. A second kernel of the server's own runs the delta rule of the
+24 Gated DeltaNet layers for every call of such a step in one launch per layer: token by token in FP32, on each
+call's state in place in its slot. The reference's chunked form, which a step of one call keeps, pads a chunk's 8
+tokens to 64 and first copies each call's state out of its slot. `SUROGATE_TURNS_GDN=chunked` selects the chunked
+form for every step; a GPU that the kernel has no code for uses it too. As the load grows, each step runs more calls. `--step-threads` runs
 several steps at once, each on its own CUDA stream; on an RTX 5090, without CUDA graphs, one thread was fastest,
 because steps that run at once slow each other down.
 
@@ -273,7 +277,7 @@ and the deviation are those of its ages.
 
 The rule assumes calls of independent ages. Calls that start together grow together: after a restart, or under
 `surogate-turns-bench --calls N` without `--soak` if the calls last long enough, their contexts reach the end of the
-pool at the same time, and calls are closed with 4429 until enough have ended or reset. With BF16 on an RTX 5090, 53 such calls share 1,120
+pool at the same time, and calls are closed with 4429 until enough have ended or reset. With BF16 on an RTX 5090, 53 such calls share 1,130
 blocks, 21 each: 1,344 chunks, or about 7 minutes. With the default `--soft-reset-chunks`, a context resets at its
 first quiet pause after 906 chunks (15 blocks), so only calls without such a pause by then reach that point.
 
@@ -281,9 +285,9 @@ When a number of calls gets fewer blocks than this rule asks for them, as with a
 `--max-num-seqs` on a small card, the server starts and prints a warning with the blocks the rule asks for.
 
 `auto` is a memory bound: it admits as many calls as the card's memory holds, whatever the latency at which the
-GPU then serves them. On an RTX 5090 of its own, it admits 53 calls with BF16 storage (1,120 blocks, 17.5 GiB),
-which the GPU serves at a 99th percentile of 52 ms in the [churn soak](#churn-soak), and 98 with FP8 (1,940
-blocks), which it serves at 85 ms. For a latency bound, set
+GPU then serves them. On an RTX 5090 of its own, it admits 53 calls with BF16 storage (1,130 blocks, 17.7 GiB),
+which the GPU serves at a 99th percentile of 43 ms in the [churn soak](#churn-soak), and 98 with FP8 (1,960
+blocks), which it serves at 43 ms too. For a latency bound, set
 `--max-num-seqs` to the number of calls the card serves at that latency; see
 [Calls a card serves](#calls-a-card-serves).
 
@@ -298,15 +302,16 @@ language model without graphs. Either way, the step computes the same operations
 graphs, and the results are the same, bit for bit. A step of one call then takes 18 ms instead of 30 ms on an
 RTX 5090.
 
-The capture and its measurement add about 11 seconds to the startup: 21.5 s instead of 10.5 s with
+The capture and its measurement add about 6.5 seconds to the startup: 13.6 s instead of 7.1 s with
 `--max-num-seqs auto` on an RTX 5090. The steps' working memory and the graphs share one memory pool per step
-thread, since a step runs either its graphs or its other work at any one time, so the graphs add about 0.3 GiB
-to what the server holds for steps of 26 to 32 calls, and less for smaller steps: `auto` starts as many slots as
-without graphs on an RTX 5090, alone or beside the speech servers. Under a tight `--gpu-memory-limit-mib`, the
-graphs can cost a slot: with a limit of 24,700 MiB, `auto` starts 24 slots instead of 25, and a `--max-num-seqs`
-that only just fitted without graphs may be refused. `--cuda-graphs off` runs every step without graphs.
+thread, since a step runs either its graphs or its other work at any one time, so the graphs add about 0.36 GiB
+to what the server holds for steps of 32 calls (1,364 MiB of working memory instead of 1,000), and less for
+smaller steps. That can cost a slot: on an RTX 5090 of its own, `auto` starts 53 slots with BF16 storage instead of
+54, and with a limit of 24,700 MiB, 32 slots instead of 33; a `--max-num-seqs` that only just fitted without
+graphs may be refused. `--cuda-graphs off` runs every step without graphs.
 
-Measured on one RTX 5090 with 6 CPU cores and [`surogate-turns-bench`](#measure-a-server): calls of continuous
+Measured before the kernels of steps of several calls (see [Capacity](#capacity)), on one RTX 5090 with 6 CPU
+cores and [`surogate-turns-bench`](#measure-a-server): calls of continuous
 speech that send audio in real time in 40 ms pieces, each starting at a random point of a chunk, from the piece
 that completes a chunk to that chunk's answer. GPU busy is the share of time the GPU ran a kernel, as `nvidia-smi`
 reports it, while all the calls stream. One step thread, the default:
@@ -338,19 +343,24 @@ Measured over 10 minutes on an RTX 5090 of its own, with 6 CPU cores and the oth
 
 | Calls | Storage | Median | 95th percentile | 99th percentile | Largest | GPU busy | Closed (4429) |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 53 (`auto`) | BF16 | 37 ms | 48 ms | 52 ms | 57 ms | 97 % | 0 |
-| 53 | FP8 | 37 ms | 48 ms | 52 ms | 61 ms | 97 % | 0 |
-| 98 (`auto`) | FP8 | 54 ms | 78 ms | 85 ms | 101 ms | 97 % | 0 |
+| 53 (`auto`) | BF16 | 28 ms | 38 ms | 43 ms | 50 ms | 97 % | 0 |
+| 53 | FP8 | 28 ms | 40 ms | 46 ms | 51 ms | 96 % | 0 |
+| 98 (`auto`) | FP8 | 30 ms | 39 ms | 43 ms | 53 ms | 95 % | 0 |
 
-The calls streamed the whole time (`chunks_streamed_share` 0.999: these runs began measuring as the calls went
-live, up to 0.64 s before each call's first live chunk; the soak now begins 0.7 s later), and every call that
-replaced another had its `ready` message within 0.1 s. A replacement call was refused with 429 at most twice in a
-run, while the call before it still held its slot, and tried again. At most, the calls held 985 of the 1,120 blocks with BF16 at 53
-calls and 1,702 of the 1,940 with FP8 at 98.
+The calls streamed the whole time (`chunks_streamed_share` 1.0), and every call that replaced another had its
+`ready` message within 0.05 s. A replacement call was refused with 429 at most once in a run, while the call before
+it still held its slot, and tried again. At most, the calls held 983 of the 1,130 blocks with BF16 at 53 calls and
+1,706 of the 1,960 with FP8 at 98.
 
-With BF16 storage, memory limits the calls before the GPU's compute does: the GPU serves the 53 calls that `auto`
-admits at 52 ms. With FP8 storage, a step takes as long as with BF16 (23.8 ms on average at 53 calls, against
-23.7 ms), and the GPU serves the 98 calls that `auto` admits at 85 ms.
+Memory limits the calls before the GPU's compute does, with either storage: the GPU serves the 53 calls that `auto`
+admits with BF16 at 43 ms, and the 98 it admits with FP8 at 43 ms too. A step of 53 calls with FP8 storage takes
+about as long as with BF16 (18.7 ms on average, against 18.3 ms; 3.1 and 3.0 calls a step). At 98 calls a step
+takes 19.2 ms and runs 5.9 calls.
+
+Before the delta rule kernel of steps of several calls (see [Capacity](#capacity)), with the same soak, the 99th
+percentile was 52 ms with BF16 at 53 calls, 52 ms with FP8 at 53, and 85 ms with FP8 at 98, whose steps took
+34.5 ms on average and ran 10.6 calls; those runs began measuring as the calls went live, up to 0.64 s before
+each call's first live chunk, where the soak now begins 0.7 s later.
 
 Earlier soaks let each call stream in real time as soon as it had reached its starting age, while the others were
 still taking theirs (383 seconds for 98 calls). The ages bunched, and the calls held more blocks than
@@ -358,11 +368,12 @@ evenly spread ages do, up to all 1,940 with FP8 at 98 calls, where two runs clos
 10 minutes. With that start and the attention kernel of steps of several calls (see [Capacity](#capacity)), the
 99th percentile was 54 ms with BF16 at 53 calls, and with FP8 55 ms at 64 calls, 69 ms at 80, and 81 and 97 ms at
 98 in the two runs. Before the attention kernel, with that start, BF16 had 64 ms at 53 calls and FP8 126 ms at 64.
+These runs came before the delta rule kernel.
 
 On an RTX 5090 shared with the speech servers, with synthesis kept busy (see
 [A GPU shared with speech recognition and synthesis](#a-gpu-shared-with-speech-recognition-and-synthesis)), the
-soak with the earlier start, before the attention kernel, had 99th percentiles of 67 and 72 ms at 32 and 36 calls,
-with no call closed.
+soak with the earlier start, before the attention and delta rule kernels, had 99th percentiles of 67 and 72 ms at 32
+and 36 calls, with no call closed.
 
 ### Calls a card serves
 
@@ -372,13 +383,14 @@ at a given latency depends on the card, the K/V storage and what else runs on th
 
 | Card | Storage | `auto` admits (memory bound) | Calls: 99th percentile | Calls at a 99th percentile under 100 ms |
 |---|---|---:|---|---|
-| RTX 5090 of its own | BF16 | 53 | 53: 52 ms | 53, all that `auto` admits |
-| RTX 5090 of its own | FP8 | 98 | 53: 52 ms, 98: 85 ms | 98, all that `auto` admits |
-| RTX 5090 with the speech servers, synthesis busy, before the attention kernel and the soak's even start | BF16 | 36 | 32: 67 ms, 36: 72 ms | 36, all that `auto` admits |
+| RTX 5090 of its own | BF16 | 53 | 53: 43 ms | 53, all that `auto` admits |
+| RTX 5090 of its own | FP8 | 98 | 53: 46 ms, 98: 43 ms | 98, all that `auto` admits |
+| RTX 5090 with the speech servers, synthesis busy, before the attention and delta rule kernels and the soak's even start | BF16 | 36 | 32: 67 ms, 36: 72 ms | 36, all that `auto` admits |
 
 On the card of its own, the attention kernel of steps of several calls (see [Capacity](#capacity)) lowered the 99th
 percentile from 64 ms with BF16 at 53 calls and 126 ms with FP8 at 64 calls, measured with the soak's earlier
-start, to 54 and 55 ms with that start; see [Churn soak](#churn-soak).
+start, to 54 and 55 ms with that start. The delta rule kernel then lowered it from 52 to 43 ms with BF16 at 53
+calls and from 85 to 43 ms with FP8 at 98, with the soak's even start; see [Churn soak](#churn-soak).
 
 Where the last column is below what `auto` admits, set `--max-num-seqs` to it for a latency bound, or measure the
 card in its own setting with `surogate-turns-bench --soak` (see [Measure a server](#measure-a-server)). The server
@@ -443,7 +455,7 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 |---|---|
 | Weights | 7.9 GiB (8,046 MiB) |
 | CUDA context and GPU libraries | about 0.9 GiB |
-| Each step thread's working memory | about 0.3 to 0.4 GiB for steps of up to 8 calls, 1.5 GiB for 32 |
+| Each step thread's working memory | about 0.3 to 0.4 GiB for steps of up to 8 calls, 1.3 GiB for 32 |
 | Each call | 49.5 MiB of state, and its context: 16 MiB (BF16) or 8.06 MiB (FP8) for each 64 chunks, up to 512 MiB or 258 MiB at the hard reset |
 
 The smallest start, with one call and one step thread, holds 9.8 GiB (9,984 MiB). The defaults, 8 calls in steps of
@@ -470,7 +482,7 @@ then hold at most that many calls; the startup line gives the size.
 At startup the server prints what it holds, for example:
 
 ```
-surogate-turns: holds 12648 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of up to 2000 chunks sharing 192 K/V blocks of 64 chunks (bf16, 3072 MiB), 1 step threads of up to 5 calls (about 274 MiB of working memory, with CUDA graphs); ...
+surogate-turns: holds 12968 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 7 call slots (auto) of up to 2000 chunks sharing 210 K/V blocks of 64 chunks (bf16, 3360 MiB), 1 step threads of up to 5 calls (about 256 MiB of working memory, with CUDA graphs); ...
 ```
 
 The server measures its own usage through NVML, as the LLM server does. Inside a container that hides host
@@ -486,9 +498,9 @@ compete with the other servers' work, so turn detection serves fewer calls there
 surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs auto
 ```
 
-On an RTX 5090, `auto` admits 53 calls with BF16 storage, and the card serves them at a 99th percentile of 52 ms
-in the [churn soak](#churn-soak). The server holds 30.3 GiB, 1,120 K/V blocks among them. With
-`--kv-cache-dtype fp8`, `auto` admits 98 calls, which the card serves at 85 ms; for a tighter bound, give
+On an RTX 5090, `auto` admits 53 calls with BF16 storage, and the card serves them at a 99th percentile of 43 ms
+in the [churn soak](#churn-soak). The server holds 30.3 GiB, 1,130 K/V blocks among them. With
+`--kv-cache-dtype fp8`, `auto` admits 98 calls, which the card serves at 43 ms too; for a tighter bound, give
 `--max-num-seqs` the number of calls the card serves at the latency you need (see
 [Calls a card serves](#calls-a-card-serves)), so the server refuses the next call with HTTP 429 instead of falling
 behind.
@@ -508,8 +520,8 @@ detection shared 6 CPU cores. Synthesis was kept busy with two requests at a tim
 calls that `auto` admits had 72 ms (median 45 ms, largest 106 ms), with no call closed. Each synthesis request
 took 9.3 s on average in these runs, against 6.1 s in the runs before the step-job fix of December 19, whose calls streamed only part of the time. So a
 card shared with busy speech synthesis serves all the calls that `auto` admits at a 99th percentile under 100 ms.
-These runs came before the attention kernel of steps of several calls, and with the soak's earlier start, whose
-ages bunched above an even spread (see [Churn soak](#churn-soak)).
+These runs came before the attention and delta rule kernels of steps of several calls, and with the soak's earlier
+start, whose ages bunched above an even spread (see [Churn soak](#churn-soak)).
 
 ### A GPU shared with an LLM
 
@@ -521,13 +533,13 @@ surogate serve MODEL --device 0 --gpu-memory-limit-mib 17500 ...
 surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --gpu-memory-limit-mib 14000 --max-num-seqs auto
 ```
 
-On an RTX 5090, this limit gives turn detection 6 calls with BF16 storage, in steps of up to 5 calls, and 13 calls
-with `--kv-cache-dtype fp8`.
+On an RTX 5090, this limit gives turn detection 7 calls with BF16 storage, in steps of up to 5 calls, and 13 calls
+in steps of up to 11 with `--kv-cache-dtype fp8`.
 
 The arithmetic for an RTX 5090: the card has 31.8 GiB (32,607 MiB), and about 0.5 GiB of it is reserved, so 31.3
 GiB can be shared. Turn detection needs a limit of at least 10.8 GiB: 9.8 GiB for one call with its whole context
 and one step thread, plus the 1 GiB the limit keeps free. Each further call adds 49.5 MiB and the blocks `auto`
-counts for it, about 0.3 to 0.5 GiB with BF16 storage, and each further step thread 0.3 to 1.5 GiB. That leaves an
+counts for it, about 0.3 to 0.5 GiB with BF16 storage, and each further step thread 0.3 to 1.3 GiB. That leaves an
 LLM at most 20.6 GiB for its weights, its context, its KV cache and its own free 1 GiB. An LLM whose weights take
 about 19 GiB or more therefore leaves no room for turn detection on a 32 GB card, and one with 22 GiB
 of weights, such as a 35B mixture-of-experts model in NVFP4, does not fit beside it at all. Put such a model and
@@ -555,10 +567,12 @@ both sides.
 
 These results hold for a call whose steps run it alone. A step of several calls computes the same operations on
 all their rows at once, but the convolutions and matrix products then run in other kernels, which round
-differently, and the attention over the calls' caches runs in the server's own kernel, with an FP32 softmax,
-instead of the reference's attention kernel. So a call's results depend slightly on the calls that share its steps. On the
-golden calls run 7 or 32 at a time, the turn logits differed from the call alone by up to 0.19 and a
-probability by up to 0.054, and chunks decided differently from the reference only at near-ties of three kinds,
+differently, the attention over the calls' caches runs in the server's own kernel, with an FP32 softmax,
+instead of the reference's attention kernel, and the Gated DeltaNet layers' delta rule runs token by token in the
+server's own kernel instead of the reference's chunked form, which sums in another order. So a call's results depend
+slightly on the calls that share its steps. On the
+golden calls run 7 or 32 at a time, the turn logits differed from the call alone by up to 0.125 and a
+probability by up to 0.062, and chunks decided differently from the reference only at near-ties of three kinds,
 which the tests allow:
 
 - A logit near-tie: the reference's two top logits are 0.25 or less apart. The chunk's tokens can differ.
@@ -579,16 +593,20 @@ the golden calls 32 at a time against alone, 0.0537 for FP8 against BF16 storage
 steps against BF16 alone; the margin is the largest, 0.0637, rounded up. (An event's score adds two chunks'
 probabilities, so it drifts further than a single probability.) The largest drift is a single chunk among tens of
 thousands, and any change in the last bits of a step of several calls draws it anew: with the attention kernel it
-was 0.0788 for the long calls in BF16 steps of their own against two to a step. So the tests report it without
-gating it. They gate the body of the drift instead, for each comparison its 99.9th percentile at most 0.035 and
-its 99th at most 0.02 (0.031 to 0.033 and 0.008 to 0.017 measured), and the events strictly: at most 0.15 % of
-the top tokens changed, and no event added, lost or moved outside the three classes.
+was 0.0788 for the long calls in BF16 steps of their own against two to a step, and with the delta rule kernel
+too, 0.0729. So the tests report it without gating it. They gate the body of the drift instead, for each
+comparison its 99.9th percentile at most 0.035 and its 99th at most 0.02, and the events strictly: at most 0.15 %
+of the top tokens changed, and no event added, lost or moved outside the three classes. With both kernels, the
+99.9th percentiles measured 0.031 to 0.035 (0.0347 for FP8 in shared steps against BF16 alone, the closest to
+its bound) and the 99th 0.007 to 0.017. The comparisons include calls that switch between steps of their own and
+shared steps, whose states pass between the reference's delta rule and the kernel's.
 
 No event was added or lost over a call. Run 32 at a time, 8 of 6,000 chunks were logit near-ties that decided
 differently, all the same chunk of one recording, whose two top logits are 0.125 apart; of 116 threshold near-ties,
-3 moved their event by one chunk, all the same eager end of turn, whose score is 0.001 from its threshold. With 7
-calls at a time, none of 878 chunks differed. One call run to about 12,000 tokens in steps shared with another had
-the raw tokens of the call run alone at all but one of 1,500 chunks, a logit near-tie. `--max-batch 1` runs each
+2 moved their event by one chunk, the same eager end of turn in two copies of one recording, whose score is 0.001
+from its threshold. With 7 calls at a time, none of 878 chunks differed. One call run to about 12,000 tokens in
+steps shared with another had the raw tokens of the call run alone at all but two of 1,500 chunks, both logit
+near-ties. `--max-batch 1` runs each
 call in steps of its own, and keeps it bit-exact.
 
 [CUDA graphs](#cuda-graphs) don't change these results: a replayed step computes the same operations on the same
@@ -598,7 +616,7 @@ same state, bit for bit, as one that ran its own preroll in steps of its own.
 
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its
-docstring shows. The build needs the CUDA toolkit of PyTorch's CUDA major version, for the server's one kernel
+docstring shows. The build needs the CUDA toolkit of PyTorch's CUDA major version, for the server's two kernels
 (set `CUDACXX` to its nvcc if it isn't on the path). With the golden data and the checkpoint:
 
 ```bash
@@ -618,28 +636,34 @@ decisions:
 | Calls | Chunks | Top token differs | Events, BF16 / FP8 | Moved one chunk | Turn end moved in the same silence | Changed at a near-tie | Changed otherwise |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | The golden calls, each in steps of its own | 1,500 | 0 | 92 / 92 | 1 | 0 | 0 | 0 |
-| 32 golden calls sharing steps, starts staggered | 3,000 | 3 (0.1 %) | 184 / 184 | 1 | 0 | 0 | 0 |
-| 4 calls of 1,990 chunks, two to a step | 7,960 | 8 (0.10 %) | 482 / 483 | 4 | 0 | 5 | 0 |
-| Rows 2 and 3 in FP8, against BF16 in steps of their own | 10,960 | 10 (0.09 %) | 667 / 667 | 6 | 0 | 4 | 0 |
+| 32 golden calls sharing steps, starts staggered | 3,000 | 2 (0.07 %) | 184 / 184 | 1 | 0 | 0 | 0 |
+| 4 calls of 1,990 chunks, two to a step | 7,960 | 11 (0.14 %) | 479 / 484 | 3 | 0 | 5 | 0 |
+| Rows 2 and 3 in FP8, against BF16 in steps of their own | 10,960 | 15 (0.14 %) | 667 / 668 | 7 | 0 | 3 | 0 |
 
 For comparison, the same 4 long calls with BF16 storage, each in steps of its own against two to a step, changed
-9 top tokens (0.11 %), all at logit near-ties; 4 events moved one chunk and 3 changed at a near-tie (482 / 483
-events). That is what sharing steps does without FP8.
+12 top tokens (0.15 %), all at logit near-ties; 2 events moved one chunk and 4 changed at a near-tie (483 events in
+steps of their own, 479 two to a step). That is what sharing steps does without FP8.
 
-Every chunk whose top token differed was a logit near-tie. Over the golden calls and the long calls, 0.08 % of the
+The tests also run the 4 long calls switching between steps of their own and two to a step, in runs of 1 to 24
+chunks, so that each call's state passes back and forth between the two kinds of step, with BF16 and with FP8
+storage. Against BF16 in steps of their own, 20 of 15,920 top tokens changed (0.13 %), all at logit near-ties; 9
+events moved one chunk and 11 changed at a near-tie (966 events in steps of their own, 965 switching), none
+otherwise.
+
+Every chunk whose top token differed was a logit near-tie. Over the golden calls and the long calls, 0.12 % of the
 chunks' top tokens differed; in the long calls, 0.15 % of the first 500 chunks and 0.05 % of the last 500. Against
 the golden events, both storages found all 92 at the same chunk or one chunk off. With the three classes, no FP8
 event changed outside a near-tie, and the share of changed top tokens stays within the 0.15 % that the tests allow
-(Fish's figure for its server). These results are with the attention kernel of steps of several calls (see
-[Capacity](#capacity)). Before it, one end of turn in a long call came three chunks (0.96 s) earlier with FP8: with
+(Fish's figure for its server). These results are with the attention and delta rule kernels of steps of several
+calls (see [Capacity](#capacity)). With the attention kernel alone, 0.08 % of those top tokens differed. Before it, one end of turn in a long call came three chunks (0.96 s) earlier with FP8: with
 BF16 storage the silence timer ended that turn, and three chunks before, the model's end score was 0.0135 below its
 threshold; with FP8 it was 0.0001 above it there, so the model's own end of turn ended the turn instead, a turn end
 in the same silence.
 
 BF16 stays the default. The attention kernel of steps of several calls reads the e4m3 blocks in place and converts
 them to BF16 as it goes, and an FP8 step takes about as long as a BF16 one: in the churn soak with 53 calls on an
-RTX 5090, 23.8 ms on average against 23.7 ms, with 99th percentiles of 51.8 and 52.1 ms. FP8 holds 98 calls on
-that card, where BF16 holds 53, and the GPU serves them at a 99th percentile of 85 ms (see
+RTX 5090, 18.7 ms on average against 18.3 ms, with 99th percentiles of 45.6 and 43.4 ms. FP8 holds 98 calls on
+that card, where BF16 holds 53, and the GPU serves them at a 99th percentile of 43 ms (see
 [Calls a card serves](#calls-a-card-serves)). It holds twice the context in the same memory, which also helps on a
 card that is short of memory.
 
