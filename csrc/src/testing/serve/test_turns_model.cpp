@@ -651,17 +651,55 @@ struct Fidelity {
     // top tokens: compared, at near-ties in bf16 (the base rate), differing, of them at near-ties
     std::size_t chunks = 0, near_ties = 0, differ = 0, differ_near = 0;
     std::size_t events_ref = 0, events_x = 0, matched = 0, moved = 0, near = 0, bad = 0;
+    // With the episode near-tie class (agree's episode_d): events the run fired earlier in the same
+    // aggregator episode, at a chunk where the reference's score is within episode_d of the
+    // threshold (and, separately, later than the reference fired at such a chunk); their moves.
+    std::size_t episode = 0, episode_later = 0;
+    std::vector<std::size_t> episode_moves;
     void add(const Fidelity& o) {
         chunks += o.chunks, near_ties += o.near_ties, differ += o.differ, differ_near += o.differ_near, events_ref += o.events_ref;
         events_x += o.events_x, matched += o.matched, moved += o.moved, near += o.near, bad += o.bad;
+        episode += o.episode, episode_later += o.episode_later;
+        episode_moves.insert(episode_moves.end(), o.episode_moves.begin(), o.episode_moves.end());
     }
 };
+
+double class_theta(const AggregatorParams& agg, int e) {
+    double theta = agg.theta;
+    for (const auto& [event, t] : agg.label_theta)
+        if (event == e) theta = t;
+    return theta;
+}
+
+// A run's aggregator score for class e at chunk k: its probability plus the previous chunk's (alone
+// at a call's first chunk and after a reset).
+double class_score(const std::vector<ChunkOutput>& run, std::size_t k, int e) {
+    const bool fresh = k == 0 || run[k - 1].chain.reset.has_value();
+    return run[k].step.probs[std::size_t(e)] + (fresh ? 0.0 : run[k - 1].step.probs[std::size_t(e)]);
+}
+
+// Whether the aggregator, had class e fired at chunk c of `run`, would keep it open through chunk r
+// on that run's own probabilities (decode_chain.cpp, Aggregator::is_open): a chunk with the class's
+// probability at least theta_ev extends the episode, which closes once more than tol chunks pass
+// without one, at a reset, or (a voice-rearmed class) once the aggregator outputs a voice token.
+bool open_through(const std::vector<ChunkOutput>& run, std::size_t c, std::size_t r, int e, const AggregatorParams& agg) {
+    const bool rearm = std::find(agg.voice_rearm.begin(), agg.voice_rearm.end(), e) != agg.voice_rearm.end();
+    std::size_t last = c;
+    for (std::size_t j = c + 1; j <= r && j < run.size(); ++j) {
+        if (j - last > std::size_t(agg.tol) || run[j - 1].chain.reset.has_value()) return false;
+        if (j == r) return true;
+        if (rearm && is_voice(run[j].chain.aggregated)) return false;
+        if (run[j].step.probs[std::size_t(e)] >= agg.theta_ev) last = j;
+    }
+    return false;
+}
 
 // Chunks `from` .. `to` (exclusive) of `x` (FP8) against `ref` (BF16). With `notes`, each event
 // added or lost outside near-ties is described there, with the chunks around it.
 Fidelity agree(const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutput>& x, const AggregatorParams& agg,
                std::size_t from = 0, std::size_t to = std::numeric_limits<std::size_t>::max(),
-               std::vector<std::string>* notes = nullptr, const std::string& label = "") {
+               std::vector<std::string>* notes = nullptr, const std::string& label = "",
+               std::vector<std::pair<std::size_t, int>>* outside = nullptr, double episode_d = -1.0) {
     Fidelity f;
     const std::size_t n = std::min({ref.size(), x.size(), to});
     const auto near_tie = [&](std::size_t k) {
@@ -678,6 +716,10 @@ Fidelity agree(const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutpu
         return m;
     };
     const auto note = [&](std::size_t k, const char* what) {
+        if (outside != nullptr) {
+            const int e = is_event(ref[k].chain.decoded) ? ref[k].chain.decoded : x[k].chain.decoded;
+            outside->push_back({k, e});
+        }
         if (notes == nullptr) return;
         std::string text = label + " chunk " + std::to_string(k) + ": event " + what + " outside near-ties;";
         std::size_t diverged = k;
@@ -725,6 +767,38 @@ Fidelity agree(const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutpu
             break;
         }
         if (found) continue;
+        if (episode_d >= 0) {
+            // The episode near-tie class. The raw tokens over the move must agree, or be logit near-ties.
+            const auto raw_agree = [&](std::size_t a, std::size_t b) {
+                for (std::size_t j = a; j <= b; ++j)
+                    if (ref[j].step.raw != x[j].step.raw && out_top2_gap(ref[j]) > kNearTieGap &&
+                        out_top2_gap(x[j]) > kNearTieGap)
+                        return false;
+                return true;
+            };
+            const auto tie = [&](std::size_t j) { return std::abs(class_score(ref, j, e) - class_theta(agg, e)) <= episode_d; };
+            // The run fired it earlier, at c, in the episode the reference's own scores keep open to k.
+            for (std::size_t c = k >= 2 ? k - 2 : 0; !found && c + 64 >= k && c >= from && c < k; --c) {
+                if (x[c].chain.decoded == e && !used[c] && tie(c) && open_through(ref, c, k, e, agg) && raw_agree(c, k)) {
+                    used[c] = 1;
+                    found = true;
+                    ++f.episode;
+                    f.episode_moves.push_back(k - c);
+                }
+                if (c == 0) break;
+            }
+            // Or later, at c, where the reference fired at k with its score within episode_d of the
+            // threshold and its episode open to c.
+            for (std::size_t c = k + 2; !found && c < n && c <= k + 64; ++c) {
+                if (x[c].chain.decoded == e && !used[c] && tie(k) && open_through(ref, k, c, e, agg) && raw_agree(k, c)) {
+                    used[c] = 1;
+                    found = true;
+                    ++f.episode_later;
+                    f.episode_moves.push_back(c - k);
+                }
+            }
+            if (found) continue;
+        }
         if (near_tie(k)) ++f.near;  // lost
         else {
             ++f.bad;
@@ -774,11 +848,11 @@ std::string pct(double part, double whole) { return fmt(whole > 0 ? 100.0 * part
 
 // Two long calls: the golden recordings end to end, in order and reversed, starting from
 // recording 0 (`shift` 0) or from another, to kLongChunks chunks (the hard reset at kMaxChunks, no
-// soft reset), run in steps of two calls with CUDA graphs.
+// soft reset), run in steps of two calls with CUDA graphs (`alone`: each in steps of its own).
 constexpr int64_t kLongChunks = kMaxChunks - 10;
 
 std::vector<std::vector<ChunkOutput>> long_pair(const Model& model, const std::vector<GoldenCall>& golden, KvDtype dtype,
-                                                std::size_t shift) {
+                                                std::size_t shift, bool alone = false) {
     SessionSettings settings = golden.front().settings;
     settings.chain.hard_reset_chunks = kMaxChunks;
     settings.chain.soft_reset_chunks = kMaxChunks - 1;
@@ -806,6 +880,13 @@ std::vector<std::vector<ChunkOutput>> long_pair(const Model& model, const std::v
             for (int c = 0; c < 2; ++c)
                 if (sessions[c]->due()) due.push_back(c);
             if (due.empty()) break;
+            if (alone) {  // `alone`: each call in steps of its own
+                for (int c : due) {
+                    const auto outs = model.run_batch({sessions[c]->begin()}, nullptr, &step_graphs);
+                    if (auto r = sessions[c]->finish(outs[0])) out[std::size_t(c)].push_back(*r);
+                }
+                continue;
+            }
             std::vector<StepInput> inputs;
             for (int c : due) inputs.push_back(sessions[c]->begin());
             const auto outs = model.run_batch(inputs, nullptr, &step_graphs);
@@ -814,6 +895,53 @@ std::vector<std::vector<ChunkOutput>> long_pair(const Model& model, const std::v
         }
     }
     return out;
+}
+
+// How far a run's aggregator scores drift from a reference run's: per chunk and event class,
+// |score - reference score|, the score being the class's probability plus the previous chunk's
+// (alone at a call's first chunk and after a reset), as the aggregator compares with its threshold.
+void add_drift(std::vector<double>& drift, const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutput>& x) {
+    const std::size_t n = std::min(ref.size(), x.size());
+    for (std::size_t k = 0; k < n; ++k) {
+        const bool fresh = k == 0 || ref[k - 1].chain.reset.has_value();
+        if (fresh != (k == 0 || x[k - 1].chain.reset.has_value())) continue;  // contexts reset apart
+        for (int e = kTaken; e <= kEnd; ++e) {
+            const auto score = [&](const std::vector<ChunkOutput>& o) {
+                return o[k].step.probs[std::size_t(e)] + (fresh ? 0.0 : o[k - 1].step.probs[std::size_t(e)]);
+            };
+            drift.push_back(std::abs(score(x) - score(ref)));
+        }
+    }
+}
+
+std::string drift_text(std::vector<double> drift) {
+    if (drift.empty()) return "none";
+    std::sort(drift.begin(), drift.end());
+    const auto at = [&](double q) { return drift[std::min(drift.size() - 1, std::size_t(q * double(drift.size())))]; };
+    const auto above = drift.end() - std::upper_bound(drift.begin(), drift.end(), kThresholdTie);
+    return "max " + fmt(drift.back()) + ", p99.9 " + fmt(at(0.999)) + ", p99 " + fmt(at(0.99)) + ", p50 " + fmt(at(0.5)) +
+           "; " + std::to_string(above) + " of " + std::to_string(drift.size()) + " above " + fmt(kThresholdTie);
+}
+
+// A class's score in each run, chunks k - 6 .. k + 3, against its threshold.
+std::string score_trace(const std::vector<const std::vector<ChunkOutput>*>& runs, std::size_t k, int e,
+                        const AggregatorParams& agg) {
+    double theta = agg.theta;
+    for (const auto& [event, t] : agg.label_theta)
+        if (event == e) theta = t;
+    std::string text = rule_text(event_name(e)) + " score - theta " + fmt(theta) + ", per run:";
+    for (std::size_t j = (k >= 6 ? k - 6 : 0); j < k + 4; ++j) {
+        text += " [" + std::to_string(j);
+        for (const auto* run : runs) {
+            if (j >= run->size()) continue;
+            const auto& o = *run;
+            const bool fresh = j == 0 || o[j - 1].chain.reset.has_value();
+            const double score = o[j].step.probs[std::size_t(e)] + (fresh ? 0.0 : o[j - 1].step.probs[std::size_t(e)]);
+            text += " " + fmt(score - theta) + (o[j].chain.decoded == e ? "*" : "");
+        }
+        text += "]";
+    }
+    return text;
 }
 
 void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) {
@@ -841,10 +969,11 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
                                      KvDtype::BFloat16, shared_blocks, false);
     const auto shared_fp8 = batched(model, golden, 32, 32, staggered, "fp8, B=32 staggered", true, KvDtype::Fp8E4M3,
                                     shared_blocks, false);
-    std::vector<std::vector<ChunkOutput>> long_bf16, long_fp8;
+    std::vector<std::vector<ChunkOutput>> long_bf16, long_fp8, long_alone;
     for (std::size_t shift : {std::size_t(0), golden.size() / 4}) {
         for (auto& out : long_pair(model, golden, KvDtype::BFloat16, shift)) long_bf16.push_back(std::move(out));
         for (auto& out : long_pair(model, golden, KvDtype::Fp8E4M3, shift)) long_fp8.push_back(std::move(out));
+        for (auto& out : long_pair(model, golden, KvDtype::BFloat16, shift, true)) long_alone.push_back(std::move(out));
     }
 
     Fidelity alone, shared, longer, first500, last500;
@@ -863,11 +992,71 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
                          std::numeric_limits<std::size_t>::max(), &notes, "shared " + g.label));
     }
     const AggregatorParams& agg = golden.front().settings.chain.aggregator;
+    // The same long calls in BF16, each in steps of its own against steps of two: what batching alone
+    // changes, the baseline for FP8's changes. And the aggregator scores' drift of either.
+    Fidelity batching;
+    std::vector<std::string> batching_notes, traces;
+    std::vector<double> drift_fp8, drift_batching;
     for (std::size_t c = 0; c < long_bf16.size(); ++c) {
+        std::vector<std::pair<std::size_t, int>> outside;
         longer.add(agree(long_bf16[c], long_fp8[c], agg, 0, std::numeric_limits<std::size_t>::max(), &notes,
-                         "long call " + std::to_string(c)));
+                         "long call " + std::to_string(c), &outside));
         first500.add(agree(long_bf16[c], long_fp8[c], agg, 0, 500));
         last500.add(agree(long_bf16[c], long_fp8[c], agg, std::size_t(kLongChunks) - 500));
+        batching.add(agree(long_bf16[c], long_alone[c], agg, 0, std::numeric_limits<std::size_t>::max(),
+                           &batching_notes, "long call " + std::to_string(c) + ", bf16 steps of one", &outside));
+        add_drift(drift_fp8, long_bf16[c], long_fp8[c]);
+        add_drift(drift_batching, long_bf16[c], long_alone[c]);
+        for (const auto& [k, e] : outside)
+            traces.push_back("long call " + std::to_string(c) + " chunk " + std::to_string(k) + ", bf16 pairs / fp8 / bf16 alone, " +
+                             score_trace({&long_bf16[c], &long_fp8[c], &long_alone[c]}, k, e, agg));
+    }
+    // The drift of either over the golden calls too: FP8 against BF16 alone and in shared steps of
+    // 32, and BF16 in shared steps of 32 against alone.
+    std::vector<double> drift_fp8_golden, drift_batching_golden;
+    for (int c = 0; c < n; ++c) add_drift(drift_fp8_golden, alone_bf16[std::size_t(c)], alone_fp8[std::size_t(c)]);
+    for (int c = 0; c < 32; ++c) {
+        add_drift(drift_fp8_golden, shared_bf16[std::size_t(c)], shared_fp8[std::size_t(c)]);
+        add_drift(drift_batching_golden, alone_bf16[std::size_t(c) % std::size_t(n)], shared_bf16[std::size_t(c)]);
+    }
+    const auto most = [](const std::vector<double>& a, const std::vector<double>& b) {
+        double m = 0;
+        for (double v : a) m = std::max(m, v);
+        for (double v : b) m = std::max(m, v);
+        return m;
+    };
+    const double d_fp8 = most(drift_fp8, drift_fp8_golden), d_batching = most(drift_batching, drift_batching_golden);
+    // The episode near-tie class, reported: what it covers with d from each configuration's drift max.
+    Fidelity fp8_episode, batching_episode;
+    std::vector<std::string> episode_log;
+    const auto episodes = [&](Fidelity& into, const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutput>& x,
+                              const AggregatorParams& a, double d, const std::string& label) {
+        Fidelity f = agree(ref, x, a, 0, std::numeric_limits<std::size_t>::max(), nullptr, "", nullptr, d);
+        if (f.episode + f.episode_later > 0) {
+            std::string sizes;
+            for (std::size_t m : f.episode_moves) sizes += (sizes.empty() ? "" : ", ") + std::to_string(m);
+            episode_log.push_back(label + ": " + std::to_string(f.episode) + " earlier, " +
+                                  std::to_string(f.episode_later) + " later, moved " + sizes + " chunks; " +
+                                  std::to_string(f.bad) + " still outside");
+        }
+        into.add(f);
+    };
+    for (std::size_t c = 0; c < long_bf16.size(); ++c) {
+        episodes(fp8_episode, long_bf16[c], long_fp8[c], agg, d_fp8, "fp8, long call " + std::to_string(c));
+        episodes(batching_episode, long_bf16[c], long_alone[c], agg, d_batching,
+                 "bf16 steps of one, long call " + std::to_string(c));
+    }
+    for (int c = 0; c < n; ++c) {
+        const GoldenCall& g = golden[std::size_t(c)];
+        episodes(fp8_episode, alone_bf16[std::size_t(c)], alone_fp8[std::size_t(c)], g.settings.chain.aggregator, d_fp8,
+                 "fp8, alone " + g.label);
+    }
+    for (int c = 0; c < 32; ++c) {
+        const GoldenCall& g = golden[std::size_t(c) % golden.size()];
+        episodes(fp8_episode, shared_bf16[std::size_t(c)], shared_fp8[std::size_t(c)], g.settings.chain.aggregator, d_fp8,
+                 "fp8, shared " + g.label);
+        episodes(batching_episode, alone_bf16[std::size_t(c) % std::size_t(n)], shared_bf16[std::size_t(c)],
+                 g.settings.chain.aggregator, d_batching, "bf16 shared steps of 32, " + g.label);
     }
     const auto line = [](const std::string& name, const Fidelity& f) {
         return name + ": " + std::to_string(f.differ) + " of " + std::to_string(f.chunks) + " chunks' top tokens differ (" +
@@ -880,6 +1069,8 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
                " against bf16";
     };
     for (const std::string& n : notes) std::cout << "  " << n << std::endl;
+    for (const std::string& n : batching_notes) std::cout << "  " << n << std::endl;
+    for (const std::string& t : traces) std::cout << "  " << t << " (* fired)" << std::endl;
     Fidelity gated = alone;
     gated.add(longer);
     std::cout << "  " << line("fp8 K/V, golden calls alone", alone) << std::endl;
@@ -888,6 +1079,27 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
                                       " chunks",
                               longer)
               << std::endl;
+    std::cout << "  " << line("bf16 K/V in steps of one against steps of two, " + std::to_string(long_bf16.size()) +
+                                      " calls of " + std::to_string(kLongChunks) + " chunks",
+                              batching)
+              << std::endl;
+    std::cout << "  aggregator score drift (per chunk and event class), long calls: fp8 against bf16: "
+              << drift_text(drift_fp8) << "; bf16 in steps of one against steps of two: " << drift_text(drift_batching)
+              << std::endl;
+    std::cout << "  aggregator score drift, golden calls: fp8 against bf16 (alone and in shared steps of 32): "
+              << drift_text(drift_fp8_golden) << "; bf16 in shared steps of 32 against alone: "
+              << drift_text(drift_batching_golden) << std::endl;
+    for (const std::string& l : episode_log) std::cout << "  episode near-tie class, " << l << std::endl;
+    const auto episode_line = [](const std::string& name, double d, const Fidelity& f) {
+        std::string sizes;
+        for (std::size_t m : f.episode_moves) sizes += (sizes.empty() ? "" : ", ") + std::to_string(m);
+        return "episode near-tie class for " + name + " (d " + fmt(d) + ", its drift max): covers " +
+               std::to_string(f.episode) + " events fired earlier and " + std::to_string(f.episode_later) +
+               " later (moves " + (sizes.empty() ? "none" : sizes) + " chunks); " + std::to_string(f.bad) +
+               " events still added or lost outside near-ties";
+    };
+    std::cout << "  " << episode_line("fp8", d_fp8, fp8_episode) << std::endl;
+    std::cout << "  " << episode_line("bf16 batching", d_batching, batching_episode) << std::endl;
     std::cout << "  long calls, first 500 chunks: " << pct(double(first500.differ), double(first500.chunks))
               << " differ; last 500 chunks: " << pct(double(last500.differ), double(last500.chunks)) << " differ"
               << std::endl;
@@ -1317,7 +1529,9 @@ int main() {
         const c10::Stream stream = c10::impl::VirtualGuardImpl(device.type()).getStreamFromGlobalPool(device);
         c10::StreamGuard on_stream(stream);
         // Diagnostics: SUROGATE_TURNS_CUDNN=benchmark|deterministic|off|limit<N> changes the cuDNN
-        // settings after the server's own (pin_numerics); SUROGATE_TURNS_ONLY=<input> runs one input.
+        // settings after the server's own (pin_numerics); SUROGATE_TURNS_ONLY=<input> runs one input;
+        // SUROGATE_TURNS_FP8_ONLY=1 runs, after the golden calls, only the FP8 K/V fidelity stage.
+        const bool fp8_only = std::getenv("SUROGATE_TURNS_FP8_ONLY") != nullptr;
         const std::string cudnn = std::getenv("SUROGATE_TURNS_CUDNN") ? std::getenv("SUROGATE_TURNS_CUDNN") : "";
         const std::string only = std::getenv("SUROGATE_TURNS_ONLY") ? std::getenv("SUROGATE_TURNS_ONLY") : "";
         const auto t0 = std::chrono::steady_clock::now();
@@ -1606,7 +1820,9 @@ int main() {
         // contexts), and staggered: each call starts 0 to 23 chunks late, plus up to one 40 ms
         // tick, so steps join calls at other positions, with other contexts, and new calls'
         // fresh contexts with continuing ones.
-        if (!golden_calls.empty()) {
+        if (!golden_calls.empty() && fp8_only) {
+            kv_fp8_fidelity(model, golden_calls);
+        } else if (!golden_calls.empty()) {
             std::mt19937 rng(20261218u);
             std::uniform_int_distribution<int64_t> chunks_late(0, 23), within_tick(0, 639);
             std::vector<int64_t> phases;

@@ -363,10 +363,10 @@ same soak at 32 and 36 calls had 99th percentiles of 67 and 72 ms, with no call 
 at a given latency depends on the card, the K/V storage and what else runs on the card. The
 [churn soak](#churn-soak) measured:
 
-| Card | Storage | `auto` admits (memory bound) | 99th percentile by calls | Calls at a 99th percentile under 100 ms |
+| Card | Storage | `auto` admits (memory bound) | Calls: 99th percentile | Calls at a 99th percentile under 100 ms |
 |---|---|---:|---|---|
-| RTX 5090 of its own | BF16 | 53 | 40: 55 ms, 48: 57 ms, 53: 64 ms, 56: 81 ms | 53, all that `auto` admits |
-| RTX 5090 of its own | FP8 | 98 | 48: 68 ms, 64: 126 ms | 48 (56 not measured) |
+| RTX 5090 of its own | BF16 | 53 | 40: 55 ms, 48: 57 ms, 53: 64 ms, 56: 81 ms | 53, all that `auto` admits (56 had 81 ms, but 2 calls were closed with 4429) |
+| RTX 5090 of its own | FP8 | 98 | 48: 68 ms, 64: 126 ms | at least 48 (49 to 63 not measured) |
 | RTX 5090 with the speech servers, synthesis busy | BF16 | 36 | 32: 67 ms, 36: 72 ms | 36, all that `auto` admits |
 
 Where the last column is below what `auto` admits, set `--max-num-seqs` to it for a latency bound, or measure the
@@ -406,11 +406,11 @@ closed one. More fields check the load itself, over the same time:
 - `gap_s_per_call` and `gap_s_max`: the seconds a call's place in the tool stayed empty between one call's last
   piece of audio and the next call's first, summed and divided by the calls, and the longest;
 - `late_max_ms`: the most a piece of audio was sent after its time; `send_ms_max`: the longest a send took (a
-  server that does not read its sockets holds the sends); `close_s_max`: the longest from a call's close to the
-  server's;
+  server that does not read its sockets holds the sends); `close_s_max`: the longest from the tool closing a
+  call to the server's close;
 - for the calls that replace others, the longest times from the previous call's last piece of audio to the new
-  connection (`reopen_s_max`, which includes waiting up to 2 s for its last answers and its close), from there to the WebSocket upgrade (`connect_s_max`), and from the upgrade to the `ready`
-  message (`ready_s_max`).
+  connection (`reopen_s_max`, which includes waiting up to 2 s for its last answers and its close), from there
+  to the WebSocket upgrade (`connect_s_max`), and from the upgrade to the `ready` message (`ready_s_max`).
 
 A soak whose calls stream less than the whole time (`chunks_streamed_share` below 1) loads the server less than
 its number of calls says, and its latencies read low.
@@ -494,7 +494,7 @@ other flags at their defaults, then held 24.6 GiB and admitted 36 calls (804 K/V
 detection shared 6 CPU cores. Synthesis was kept busy with two requests at a time, so the GPU was 99 % busy. In the
 [churn soak](#churn-soak), 32 calls had a 99th percentile of 67 ms (median 43 ms, largest 96 ms), and the 36
 calls that `auto` admits had 72 ms (median 45 ms, largest 106 ms), with no call closed. Each synthesis request
-took 9.3 s on average in these runs, against 6.1 s in earlier runs whose calls streamed only part of the time. So a
+took 9.3 s on average in these runs, against 6.1 s in the runs before the step-job fix of December 19, whose calls streamed only part of the time. So a
 card shared with busy speech synthesis serves all the calls that `auto` admits at a 99th percentile under 100 ms,
 with contexts spread evenly up to the hard reset.
 
