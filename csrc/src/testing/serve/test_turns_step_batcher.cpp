@@ -76,6 +76,11 @@ public:
         std::lock_guard lock(mutex_);
         return most_queued_;
     }
+    /// Jobs queued and not yet started.
+    std::size_t queued() {
+        std::lock_guard lock(mutex_);
+        return jobs_.size();
+    }
     /// Jobs started so far.
     std::size_t started() {
         std::lock_guard lock(mutex_);
@@ -285,6 +290,12 @@ void test_no_pile_up() {
         wait_waiting(*batcher, std::size_t(i + 1), "a chunk did not wait");
     }
     wait_queued_jobs(*batcher, 1, "the twenty chunks queued no job");
+    // The count rises before the job reaches the worker: wait for the job itself.
+    const auto until = std::chrono::steady_clock::now() + kTimeout;
+    while (worker.queued() != 1) {
+        if (std::chrono::steady_clock::now() > until) fail_now("the twenty chunks' job did not reach the worker");
+        std::this_thread::sleep_for(1ms);
+    }
     CHECK(batcher->queued_jobs() == 1);
     CHECK(worker.most_queued() == 1);
     std::promise<std::size_t> start;
