@@ -353,8 +353,8 @@ admits at 54 ms. With FP8 storage, a step takes a little longer (24.9 ms on aver
 with BF16), and the 98 calls that `auto` admits were served at 97 ms; 25 of them were closed with code 4429 in the
 10 minutes (1.5 a call-hour), and the other calls went on. Those closures came from the soak's start rather than
 from `auto`'s margin: a call that had reached its starting age streamed on in real time while the others were still
-taking theirs (383 seconds for 98 calls), so the ages bunched, and the calls held about 1,880 of the 1,940 blocks,
-where ages spread evenly hold about 1,580. Before the attention kernel of steps of several calls
+taking theirs (383 seconds for 98 calls), so the ages bunched, and the calls held up to all 1,940 blocks, where
+ages spread evenly hold about 1,580. Before the attention kernel of steps of several calls
 (see [Capacity](#capacity)), the 99th percentile was 64 ms with BF16 at 53 calls and 126 ms with FP8 at 64.
 
 On an RTX 5090 shared with the speech servers, with synthesis kept busy (see
