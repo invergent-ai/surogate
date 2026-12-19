@@ -10,8 +10,9 @@
 //
 // --soak MINUTES runs a churn soak instead: each of N calls starts at an age (chunks already in its
 // context) drawn evenly from 0 .. --cap-chunks - 1, reaches it by sending that much audio at once,
-// then streams live; a call that reaches --cap-chunks closes and a new one opens in its place at
-// age 0, so the ages stay spread evenly up to the cap while calls open and close. The latencies,
+// waits there until every call has its age, then streams live from a random point of a chunk; a
+// call that reaches --cap-chunks closes and a new one opens in its place at age 0, so the ages stay
+// spread evenly up to the cap while calls open and close. The latencies,
 // GPU busy share and step counters cover the MINUTES after every call has reached its starting
 // age; calls the server closes for lack of K/V memory (code 4429) are counted, and a new call
 // replaces each.
@@ -365,6 +366,7 @@ struct Soak {
     std::vector<std::string> errors;
     std::mutex mutex;
     std::atomic<int> aged{0};  // calls that have reached their starting age
+    int lanes = 0;             // the soak's calls: one that has its age waits for all of them
     std::atomic<int> closed_in_window{0}, closed_before{0}, refused{0}, opened{0};
     // In the window: the time between a call's last piece and its successor's first, summed over the
     // calls and the longest; the most a piece was sent after its time; the longest a send took (the
@@ -470,7 +472,24 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
                 fed += n;
             }
             if (age > 0) wait_for(age - 1, 3600);
-            if (first) ++soak.aged;
+            if (first) {
+                ++soak.aged;
+                // Wait at the age until every call has its own (a ping every 10 s keeps the server's
+                // 60 s read timeout away), so the ages are those drawn when the soak starts; a call
+                // that went live at once would age while the others still took theirs, and the ages
+                // would bunch. Then live from a random point of a chunk, so the calls' chunks stay
+                // spread over the 0.32 s.
+                auto pinged = Clock::now();
+                while (soak.aged < soak.lanes && !closed && !soak.stop) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    if (Clock::now() - pinged > std::chrono::seconds(10)) {
+                        const char none = 0;
+                        ws->send(0x9, &none, 0);
+                        pinged = Clock::now();
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::duration<double>(std::uniform_real_distribution<double>(0.0, 0.32)(rng)));
+            }
             first = false;
             // Then live, to the cap.
             const auto start = Clock::now() - std::chrono::duration_cast<Clock::duration>(
@@ -598,6 +617,7 @@ int main(int argc, char** argv) {
             std::uniform_int_distribution<int64_t> age_of(0, cap - 1);
             for (int n : calls) {
                 Soak soak;
+                soak.lanes = n;
                 std::vector<std::thread> lanes;
                 for (int c = 0; c < n; ++c) {
                     const int64_t age = age_of(rng);

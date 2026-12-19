@@ -398,7 +398,8 @@ has run since the server started (`calls_per_step_max`).
 
 `--soak MINUTES` runs a churn soak instead, like the one in the model's technical report. Each call starts at an
 age drawn evenly from 0 to `--cap-chunks` (1,990 by default): it sends that much audio at once, waits for its
-answers, and then streams in real time. A call that reaches `--cap-chunks` chunks closes, and a new call opens in
+answers, waits there until every call has reached its age, and then streams in real time, from a random point of a
+chunk. A call that reaches `--cap-chunks` chunks closes, and a new call opens in
 its place at age 0, so the ages stay spread evenly while calls keep opening and closing. Once every call has
 reached its starting age, the tool measures for MINUTES and prints a JSON line: the latency percentiles
 (`p50_ms`, `p95_ms`, `p99_ms`, `max_ms`), the calls the server closed with code 4429 in that time
