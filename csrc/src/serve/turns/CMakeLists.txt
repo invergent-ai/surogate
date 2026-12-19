@@ -1,6 +1,6 @@
 # Turn detection (Realtime1-Mini-ATD): a LibTorch build like the speech server. The CUDA backend
 # is the installed PyTorch's (libtorch_cuda.so); the CUDA graphs (graphs.cpp) need the CUDA
-# runtime's headers too, and the paged attention kernel (attention.cu) nvcc of PyTorch's CUDA major
+# runtime's headers too, and the kernels (attention.cu, delta_rule.cu) nvcc of PyTorch's CUDA major
 # version (the CUDA toolkit's) and the CUDA runtime library that PyTorch loads. The model's Python
 # reference is a validation oracle only, never a dependency.
 cmake_minimum_required(VERSION 3.25)
@@ -67,12 +67,12 @@ if(_turns_cudart_real MATCHES "libcudart\\.so\\.([0-9]+)" AND CMAKE_CUDA_COMPILE
     endif()
 endif()
 add_library(sinfer_turns STATIC EXCLUDE_FROM_ALL config.cpp weights.cpp mel.cpp encoder.cpp lm.cpp session.cpp
-    graphs.cpp placement.cpp attention.cu)
+    graphs.cpp placement.cpp attention.cu delta_rule.cu)
 set_target_properties(sinfer_turns PROPERTIES CUDA_RUNTIME_LIBRARY None)
 if(DEFINED SUROGATE_SERVE_CUDA_ARCHS)
     # In the engine's build: the serve targets' architectures, and sm_80 for the A100 and the RTX 30
-    # series, which the turn-detection server ran on before the kernel. On a GPU without an image,
-    # the server uses the matrix products (lm.cpp).
+    # series, which the turn-detection server ran on before the kernels. On a GPU without an image,
+    # the server uses the matrix products and the chunked delta rule (lm.cpp).
     set(_turns_archs ${SUROGATE_SERVE_CUDA_ARCHS})
     if(NOT "80" IN_LIST _turns_archs AND NOT "80-real" IN_LIST _turns_archs AND NOT "native" IN_LIST _turns_archs
        AND NOT "all" IN_LIST _turns_archs AND NOT "all-major" IN_LIST _turns_archs)
@@ -152,6 +152,16 @@ if(SUROGATE_SERVE_TESTS)
     set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS test_turns_attention)
     add_test(NAME turns_attention COMMAND test_turns_attention)
     set_tests_properties(turns_attention PROPERTIES SKIP_RETURN_CODE 77)
+    # The recurrent delta rule kernel against the chunked form it replaces. Needs a CUDA GPU.
+    add_executable(test_turns_delta_rule EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_delta_rule.cpp)
+    target_link_libraries(test_turns_delta_rule PRIVATE sinfer_turns)
+    target_link_options(test_turns_delta_rule PRIVATE "LINKER:--no-as-needed")
+    target_include_directories(test_turns_delta_rule PRIVATE ${SUROGATE_TURNS_CUDA_INCLUDE})
+    set_target_properties(test_turns_delta_rule PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+        INSTALL_RPATH "$ORIGIN/../../../torch/lib")
+    set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS test_turns_delta_rule)
+    add_test(NAME turns_delta_rule COMMAND test_turns_delta_rule)
+    set_tests_properties(turns_delta_rule PROPERTIES SKIP_RETURN_CODE 77)
     # Stage parity on a GPU (needs SUROGATE_TURNS_GOLDEN and SUROGATE_TURNS_MODEL; exit 77 without).
     add_executable(test_turns_model EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_model.cpp)
     target_link_libraries(test_turns_model PRIVATE sinfer_turns)

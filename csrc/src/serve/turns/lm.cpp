@@ -3,10 +3,12 @@
 // Op for op as the reference (transformers 5.18/5.19 Qwen3.5 Gated DeltaNet, MLP and
 // zero-centred RMSNorm; the checkpoint's gated attention and 1-D rotary; SDPA through
 // transformers' sdpa_attention_forward), with the same shapes and dtypes, so the kernels see
-// the same problems.
+// the same problems. Steps of several calls attend with the paged attention kernel and run the
+// gated delta rule with the recurrent kernel instead (attention.h, delta_rule.h).
 #include "lm.h"
 
 #include "attention.h"
+#include "delta_rule.h"
 
 #include <c10/cuda/CUDAStream.h>
 
@@ -72,6 +74,20 @@ bool paged_attention_on() {
     static const bool on = [] {
         const char* v = std::getenv("SUROGATE_TURNS_ATTENTION");
         return v == nullptr || std::string(v) != "gemm";
+    }();
+    return on;
+}
+
+// Steps of several calls run the gated delta rule with the recurrent kernel (delta_rule.h),
+// unless SUROGATE_TURNS_GDN=chunked selects the reference's chunked form, or the kernel has no
+// image for the GPU's architecture. A step of one call always runs the chunked form.
+static_assert(kLinKeyHeads == kDeltaRuleKeyHeads && kLinValueHeads == kDeltaRuleValueHeads &&
+                  kLinKeyDim == kDeltaRuleDim && kLinValueDim == kDeltaRuleDim && kTokensPerChunk == kDeltaRuleSeq,
+              "the delta rule kernel (delta_rule.cu) is built for this geometry");
+bool delta_rule_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("SUROGATE_TURNS_GDN");
+        return v == nullptr || std::string(v) != "chunked";
     }();
     return on;
 }
@@ -450,19 +466,45 @@ at::Tensor LanguageModel::gdn(const at::Tensor& x, const Linear& w, Batch& calls
     conv = at::silu(conv).to(full.scalar_type());
     mixed = conv.slice(-1, full_len - seq).transpose(1, 2);  // [1, 8, 8192]
 
-    const int64_t key_dim = int64_t(kLinKeyHeads) * kLinKeyDim;
-    at::Tensor query = mixed.slice(-1, 0, key_dim).reshape({batch, seq, -1, kLinKeyDim});
-    at::Tensor key = mixed.slice(-1, key_dim, 2 * key_dim).reshape({batch, seq, -1, kLinKeyDim});
-    const at::Tensor value = mixed.slice(-1, 2 * key_dim).reshape({batch, seq, -1, kLinValueDim});
     const at::Tensor beta = at::sigmoid(b);
     const at::Tensor g = at::mul(w.neg_a, at::softplus(at::add(a.to(at::kFloat), w.dt_bias)));
-    query = query.repeat_interleave(kLinValueHeads / kLinKeyHeads, 2);
-    key = key.repeat_interleave(kLinValueHeads / kLinKeyHeads, 2);
-
-    auto [core, last] = chunk_gated_delta_rule(
-        query, key, value, g, beta,
-        calls.all_fresh ? at::Tensor() : gather(true));
-    scatter(true, last);
+    at::Tensor core;
+    if (calls.size > 1 && seq == kDeltaRuleSeq && delta_rule_on() && x.is_cuda() && delta_rule_supported()) {
+        // Several calls: the recurrence in one launch, on the states in their pool slots.
+        TORCH_CHECK(mixed.scalar_type() == at::kBFloat16 && g.scalar_type() == at::kFloat && g.is_contiguous() &&
+                        beta.scalar_type() == at::kBFloat16 && beta.is_contiguous() && calls.by_index,
+                    "turns: the delta rule kernel's inputs");
+        const at::Tensor& state = calls.pool->rec[std::size_t(slot)];
+        core = at::empty({batch, seq, kLinValueHeads, kLinValueDim}, mixed.options());
+        DeltaRule d;
+        d.mixed = mixed.data_ptr();
+        d.mixed_stride_b = mixed.stride(0);
+        d.mixed_stride_t = mixed.stride(1);
+        d.mixed_stride_c = mixed.stride(2);
+        d.g = g.data_ptr<float>();
+        d.beta = beta.data_ptr();
+        d.state = state.data_ptr<float>();
+        d.slots = calls.index.data_ptr<int64_t>();
+        d.all_fresh = calls.all_fresh;
+        if (calls.any_fresh && !calls.all_fresh) {
+            d.fresh_rows = calls.fresh_rows.data_ptr<int64_t>();
+            d.fresh = int(calls.fresh_rows.numel());
+        }
+        d.out = core.data_ptr();
+        d.batch = int(batch);
+        delta_rule(d, at::cuda::getCurrentCUDAStream(x.device().index()).stream());
+    } else {
+        const int64_t key_dim = int64_t(kLinKeyHeads) * kLinKeyDim;
+        at::Tensor query = mixed.slice(-1, 0, key_dim).reshape({batch, seq, -1, kLinKeyDim});
+        at::Tensor key = mixed.slice(-1, key_dim, 2 * key_dim).reshape({batch, seq, -1, kLinKeyDim});
+        const at::Tensor value = mixed.slice(-1, 2 * key_dim).reshape({batch, seq, -1, kLinValueDim});
+        query = query.repeat_interleave(kLinValueHeads / kLinKeyHeads, 2);
+        key = key.repeat_interleave(kLinValueHeads / kLinKeyHeads, 2);
+        auto [out, last] = chunk_gated_delta_rule(query, key, value, g, beta,
+                                                  calls.all_fresh ? at::Tensor() : gather(true));
+        scatter(true, last);
+        core = out;
+    }
 
     // Qwen3_5RMSNormGated over head_v_dim, then out_proj.
     const at::Tensor c = core.reshape({-1, kLinValueDim});
