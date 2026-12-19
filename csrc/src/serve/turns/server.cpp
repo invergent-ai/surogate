@@ -22,6 +22,7 @@
 #include <c10/core/impl/VirtualGuardImpl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
@@ -51,8 +52,14 @@ const char* usage =
     "  --served-model-name NAME   public model ID\n"
     "  --api-key KEY              authenticate requests\n"
     "  --api-key-file PATH        read the key from a file, keeping it off the command line\n"
-    "  --max-num-seqs N|auto      concurrent calls, 1..256 (default 8); each holds its context on the\n"
-    "                             GPU. auto: as many as fit (in the limit, or the device's free memory)\n"
+    "  --max-num-seqs N|auto      concurrent calls, 1..1024 (default 8); each holds its context on the\n"
+    "                             GPU. auto: as many as the K/V blocks that fit hold at contexts of ages\n"
+    "                             spread evenly up to the hard reset limit, with a margin\n"
+    "  --kv-cache-dtype auto|fp8|bf16  attention K/V storage: e4m3 with a power-of-two scale per\n"
+    "                             token and head, or bf16 (default auto: bf16)\n"
+    "  --kv-blocks N              K/V blocks of 64 chunks the calls share (default: as many as fit\n"
+    "                             or, with a number of calls and no memory limit, those that hold every\n"
+    "                             call to the hard reset limit, if they fit)\n"
     "  --gpu-memory-limit-mib N   cap everything this server holds on its GPU (weights, call slots,\n"
     "                             working buffers, CUDA context); 1024 MiB of it stay free\n"
     "  --eager-theta X            default eager threshold (default: the model's theta)\n"
@@ -69,6 +76,9 @@ const char* usage =
     "surogate serve --turns MODEL prepares a Hugging Face checkpoint and starts this server.\n";
 
 constexpr std::size_t kMaxMessageBytes = 320000;  // 10 s of PCM16
+constexpr int kMaxCalls = 1024;                   // --max-num-seqs
+/// The close code of a call whose context needed a K/V block when none was free.
+constexpr uint16_t kCloseContextMemoryFull = 4429;
 
 /// Runs model steps on `threads` threads, in the order submitted. Each thread has its own CUDA
 /// stream from the pool. A job's result (or exception) is delivered only once the thread's stream
@@ -206,7 +216,9 @@ void capture_graphs(const Model& model, LmPool& pool, int rows, ThreadGraphs& gr
     at::accelerator::emptyCache();
 }
 
-/// The calls' context slots: one pool, allocated once at startup.
+/// The calls' context slots: one pool, allocated once at startup. A call takes a slot and its
+/// context's first K/V block; it takes further blocks as its context grows and gives them back
+/// when the context resets (Session), and all of them with the slot.
 class Slots {
 public:
     explicit Slots(std::unique_ptr<LmPool> pool) : pool_(std::move(pool)) {
@@ -215,15 +227,20 @@ public:
             free_.push_back(std::size_t(i));
         }
     }
+    /// A free slot holding a K/V block; none when every slot is taken or no block is free.
     std::optional<std::size_t> take() {
         std::lock_guard lock(mutex_);
         if (free_.empty()) return std::nullopt;
         const std::size_t slot = free_.front();
+        LmState& state = *states_[slot];
+        state.length = 0;
+        if (!reserve_kv(state, kTokensPerChunk)) return std::nullopt;
         free_.pop_front();
         return slot;
     }
     void give_back(std::size_t slot) {
         std::lock_guard lock(mutex_);
+        release_kv(*states_.at(slot));
         free_.push_back(slot);
     }
     std::size_t in_use() {
@@ -231,6 +248,7 @@ public:
         return states_.size() - free_.size();
     }
     LmState& state(std::size_t slot) { return *states_.at(slot); }
+    const LmPool& pool() const { return *pool_; }
 
 private:
     std::unique_ptr<LmPool> pool_;
@@ -374,7 +392,8 @@ struct CallPolicy {
 /// with `every_size` (the convolutions' plans depend on it), else at `rows` only. With `graphs`,
 /// the steps replay this thread's graphs where they cover them (capture_graphs), as the calls'
 /// steps will, and their eager work (the attention cores, the fresh contexts' steps) reserves its
-/// memory in the graphs' pool (StepGraphs::with_memory). Leaves the slots as allocated.
+/// memory in the graphs' pool (StepGraphs::with_memory). Leaves the slots as allocated, and
+/// their K/V blocks free.
 void warm_up(const Model& model, LmPool& pool, int rows, bool every_size, ThreadGraphs* graphs) {
     StepGraphs* mine = graphs != nullptr ? graphs->mine() : nullptr;
     const ModelConfig& c = model.config();
@@ -392,15 +411,22 @@ void warm_up(const Model& model, LmPool& pool, int rows, bool every_size, Thread
         }
         (void)model.run_batch(inputs, nullptr, mine);
     };
+    // Every row's context in the same K/V blocks, as many as one context can hold (their writes
+    // race, nothing reads them): row 0's.
+    const int64_t room = pool.shared_rows ? pool.blocks : pool.free_blocks->free();
+    const int64_t longest = std::min(pool.capacity, room * kKvBlockTokens) - kTokensPerChunk;
+    if (!reserve_kv(states[0], longest + kTokensPerChunk)) throw KvPoolEmpty();
+    for (int r = 1; r < rows; ++r) states[std::size_t(r)].blocks = states[0].blocks;
     // Largest first: the caching allocator splits the blocks a larger step freed for a smaller
     // one, while a larger step can't use a smaller one's blocks and would cache new ones.
-    const int64_t longest = pool.capacity - kTokensPerChunk;
     run(rows, longest, longest);
     if (rows > 1) run(rows, 0, kTokensPerChunk);        // fresh and continuing together
     for (int size = rows; size >= (every_size ? 1 : rows); --size) {
         run(size, kTokensPerChunk, kTokensPerChunk);    // continuing
         run(size, 0, 0);                                // fresh
     }
+    for (int r = 1; r < rows; ++r) states[std::size_t(r)].blocks.clear();
+    release_kv(states[0]);
     for (at::Tensor& conv : pool.conv) conv.zero_();
     for (at::Tensor& rec : pool.rec) rec.zero_();
 }
@@ -416,6 +442,8 @@ int main(int argc, char** argv) {
         int port = 8080, limit = 8, threads = 2, step_threads = 1, max_batch = 32;
         bool auto_slots = false, cuda_graphs = true;
         std::size_t memory_limit = 0;
+        KvDtype kv_dtype = kDefaultKvDtype;
+        int64_t kv_blocks = -1;  // as many as fit
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--help" || arg == "-h") {
@@ -441,6 +469,17 @@ int main(int argc, char** argv) {
                 if (mib < 1) throw std::invalid_argument("--gpu-memory-limit-mib must be positive");
                 memory_limit = std::size_t(mib) * kMiB;
             }
+            else if (arg == "--kv-cache-dtype") {
+                // The LLM server's names: fp8 and fp8_e4m3 are one setting, auto the server's choice.
+                const std::string text = value();
+                if (text == "bf16") kv_dtype = KvDtype::BFloat16;
+                else if (text == "fp8" || text == "fp8_e4m3") kv_dtype = KvDtype::Fp8E4M3;
+                else if (text == "auto") kv_dtype = kDefaultKvDtype;
+                else throw std::invalid_argument("--kv-cache-dtype must be auto, fp8 (fp8_e4m3) or bf16");
+            } else if (arg == "--kv-blocks") {
+                kv_blocks = parse_int(arg, value());
+                if (kv_blocks < 1) throw std::invalid_argument("--kv-blocks must be positive");
+            }
             else if (arg == "--threads") threads = parse_int(arg, value());
             else if (arg == "--step-threads") step_threads = parse_int(arg, value());
             else if (arg == "--max-batch") max_batch = parse_int(arg, value());
@@ -461,8 +500,9 @@ int main(int argc, char** argv) {
         }
         if (model_dir.empty()) throw std::invalid_argument(usage);
         if (port < 1 || port > 65535) throw std::invalid_argument("--port must be in 1..65535");
-        if (auto_slots) limit = 256;
-        if (limit < 1 || limit > 256) throw std::invalid_argument("--max-num-seqs must be in 1..256 or auto");
+        if (auto_slots) limit = kMaxCalls;
+        if (limit < 1 || limit > kMaxCalls)
+            throw std::invalid_argument("--max-num-seqs must be in 1.." + std::to_string(kMaxCalls) + " or auto");
         if (threads < 1 || threads > 256) throw std::invalid_argument("--threads must be in 1..256");
         if (step_threads < 1 || step_threads > 8) throw std::invalid_argument("--step-threads must be in 1..8");
         if (max_batch < 1 || max_batch > 256) throw std::invalid_argument("--max-batch must be in 1..256");
@@ -543,10 +583,10 @@ int main(int argc, char** argv) {
         // working memory the warm-ups leave cached in each step thread's stream stays there for its
         // steps. A pool's states are zeroed there too; the steps that read them run on other
         // streams, so each allocation waits for its stream.
-        const auto new_pool = [&](int64_t count) {
+        const auto new_pool = [&](int64_t count, int64_t blocks) {
             const c10::Stream stream = c10::impl::VirtualGuardImpl(device.type()).getDefaultStream(device);
             c10::StreamGuard on_default(stream);
-            auto made = std::make_unique<LmPool>(model->lm().new_pool(count, capacity));
+            auto made = std::make_unique<LmPool>(model->lm().new_pool(count, capacity, kv_dtype, blocks));
             stream.synchronize();
             return made;
         };
@@ -593,20 +633,19 @@ int main(int argc, char** argv) {
                // The calls' shared start: the preroll's silent chunks, once. Its state is held as the
                // weights are; the GPU libraries its steps set up count as working memory, as the
                // first warm-up's do.
-               preroll = Session::preroll_start(*model, defaults);
+               preroll = Session::preroll_start(*model, defaults, kv_dtype);
                at::accelerator::emptyCache();
-               std::size_t start_bytes = 0;  // none with fewer than two preroll chunks
-               if (preroll != nullptr)
-                   for (const auto* group : {&preroll->state.conv, &preroll->state.rec, &preroll->state.k, &preroll->state.v})
-                       for (const at::Tensor& t : *group) start_bytes += t.nbytes();
+               // None with fewer than two preroll chunks.
+               const std::size_t start_bytes =
+                   preroll != nullptr ? pool_bytes(1, preroll->state.pool->blocks, kv_dtype) : 0;
                loaded.held += start_bytes;
                loaded.free -= std::min(loaded.free, start_bytes);
                if (budget_free(loaded.free, loaded.held, memory_limit) < kPlacementMargin)
                    throw std::invalid_argument("the weights, the CUDA context and the calls' start hold " +
                                                mib(loaded.held) + ", which leaves less than 1024 MiB free " + within);
-               pool = new_pool(1);
+               pool = new_pool(1, -1);
                pool->shared_rows = true;
-               scratch = pool_bytes(1, capacity);
+               scratch = pool_bytes(1, pool->blocks, kv_dtype);
                // The first steps load PyTorch's lazily loaded libraries, which is not safe to do from
                // several threads at once: one warm-up runs alone first, and what it takes is what
                // each further step thread will take, checked before they take it. Steps that don't
@@ -639,7 +678,8 @@ int main(int argc, char** argv) {
         // memory and 1024 MiB left over. The scratch pool goes first, and with it the working
         // memory the warm-ups cached, which the warm-ups below take again. What the GPU libraries
         // keep (workspaces, loaded kernels) stays held, and the room already excludes it.
-        int fit = 0;
+        int fit = 0, fit_most = 0;  // fit_most: the most calls with a slot and a K/V block each
+        int64_t fit_blocks = 0;
         const auto fit_slots = [&] {
             drop_graphs();
             gpu.submit([&] {
@@ -648,13 +688,26 @@ int main(int argc, char** argv) {
                    const auto now = memory->sample();
                    const std::size_t room = budget_free(now.free, now.held, memory_limit);
                    const std::size_t cached = warm.held > scratch + now.held ? warm.held - scratch - now.held : 0;
-                   fit = pool_slots_that_fit(room > cached ? room - cached : 0, capacity, limit);
+                   const std::size_t free_room = room > cached ? room - cached : 0;
+                   // A number of calls without a limit takes no more than their whole contexts.
+                   const int64_t whole = int64_t(limit) * kv_blocks_for(int64_t(hard) * kTokensPerChunk);
+                   const PoolPlan plan = plan_pool(free_room, hard, kv_dtype, auto_slots ? 0 : limit, kv_blocks, limit,
+                                                   auto_slots || memory_limit != 0 ? -1 : whole);
+                   fit = plan.slots;
+                   fit_blocks = plan.blocks;
+                   int low = 0, high = kMaxCalls;
+                   while (low < high) {
+                       const int mid = (low + high + 1) / 2;
+                       if (plan_pool(free_room, hard, kv_dtype, mid, kv_blocks, mid).slots == mid) low = mid;
+                       else high = mid - 1;
+                   }
+                   fit_most = low;
                }).get();
         };
         // Measures the step threads' working memory again, on a new scratch pool.
         const auto measure = [&](bool with_graphs) {
             gpu.submit([&] {
-                   pool = new_pool(1);
+                   pool = new_pool(1, -1);
                    pool->shared_rows = true;
                }).get();
             warm_every_thread(max_batch, with_graphs);
@@ -679,23 +732,26 @@ int main(int argc, char** argv) {
                 measure(true);
             }
         }
-        if (fit < 1)
-            throw std::invalid_argument("no call slot fits " + within + ": the weights and " +
-                                        std::to_string(step_threads) + " step threads of up to " +
-                                        std::to_string(max_batch) + " calls a step hold about " +
-                                        mib(warm.held - scratch) + ", and a slot takes about " +
-                                        mib(pool_bytes(1, capacity)) + " with 1024 MiB kept free");
-        if (fit < limit && !auto_slots) {
-            throw std::invalid_argument("--max-num-seqs " + std::to_string(limit) + " does not fit: at most " +
-                                        std::to_string(fit) + " call slots fit " + within + " with " +
-                                        std::to_string(step_threads) + " step threads of up to " +
-                                        std::to_string(max_batch) + " calls a step (each slot takes about " +
-                                        mib(pool_bytes(fit, capacity) / std::size_t(fit)) + ", and 1024 MiB stay free)");
+        const std::string per_call = "a call slot takes about " + mib(slot_state_bytes()) + " and its context " +
+                                     mib(kv_block_bytes(kv_dtype)) + " per 64 chunks";
+        if (fit < 1 && auto_slots)
+            throw std::invalid_argument("no call fits " + within + ": the weights and " + std::to_string(step_threads) +
+                                        " step threads of up to " + std::to_string(max_batch) +
+                                        " calls a step hold about " + mib(warm.held - scratch) + "; " + per_call +
+                                        (kv_blocks > 0 ? " (--kv-blocks " + std::to_string(kv_blocks) + ")" : "") +
+                                        ", and 1024 MiB stay free");
+        if (fit < 1) {
+            throw std::invalid_argument("--max-num-seqs " + std::to_string(limit) +
+                                        (kv_blocks > 0 ? " with --kv-blocks " + std::to_string(kv_blocks) : "") +
+                                        " does not fit " + within + " with " + std::to_string(step_threads) +
+                                        " step threads of up to " + std::to_string(max_batch) + " calls a step: at most " +
+                                        std::to_string(fit_most) + " calls fit, each with its slot and one K/V block (" +
+                                        per_call + "), and 1024 MiB stay free");
         }
         limit = fit;
         max_batch = std::min(max_batch, limit);
         // Every step thread stays, and is warmed up below: each takes steps.
-        gpu.submit([&] { pool = new_pool(limit); }).get();
+        gpu.submit([&] { pool = new_pool(limit, fit_blocks); }).get();
         // 3. The warm-ups again, on the calls' pool: every batch size, every thread.
         warm_every_thread(max_batch, use_graphs != nullptr);
         GpuMemory::Sample held = sample();
@@ -716,11 +772,16 @@ int main(int argc, char** argv) {
                   << (memory_limit != 0 ? " of --gpu-memory-limit-mib " + std::to_string(memory_limit / kMiB)
                                         : ", " + mib(held.free) + " of the device free")
                   << ": " << mib(model->weight_bytes()) << " of weights, " << limit << " call slots"
-                  << (auto_slots ? " (auto)" : "") << " of " << defaults.chain.hard_reset_chunks << " chunks, "
+                  << (auto_slots ? " (auto)" : "") << " of up to " << defaults.chain.hard_reset_chunks
+                  << " chunks sharing " << slots->pool().blocks << " K/V blocks of 64 chunks ("
+                  << (kv_dtype == KvDtype::Fp8E4M3 ? "fp8" : "bf16") << ", "
+                  << mib(std::size_t(slots->pool().blocks) * kv_block_bytes(kv_dtype)) << "), "
                   << step_threads << " step threads of up to " << max_batch << " calls (about " << mib(working)
                   << " of working memory" << (use_graphs != nullptr && graphs.any() ? ", with CUDA graphs" : "") << "); eager "
                   << server_policy.eager << ", end " << end_rule << '\n';
 
+        const int64_t kv_total = slots->pool().blocks;
+        std::atomic<uint64_t> context_full{0};
         sinfer::serve::audio::Metrics metrics(
             name, {.streams      = true,
                    .streams_help = "Open turn-detection calls, from the accepted handshake until the connection closes.",
@@ -740,7 +801,19 @@ int main(int argc, char** argv) {
                               "surogate_turns_step_seconds_total{" + model_label + "} " + seconds_text(st.seconds) + "\n"
                               "# HELP surogate_turns_step_calls_max Most calls one step has run.\n"
                               "# TYPE surogate_turns_step_calls_max gauge\n"
-                              "surogate_turns_step_calls_max{" + model_label + "} " + std::to_string(st.largest) + "\n";
+                              "surogate_turns_step_calls_max{" + model_label + "} " + std::to_string(st.largest) + "\n"
+                              "# HELP surogate_turns_kv_blocks K/V blocks of 64 chunks the calls share.\n"
+                              "# TYPE surogate_turns_kv_blocks gauge\n"
+                              "surogate_turns_kv_blocks{" + model_label + "} " + std::to_string(kv_total) + "\n"
+                              "# HELP surogate_turns_kv_blocks_used K/V blocks the open calls hold.\n"
+                              "# TYPE surogate_turns_kv_blocks_used gauge\n"
+                              "surogate_turns_kv_blocks_used{" + model_label + "} " +
+                              std::to_string(kv_total - slots->pool().free_blocks->free()) + "\n"
+                              "# HELP surogate_turns_context_full_total Calls closed (code 4429) because their "
+                              "context needed a K/V block when none was free.\n"
+                              "# TYPE surogate_turns_context_full_total counter\n"
+                              "surogate_turns_context_full_total{" + model_label + "} " +
+                              std::to_string(context_full.load()) + "\n";
                    }});
         metrics.declare_endpoint("turns");
         httplib::Server server;
@@ -905,6 +978,11 @@ int main(int argc, char** argv) {
                         metrics.add_audio_seconds(double(pcm.size()) / kSampleRate);
                         if (!run_due()) return;
                     }
+                } catch (const KvPoolEmpty&) {
+                    // Its context grew and the calls' K/V blocks are all held: this call ends, the
+                    // others go on.
+                    ++context_full;
+                    fail("context memory full", kCloseContextMemoryFull);
                 } catch (const std::exception& e) {
                     // what() may carry a backtrace with source paths (c10::Error): logged, not sent.
                     std::cerr << "surogate-turns: call: " << e.what() << '\n';

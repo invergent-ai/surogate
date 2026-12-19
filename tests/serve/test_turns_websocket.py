@@ -156,7 +156,7 @@ def _stream(connection, pcm: bytes, playing_chunks: set, chunks: int, seed: int)
 
 
 # Server settings of the golden inputs (preroll, soft and hard reset chunks), step threads and
-# CUDA graphs: the results must not depend on how many steps run at once, nor on the graphs. Each
+# CUDA graphs, with bf16 K/V: the results must not depend on how many steps run at once, nor on the graphs. Each
 # server has SLOTS call slots and runs one call per step (--max-batch 1), and the golden calls run
 # SLOTS at a time, so up to SLOTS steps run at once. A preroll of 4 chunks starts each call from
 # the shared start state; one of 0 has none.
@@ -177,8 +177,9 @@ def _settings(input_):
 @pytest.fixture(scope="module", params=list(CONFIGS))
 def server(request, tmp_path_factory):
     preroll, soft, hard, step_threads, graphs = CONFIGS[request.param]
+    # bf16 K/V, as the reference: the outputs must be its outputs.
     flags = ["--max-num-seqs", str(SLOTS), "--preroll-chunks", str(preroll), "--step-threads", str(step_threads),
-             "--max-batch", "1", "--cuda-graphs", graphs]
+             "--max-batch", "1", "--cuda-graphs", graphs, "--kv-cache-dtype", "bf16"]
     if soft is not None:
         flags += ["--soft-reset-chunks", str(soft), "--hard-reset-chunks", str(hard)]
     instance = Server(tmp_path_factory.mktemp(f"turns-{request.param}"), *flags)
@@ -392,7 +393,8 @@ def test_calls_share_steps(tmp_path, step_threads):
             rows = [json.loads(line) for line in
                     (golden / "sdpa" / f"{name}__{chain}" / "rows.jsonl").read_text().splitlines()]
             calls.append((name, input_, pcm, chain, rows))
-    server = Server(tmp_path, "--max-num-seqs", "8", "--max-batch", "8", "--step-threads", str(step_threads))
+    server = Server(tmp_path, "--max-num-seqs", "8", "--max-batch", "8", "--step-threads", str(step_threads),
+                    "--kv-cache-dtype", "bf16")
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
             theta = _theta(model)
@@ -446,11 +448,92 @@ def test_placement_within_a_memory_limit(tmp_path):
         assert used is None or used <= LIMIT_MIB, (used, line)
     finally:
         server.stop()
-    # An explicit slot count that does not fit is refused, naming the count that would.
-    message = _refusal("--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "64", "--max-batch", batch)
-    most = int(re.search(r"--max-num-seqs 64 does not fit: at most (\d+) call slots fit", message).group(1))
-    assert abs(most - int(slots)) <= 1, message
+    # An explicit call count fits when each call has its slot and one K/V block (more calls than auto
+    # admits, sharing fewer blocks); one that does not is refused, naming the count that would.
+    message = _refusal("--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "512", "--max-batch", batch)
+    most = int(re.search(r"--max-num-seqs 512 does not fit .*: at most (\d+) calls fit", message).group(1))
+    assert int(slots) <= most < 512, message
     # A limit below the weights is refused before they load.
     assert "is too small: the weights take" in _refusal("--gpu-memory-limit-mib", "4096")
     if used is None:
         pytest.skip("nvidia-smi does not list the server's usage (PID namespace?): its usage under load is unchecked")
+
+
+def _long_pcm(server, seconds):
+    pcm = (server.golden / "inputs" / "ro_call.s16").read_bytes()
+    return (pcm * (1 + 2 * 16000 * seconds // len(pcm)))[: 2 * 16000 * seconds]
+
+
+def _metric(server, name):
+    metrics = _get(server.base, "/metrics")[1]
+    return int(re.search(name + r'\{model="realtime1-mini-atd"\} (\d+)', metrics).group(1))
+
+
+def test_context_memory_full(tmp_path):
+    """Two calls share three K/V blocks: each holds one from its start, the first to pass 64 chunks
+    takes the third, and the other, needing one when none is free, is closed with code 4429 while
+    the first goes on to its last chunk. The blocks all come back with the calls. FP8 storage, so
+    that the server runs it too."""
+    server = Server(tmp_path, "--max-num-seqs", "2", "--kv-blocks", "3", "--max-batch", "2", "--step-threads", "1",
+                    "--kv-cache-dtype", "fp8")
+    pcm = _long_pcm(server, 30)
+    chunks_in_call = 93  # session chunks final in 30 s
+
+    def call(_):
+        with server.connect("?probs=1") as connection:
+            assert json.loads(connection.recv(timeout=60))["type"] == "ready"
+            for at in range(0, len(pcm), 64000):
+                connection.send(pcm[at:at + 64000])
+            messages = []
+            try:
+                while sum(m["type"] == "chunk" for m in messages) < chunks_in_call:
+                    messages.append(json.loads(connection.recv(timeout=120)))
+            except ConnectionClosed as closed:
+                return closed.rcvd.code, closed.rcvd.reason, messages
+            return None, None, messages
+
+    try:
+        assert _metric(server, "surogate_turns_kv_blocks") == 3
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(call, range(2)))
+        closed = [r for r in results if r[0] is not None]
+        finished = [r for r in results if r[0] is None]
+        assert len(closed) == 1 and len(finished) == 1, [(r[0], len(r[2])) for r in results]
+        code, reason, messages = closed[0]
+        assert (code, reason) == (4429, "context memory full")
+        assert messages[-1] == {"type": "error", "error": {"message": "context memory full"}}
+        # It ran until its context needed a second block: 64 engine chunks, the preroll's among them.
+        assert 55 <= sum(m["type"] == "chunk" for m in messages) <= 64
+        assert sum(m["type"] == "chunk" for m in finished[0][2]) == chunks_in_call
+        assert _metric(server, "surogate_turns_context_full_total") == 1
+        deadline = time.monotonic() + 30
+        while _metric(server, "surogate_turns_kv_blocks_used") != 0:
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+    finally:
+        server.stop()
+
+
+def test_context_reset_frees_blocks(tmp_path):
+    """A call's context takes a second block after 64 chunks and gives it back when it resets (at a
+    quiet pause after 70 chunks, at the latest at 80): with two blocks, a 70-second call (over 200
+    chunks, several resets) runs to its end."""
+    server = Server(tmp_path, "--max-num-seqs", "1", "--kv-blocks", "2", "--soft-reset-chunks", "70",
+                    "--hard-reset-chunks", "80")
+    pcm = _long_pcm(server, 70)
+    chunks_in_call = 218
+    try:
+        with server.connect("?probs=1") as connection:
+            assert json.loads(connection.recv(timeout=60))["type"] == "ready"
+            for at in range(0, len(pcm), 64000):
+                connection.send(pcm[at:at + 64000])
+            chunks = []
+            while len(chunks) < chunks_in_call:
+                message = json.loads(connection.recv(timeout=120))
+                assert message["type"] != "error", message
+                if message["type"] == "chunk":
+                    chunks.append(message)
+        assert sum(c["reset"] is not None for c in chunks) >= 2
+        assert _metric(server, "surogate_turns_context_full_total") == 0
+    finally:
+        server.stop()

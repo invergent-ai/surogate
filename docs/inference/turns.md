@@ -48,8 +48,8 @@ Later starts reuse the prepared directory. Set `SUROGATE_SERVE_CACHE` to move th
 the same files works in place of the repo id.
 
 The server needs a CUDA GPU with about 9 GB for the weights, plus the calls' context (see
-[Capacity](#capacity)). Before it accepts calls, it loads the weights, computes the start of a call (below),
-prepares every call slot, captures the CUDA graphs of each step thread (see [CUDA graphs](#cuda-graphs)), and warms up
+[Context memory](#context-memory)). Before it accepts calls, it loads the weights, computes the start of a call
+(below), prepares every call slot and the pool of K/V blocks, captures the CUDA graphs of each step thread (see [CUDA graphs](#cuda-graphs)), and warms up
 each step thread: its largest step at the longest context (`--max-batch` calls, at most `--max-num-seqs`), then
 steps on silence of every size down to one call. The first calls are then no slower than later ones, and the
 working memory of the steps is already reserved.
@@ -69,7 +69,9 @@ into the caller's audio.
 | `--served-model-name NAME` | model argument | Model ID that `/v1/models` lists and `ready` messages carry |
 | `--api-key KEY` | none | Require `Authorization: Bearer KEY` on every endpoint |
 | `--api-key-file PATH` | none | Read the key from a file, which keeps it off the process's command line |
-| `--max-num-seqs N\|auto` | 8 | Concurrent calls, 1 to 256; each holds its context on the GPU from startup. `auto` starts as many as fit; see [Placement](#placement) |
+| `--max-num-seqs N\|auto` | 8 | Concurrent calls, 1 to 1024. `auto` admits as many as the K/V blocks that fit hold, with a margin; see [Context memory](#context-memory) |
+| `--kv-cache-dtype auto\|fp8\|bf16` | `auto` (`bf16`) | Storage of the attention keys and values: BF16, or e4m3 with a power-of-two scale per token and head; see [Context memory](#context-memory). `fp8_e4m3` is the same as `fp8` |
+| `--kv-blocks N` | see [Context memory](#context-memory) | K/V blocks of 64 chunks that the calls share |
 | `--gpu-memory-limit-mib N` | whole card | Cap everything the server holds on its GPU; see [Placement](#placement) |
 | `--eager-theta X` | the model's (0.6) | Default threshold of the `eager` event, in (0, 2] |
 | `--end-rule model\|eager` | `model` | Default end rule; see [Two end rules](#two-end-rules) |
@@ -154,6 +156,7 @@ Close the WebSocket to end the call; the server answers with status 1000. On an 
 | 1009 | A message over ten seconds of audio (320,000 bytes) |
 | 1002 | Any other WebSocket protocol error, such as an unmasked frame |
 | 1011 | The model step failed; the server log has the cause |
+| 4429 | Context memory full: the call's context needed another K/V block and none was free; see [Context memory](#context-memory) |
 
 A connection that sends nothing for 60 seconds, not even a ping, is closed with status 1001, without an error
 message. A call stops when the server can no longer send to its client; audio it has already received may still be
@@ -198,18 +201,18 @@ defines them.
   the caller audio received. Requests refused for a missing key or a failed WebSocket handshake aren't counted.
   `surogate_turns_steps_total` counts the model steps, `surogate_turns_step_calls_total` the call chunks they ran,
   `surogate_turns_step_seconds_total` their time from start to results, and `surogate_turns_step_calls_max` the
-  most calls one step has run.
+  most calls one step has run. `surogate_turns_kv_blocks` gives the K/V blocks of the pool,
+  `surogate_turns_kv_blocks_used` those the open calls hold, and `surogate_turns_context_full_total` the calls
+  closed with code 4429.
 
 With an API key set, every endpoint needs it.
 
 ## Capacity
 
-Each call holds a context slot on the GPU for the whole connection: up to 16,000 tokens of attention cache
-(500 MiB) and 49.5 MiB of DeltaNet state, 550 MiB in all. All slots are allocated at startup, so `--max-num-seqs`
-decides the GPU memory. The warm-up also reserves the working memory of the largest step at the longest context,
-so an accepted call doesn't need more GPU memory later: about 1.5 GiB for steps of 32 calls, which the default
-`--max-batch 32` allows once `--max-num-seqs` is 32 or more. With 32 slots, the server holds about 27.4 GiB of an
-RTX 5090 in all.
+Each call holds 49.5 MiB of DeltaNet state for the whole connection, and the keys and values of its context in
+blocks that it takes as the context grows; see [Context memory](#context-memory). The warm-up also reserves the
+working memory of the largest step at the longest context, so a step doesn't need more GPU memory later: about
+1.5 GiB for steps of 32 calls, which the default `--max-batch 32` allows once `--max-num-seqs` is 32 or more.
 
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. The server
 runs the due chunks together: a step takes every call with a chunk waiting, up to `--max-batch` calls in the order
@@ -219,6 +222,55 @@ its cache runs as two matrix products, which cost about a tenth of the reference
 tokens, so a long call adds little to a step. As the load grows, each step runs more calls. `--step-threads` runs
 several steps at once, each on its own CUDA stream; on an RTX 5090, without CUDA graphs, one thread was fastest,
 because steps that run at once slow each other down.
+
+### Context memory
+
+The language model's 8 attention layers keep the keys and values of the call's context: 8 tokens a chunk, up to
+2,000 chunks (16,000 tokens) at the hard reset. The server keeps them in blocks of 64 chunks (512 tokens), from
+one pool that all calls share. A call takes its first block when it is admitted, and another each time its context
+passes the end of a block, about every 20 seconds. A reset, quiet or hard, gives back every block but the first,
+and the end of the call gives back all of them.
+
+`--kv-cache-dtype` sets how the blocks store the keys and values:
+
+| Storage | A block | A call at the hard reset |
+|---|---:|---:|
+| `bf16`, the default | 16 MiB | 512 MiB |
+| `fp8` | 8.06 MiB | 258 MiB |
+
+FP8 stores each value as e4m3, with one scale for each token and head (256 values): the smallest power of two
+that keeps the row's largest magnitude within 448, e4m3's largest. Multiplying back by a power of two is exact,
+so rounding to e4m3's 3-bit mantissa is the only change: about 2.7 % of a row's size (relative L2) on the golden
+calls' caches. Their largest values, 19.5 for keys and 38 for values, are far from 448, so a scale of 1, as the
+LLM server uses, rounds them the same; the scales keep any audio within range, for 0.8 % more bytes. BF16 storage
+is the reference's: with it, every result in [Parity with the reference](#parity-with-the-reference) holds bit for
+bit. FP8 halves the context memory but changes some decisions; see [FP8 keys and values](#fp8-keys-and-values).
+
+`--max-num-seqs` sets how many calls the server admits; it refuses the next one with HTTP 429. The pool doesn't
+have to hold every admitted call at the hard reset: calls are at different ages, and resets and ends give blocks
+back. If a call needs a block and none is free, the server sends that call an error message and closes it with
+code 4429 (context memory full), counts it in `surogate_turns_context_full_total`, and the other calls go on
+without waiting. For that call, turn detection ends; a new call starts with an empty context, if the server
+admits it.
+
+The pool holds:
+
+- with `--gpu-memory-limit-mib` or `--max-num-seqs auto`, every block that fits beside the calls' state, the
+  steps' working memory and the 1024 MiB margin;
+- with a number of calls and no limit, the blocks of every call at the hard reset, so that no call is closed for
+  memory, or as many as fit if they don't all fit;
+- with `--kv-blocks N`, N blocks.
+
+`auto` admits as many calls as the pool holds at their expected ages, with a margin. A call whose age is equally
+likely anywhere from 0 to the hard reset, 2,000 chunks, holds 16.1 blocks on average, with a standard deviation
+of 9.0 blocks. So n such calls hold 16.1 × n blocks on average, with a standard deviation of 9.0 × √n. `auto`
+admits the largest n for which the pool holds 16.1 × n + 4 × 9.0 × √n blocks, and at least one block a call.
+In simulations of calls that open and close continuously at such ages, 50 to 150 calls, the most blocks held over
+a whole 2,000-chunk cycle exceeded the average by 3.4 standard deviations in 1 % of 600 runs, and by 4.3 at most.
+Calls that end or reset before the hard reset hold fewer blocks. With another `--hard-reset-chunks`, the average
+and the deviation are those of its ages.
+
+@@AUTO@@
 
 ### CUDA graphs
 
@@ -272,6 +324,22 @@ percentiles (`p50_ms`, `p90_ms`, `p99_ms`, `max_ms`), the chunks answered, the c
 GPU's busy share (`gpu_busy_pct`, from NVML for the GPU that `--gpu` names, as `nvidia-smi` numbers it), and,
 from the server's metrics, the steps it ran (`steps`, `calls_per_step`, `step_ms_mean`) and the most calls one step
 has run since the server started (`calls_per_step_max`).
+
+`--soak MINUTES` runs a churn soak instead, like the one in the model's technical report. Each call starts at an
+age drawn evenly from 0 to `--cap-chunks` (1,990 by default): it sends that much audio at once, waits for its
+answers, and then streams in real time. A call that reaches `--cap-chunks` chunks closes, and a new call opens in
+its place at age 0, so the ages stay spread evenly while calls keep opening and closing. Once every call has
+reached its starting age, the tool measures for MINUTES and prints a JSON line: the latency percentiles
+(`p50_ms`, `p95_ms`, `p99_ms`, `max_ms`), the calls the server closed with code 4429 in that time
+(`closed_4429`, and `closed_4429_per_call_hour`), the GPU's busy share and the steps. A new call replaces each
+closed one. Run the server with a `--soft-reset-chunks` above `--cap-chunks`, so that a call's context holds its
+whole age:
+
+```bash
+surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs 64 --soft-reset-chunks 1999 ...
+csrc/build-turns/surogate-turns-bench 127.0.0.1:9000 --audio call.s16 --api-key-file KEY_FILE --soak 10 \
+  --calls 64 --gpu 0
+```
 
 ## Placement
 
@@ -418,5 +486,26 @@ SUROGATE_TURNS_MODEL=/models/realtime1-mini-atd SUROGATE_TURNS_GOLDEN=/data/turn
 The tests require bit-exact results when the golden data's PyTorch release equals the engine's, and the gates
 above otherwise. Calls that share steps must decide every chunk as the golden data does, except within the two
 near-tie classes above. The tests run the calls, alone and sharing steps, with and without CUDA graphs.
+
+### FP8 keys and values
+
+With `--kv-cache-dtype fp8`, the tests run the same calls with FP8 and with BF16 storage and compare their
+decisions:
+
+| Calls | Chunks | Top token differs | Events, BF16 / FP8 | Moved one chunk | Changed at a near-tie | Changed otherwise |
+|---|---:|---:|---:|---:|---:|---:|
+| The golden calls, each in steps of its own | 1,500 | 0 | 92 / 92 | 1 | 0 | 0 |
+| 32 golden calls sharing steps | 3,000 | 1 (0.03 %) | 184 / 184 | 1 | 0 | 0 |
+| 4 calls of 1,990 chunks, two to a step | 7,960 | 10 (0.13 %) | 484 / 483 | 4 | 2 | 1 |
+
+Every chunk whose top token differed was a logit near-tie. Over the golden calls and the long calls, 0.11 % of the
+chunks' top tokens differed; in the long calls, 0.15 % of the first 500 chunks and 0.15 % of the last 500. Against
+the golden events, both storages found all 92 at the same chunk or one chunk off. One end of turn in a long call
+came three chunks (0.96 s) earlier with FP8. Its score was 0.0135 below the threshold with BF16 and 0.0001
+above it with FP8, a threshold near-tie, but a move of more than one chunk is outside what the tests allow. BF16
+therefore stays the default.
+
+On an RTX 5090 alone, FP8 doesn't add calls today: the GPU's compute runs out first (see [Capacity](#capacity)).
+It lets a card that is short of memory, such as one shared with other servers, hold about twice the context.
 
 See also: [Romanian speech recognition](speech.md), which streams audio over a WebSocket the same way.

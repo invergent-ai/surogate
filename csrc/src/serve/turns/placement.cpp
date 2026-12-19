@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -18,13 +19,26 @@
 
 namespace sinfer::turns {
 
-std::size_t pool_bytes(std::int64_t slots, std::int64_t capacity_tokens) {
+std::size_t slot_state_bytes() {
+    return std::size_t(kLinearLayers) *
+           (std::size_t(kConvDim) * kConvKernel * 2 + std::size_t(kLinValueHeads) * kLinKeyDim * kLinValueDim * 4);
+}
+
+std::size_t kv_block_bytes(KvDtype dtype) {
+    const std::size_t rows = std::size_t(kKvHeads) * kKvBlockTokens;
+    const std::size_t per_kind = dtype == KvDtype::Fp8E4M3 ? rows * kHeadDim + rows * 2 : rows * kHeadDim * 2;
+    return std::size_t(kAttentionLayers) * 2 * per_kind;
+}
+
+std::size_t pool_bytes(std::int64_t slots, std::int64_t blocks, KvDtype dtype) {
     constexpr std::size_t kMinBlock = 512, kSmallSize = kMiB, kSmallBuffer = 2 * kMiB, kLargeBuffer = 20 * kMiB,
                           kMinLargeAlloc = 10 * kMiB, kRoundLarge = 2 * kMiB;
-    const std::size_t n = std::size_t(slots);
-    const std::size_t conv = n * kConvDim * kConvKernel * 2;                        // bf16
-    const std::size_t rec = n * kLinValueHeads * kLinKeyDim * kLinValueDim * 4;     // fp32
-    const std::size_t kv = n * kKvHeads * std::size_t(capacity_tokens) * kHeadDim * 2;  // bf16
+    const std::size_t n = std::size_t(slots), rows = std::size_t(kKvHeads) * std::size_t(blocks) * kKvBlockTokens;
+    const bool fp8 = dtype == KvDtype::Fp8E4M3;
+    const std::size_t conv = n * kConvDim * kConvKernel * 2;                     // bf16
+    const std::size_t rec = n * kLinValueHeads * kLinKeyDim * kLinValueDim * 4;  // fp32
+    const std::size_t kv = rows * kHeadDim * (fp8 ? 1 : 2);                     // e4m3 or bf16
+    const std::size_t scale = rows * 2;                                          // bf16
     std::vector<std::size_t> order;
     for (int i = 0; i < kLinearLayers; ++i) {
         order.push_back(conv);
@@ -33,6 +47,10 @@ std::size_t pool_bytes(std::int64_t slots, std::int64_t capacity_tokens) {
     for (int i = 0; i < kAttentionLayers; ++i) {
         order.push_back(kv);
         order.push_back(kv);
+        if (fp8) {
+            order.push_back(scale);
+            order.push_back(scale);
+        }
     }
     // Free remainders of the small and the large pool's segments; best fit, as the allocator.
     std::vector<std::size_t> small_free, large_free;
@@ -58,11 +76,66 @@ std::size_t pool_bytes(std::int64_t slots, std::int64_t capacity_tokens) {
     return total;
 }
 
-int pool_slots_that_fit(std::size_t room, std::int64_t capacity_tokens, int most) {
-    if (room <= kPlacementMargin) return 0;
-    int slots = 0;
-    while (slots < most && pool_bytes(slots + 1, capacity_tokens) <= room - kPlacementMargin) ++slots;
-    return slots;
+BlockUse block_use(int cap_chunks) {
+    double sum = 0, squares = 0;
+    for (int age = 0; age < cap_chunks; ++age) {
+        const double blocks = double(kv_blocks_for(int64_t(age + 1) * kTokensPerChunk));
+        sum += blocks;
+        squares += blocks * blocks;
+    }
+    const double mean = sum / cap_chunks;
+    return {mean, std::sqrt(std::max(0.0, squares / cap_chunks - mean * mean))};
+}
+
+namespace {
+
+// The most blocks that fit `budget` beside `slots` slots; 0 if not even one. Up to kScan blocks
+// the allocator packs the small K/V tensors unevenly (a few blocks can take more than a few
+// more), so they are counted one by one; above, the bytes grow with the blocks.
+std::int64_t most_blocks(std::size_t budget, std::int64_t slots, KvDtype dtype) {
+    constexpr std::int64_t kScan = 512;
+    if (pool_bytes(slots, kScan, dtype) > budget) {
+        std::int64_t fits = 0;
+        for (std::int64_t b = 1; b < kScan; ++b)
+            if (pool_bytes(slots, b, dtype) <= budget) fits = b;
+        return fits;
+    }
+    std::int64_t fits = kScan, over = 2 * kScan;
+    while (pool_bytes(slots, over, dtype) <= budget) {
+        fits = over;
+        over *= 2;
+    }
+    while (over - fits > 1) {
+        const std::int64_t mid = fits + (over - fits) / 2;
+        (pool_bytes(slots, mid, dtype) <= budget ? fits : over) = mid;
+    }
+    return fits;
+}
+
+}  // namespace
+
+PoolPlan plan_pool(std::size_t room, int cap_chunks, KvDtype dtype, int slots, std::int64_t blocks, int most,
+                   std::int64_t at_most) {
+    if (room <= kPlacementMargin) return {};
+    const std::size_t budget = room - kPlacementMargin;
+    const auto blocks_with = [&](int n) -> std::int64_t {
+        if (blocks > 0) return pool_bytes(n, blocks, dtype) <= budget ? blocks : 0;
+        const std::int64_t fit = most_blocks(budget, n, dtype);
+        return at_most > 0 ? std::min(fit, at_most) : fit;
+    };
+    if (slots > 0) {
+        const std::int64_t fit = blocks_with(slots);
+        return fit >= slots ? PoolPlan{slots, fit} : PoolPlan{};
+    }
+    const BlockUse use = block_use(cap_chunks);
+    PoolPlan plan;
+    for (int n = 1; n <= most; ++n) {
+        const std::int64_t fit = blocks_with(n);
+        const double need = std::max(double(n), std::ceil(n * use.mean + kAutoMarginSd * use.sd * std::sqrt(double(n))));
+        if (double(fit) < need) break;  // fewer blocks fit with more slots, and more are needed
+        plan = {n, fit};
+    }
+    return plan;
 }
 
 namespace {

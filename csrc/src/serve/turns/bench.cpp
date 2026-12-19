@@ -8,6 +8,14 @@
 // given GPU while every connected call streams, and the steps and their calls come from the
 // server's /metrics.
 //
+// --soak MINUTES runs a churn soak instead: each of N calls starts at an age (chunks already in its
+// context) drawn evenly from 0 .. --cap-chunks - 1, reaches it by sending that much audio at once,
+// then streams live; a call that reaches --cap-chunks closes and a new one opens in its place at
+// age 0, so the ages stay spread evenly up to the cap while calls open and close. The latencies,
+// GPU busy share and step counters cover the MINUTES after every call has reached its starting
+// age; calls the server closes for lack of K/V memory (code 4429) are counted, and a new call
+// replaces each.
+//
 // No PyTorch: plain sockets, a minimal WebSocket client (RFC 6455), NVML loaded at run time.
 
 #include <nlohmann/json.hpp>
@@ -29,6 +37,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -54,7 +63,11 @@ const char* usage =
     "  --calls N[,N...]      concurrent calls per run (default 8)\n"
     "  --seconds S           audio each call streams (default 20)\n"
     "  --gpu N               NVML index of the server's GPU (as nvidia-smi numbers it), for its busy share\n"
-    "  --seed N              random phases (default 1)\n"
+    "  --seed N              random phases and ages (default 1)\n"
+    "  --soak MINUTES        churn soak: calls at ages spread evenly up to --cap-chunks, closed and\n"
+    "                        reopened at the cap, measured for MINUTES once every call has its age\n"
+    "  --cap-chunks N        a soak call's chunks before it closes (default 1990; run the server with\n"
+    "                        --soft-reset-chunks above it, so that a call's context holds its age)\n"
     "Prints one JSON line per run: latency percentiles in ms (chunk final to message received), the\n"
     "GPU busy share, and the steps the server ran with their mean number of calls.\n";
 
@@ -179,7 +192,7 @@ public:
         std::lock_guard lock(send_mutex_);
         socket_.write(frame.data(), frame.size());
     }
-    /// The next text message; nullopt once the server closed.
+    /// The next text message; nullopt once the server closed (close_code() then gives its code).
     std::optional<std::string> receive_text() {
         for (;;) {
             unsigned char h[2];
@@ -198,7 +211,10 @@ public:
             }
             std::string payload(size, '\0');
             if (size > 0) socket_.read(payload.data(), size);
-            if (opcode == 0x8) return std::nullopt;
+            if (opcode == 0x8) {
+                if (payload.size() >= 2) close_code_ = (int(uint8_t(payload[0])) << 8) | uint8_t(payload[1]);
+                return std::nullopt;
+            }
             if (opcode == 0x9) send(0xA, payload.data(), payload.size());
             if (opcode == 0x1) return payload;
         }
@@ -207,8 +223,10 @@ public:
         const unsigned char code[2] = {0x03, 0xe8};  // 1000
         send(0x8, code, 2);
     }
+    int close_code() const { return close_code_; }
 
 private:
+    std::atomic<int> close_code_{0};
     Socket socket_;
     std::mutex send_mutex_;
     std::mt19937 rng_;
@@ -339,13 +357,146 @@ void call(const std::string& host, const std::string& port, const std::string& k
     }
 }
 
+bool refused_at_capacity(const std::exception& e) { return std::string(e.what()).find(" 429") != std::string::npos; }
+
+struct Soak {
+    std::vector<double> latency_ms;
+    std::vector<std::string> errors;
+    std::mutex mutex;
+    std::atomic<int> aged{0};  // calls that have reached their starting age
+    std::atomic<int> closed_in_window{0}, closed_before{0}, refused{0}, opened{0};
+    std::atomic<bool> stop{false};
+    std::atomic<int64_t> window_start{0}, window_end{0};  // steady clock ticks; 0: not yet
+    bool in_window(Clock::time_point t) const {
+        const int64_t at = t.time_since_epoch().count(), from = window_start, to = window_end;
+        return from != 0 && at >= from && (to == 0 || at < to);
+    }
+};
+
+/// One soak lane: a call at `first_age` chunks, then calls from age 0, each closed at `cap`.
+void soak_lane(const std::string& host, const std::string& port, const std::string& key,
+               const std::vector<int16_t>& pcm, int64_t cap, int64_t first_age, unsigned seed, Soak& soak) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int64_t> offset_of(0, int64_t(pcm.size()) - 1);
+    int64_t age = first_age;
+    bool first = true;
+    const int64_t length = int64_t(pcm.size());
+    while (!soak.stop) {
+        std::unique_ptr<WebSocket> ws;
+        try {
+            ws = std::make_unique<WebSocket>(host, port, "/v1/audio/turns?probs=1", key);
+            const auto ready = ws->receive_text();
+            if (!ready || json::parse(*ready).value("type", "") != "ready") throw std::runtime_error("no ready message");
+        } catch (const std::exception& e) {
+            // A replacement call can arrive before the server has seen its predecessor's close.
+            if (refused_at_capacity(e)) ++soak.refused;
+            else {
+                std::lock_guard lock(soak.mutex);
+                soak.errors.push_back(e.what());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(refused_at_capacity(e) ? 50 : 1000));
+            continue;
+        }
+        ++soak.opened;
+        const int64_t offset = offset_of(rng);
+        std::mutex sent_mutex;
+        std::map<int64_t, Clock::time_point> sent_at;
+        std::vector<double> mine;
+        std::atomic<int64_t> answered{-1};
+        std::atomic<bool> closed{false};
+        std::thread reader([&] {
+            try {
+                while (auto text = ws->receive_text()) {
+                    const json m = json::parse(*text);
+                    if (m.value("type", "") != "chunk") continue;
+                    const auto now = Clock::now();
+                    const int64_t k = m["chunk"].get<int64_t>();
+                    answered = k;
+                    std::lock_guard lock(sent_mutex);
+                    const auto it = sent_at.find(k);
+                    if (it == sent_at.end()) continue;
+                    if (soak.in_window(it->second))
+                        mine.push_back(std::chrono::duration<double, std::milli>(now - it->second).count());
+                    sent_at.erase(it);
+                }
+            } catch (...) {
+            }
+            closed = true;
+        });
+        const auto wait_for = [&](int64_t chunk, double seconds) {
+            const auto until = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+            while (answered < chunk && !closed && Clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        };
+        std::vector<int16_t> piece;
+        const auto fill = [&](int64_t from, int64_t n) {
+            piece.resize(std::size_t(n));
+            for (int64_t i = 0; i < n; ++i) piece[std::size_t(i)] = pcm[std::size_t((offset + from + i) % length)];
+        };
+        int64_t fed = 0, k = age;
+        try {
+            // Its age: that many chunks' audio at once, and their messages.
+            const int64_t aged_at = age > 0 ? chunk_final(age - 1) : 0;
+            while (fed < aged_at && !closed) {
+                const int64_t n = std::min<int64_t>(64000, aged_at - fed);
+                fill(fed, n);
+                ws->send(0x2, piece.data(), piece.size() * 2);
+                fed += n;
+            }
+            if (age > 0) wait_for(age - 1, 3600);
+            if (first) ++soak.aged;
+            first = false;
+            // Then live, to the cap.
+            const auto start = Clock::now() - std::chrono::duration_cast<Clock::duration>(
+                                                  std::chrono::duration<double>(double(fed) / kSampleRate));
+            while (k < cap && !closed && !soak.stop) {
+                const int64_t n = kPiece;
+                fill(fed, n);
+                std::this_thread::sleep_until(start + std::chrono::duration_cast<Clock::duration>(
+                                                          std::chrono::duration<double>(double(fed + n) / kSampleRate)));
+                {
+                    const auto now = Clock::now();
+                    std::lock_guard lock(sent_mutex);
+                    while (k < cap && chunk_final(k) <= fed + n) sent_at[k++] = now;
+                }
+                ws->send(0x2, piece.data(), piece.size() * 2);
+                fed += n;
+            }
+            wait_for(k - 1, 2);
+            if (!closed) ws->close();
+        } catch (const std::exception&) {
+            // The server closed the call while it was sending: its code tells why.
+        }
+        reader.join();
+        if (ws->close_code() == 4429) ++(soak.in_window(Clock::now()) ? soak.closed_in_window : soak.closed_before);
+        else if (k < cap && !soak.stop && ws->close_code() != 1000) {
+            std::lock_guard lock(soak.mutex);
+            soak.errors.push_back("call closed with code " + std::to_string(ws->close_code()));
+        }
+        {
+            std::lock_guard lock(soak.mutex);
+            soak.latency_ms.insert(soak.latency_ms.end(), mine.begin(), mine.end());
+        }
+        if (first) ++soak.aged;
+        first = false;
+        age = 0;
+    }
+}
+
+/// `x` to `places` decimals, so that the JSON line prints it as such.
+double rounded(double x, int places) {
+    const double scale = std::pow(10.0, places);
+    return std::round(x * scale) / scale;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         std::string target, audio, key_file;
         std::vector<int> calls = {8};
-        double seconds = 20;
+        double seconds = 20, soak_minutes = 0;
+        int64_t cap = 1990;
         int gpu = -1;
         unsigned seed = 1;
         for (int i = 1; i < argc; ++i) {
@@ -362,6 +513,8 @@ int main(int argc, char** argv) {
             else if (arg == "--seconds") seconds = std::stod(value());
             else if (arg == "--gpu") gpu = std::stoi(value());
             else if (arg == "--seed") seed = unsigned(std::stoul(value()));
+            else if (arg == "--soak") soak_minutes = std::stod(value());
+            else if (arg == "--cap-chunks") cap = std::stoll(value());
             else if (arg == "--calls") {
                 calls.clear();
                 std::stringstream list(value());
@@ -374,6 +527,8 @@ int main(int argc, char** argv) {
         for (int n : calls)
             if (n < 1 || n > 1024) throw std::invalid_argument("--calls takes counts in 1..1024");
         if (!(seconds > 0)) throw std::invalid_argument("--seconds must be positive");
+        if (soak_minutes < 0) throw std::invalid_argument("--soak must be positive");
+        if (cap < 2) throw std::invalid_argument("--cap-chunks must be at least 2");
         const std::string host = target.substr(0, colon), port = target.substr(colon + 1);
         std::string key;
         if (!key_file.empty()) {
@@ -389,6 +544,74 @@ int main(int argc, char** argv) {
 
         const Nvml nvml(gpu);
         std::mt19937 rng(seed);
+        if (soak_minutes > 0) {
+            std::uniform_int_distribution<int64_t> age_of(0, cap - 1);
+            for (int n : calls) {
+                Soak soak;
+                std::vector<std::thread> lanes;
+                for (int c = 0; c < n; ++c) {
+                    const int64_t age = age_of(rng);
+                    const unsigned lane_seed = unsigned(rng());
+                    lanes.emplace_back([&, age, lane_seed] { soak_lane(host, port, key, pcm, cap, age, lane_seed, soak); });
+                }
+                const auto ageing = Clock::now();
+                while (soak.aged < n) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                const double ageing_s = std::chrono::duration<double>(Clock::now() - ageing).count();
+                const auto before = step_counters(host, port, key);
+                soak.window_start = Clock::now().time_since_epoch().count();
+                std::vector<unsigned> busy;
+                const auto end = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                                                    std::chrono::duration<double>(soak_minutes * 60));
+                while (Clock::now() < end) {
+                    if (auto b = nvml.busy()) busy.push_back(*b);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+                soak.window_end = Clock::now().time_since_epoch().count();
+                const auto after = step_counters(host, port, key);
+                soak.stop = true;
+                for (auto& t : lanes) t.join();
+                std::sort(soak.latency_ms.begin(), soak.latency_ms.end());
+                const auto q = [&](double p) {
+                    if (soak.latency_ms.empty()) return std::nan("");
+                    const std::size_t i = std::min(soak.latency_ms.size() - 1, std::size_t(double(soak.latency_ms.size()) * p));
+                    return rounded(soak.latency_ms[i], 1);
+                };
+                const double call_hours = n * soak_minutes / 60;
+                json line = {{"calls", n},
+                             {"soak_minutes", soak_minutes},
+                             {"cap_chunks", cap},
+                             {"ageing_s", rounded(ageing_s, 1)},
+                             {"chunks", soak.latency_ms.size()},
+                             {"p50_ms", q(0.5)},
+                             {"p95_ms", q(0.95)},
+                             {"p99_ms", q(0.99)},
+                             {"max_ms", soak.latency_ms.empty() ? std::nan("") : rounded(soak.latency_ms.back(), 1)},
+                             {"closed_4429", soak.closed_in_window.load()},
+                             {"closed_4429_per_call_hour", rounded(soak.closed_in_window / call_hours, 2)},
+                             {"closed_4429_ageing", soak.closed_before.load()},
+                             {"calls_opened", soak.opened.load()},
+                             {"refused_429", soak.refused.load()},
+                             {"errors", soak.errors.size()}};
+                if (!busy.empty()) {
+                    double sum = 0;
+                    for (unsigned b : busy) sum += b;
+                    line["gpu_busy_pct"] = rounded(sum / double(busy.size()), 1);
+                }
+                const auto delta = [&](const char* name) {
+                    const auto a = after.find(name), b = before.find(name);
+                    return a == after.end() || b == before.end() ? std::nan("") : a->second - b->second;
+                };
+                const double steps = delta("surogate_turns_steps_total");
+                if (std::isfinite(steps) && steps > 0) {
+                    line["steps"] = steps;
+                    line["calls_per_step"] = rounded(delta("surogate_turns_step_calls_total") / steps, 2);
+                    line["step_ms_mean"] = rounded(delta("surogate_turns_step_seconds_total") / steps * 1000, 1);
+                }
+                if (!soak.errors.empty()) line["first_error"] = soak.errors.front();
+                std::cout << line.dump() << std::endl;
+            }
+            return 0;
+        }
         std::uniform_real_distribution<double> phase(0.0, 0.32);
         for (int n : calls) {
             Run run;

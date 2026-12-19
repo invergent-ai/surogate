@@ -312,6 +312,9 @@ def test_turn_detection_options_reach_the_server(monkeypatch):
     # Placement: a memory budget, and as many call slots as fit in it.
     placed = ["--turns", "fishaudio/realtime1-mini-atd", "--gpu-memory-limit-mib", "12288", "--max-num-seqs", "auto"]
     assert serve._parse_invocation(placed)[2] == placed[2:]
+    # The calls' K/V: its storage, and how many blocks they share.
+    cache = ["--turns", "fishaudio/realtime1-mini-atd", "--kv-cache-dtype", "bf16", "--kv-blocks", "400"]
+    assert serve._parse_invocation(cache)[2] == cache[2:]
     # Steps shared by calls: how many calls a step runs, how many steps run at once, and their graphs.
     shared = ["--turns", "fishaudio/realtime1-mini-atd", "--max-batch", "16", "--step-threads", "2",
               "--cuda-graphs", "off"]

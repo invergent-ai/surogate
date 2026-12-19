@@ -141,6 +141,7 @@ StepGraphs::StepGraphs(const Model& model, const LmPool& pool, int max_batch)
         // Once replayed (a graph's first launch uploads it).
         (void)run(inputs);
     }
+    for (LmState& state : warm) release_kv(state);  // the K/V blocks the warm-up contexts took
 }
 
 StepGraphs::~StepGraphs() = default;
