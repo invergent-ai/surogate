@@ -342,9 +342,10 @@ Measured over 10 minutes on an RTX 5090 of its own, with 6 CPU cores and the oth
 | 53 | FP8 | 37 ms | 48 ms | 52 ms | 61 ms | 97 % | 0 |
 | 98 (`auto`) | FP8 | 54 ms | 78 ms | 85 ms | 101 ms | 97 % | 0 |
 
-The calls streamed the whole time (`chunks_streamed_share` 0.999 to 1.0: a call that replaced another was at times
-refused with 429 once, while the call before it still held its slot, and tried again), and every call that replaced
-another had its `ready` message within 0.1 s. At most, the calls held 985 of the 1,120 blocks with BF16 at 53
+The calls streamed the whole time (`chunks_streamed_share` 0.999: these runs began measuring as the calls went
+live, up to 0.64 s before each call's first live chunk; the soak now begins 0.7 s later), and every call that
+replaced another had its `ready` message within 0.1 s. A replacement call was refused with 429 at most twice in a
+run, while the call before it still held its slot, and tried again. At most, the calls held 985 of the 1,120 blocks with BF16 at 53
 calls and 1,702 of the 1,940 with FP8 at 98.
 
 With BF16 storage, memory limits the calls before the GPU's compute does: the GPU serves the 53 calls that `auto`
@@ -353,14 +354,15 @@ admits at 52 ms. With FP8 storage, a step takes as long as with BF16 (23.8 ms on
 
 Earlier soaks let each call stream in real time as soon as it had reached its starting age, while the others were
 still taking theirs (383 seconds for 98 calls). The ages bunched, and the calls held more blocks than
-evenly spread ages do, up to all 1,940 with FP8 at 98 calls, where 25 calls were then closed with 4429 in the 10
-minutes. With that start, and with the attention kernel of steps of several calls (see [Capacity](#capacity)), FP8
-had 99th percentiles of 55 ms at 64 calls, 69 ms at 80 and 80 to 97 ms at 98 in two runs. Before the attention
-kernel, it had 64 ms with BF16 at 53 calls and 126 ms with FP8 at 64.
+evenly spread ages do, up to all 1,940 with FP8 at 98 calls, where two runs closed 25 and 18 calls with 4429 in the
+10 minutes. With that start and the attention kernel of steps of several calls (see [Capacity](#capacity)), the
+99th percentile was 54 ms with BF16 at 53 calls, and with FP8 55 ms at 64 calls, 69 ms at 80, and 81 and 97 ms at
+98 in the two runs. Before the attention kernel, with that start, BF16 had 64 ms at 53 calls and FP8 126 ms at 64.
 
 On an RTX 5090 shared with the speech servers, with synthesis kept busy (see
 [A GPU shared with speech recognition and synthesis](#a-gpu-shared-with-speech-recognition-and-synthesis)), the
-same soak at 32 and 36 calls had 99th percentiles of 67 and 72 ms, with no call closed.
+soak with the earlier start, before the attention kernel, had 99th percentiles of 67 and 72 ms at 32 and 36 calls,
+with no call closed.
 
 ### Calls a card serves
 
@@ -399,9 +401,9 @@ from the server's metrics, the steps it ran (`steps`, `calls_per_step`, `step_ms
 has run since the server started (`calls_per_step_max`).
 
 `--soak MINUTES` runs a churn soak instead, like the one in the model's technical report. Each call starts at an
-age drawn evenly from 0 to `--cap-chunks` (1,990 by default): it sends that much audio at once, waits for its
-answers, waits there until every call has reached its age, and then streams in real time, from a random point of a
-chunk. A call that reaches `--cap-chunks` chunks closes, and a new call opens in
+age drawn evenly from 0 to `--cap-chunks` (1,990 by default): it sends that much audio at once and waits for its
+answers. It stays at that age until every call has reached its own, and then streams in real time, from a random
+point of a chunk. A call that reaches `--cap-chunks` chunks closes, and a new call opens in
 its place at age 0, so the ages stay spread evenly while calls keep opening and closing. Once every call has
 reached its starting age, the tool measures for MINUTES and prints a JSON line: the latency percentiles
 (`p50_ms`, `p95_ms`, `p99_ms`, `max_ms`), the calls the server closed with code 4429 in that time
@@ -505,8 +507,9 @@ detection shared 6 CPU cores. Synthesis was kept busy with two requests at a tim
 [churn soak](#churn-soak), 32 calls had a 99th percentile of 67 ms (median 43 ms, largest 96 ms), and the 36
 calls that `auto` admits had 72 ms (median 45 ms, largest 106 ms), with no call closed. Each synthesis request
 took 9.3 s on average in these runs, against 6.1 s in the runs before the step-job fix of December 19, whose calls streamed only part of the time. So a
-card shared with busy speech synthesis serves all the calls that `auto` admits at a 99th percentile under 100 ms,
-with contexts spread evenly up to the hard reset.
+card shared with busy speech synthesis serves all the calls that `auto` admits at a 99th percentile under 100 ms.
+These runs came before the attention kernel of steps of several calls, and with the soak's earlier start, whose
+ages bunched above an even spread (see [Churn soak](#churn-soak)).
 
 ### A GPU shared with an LLM
 

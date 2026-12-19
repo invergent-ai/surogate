@@ -13,8 +13,8 @@
 // waits there until every call has its age, then streams live from a random point of a chunk; a
 // call that reaches --cap-chunks closes and a new one opens in its place at age 0, so the ages stay
 // spread evenly up to the cap while calls open and close. The latencies,
-// GPU busy share and step counters cover the MINUTES after every call has reached its starting
-// age; calls the server closes for lack of K/V memory (code 4429) are counted, and a new call
+// GPU busy share and step counters cover the MINUTES that begin 0.7 s after every call has reached
+// its starting age, once the calls are live; calls the server closes for lack of K/V memory (code 4429) are counted, and a new call
 // replaces each.
 //
 // No PyTorch: plain sockets, a minimal WebSocket client (RFC 6455), NVML loaded at run time.
@@ -474,6 +474,7 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
             if (age > 0) wait_for(age - 1, 3600);
             if (first) {
                 ++soak.aged;
+                first = false;  // counted once, also if the call ends while it waits
                 // Wait at the age until every call has its own (a ping every 10 s keeps the server's
                 // 60 s read timeout away), so the ages are those drawn when the soak starts; a call
                 // that went live at once would age while the others still took theirs, and the ages
@@ -648,6 +649,8 @@ int main(int argc, char** argv) {
                     }
                 }
                 const double ageing_s = std::chrono::duration<double>(Clock::now() - ageing).count();
+                // The calls go live within 0.34 s of now and complete their first live chunk 0.32 s later.
+                std::this_thread::sleep_for(std::chrono::milliseconds(700));
                 const auto before = step_counters(host, port, key);
                 soak.window_start = Clock::now().time_since_epoch().count();
                 std::vector<unsigned> busy;
