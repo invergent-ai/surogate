@@ -84,11 +84,12 @@ constexpr double kFixtureProb = 0.05, kFixtureLogit = 0.20;
 // silent run (see same_silent_run).
 //
 // kThresholdTie is the largest measured drift: the most an event class's aggregator score moved
-// from the reference's in any configuration but BF16 alone (B = 1, exact), one constant for all,
-// since an FP8 run in shared steps carries both drifts. Measured on 2026-12-19 by the FP8 K/V stage
-// (four 1,990-chunk calls and the golden calls, RTX 5090, torch 2.11): BF16 in steps of one against
-// steps of two 0.0637, BF16 B = 32 staggered against alone 0.0599, FP8 against BF16 0.0537; rounded
-// up. That stage gates every drift it measures to within it: change it only with a new measurement.
+// from the reference's in any configuration but BF16 alone (B = 1, exact), one constant for all.
+// Measured on 2026-12-19 by the FP8 K/V stage (four 1,990-chunk calls and the golden calls, RTX
+// 5090, torch 2.11): BF16 in steps of one against steps of two 0.0637, BF16 B = 32 staggered
+// against alone 0.0599, FP8 against BF16 0.0537, FP8 in shared steps against BF16 alone 0.0612;
+// rounded up. That stage gates every drift it measures to within it: change it only with a new
+// measurement.
 constexpr double kNearTieGap = 0.25, kThresholdTie = 0.0638;
 const std::set<std::pair<std::string, int64_t>> kListedChunks = {
     // background_third_party / background_user_silent, top-2 gap 0.125 (no event either way).
@@ -293,10 +294,14 @@ double score_margin(const std::vector<json>& rows, std::size_t k, const Aggregat
 // a run's end at run_at: either the reference ends the turn later with its timer and the run earlier,
 // or the reference earlier with the model's end and the run later; the reference's end score at lo
 // is within kThresholdTie of the threshold; the reference has no voice from lo to hi and no context
-// reset before hi; and hi - lo is at most max_silent_chunks - 1, or k_confirm + confirm_extra_chunks
-// - 1 with an eager end pending at lo. The caller checks the rest: the run's end at run_at and not at
-// ref_at, the reference's not at run_at, raw tokens unchanged from lo to hi except at logit near-ties,
-// and no event added or lost. The WebSocket test applies the same rule (test_turns_websocket.py).
+// reset before hi; and hi is the chunk where the reference's timer ends the turn: its last voice
+// before lo plus max_silent_chunks, or, with an eager end pending at lo, that eager's chunk plus
+// k_confirm + confirm_extra_chunks (so hi - lo is at most max_silent_chunks - 1, or 2 as released).
+// The caller checks the rest: the run's end at run_at and not at ref_at, no other event of either
+// from lo to hi, raw tokens unchanged there except at logit near-ties, and no event added or lost.
+// The WebSocket test applies the same rule (test_turns_websocket.py). A moved end also moves the
+// chain's count of chunks without speech, so a quiet context reset can move with it; the comparisons
+// then fail on the reset (no call in the tests reaches one).
 struct ChainChunk {
     int aggregated = kSilent, decoded = kSilent;
     std::string state_machine_rule = "null";
@@ -330,20 +335,24 @@ bool same_silent_run(const std::vector<ChainChunk>& ref, std::size_t ref_at, std
     if (ref[lo].end_margin > kThresholdTie) return false;
     for (std::size_t j = lo; j <= hi; ++j)
         if (is_voice(ref[j].aggregated) || (j < hi && ref[j].reset)) return false;
-    // An eager end pending at lo: the reference's last decoded eager, end or voice before lo is an
-    // eager. A context reset first: the class does not apply.
-    bool pending = false;
+    // The reference's state at lo: an eager end pending (its last voice, decoded eager or decoded end
+    // before lo is an eager) or its last voice. A decoded end or a context reset first: no timer runs.
+    std::optional<std::size_t> eager_at, voice_at;
     for (std::size_t j = lo; j-- > 0;) {
-        if (ref[j].reset) return false;
-        if (is_voice(ref[j].aggregated) || ref[j].decoded == kEnd) break;
+        if (ref[j].reset || ref[j].decoded == kEnd) return false;
+        if (is_voice(ref[j].aggregated)) {
+            voice_at = j;
+            break;
+        }
         if (ref[j].decoded == kEager) {
-            pending = true;
+            eager_at = j;
             break;
         }
     }
-    if ((timeout && pending) || (confirm && !pending)) return false;
-    const int bound = pending ? s.k_confirm + s.confirm_extra_chunks - 1 : s.max_silent_chunks - 1;
-    return int(hi - lo) <= bound;
+    if (eager_at ? timeout : (confirm || !voice_at || s.max_silent_chunks <= 0)) return false;
+    const std::size_t timer = eager_at ? *eager_at + std::size_t(s.k_confirm + s.confirm_extra_chunks)
+                                       : *voice_at + std::size_t(s.max_silent_chunks);
+    return hi == timer;
 }
 
 struct RowCompare {
@@ -395,15 +404,27 @@ void silent_run_rule_check() {
     timeout_pending[4] = row(kEager, kEager, nullptr, p_end[4]);
     auto early = base();  // the near-tie at 3: 5 chunks from the timeout
     early[3]["probs"][kTurnNames[kEnd]] = 0.5865;
-    auto too_early = early;  // and at 2, after voice to 1: 6 chunks
+    auto too_early = early;  // and at 2, after voice to 1: the timeout would come at 7, not 8
     too_early[2] = row(kSilent, kSilent, nullptr, 0.5865);
+    auto tie_at_timer = base();  // a near-tie at the timeout itself; the run's end comes later
+    tie_at_timer[8]["probs"][kTurnNames[kEnd]] = 0.59;
+    auto reverse_early = reverse;  // a near-tie at 3 too; the run's end comes earlier
+    reverse_early[3]["probs"][kTurnNames[kEnd]] = 0.5865;
+    auto reverse_pending = base();  // the model's end at 5 with an eager end pending from 4
+    reverse_pending[4] = row(kEager, kEager, nullptr, p_end[4]);
+    reverse_pending[5] = row(kEnd, kEnd, nullptr, p_end[5]);
+    reverse_pending[8] = row(kSilent, kSilent, nullptr, p_end[8]);
+    auto reset_before = base();  // a context reset after chunk 3
+    reset_before[3]["reset_reason"] = "soft";
     const bool ok = fits(base(), 8, 5) && fits(early, 8, 3) && !fits(too_early, 8, 2) && !fits(base(), 8, 6) &&
+                    !fits(tie_at_timer, 8, 10) && !fits(reverse, 5, 7) && !fits(reverse_early, 5, 3) &&
+                    fits(reverse_pending, 5, 7) && !fits(reverse_pending, 5, 8) && !fits(reset_before, 8, 5) &&
                     !fits(far, 8, 5) &&
                     !fits(voiced, 8, 5) && !fits(reset, 8, 5) && fits(reverse, 5, 8) && !fits(reverse, 5, 11) &&
                     !fits(reverse, 8, 5) && fits(pending, 7, 5) && !fits(pending_late, 8, 5) &&
                     !fits(timeout_pending, 8, 5);
-    gate(ok, "same silent run rule on made-up rows: a near-tie in the run moves the end, a margin of 0.08, "
-             "voice, a reset or a move past its bound does not");
+    gate(ok, "same silent run rule on made-up rows: a near-tie moves the end to or from the timer's chunk; a "
+             "margin of 0.08, voice, a reset, another chunk or the wrong direction does not");
 }
 
 // A call's outputs against its golden rows: tokens, rules, resets and events must match except
@@ -481,9 +502,11 @@ RowCompare compare_rows(const std::string& label, const std::vector<ChunkOutput>
             if (event_golden(k) != "end" || event_out(k) == "end" || explained[k]) continue;
             for (std::size_t j = k >= reach ? k - reach : 0; j <= k + reach && j < n; ++j) {
                 const std::size_t lo = std::min(j, k), hi = std::max(j, k);
-                if (hi - lo < 2 || event_out(j) != "end" || event_golden(j) != "null") continue;
+                if (hi == lo || event_out(j) != "end" || event_golden(j) != "null") continue;
                 bool fits = same_silent_run(ref, k, j, chain);
-                for (std::size_t i = lo; fits && i <= hi; ++i) fits = same_raw[i] && !explained[i];
+                for (std::size_t i = lo; fits && i <= hi; ++i)
+                    fits = same_raw[i] && !explained[i] && (i == j || event_out(i) == "null") &&
+                           (i == k || event_golden(i) == "null");
                 if (!fits) continue;
                 for (std::size_t i = lo; i <= hi; ++i) explained[i] = 1;
                 ++c.silent_run;
@@ -823,7 +846,8 @@ struct Fidelity {
 
 // Chunks `from` .. `to` (exclusive) of `x` (FP8) against `ref` (BF16). With `notes`, each event
 // added or lost outside near-ties, and each turn end matched within a silent run, is described
-// there; `outside` gets the chunk and class of each event added or lost outside near-ties.
+// there; `outside` gets the chunk and class of each event added, lost or moved one chunk outside
+// near-ties.
 Fidelity agree(const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutput>& x, const ChainSettings& chain,
                std::size_t from = 0, std::size_t to = std::numeric_limits<std::size_t>::max(),
                std::vector<std::string>* notes = nullptr, const std::string& label = "",
@@ -901,13 +925,14 @@ Fidelity agree(const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutpu
         const std::size_t reach = silent_run_reach(chain);
         for (std::size_t j = k >= reach ? k - reach : 0; !found && j <= k + reach && j < n; ++j) {
             const std::size_t lo = std::min(j, k), hi = std::max(j, k);
-            if (hi - lo < 2 || j < from || used[j] || x[j].chain.decoded != kEnd || ref[j].chain.decoded == kEnd ||
+            if (hi == lo || j < from || used[j] || x[j].chain.decoded != kEnd || ref[j].chain.decoded == kEnd ||
                 !same_silent_run(ref_chain, k, j, chain))
                 continue;
-            bool raw_same = true;
+            bool raw_same = true;  // and no other event of either run from lo to hi
             for (std::size_t i = lo; raw_same && i <= hi; ++i)
-                raw_same = ref[i].step.raw == x[i].step.raw || out_top2_gap(ref[i]) <= kNearTieGap ||
-                           out_top2_gap(x[i]) <= kNearTieGap;
+                raw_same = (ref[i].step.raw == x[i].step.raw || out_top2_gap(ref[i]) <= kNearTieGap ||
+                            out_top2_gap(x[i]) <= kNearTieGap) &&
+                           (i == j || !is_event(x[i].chain.decoded)) && (i == k || !is_event(ref[i].chain.decoded));
             if (!raw_same) continue;
             used[j] = 1;
             found = true;
@@ -1019,17 +1044,20 @@ std::vector<std::vector<ChunkOutput>> long_pair(const Model& model, const std::v
 
 // How far a run's aggregator scores drift from a reference run's: per chunk and event class,
 // |score - reference score|, the score being the class's probability plus the previous chunk's
-// (alone at a call's first chunk and after a reset), as the aggregator compares with its threshold.
+// (alone at a call's first chunk), as the aggregator compares with its threshold. After a context
+// reset the aggregator may or may not have kept the previous chunk's: the larger of both drifts.
 void add_drift(std::vector<double>& drift, const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutput>& x) {
     const std::size_t n = std::min(ref.size(), x.size());
     for (std::size_t k = 0; k < n; ++k) {
-        const bool fresh = k == 0 || ref[k - 1].chain.reset.has_value();
-        if (fresh != (k == 0 || x[k - 1].chain.reset.has_value())) continue;  // contexts reset apart
+        const bool after_reset = k > 0 && ref[k - 1].chain.reset.has_value();
+        if (k > 0 && after_reset != x[k - 1].chain.reset.has_value()) continue;  // contexts reset apart
         for (int e = kTaken; e <= kEnd; ++e) {
-            const auto score = [&](const std::vector<ChunkOutput>& o) {
-                return o[k].step.probs[std::size_t(e)] + (fresh ? 0.0 : o[k - 1].step.probs[std::size_t(e)]);
-            };
-            drift.push_back(std::abs(score(x) - score(ref)));
+            const std::size_t i = std::size_t(e);
+            const double alone = std::abs(x[k].step.probs[i] - ref[k].step.probs[i]);
+            const double summed = k == 0 ? alone
+                                         : std::abs(x[k].step.probs[i] + x[k - 1].step.probs[i] -
+                                                    ref[k].step.probs[i] - ref[k - 1].step.probs[i]);
+            drift.push_back(after_reset ? std::max(alone, summed) : summed);
         }
     }
 }
@@ -1117,20 +1145,23 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
     // changes, the baseline for FP8's changes. And the aggregator scores' drift of either.
     Fidelity batching;
     std::vector<std::string> batching_notes, traces;
-    std::vector<double> drift_fp8, drift_batching;
+    std::vector<double> drift_fp8, drift_batching, drift_both;
     for (std::size_t c = 0; c < long_bf16.size(); ++c) {
-        std::vector<std::pair<std::size_t, int>> outside;
+        std::vector<std::pair<std::size_t, int>> outside_fp8, outside_batching;
         longer.add(agree(long_bf16[c], long_fp8[c], chain, 0, std::numeric_limits<std::size_t>::max(), &notes,
-                         "long call " + std::to_string(c), &outside));
+                         "long call " + std::to_string(c), &outside_fp8));
         first500.add(agree(long_bf16[c], long_fp8[c], chain, 0, 500));
         last500.add(agree(long_bf16[c], long_fp8[c], chain, std::size_t(kLongChunks) - 500));
         batching.add(agree(long_bf16[c], long_alone[c], chain, 0, std::numeric_limits<std::size_t>::max(),
-                           &batching_notes, "long call " + std::to_string(c) + ", bf16 steps of one", &outside));
+                           &batching_notes, "long call " + std::to_string(c) + ", bf16 steps of one", &outside_batching));
         add_drift(drift_fp8, long_bf16[c], long_fp8[c]);
         add_drift(drift_batching, long_bf16[c], long_alone[c]);
-        for (const auto& [k, e] : outside)
-            traces.push_back("long call " + std::to_string(c) + " chunk " + std::to_string(k) + ", bf16 pairs / fp8 / bf16 alone, " +
-                             score_trace({&long_bf16[c], &long_fp8[c], &long_alone[c]}, k, e, agg));
+        add_drift(drift_both, long_alone[c], long_fp8[c]);  // FP8 in steps of two against BF16 alone
+        for (const auto& [which, outside] : {std::pair{"fp8", &outside_fp8}, std::pair{"bf16 steps of one", &outside_batching}})
+            for (const auto& [k, e] : *outside)
+                traces.push_back("long call " + std::to_string(c) + " chunk " + std::to_string(k) + " (" + which +
+                                 "), bf16 pairs / fp8 / bf16 alone, " +
+                                 score_trace({&long_bf16[c], &long_fp8[c], &long_alone[c]}, k, e, agg));
     }
     // The drift of either over the golden calls too: FP8 against BF16 alone and in shared steps of
     // 32, and BF16 in shared steps of 32 against alone.
@@ -1139,9 +1170,10 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
     for (int c = 0; c < 32; ++c) {
         add_drift(drift_fp8_golden, shared_bf16[std::size_t(c)], shared_fp8[std::size_t(c)]);
         add_drift(drift_batching_golden, alone_bf16[std::size_t(c) % std::size_t(n)], shared_bf16[std::size_t(c)]);
+        add_drift(drift_both, alone_bf16[std::size_t(c) % std::size_t(n)], shared_fp8[std::size_t(c)]);
     }
     double drift_max = 0;
-    for (const auto* d : {&drift_fp8, &drift_batching, &drift_fp8_golden, &drift_batching_golden})
+    for (const auto* d : {&drift_fp8, &drift_batching, &drift_fp8_golden, &drift_batching_golden, &drift_both})
         for (double v : *d) drift_max = std::max(drift_max, v);
     const auto moves = [](const Fidelity& f) {
         std::string text;
@@ -1180,6 +1212,9 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
     std::cout << "  aggregator score drift, golden calls: fp8 against bf16 (alone and in shared steps of 32): "
               << drift_text(drift_fp8_golden) << "; bf16 in shared steps of 32 against alone: "
               << drift_text(drift_batching_golden) << std::endl;
+    std::cout << "  aggregator score drift, fp8 in shared steps against bf16 alone (golden calls in steps of 32, long "
+                 "calls in steps of two): "
+              << drift_text(drift_both) << std::endl;
     std::cout << "  long calls, first 500 chunks: " << pct(double(first500.differ), double(first500.chunks))
               << " differ; last 500 chunks: " << pct(double(last500.differ), double(last500.chunks)) << " differ"
               << std::endl;
@@ -1190,7 +1225,7 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
     // The threshold near-ties hold only while every measured drift is within kThresholdTie.
     gate(drift_max <= kThresholdTie,
          "aggregator score drift within kThresholdTie " + fmt(kThresholdTie) + " (the largest measured drift): " +
-             "largest " + fmt(drift_max) + " over fp8 and batching, golden and long calls");
+             "largest " + fmt(drift_max) + " over fp8, batching and both, golden and long calls");
     // The disagreement is gated. So are the events while FP8 is the server's default storage; with
     // BF16 the default, the events added or lost outside near-ties (listed above) are reported.
     const double rate = double(gated.differ) / double(std::max<std::size_t>(1, gated.chunks));

@@ -544,8 +544,8 @@ These results hold for a call whose steps run it alone. A step of several calls 
 all their rows at once, but the convolutions and matrix products then run in other kernels, which round
 differently, and each call's attention over its cache runs as two matrix products with an FP32 softmax instead of
 the reference's attention kernel. So a call's results depend slightly on the calls that share its steps. On the
-golden calls run 7 or 32 at a time, the turn logits differed from the call alone by up to 0.19 and the
-probabilities by up to 0.054, and chunks decided differently from the reference only at near-ties of three kinds,
+golden calls run 7 or 32 at a time, the turn logits differed from the call alone by up to 0.19 and a
+probability by up to 0.054, and chunks decided differently from the reference only at near-ties of three kinds,
 which the tests allow:
 
 - A logit near-tie: the reference's two top logits are 0.25 or less apart. The chunk's tokens can differ.
@@ -556,13 +556,17 @@ which the tests allow:
   speech followed (`k_confirm` plus `confirm_extra_chunks`). When the model's end score is within 0.0638 of its
   threshold in that silence, a near-tie decides which of the two ends the turn, so the end of turn can come up to
   5 chunks (1.6 s) earlier or later, or up to 2 chunks (0.64 s) after an eager end of turn. The reference must
-  have no speech in between, the model's tokens stay the same, and no event is added or lost.
+  have no speech in between, the model's tokens stay the same except at logit near-ties, and no other event
+  changes.
 
 The margin of 0.0638 is the largest measured drift: the most that an event's score moved from the reference's in
 any configuration other than a call in steps of its own with BF16 storage. It was measured on December 19 on an
 RTX 5090: 0.0637 for four long calls with BF16 storage in steps of their own against two to a step, 0.0599 for
-the golden calls 32 at a time against alone, and 0.0537 for FP8 against BF16 storage, rounded up. The tests fail
-when a drift they measure exceeds it, so a larger drift needs a new measurement and a new margin.
+the golden calls 32 at a time against alone, 0.0537 for FP8 against BF16 storage, and 0.0612 for FP8 in shared
+steps against BF16 alone, rounded up. (An event's
+score adds two chunks' probabilities, so it drifts further than a single probability.) The FP8 test stage
+measures these drifts and fails when one exceeds the margin, so a larger drift needs a new measurement and a new
+margin.
 
 No event was added or lost over a call. Run 32 at a time, 8 of 6,000 chunks were logit near-ties that decided
 differently, all the same chunk of one recording, whose two top logits are 0.125 apart; of 116 threshold near-ties,
@@ -609,9 +613,10 @@ chunks' top tokens differed; in the long calls, 0.15 % of the first 500 chunks a
 the golden events, both storages found all 92 at the same chunk or one chunk off. One end of turn in a long call
 came three chunks (0.96 s) earlier with FP8. With BF16 storage, the silence timer ended that turn, and three chunks
 before, the model's end score was 0.0135 below its threshold; with FP8 it was 0.0001 above it there, so the
-model's own end of turn ended the turn instead: a turn end in the same silence. BF16 storage in shared steps can
-do the same, since its scores drift further from a call alone (up to 0.0637) than FP8's drift from BF16 (up to
-0.0537). FP8 passes the tests.
+model's own end of turn ended the turn instead: a turn end in the same silence. BF16 storage in shared steps could
+do the same, since its scores drift further from a call alone (up to 0.0637) than FP8's from BF16 (up to 0.0537),
+though these runs had no such case. With the three classes, no FP8 event changed outside a near-tie, and the
+share of changed top tokens stays within the 0.15 % limit.
 
 BF16 stays the default because FP8 makes each step slower today. Before its attention, a step copies each call's cached keys and values out
 of their blocks into one tensor, with either storage; with FP8 it also converts them back to BF16. In the churn

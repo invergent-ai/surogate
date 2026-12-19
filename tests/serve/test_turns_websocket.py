@@ -348,8 +348,9 @@ def _same_silent_run(rows, ref_at, run_at, theta, eager, decode):
     Decided from the golden rows for a golden end at ref_at and a run's end at run_at: the golden data
     ends the turn later with its timer and the run earlier, or earlier with the model's end and the
     run later; the golden end score at lo is within THRESHOLD_TIE; no golden voice from lo to hi and
-    no context reset before hi; hi - lo at most max_silent_chunks - 1, or k_confirm +
-    confirm_extra_chunks - 1 with an eager end pending at lo. The caller checks the rest."""
+    no context reset before hi; and hi is the chunk where the golden timer ends the turn: the last
+    golden voice before lo plus max_silent_chunks, or, with an eager end pending at lo, that eager's
+    chunk plus k_confirm + confirm_extra_chunks. The caller checks the rest."""
     end = NAMES[7]
     if ref_at == run_at or rows[ref_at]["decoded"] != end:
         return False
@@ -364,19 +365,21 @@ def _same_silent_run(rows, ref_at, run_at, theta, eager, decode):
     if any(rows[j]["aggregated"] in VOICE or (j < hi and rows[j]["reset_reason"] is not None)
            for j in range(lo, hi + 1)):
         return False
-    pending = False
-    for j in range(lo - 1, -1, -1):  # the last decoded eager, end or voice before lo
-        if rows[j]["reset_reason"] is not None:
+    eager_at = voice_at = None
+    for j in range(lo - 1, -1, -1):  # the last voice, decoded eager or decoded end before lo
+        if rows[j]["reset_reason"] is not None or rows[j]["decoded"] == end:
             return False
-        if rows[j]["aggregated"] in VOICE or rows[j]["decoded"] == end:
+        if rows[j]["aggregated"] in VOICE:
+            voice_at = j
             break
         if rows[j]["decoded"] == NAMES[5]:
-            pending = True
+            eager_at = j
             break
-    if (timeout and pending) or (confirm and not pending):
+    if timeout if eager_at is not None else (confirm or voice_at is None or decode["max_silent_chunks"] <= 0):
         return False
-    bound = decode["k_confirm"] + decode["confirm_extra_chunks"] - 1 if pending else decode["max_silent_chunks"] - 1
-    return hi - lo <= bound
+    if eager_at is not None:
+        return hi == eager_at + decode["k_confirm"] + decode["confirm_extra_chunks"]
+    return hi == voice_at + decode["max_silent_chunks"]
 
 
 def test_same_silent_run_rule():
@@ -420,7 +423,18 @@ def test_same_silent_run_rule():
     early[3]["probs"][end] = 0.5865
     too_early = [dict(r) for r in early]
     too_early[2] = row(silent, silent, None, 0.5865)
+    tie_at_timer = base()
+    tie_at_timer[8]["probs"][end] = 0.59
+    reverse_early = [dict(r) for r in reverse]
+    reverse_early[3] = row(silent, silent, None, 0.5865)
+    reverse_pending = base()
+    reverse_pending[4], reverse_pending[5] = row(eager, eager, None, p_end[4]), row(end, end, None, p_end[5])
+    reverse_pending[8] = row(silent, silent, None, p_end[8])
+    reset_before = base()
+    reset_before[3]["reset_reason"] = "soft"
     assert fits(base(), 8, 5) and fits(early, 8, 3) and not fits(too_early, 8, 2) and not fits(base(), 8, 6)
+    assert not fits(tie_at_timer, 8, 10) and not fits(reverse, 5, 7) and not fits(reverse_early, 5, 3)
+    assert fits(reverse_pending, 5, 7) and not fits(reverse_pending, 5, 8) and not fits(reset_before, 8, 5)
     assert not fits(far, 8, 5) and not fits(voiced, 8, 5) and not fits(reset, 8, 5)
     assert fits(reverse, 5, 8) and not fits(reverse, 5, 11) and not fits(reverse, 8, 5)
     assert fits(pending, 7, 5) and not fits(pending_late, 8, 5) and not fits(timeout_pending, 8, 5)
@@ -468,11 +482,12 @@ def _check_shared(server, manifest, decode, name, input_, pcm, chain, rows):
             continue
         for j in range(max(0, k - reach), min(len(rows), k + reach + 1)):
             lo, hi = min(j, k), max(j, k)
-            if hi - lo < 2 or got_event.get(j) != "end" or want_event.get(j):
+            if hi == lo or got_event.get(j) != "end" or want_event.get(j):
                 continue
             span = range(lo, hi + 1)
             if not _same_silent_run(rows, k, j, theta, eager_theta, decode) or \
-                    not all(same_raw[i] and i not in explained for i in span):
+                    not all(same_raw[i] and i not in explained and (i == j or not got_event.get(i)) and
+                            (i == k or not want_event.get(i)) for i in span):
                 continue
             explained.update(span)
             silent_run += 1
