@@ -183,7 +183,7 @@ server decides it.
 ### Two end rules
 
 With `end=model`, the default, the model's own chain decides: an `end` comes either from the model, or after
-1.92 seconds without speech inside a turn.
+1.92 seconds without speech inside a turn, or 0.96 seconds after an `eager` event that no speech followed.
 
 With `end=eager`, an `end` needs an `eager` event first, which the caller then confirms by staying quiet. Pair it
 with a higher `eager` threshold, such as `eager=0.8`, so that an `eager` event is a firmer signal. This rule is a
@@ -555,16 +555,16 @@ which the tests allow:
   its timer: after 6 chunks without speech (`max_silent_chunks`), or 3 chunks after an eager end of turn that no
   speech followed (`k_confirm` plus `confirm_extra_chunks`). When the model's end score is within 0.0638 of its
   threshold in that silence, a near-tie decides which of the two ends the turn, so the end of turn can come up to
-  5 chunks (1.6 s) earlier or later, or up to 2 chunks (0.64 s) after an eager end of turn. The reference must
-  have no speech in between, the model's tokens stay the same except at logit near-ties, and no other event
-  changes.
+  5 chunks (1.6 s) earlier or later, or, while an eager end of turn waits for confirmation, up to 2 chunks
+  (0.64 s) earlier or later. The reference must have no speech and no context reset in between, the model's
+  tokens stay the same except at logit near-ties, and no other event changes.
 
 The margin of 0.0638 is the largest measured drift: the most that an event's score moved from the reference's in
 any configuration other than a call in steps of its own with BF16 storage. It was measured on December 19 on an
 RTX 5090: 0.0637 for four long calls with BF16 storage in steps of their own against two to a step, 0.0599 for
 the golden calls 32 at a time against alone, 0.0537 for FP8 against BF16 storage, and 0.0612 for FP8 in shared
-steps against BF16 alone, rounded up. (An event's
-score adds two chunks' probabilities, so it drifts further than a single probability.) The FP8 test stage
+steps against BF16 alone; the margin is the largest, 0.0637, rounded up. (An event's score adds two chunks'
+probabilities, so it drifts further than a single probability.) The FP8 test stage
 measures these drifts and fails when one exceeds the margin, so a larger drift needs a new measurement and a new
 margin.
 
@@ -616,7 +616,7 @@ before, the model's end score was 0.0135 below its threshold; with FP8 it was 0.
 model's own end of turn ended the turn instead: a turn end in the same silence. BF16 storage in shared steps could
 do the same, since its scores drift further from a call alone (up to 0.0637) than FP8's from BF16 (up to 0.0537),
 though these runs had no such case. With the three classes, no FP8 event changed outside a near-tie, and the
-share of changed top tokens stays within the 0.15 % limit.
+share of changed top tokens stays within the 0.15 % that the tests allow (Fish's figure for its server).
 
 BF16 stays the default because FP8 makes each step slower today. Before its attention, a step copies each call's cached keys and values out
 of their blocks into one tensor, with either storage; with FP8 it also converts them back to BF16. In the churn

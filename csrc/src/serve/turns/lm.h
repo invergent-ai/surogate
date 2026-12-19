@@ -195,6 +195,10 @@ private:
         std::vector<int64_t> lengths;   // the rows' context lengths before the step
         at::Tensor kv_rows;             // [B x seq] int64: the new tokens' rows in the pool's [4, blocks x 512, 256] view
         std::vector<at::Tensor> kv_blocks;  // per row: the blocks of its context after the step, [n] int64
+        // B > 1 with the paged attention kernel (attention.h): per continuing row its row, cached
+        // tokens, first block and blocks, then the blocks, int32 on the device.
+        at::Tensor attn_meta;
+        int attn_calls = 0, attn_max_blocks = 0;
     };
     // The tensors a segment hands to the next attention core and segment.
     struct Flow {

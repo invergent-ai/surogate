@@ -1,11 +1,17 @@
-# Turn detection (Realtime1-Mini-ATD): a LibTorch-only build like the speech server. The CUDA
-# backend is the installed PyTorch's (libtorch_cuda.so); the CUDA graphs (graphs.cpp) need the
-# CUDA runtime's headers too, from the CUDA toolkit or from the CUDA wheels PyTorch installs, but
-# no toolkit library. The model's Python reference is a validation oracle only, never a dependency.
+# Turn detection (Realtime1-Mini-ATD): a LibTorch build like the speech server. The CUDA backend
+# is the installed PyTorch's (libtorch_cuda.so); the CUDA graphs (graphs.cpp) need the CUDA
+# runtime's headers too, and the paged attention kernel (attention.cu) nvcc and the CUDA runtime
+# library, from the CUDA toolkit or from the CUDA wheels PyTorch installs (nvidia-cuda-nvcc,
+# nvidia-nvvm and nvidia-cuda-cccl of PyTorch's CUDA version). The model's Python reference is a
+# validation oracle only, never a dependency.
 cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(SurogateTurns LANGUAGES CXX)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES 80 89 90 100 120)  # the kernel's BF16 tensor-core products need sm_80
+    endif()
+    project(SurogateTurns LANGUAGES CXX CUDA)
     set(CMAKE_CXX_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD 17)
     include(FetchContent)
     FetchContent_Declare(json URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz)
     FetchContent_MakeAvailable(json)
@@ -37,14 +43,23 @@ if(NOT SUROGATE_TURNS_CUDA_INCLUDE)
                         "install the CUDA toolkit, or pip install nvidia-cuda-runtime nvidia-cuda-crt for "
                         "PyTorch's CUDA version")
 endif()
+# The CUDA runtime library that PyTorch loads (the toolkit's, or the nvidia-cuda-runtime wheel's).
+find_library(SUROGATE_TURNS_CUDART NAMES cudart libcudart.so.13 libcudart.so.12
+    HINTS ${CUDAToolkit_LIBRARY_DIR} "${TURNS_TORCH_ROOT}/../nvidia/cu13/lib" PATHS /usr/local/cuda/lib64)
+if(NOT SUROGATE_TURNS_CUDART)
+    message(FATAL_ERROR "surogate-turns needs the CUDA runtime library (libcudart): install the CUDA toolkit, or "
+                        "pip install nvidia-cuda-runtime for PyTorch's CUDA version")
+endif()
 add_library(sinfer_turns STATIC EXCLUDE_FROM_ALL config.cpp weights.cpp mel.cpp encoder.cpp lm.cpp session.cpp
-    graphs.cpp placement.cpp)
+    graphs.cpp placement.cpp attention.cu)
+set_target_properties(sinfer_turns PROPERTIES CUDA_RUNTIME_LIBRARY None)
 target_include_directories(sinfer_turns PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     "${TURNS_TORCH_ROOT}/include" "${TURNS_TORCH_ROOT}/include/torch/csrc/api/include"
     ${SINFER_JSON_INCLUDE})
 target_include_directories(sinfer_turns PRIVATE ${SUROGATE_TURNS_CUDA_INCLUDE})
 target_link_directories(sinfer_turns PUBLIC "${TURNS_TORCH_ROOT}/lib")
-target_link_libraries(sinfer_turns PUBLIC sinfer_turns_chain torch_cuda c10_cuda torch_cpu c10 ${CMAKE_DL_LIBS})
+target_link_libraries(sinfer_turns PUBLIC sinfer_turns_chain torch_cuda c10_cuda torch_cpu c10 ${SUROGATE_TURNS_CUDART}
+    ${CMAKE_DL_LIBS})
 
 add_executable(surogate-turns EXCLUDE_FROM_ALL server.cpp)
 target_include_directories(surogate-turns PRIVATE ${SUROGATE_VENDOR_DIR}/cpp-httplib)
@@ -98,6 +113,15 @@ if(SUROGATE_SERVE_TESTS)
     add_test(NAME turns_mel COMMAND test_turns_mel)
     set_tests_properties(turns_mel PROPERTIES SKIP_RETURN_CODE 77)
     # Stage parity on a GPU (needs SUROGATE_TURNS_GOLDEN and SUROGATE_TURNS_MODEL; exit 77 without).
+    # The paged attention kernel against the matrix products it replaces. Needs a CUDA GPU.
+    add_executable(test_turns_attention EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_attention.cpp)
+    target_link_libraries(test_turns_attention PRIVATE sinfer_turns)
+    target_include_directories(test_turns_attention PRIVATE ${SUROGATE_TURNS_CUDA_INCLUDE})
+    set_target_properties(test_turns_attention PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+        INSTALL_RPATH "$ORIGIN/../../../torch/lib")
+    set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS test_turns_attention)
+    add_test(NAME turns_attention COMMAND test_turns_attention)
+    set_tests_properties(turns_attention PROPERTIES SKIP_RETURN_CODE 77)
     add_executable(test_turns_model EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_model.cpp)
     target_link_libraries(test_turns_model PRIVATE sinfer_turns)
     set_target_properties(test_turns_model PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
