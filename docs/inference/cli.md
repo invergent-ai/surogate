@@ -922,6 +922,7 @@ Serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU: a voice agent streams the 
 |---|---|
 | `SUROGATE_SERVE_CACHE` | Prepared-model cache directory; default `~/.cache/surogate/serve` |
 | `SUROGATE_TURNS_BIN` | Path of the `surogate-turns` binary that `surogate serve --turns` starts; default: the built one |
+| `SUROGATE_TURNS_ATTENTION` | `gemm`: steps of several turn-detection calls attend with matrix products over a copy of each call's cache instead of the server's attention kernel; for comparisons. See [Capacity](turns.md#capacity) |
 | `SUROGATE_CONVERT_DEVICE` | Override the preparation device, such as `cuda:1` or `cpu`; otherwise follows the serving GPU |
 | `SUROGATE_SERVE_ELASTIC_KV_HEADROOM_MIB` | GPU memory kept free when sharing caches across models; default 1024 MiB |
 | `SUROGATE_SERVE_DFLASH_Q4` | `1`: a DFlash drafter's W8 projections get 4-bit copies that its decode-width calls read. Drafts only change acceptance, never the output, since the target verifies each one; off by default |
