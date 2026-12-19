@@ -1765,9 +1765,17 @@ function(surogate_turns_probe_torch result)
     message(STATUS "serve: surogate-turns needs a Python interpreter with PyTorch; none was found")
     return()
   endif()
-  execute_process(COMMAND "${Python_EXECUTABLE}" -c "import torch"
-                  RESULT_VARIABLE probe OUTPUT_QUIET ERROR_VARIABLE probe_error)
-  if(probe EQUAL 0)
+  execute_process(COMMAND "${Python_EXECUTABLE}" -c "import torch; print(torch.version.cuda or '')"
+                  RESULT_VARIABLE probe OUTPUT_VARIABLE torch_cuda OUTPUT_STRIP_TRAILING_WHITESPACE
+                  ERROR_VARIABLE probe_error)
+  # Its kernel (attention.cu) compiles with the engine's nvcc and runs on PyTorch's CUDA runtime:
+  # both of one major version.
+  string(REGEX MATCH "^[0-9]+" torch_cuda_major "${torch_cuda}")
+  string(REGEX MATCH "^[0-9]+" nvcc_major "${CMAKE_CUDA_COMPILER_VERSION}")
+  if(probe EQUAL 0 AND torch_cuda_major AND nvcc_major AND NOT torch_cuda_major STREQUAL nvcc_major)
+    message(STATUS "serve: surogate-turns is not built: PyTorch's CUDA ${torch_cuda} and nvcc "
+                   "${CMAKE_CUDA_COMPILER_VERSION} differ in major version")
+  elseif(probe EQUAL 0)
     set(${result} TRUE PARENT_SCOPE)
   else()
     string(STRIP "${probe_error}" probe_error)

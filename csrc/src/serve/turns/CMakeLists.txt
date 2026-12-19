@@ -74,7 +74,8 @@ if(DEFINED SUROGATE_SERVE_CUDA_ARCHS)
     # series, which the turn-detection server ran on before the kernel. On a GPU without an image,
     # the server uses the matrix products (lm.cpp).
     set(_turns_archs ${SUROGATE_SERVE_CUDA_ARCHS})
-    if(NOT "80" IN_LIST _turns_archs AND NOT "native" IN_LIST _turns_archs)
+    if(NOT "80" IN_LIST _turns_archs AND NOT "80-real" IN_LIST _turns_archs AND NOT "native" IN_LIST _turns_archs
+       AND NOT "all" IN_LIST _turns_archs AND NOT "all-major" IN_LIST _turns_archs)
         list(PREPEND _turns_archs 80)
     endif()
     set_target_properties(sinfer_turns PROPERTIES CUDA_ARCHITECTURES "${_turns_archs}")

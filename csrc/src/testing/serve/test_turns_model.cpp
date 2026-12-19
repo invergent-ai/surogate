@@ -1158,7 +1158,7 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
     std::vector<std::string> batching_notes, traces;
     std::vector<double> drift_fp8, drift_batching, drift_both;
     for (std::size_t c = 0; c < long_bf16.size(); ++c) {
-        std::vector<std::pair<std::size_t, int>> outside_fp8, outside_batching;
+        std::vector<std::pair<std::size_t, int>> outside_fp8, outside_batching, outside_both;
         longer.add(agree(long_bf16[c], long_fp8[c], chain, 0, std::numeric_limits<std::size_t>::max(), &notes,
                          "long call " + std::to_string(c), &outside_fp8));
         first500.add(agree(long_bf16[c], long_fp8[c], chain, 0, 500));
@@ -1166,11 +1166,12 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
         batching.add(agree(long_bf16[c], long_alone[c], chain, 0, std::numeric_limits<std::size_t>::max(),
                            &batching_notes, "long call " + std::to_string(c) + ", bf16 steps of one", &outside_batching));
         both.add(agree(long_alone[c], long_fp8[c], chain, 0, std::numeric_limits<std::size_t>::max(), &batching_notes,
-                       "long call " + std::to_string(c) + ", fp8 steps of two against bf16 alone"));
+                       "long call " + std::to_string(c) + ", fp8 steps of two against bf16 alone", &outside_both));
         add_drift(drift_fp8, long_bf16[c], long_fp8[c]);
         add_drift(drift_batching, long_bf16[c], long_alone[c]);
         add_drift(drift_both, long_alone[c], long_fp8[c]);  // FP8 in steps of two against BF16 alone
-        for (const auto& [which, outside] : {std::pair{"fp8", &outside_fp8}, std::pair{"bf16 steps of one", &outside_batching}})
+        for (const auto& [which, outside] : {std::pair{"fp8", &outside_fp8}, std::pair{"bf16 steps of one", &outside_batching},
+                                             std::pair{"fp8 against bf16 alone", &outside_both}})
             for (const auto& [k, e] : *outside)
                 traces.push_back("long call " + std::to_string(c) + " chunk " + std::to_string(k) + " (" + which +
                                  "), bf16 pairs / fp8 / bf16 alone, " +
@@ -1251,7 +1252,8 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
                  "), p99 " + fmt(p99) + " (at most " + fmt(kDriftP99) + ")");
     }
     // The events, strictly: the disagreement, and no event added, lost or moved outside the near-tie
-    // classes in any run, FP8 or BF16 in steps of one.
+    // classes in any comparison: FP8 against BF16 (alone, in shared steps, in steps of two), BF16 in
+    // steps of one against two, and FP8 in shared steps against BF16 alone.
     const double rate = double(gated.differ) / double(std::max<std::size_t>(1, gated.chunks));
     const std::size_t outside = gated.bad + shared.bad + batching.bad + both.bad;
     gate(gated.chunks > 0 && rate <= kFp8Disagreement && outside == 0,

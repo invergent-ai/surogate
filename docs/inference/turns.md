@@ -283,7 +283,8 @@ When a number of calls gets fewer blocks than this rule asks for them, as with a
 `auto` is a memory bound: it admits as many calls as the card's memory holds, whatever the latency at which the
 GPU then serves them. On an RTX 5090 of its own, it admits 53 calls with BF16 storage (1,120 blocks, 17.5 GiB),
 which the GPU serves at a 99th percentile of 54 ms in the [churn soak](#churn-soak), and 98 with FP8 (1,940
-blocks), which it serves at 97 ms. For a latency bound, set
+blocks), which it served at 97 ms, with 25 calls closed for memory in a soak whose ages had bunched (see
+[Churn soak](#churn-soak)). For a latency bound, set
 `--max-num-seqs` to the number of calls the card serves at that latency; see
 [Calls a card serves](#calls-a-card-serves).
 
@@ -350,7 +351,10 @@ another had its `ready` message within 0.1 s.
 With BF16 storage, memory limits the calls before the GPU's compute does: the GPU serves the 53 calls that `auto`
 admits at 54 ms. With FP8 storage, a step takes a little longer (24.9 ms on average at 53 calls, against 24.0 ms
 with BF16), and the 98 calls that `auto` admits were served at 97 ms; 25 of them were closed with code 4429 in the
-10 minutes (1.5 a call-hour), and the other calls went on. Before the attention kernel of steps of several calls
+10 minutes (1.5 a call-hour), and the other calls went on. Those closures came from the soak's start rather than
+from `auto`'s margin: a call that had reached its starting age streamed on in real time while the others were still
+taking theirs (383 seconds for 98 calls), so the ages bunched, and the calls held about 1,880 of the 1,940 blocks,
+where ages spread evenly hold about 1,580. Before the attention kernel of steps of several calls
 (see [Capacity](#capacity)), the 99th percentile was 64 ms with BF16 at 53 calls and 126 ms with FP8 at 64.
 
 On an RTX 5090 shared with the speech servers, with synthesis kept busy (see
@@ -479,7 +483,8 @@ surogate serve --turns fishaudio/realtime1-mini-atd --device 0 --max-num-seqs au
 
 On an RTX 5090, `auto` admits 53 calls with BF16 storage, and the card serves them at a 99th percentile of 54 ms
 in the [churn soak](#churn-soak). The server holds 30.3 GiB, 1,120 K/V blocks among them. With
-`--kv-cache-dtype fp8`, `auto` admits 98 calls, which the card served at 97 ms; for a tighter bound, give
+`--kv-cache-dtype fp8`, `auto` admits 98 calls, which the card served at 97 ms (see [Churn soak](#churn-soak) for
+the calls closed in that soak); for a tighter bound, give
 `--max-num-seqs` the number of calls the card serves at the latency you need (see
 [Calls a card serves](#calls-a-card-serves)), so the server refuses the next call with HTTP 429 instead of falling
 behind.
@@ -608,22 +613,23 @@ decisions:
 | Calls | Chunks | Top token differs | Events, BF16 / FP8 | Moved one chunk | Turn end moved in the same silence | Changed at a near-tie | Changed otherwise |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | The golden calls, each in steps of its own | 1,500 | 0 | 92 / 92 | 1 | 0 | 0 | 0 |
-| 32 golden calls sharing steps, starts staggered | 3,000 | 1 (0.03 %) | 184 / 184 | 1 | 0 | 0 | 0 |
-| 4 calls of 1,990 chunks, two to a step | 7,960 | 10 (0.13 %) | 484 / 483 | 4 | 1 | 1 | 0 |
+| 32 golden calls sharing steps, starts staggered | 3,000 | 3 (0.1 %) | 184 / 184 | 1 | 0 | 0 | 0 |
+| 4 calls of 1,990 chunks, two to a step | 7,960 | 8 (0.10 %) | 482 / 483 | 4 | 0 | 5 | 0 |
+| Rows 2 and 3 in FP8, against BF16 in steps of their own | 10,960 | 10 (0.09 %) | 667 / 667 | 6 | 0 | 4 | 0 |
 
 For comparison, the same 4 long calls with BF16 storage, each in steps of its own against two to a step, changed
-11 top tokens (0.14 %), all at logit near-ties; 5 events moved one chunk and 3 changed at a near-tie (484 / 483
+9 top tokens (0.11 %), all at logit near-ties; 4 events moved one chunk and 3 changed at a near-tie (482 / 483
 events). That is what sharing steps does without FP8.
 
-Every chunk whose top token differed was a logit near-tie. Over the golden calls and the long calls, 0.11 % of the
-chunks' top tokens differed; in the long calls, 0.15 % of the first 500 chunks and 0.15 % of the last 500. Against
-the golden events, both storages found all 92 at the same chunk or one chunk off. One end of turn in a long call
-came three chunks (0.96 s) earlier with FP8. With BF16 storage, the silence timer ended that turn, and three chunks
-before, the model's end score was 0.0135 below its threshold; with FP8 it was 0.0001 above it there, so the
-model's own end of turn ended the turn instead: a turn end in the same silence. BF16 storage in shared steps could
-do the same, since its scores drift further from a call alone (up to 0.0637) than FP8's from BF16 (up to 0.0537),
-though these runs had no such case. With the three classes, no FP8 event changed outside a near-tie, and the
-share of changed top tokens stays within the 0.15 % that the tests allow (Fish's figure for its server).
+Every chunk whose top token differed was a logit near-tie. Over the golden calls and the long calls, 0.08 % of the
+chunks' top tokens differed; in the long calls, 0.15 % of the first 500 chunks and 0.05 % of the last 500. Against
+the golden events, both storages found all 92 at the same chunk or one chunk off. With the three classes, no FP8
+event changed outside a near-tie, and the share of changed top tokens stays within the 0.15 % that the tests allow
+(Fish's figure for its server). These results are with the attention kernel of steps of several calls (see
+[Capacity](#capacity)). Before it, one end of turn in a long call came three chunks (0.96 s) earlier with FP8: with
+BF16 storage the silence timer ended that turn, and three chunks before, the model's end score was 0.0135 below its
+threshold; with FP8 it was 0.0001 above it there, so the model's own end of turn ended the turn instead, a turn end
+in the same silence.
 
 BF16 stays the default. The attention kernel of steps of several calls reads the e4m3 blocks in place and converts
 them to BF16 as it goes, which makes an FP8 step a little slower than a BF16 one: in the churn soak with 53 calls

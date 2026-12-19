@@ -22,6 +22,7 @@ namespace {
 using namespace nvcuda;
 
 constexpr int kHeadDim = 256, kKvHeads = 4, kRows = 32, kSeq = 8, kBlockTokens = 512, kTile = 64;
+static_assert(kSeq == kPagedAttentionSeq && kBlockTokens == kPagedAttentionBlockTokens, "attention.h's geometry");
 constexpr int kThreads = 256;
 constexpr int kLdK = kHeadDim + 8;  // shared-memory row strides, in elements
 constexpr int kLdS = kTile + 4;

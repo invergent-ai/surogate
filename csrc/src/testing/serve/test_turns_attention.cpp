@@ -10,6 +10,7 @@
 
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime_api.h>
 
 #include <cmath>
 #include <cstdio>
@@ -72,8 +73,9 @@ int main() {
     at::manual_seed(20261219);
     const int64_t pool_blocks = 48, rows = pool_blocks * kBlock;
     const auto bf16 = at::TensorOptions().device(device).dtype(at::kBFloat16);
-    // Cached tokens before the step: within a block, ending at a block's end, past it, long.
-    const std::vector<int64_t> pasts = {8, 496, 504, 512, 1000, 4096 - 8, 7992, 12000};
+    // Cached tokens before the step: within a block, ending at a block's end, past it, long; and one
+    // that is not a multiple of 8 (the server's never is), so a tile holds rows with nothing visible.
+    const std::vector<int64_t> pasts = {8, 496, 504, 512, 1000, 4096 - 8, 7992, 12000, 505};
     const int64_t calls = int64_t(pasts.size());
     std::vector<std::vector<int32_t>> blocks(calls);
     // Blocks in a shuffled order, so a call's blocks are not contiguous in the pool.
@@ -84,6 +86,13 @@ int main() {
         for (int64_t i = 0; i < n; ++i) blocks[std::size_t(c)].push_back(int32_t(order[next++ % pool_blocks].item<int64_t>()));
     }
     if (!paged_attention_supported()) {
+        // Below sm_80 the server uses the matrix products, by design; on a newer GPU it is a build fault.
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+        if (major < 8) {
+            std::cout << "the kernel is not built for GPUs below sm_80: skipped\n";
+            return 77;
+        }
         std::cout << "FAIL the kernel has no image for this GPU's architecture" << std::endl;
         return 1;
     }
