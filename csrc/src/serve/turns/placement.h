@@ -49,18 +49,20 @@ BlockUse block_use(int cap_chunks);
 /// standard deviations above the mean in the median, 3.4 to 3.5 at the 99th percentile and at
 /// most 4.3 in 600 cycles.
 inline constexpr double kAutoMarginSd = 4.0;
+/// The K/V blocks `calls` calls need by that rule: at least one each, the mean plus kAutoMarginSd
+/// standard deviations of their summed use at ages uniform up to `cap_chunks`, and never more than
+/// every call at the cap.
+std::int64_t auto_blocks_needed(int calls, int cap_chunks);
 struct PoolPlan {
     int slots = 0;
     std::int64_t blocks = 0;
 };
-/// The context pool for `room` bytes with kPlacementMargin left over. `slots` > 0: that many call
-/// slots and the most K/V blocks that fit, up to `at_most` if positive (`blocks` > 0: that many,
-/// if they fit), no plan ({0, 0}) if fewer blocks than slots fit. `slots` == 0 (auto): the most
-/// slots, at most `most`, whose calls' block use at ages uniform up to `cap_chunks` stays within
-/// the blocks that fit with them (or `blocks`) at kAutoMarginSd, or that hold every call at the
-/// cap, and those blocks.
-PoolPlan plan_pool(std::size_t room, int cap_chunks, KvDtype dtype, int slots, std::int64_t blocks, int most,
-                   std::int64_t at_most = -1);
+/// The context pool for `room` bytes with kPlacementMargin left over. The K/V blocks: `blocks` if
+/// positive and they fit, else the most that fit, up to every call's whole context at
+/// `cap_chunks` (more could never be used). `slots` > 0: that many call slots, no plan ({0, 0}) if
+/// fewer blocks than slots fit. `slots` == 0 (auto): the most slots, at most `most`, that the
+/// blocks fitting with them hold at auto_blocks_needed.
+PoolPlan plan_pool(std::size_t room, int cap_chunks, KvDtype dtype, int slots, std::int64_t blocks, int most);
 /// What the server may still allocate: the device's free memory, and under a limit (non-zero) no
 /// more than the limit less what the server holds.
 inline std::size_t budget_free(std::size_t device_free, std::size_t held, std::size_t limit) {

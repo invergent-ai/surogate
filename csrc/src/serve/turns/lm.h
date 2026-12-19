@@ -17,6 +17,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sinfer::turns {
@@ -57,8 +58,15 @@ struct LmPool {
     bool shared_rows = false;
 };
 
-/// One call's context: views of its slot's rows in a pool, and the K/V blocks it holds.
+/// One call's context: views of its slot's rows in a pool, and the K/V blocks it holds. Moved, not
+/// copied: two copies would give back the same blocks.
 struct LmState {
+    LmState() = default;
+    LmState(LmState&&) = default;
+    LmState& operator=(LmState&&) = default;
+    LmState(const LmState&) = delete;
+    LmState& operator=(const LmState&) = delete;
+
     std::vector<at::Tensor> conv;  // per linear layer [1, 8192, 4] bf16 (pre-convolution inputs)
     std::vector<at::Tensor> rec;   // per linear layer [1, 32, 128, 128] fp32
     std::vector<int32_t> blocks;   // its K/V blocks in the pool, in context order
@@ -77,6 +85,19 @@ LmState pool_state(const LmPool& pool, int64_t slot);
 bool reserve_kv(LmState& state, int64_t tokens);
 /// Gives back the state's K/V blocks after its first `keep`.
 void release_kv(LmState& state, std::size_t keep = 0);
+/// Runs `f` when it goes out of scope, also when an exception passes (for warm-up contexts' K/V
+/// blocks).
+template <class F>
+class OnExit {
+public:
+    explicit OnExit(F f) : f_(std::move(f)) {}
+    ~OnExit() { f_(); }
+    OnExit(const OnExit&) = delete;
+    OnExit& operator=(const OnExit&) = delete;
+
+private:
+    F f_;
+};
 /// Attention layer `layer`'s first `tokens` cached keys (`values`: values) of `state`, as stored:
 /// [4, tokens, 256] in the pool's dtype; and (Fp8E4M3) their scales [4, tokens].
 at::Tensor cached_kv(const LmState& state, int layer, bool values, int64_t tokens);

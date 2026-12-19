@@ -429,7 +429,7 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
         });
         const auto wait_for = [&](int64_t chunk, double seconds) {
             const auto until = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
-            while (answered < chunk && !closed && Clock::now() < until)
+            while (answered < chunk && !closed && !soak.stop && Clock::now() < until)
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
         };
         std::vector<int16_t> piece;
@@ -441,7 +441,7 @@ void soak_lane(const std::string& host, const std::string& port, const std::stri
         try {
             // Its age: that many chunks' audio at once, and their messages.
             const int64_t aged_at = age > 0 ? chunk_final(age - 1) : 0;
-            while (fed < aged_at && !closed) {
+            while (fed < aged_at && !closed && !soak.stop) {
                 const int64_t n = std::min<int64_t>(64000, aged_at - fed);
                 fill(fed, n);
                 ws->send(0x2, piece.data(), piece.size() * 2);
@@ -568,7 +568,28 @@ int main(int argc, char** argv) {
                     lanes.emplace_back([&, age, lane_seed] { soak_lane(host, port, key, pcm, cap, age, lane_seed, soak); });
                 }
                 const auto ageing = Clock::now();
-                while (soak.aged < n) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                // Every call reaches its age; a call refused at capacity keeps trying, so a server that
+                // admits fewer calls than this would hold the soak here: it ends once no call has
+                // reached its age for kStuckSeconds.
+                constexpr int kStuckSeconds = 300;
+                int aged_seen = 0;
+                auto progress = ageing;
+                while (soak.aged < n) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    if (soak.aged != aged_seen) {
+                        aged_seen = soak.aged;
+                        progress = Clock::now();
+                    } else if (Clock::now() - progress > std::chrono::seconds(kStuckSeconds)) {
+                        soak.stop = true;
+                        for (auto& t : lanes) t.join();
+                        throw std::runtime_error("soak: " + std::to_string(aged_seen) + " of " + std::to_string(n) +
+                                                 " calls reached their age, none in the last " +
+                                                 std::to_string(kStuckSeconds) + " s (" +
+                                                 std::to_string(soak.refused.load()) +
+                                                 " refused with 429): does the server admit " + std::to_string(n) +
+                                                 " calls?");
+                    }
+                }
                 const double ageing_s = std::chrono::duration<double>(Clock::now() - ageing).count();
                 const auto before = step_counters(host, port, key);
                 soak.window_start = Clock::now().time_since_epoch().count();

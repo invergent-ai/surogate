@@ -648,10 +648,11 @@ double out_event_margin(const std::vector<ChunkOutput>& out, std::size_t k, cons
 bool is_event(int token) { return token >= kTaken && token <= kEnd; }
 
 struct Fidelity {
-    std::size_t chunks = 0, differ = 0, differ_near = 0;  // top tokens: compared, differing, of them at near-ties
+    // top tokens: compared, at near-ties in bf16 (the base rate), differing, of them at near-ties
+    std::size_t chunks = 0, near_ties = 0, differ = 0, differ_near = 0;
     std::size_t events_ref = 0, events_x = 0, matched = 0, moved = 0, near = 0, bad = 0;
     void add(const Fidelity& o) {
-        chunks += o.chunks, differ += o.differ, differ_near += o.differ_near, events_ref += o.events_ref;
+        chunks += o.chunks, near_ties += o.near_ties, differ += o.differ, differ_near += o.differ_near, events_ref += o.events_ref;
         events_x += o.events_x, matched += o.matched, moved += o.moved, near += o.near, bad += o.bad;
     }
 };
@@ -694,6 +695,7 @@ Fidelity agree(const std::vector<ChunkOutput>& ref, const std::vector<ChunkOutpu
     std::vector<char> used(n);
     for (std::size_t k = from; k < n; ++k) {
         ++f.chunks;
+        f.near_ties += out_top2_gap(ref[k]) <= kNearTieGap;
         if (ref[k].step.raw != x[k].step.raw) {
             ++f.differ;
             f.differ_near += out_top2_gap(ref[k]) <= kNearTieGap;
@@ -869,7 +871,8 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
     }
     const auto line = [](const std::string& name, const Fidelity& f) {
         return name + ": " + std::to_string(f.differ) + " of " + std::to_string(f.chunks) + " chunks' top tokens differ (" +
-               pct(double(f.differ), double(f.chunks)) + ", " + std::to_string(f.differ_near) + " at near-ties); events " +
+               pct(double(f.differ), double(f.chunks)) + ", " + std::to_string(f.differ_near) + " at near-ties, which are " +
+               pct(double(f.near_ties), double(f.chunks)) + " of the chunks); events " +
                std::to_string(f.events_x) + " (bf16 " + std::to_string(f.events_ref) + "), " + std::to_string(f.matched) +
                " matched (" + std::to_string(f.moved) + " one chunk off), " + std::to_string(f.near) +
                " added or lost at near-ties, " + std::to_string(f.bad) + " outside them; precision " +
@@ -1054,6 +1057,87 @@ void preroll_start_check(const Model& model, const GoldenCall& g) {
 // server's warm-up leaves it: continuing and fresh steps of N .. 1 calls, eagerly; and with CUDA
 // graphs, captured first, their eager pass's cache released, then the same steps through them
 // (whose eager work then takes the graphs' memory).
+// K/V block accounting of calls sharing a pool: two slots, three blocks, contexts of up to 80
+// chunks (the quiet reset from 72). A context takes its second block at its 65th chunk and gives it
+// back at its reset, keeping the first; a call whose context needs a block when none is free gets
+// KvPoolEmpty, its context unchanged, and the other call goes on; CUDA graph capture gives back
+// the blocks of its dry passes.
+void kv_block_accounting(const Model& model, const GoldenCall& g) {
+    SessionSettings settings = g.settings;
+    settings.chain.soft_reset_chunks = 72;
+    settings.chain.hard_reset_chunks = 80;
+    std::vector<int16_t> pcm;
+    while (pcm.size() < std::size_t(kSampleRate) * 120) pcm.insert(pcm.end(), g.pcm.begin(), g.pcm.end());
+    LmPool pool = model.lm().new_pool(2, int64_t(80) * kTokensPerChunk, KvDtype::BFloat16, 3);
+    const KvBlockList& list = *pool.free_blocks;
+    LmState a = pool_state(pool, 0), b = pool_state(pool, 1);
+    const OnExit release([&] {
+        release_kv(a);
+        release_kv(b);
+    });
+    struct Feed {
+        Session& session;
+        std::size_t at = 0;
+        int64_t chunk = 0;
+    };
+    // The audio of the next session chunk, then every due step.
+    const auto next = [&](Feed& f) {
+        const std::size_t end = std::min(pcm.size(), std::size_t(chunk_available_at_samples(f.chunk++)));
+        f.session.append_pcm16(pcm.data() + f.at, end - f.at);
+        f.at = end;
+        std::vector<ChunkOutput> out;
+        while (f.session.due())
+            if (auto r = f.session.step()) out.push_back(*r);
+        return out;
+    };
+    Session first(model, settings, a), second(model, settings, b);
+    Feed fa{first}, fb{second};
+    std::size_t most = 0;
+    bool reset = false, kept_first = false;
+    for (int i = 0; i < 200 && !reset; ++i) {
+        for (const ChunkOutput& r : next(fa)) {
+            most = std::max(most, a.blocks.size());
+            if (r.chain.reset && !reset) {
+                reset = true;
+                kept_first = a.blocks.size() == 1 && list.free() == 2;
+            }
+        }
+    }
+    gate(reset && most == 2 && kept_first,
+         "K/V blocks: a context takes its second block past 64 chunks and gives it back at its reset, keeping the "
+         "first (most " + std::to_string(most) + ", " + std::to_string(list.free()) + " of 3 free after the reset)");
+    // The second call takes the last free block, then the first call's new context needs one.
+    for (int i = 0; i < 200 && b.blocks.size() < 2; ++i) (void)next(fb);
+    const bool second_grew = b.blocks.size() == 2 && list.free() == 0;
+    bool full = false;
+    int64_t length = -1;
+    for (int i = 0; i < 200 && !full; ++i) {
+        try {
+            (void)next(fa);
+        } catch (const KvPoolEmpty&) {
+            full = true;
+            length = a.length;
+        }
+    }
+    bool second_reset = false;
+    for (int i = 0; i < 200 && !second_reset; ++i)
+        for (const ChunkOutput& r : next(fb)) second_reset = second_reset || r.chain.reset;
+    gate(second_grew && full && length == kKvBlockTokens && a.blocks.size() == 1 && second_reset &&
+             b.blocks.size() == 1 && list.free() == 1,
+         "K/V blocks: a call whose context needs a block when none is free gets KvPoolEmpty at 64 chunks, holding "
+         "its first block; the other call goes on to its reset");
+    release_kv(a);
+    release_kv(b);
+    const bool all_back = list.free() == 3;
+    LmPool graph_pool = model.lm().new_pool(4, 16 * kTokensPerChunk);
+    bool graphs_back = false;
+    {
+        StepGraphs graphs(model, graph_pool, 4);
+        graphs_back = graph_pool.free_blocks->free() == graph_pool.blocks;
+    }
+    gate(all_back && graphs_back, "K/V blocks: every block free once the calls end and after a CUDA graph capture");
+}
+
 void graph_memory(const Model& model) {
     const auto reserved = [&] {
         return int64_t(at::accelerator::getDeviceStats(model.device().index()).reserved_bytes[0].current);
@@ -1549,6 +1633,10 @@ int main() {
             same_as_eager("long context", long_eager, long_graphs);
             graph_sweep(model);
             graph_memory(model);
+            kv_block_accounting(model, *std::max_element(golden_calls.begin(), golden_calls.end(),
+                                                         [](const GoldenCall& x, const GoldenCall& y) {
+                                                             return x.pcm.size() < y.pcm.size();
+                                                         }));
             const auto with_preroll = std::find_if(golden_calls.begin(), golden_calls.end(), [](const GoldenCall& g) {
                 return g.settings.preroll_chunks >= 2 && g.rows.size() >= 50;
             });

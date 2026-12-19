@@ -114,28 +114,30 @@ std::int64_t most_blocks(std::size_t budget, std::int64_t slots, KvDtype dtype) 
 
 }  // namespace
 
-PoolPlan plan_pool(std::size_t room, int cap_chunks, KvDtype dtype, int slots, std::int64_t blocks, int most,
-                   std::int64_t at_most) {
+std::int64_t auto_blocks_needed(int calls, int cap_chunks) {
+    const BlockUse use = block_use(cap_chunks);
+    const std::int64_t whole = kv_blocks_for(std::int64_t(cap_chunks) * kTokensPerChunk);  // a call at the cap
+    const double margin = std::ceil(calls * use.mean + kAutoMarginSd * use.sd * std::sqrt(double(calls)));
+    // Never more than every call at the cap: a few calls' margin would exceed it.
+    return std::max(std::int64_t(calls), std::min(calls * whole, std::int64_t(margin)));
+}
+
+PoolPlan plan_pool(std::size_t room, int cap_chunks, KvDtype dtype, int slots, std::int64_t blocks, int most) {
     if (room <= kPlacementMargin) return {};
     const std::size_t budget = room - kPlacementMargin;
+    const std::int64_t whole = kv_blocks_for(std::int64_t(cap_chunks) * kTokensPerChunk);
     const auto blocks_with = [&](int n) -> std::int64_t {
         if (blocks > 0) return pool_bytes(n, blocks, dtype) <= budget ? blocks : 0;
-        const std::int64_t fit = most_blocks(budget, n, dtype);
-        return at_most > 0 ? std::min(fit, at_most) : fit;
+        return std::min(most_blocks(budget, n, dtype), n * whole);
     };
     if (slots > 0) {
         const std::int64_t fit = blocks_with(slots);
         return fit >= slots ? PoolPlan{slots, fit} : PoolPlan{};
     }
-    const BlockUse use = block_use(cap_chunks);
-    const double whole = double(kv_blocks_for(std::int64_t(cap_chunks) * kTokensPerChunk));  // a call at the cap
     PoolPlan plan;
     for (int n = 1; n <= most; ++n) {
         const std::int64_t fit = blocks_with(n);
-        // Never more than every call at the cap: a few calls' margin would exceed it.
-        const double need = std::max(double(n), std::min(n * whole, std::ceil(n * use.mean + kAutoMarginSd * use.sd *
-                                                                                                std::sqrt(double(n)))));
-        if (double(fit) < need) break;  // fewer blocks fit with more slots, and more are needed
+        if (fit < auto_blocks_needed(n, cap_chunks)) break;  // fewer blocks fit with more slots, and more are needed
         plan = {n, fit};
     }
     return plan;

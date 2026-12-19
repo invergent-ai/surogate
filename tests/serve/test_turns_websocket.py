@@ -472,8 +472,8 @@ def _metric(server, name):
 def test_context_memory_full(tmp_path):
     """Two calls share three K/V blocks: each holds one from its start, the first to pass 64 chunks
     takes the third, and the other, needing one when none is free, is closed with code 4429 while
-    the first goes on to its last chunk. The blocks all come back with the calls. FP8 storage, so
-    that the server runs it too."""
+    the first goes on to its last chunk. The blocks all come back with the calls, and the warm-ups and
+    CUDA graph captures at startup hold none. FP8 storage, so that the server runs it too."""
     server = Server(tmp_path, "--max-num-seqs", "2", "--kv-blocks", "3", "--max-batch", "2", "--step-threads", "1",
                     "--kv-cache-dtype", "fp8")
     pcm = _long_pcm(server, 30)
@@ -494,6 +494,7 @@ def test_context_memory_full(tmp_path):
 
     try:
         assert _metric(server, "surogate_turns_kv_blocks") == 3
+        assert _metric(server, "surogate_turns_kv_blocks_used") == 0
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(call, range(2)))
         closed = [r for r in results if r[0] is not None]
@@ -516,24 +517,42 @@ def test_context_memory_full(tmp_path):
 
 def test_context_reset_frees_blocks(tmp_path):
     """A call's context takes a second block after 64 chunks and gives it back when it resets (at a
-    quiet pause after 70 chunks, at the latest at 80): with two blocks, a 70-second call (over 200
-    chunks, several resets) runs to its end."""
+    quiet pause after 70 chunks, at the latest at 80), keeping the first: after a reset the call
+    holds one block. With two blocks, a 70-second call (over 200 chunks, several resets) runs to its
+    end. The audio goes in 2-second pieces, the next once the server has answered the last, so
+    that the blocks are counted while the server waits for audio."""
     server = Server(tmp_path, "--max-num-seqs", "1", "--kv-blocks", "2", "--soft-reset-chunks", "70",
                     "--hard-reset-chunks", "80")
     pcm = _long_pcm(server, 70)
     chunks_in_call = 218
     try:
+        held, held_after_reset = [], []
         with server.connect("?probs=1") as connection:
             assert json.loads(connection.recv(timeout=60))["type"] == "ready"
+            chunks = []
             for at in range(0, len(pcm), 64000):
                 connection.send(pcm[at:at + 64000])
-            chunks = []
-            while len(chunks) < chunks_in_call:
-                message = json.loads(connection.recv(timeout=120))
-                assert message["type"] != "error", message
-                if message["type"] == "chunk":
-                    chunks.append(message)
+                reset = False
+                while True:
+                    try:
+                        message = json.loads(connection.recv(timeout=1.0))
+                    except TimeoutError:
+                        break
+                    assert message["type"] != "error", message
+                    if message["type"] == "chunk":
+                        chunks.append(message)
+                        reset = reset or message["reset"] is not None
+                used = _metric(server, "surogate_turns_kv_blocks_used")
+                held.append(used)
+                if reset:
+                    held_after_reset.append(used)
+        assert len(chunks) >= chunks_in_call
         assert sum(c["reset"] is not None for c in chunks) >= 2
+        assert max(held) == 2 and len(held_after_reset) >= 2 and set(held_after_reset) == {1}, held
         assert _metric(server, "surogate_turns_context_full_total") == 0
+        deadline = time.monotonic() + 30
+        while _metric(server, "surogate_turns_kv_blocks_used") != 0:
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
     finally:
         server.stop()

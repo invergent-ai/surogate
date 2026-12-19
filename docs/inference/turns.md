@@ -98,7 +98,8 @@ connection is one call. Optional query fields set the call's turn policy; the se
 | `probs` | `1` adds one `chunk` message per chunk, with the model's probabilities; default `0` |
 
 A bad query value gets HTTP 400, a missing or wrong key HTTP 401, and a full server HTTP 429, all before the
-upgrade.
+upgrade. A server is full when it has admitted `--max-num-seqs` calls ("maximum concurrent calls reached"), or when
+the open calls' contexts hold every K/V block ("context memory full").
 
 The first message from the server describes the call:
 
@@ -253,22 +254,28 @@ code 4429 (context memory full), counts it in `surogate_turns_context_full_total
 without waiting. For that call, turn detection ends; a new call starts with an empty context, if the server
 admits it.
 
-The pool holds:
-
-- with `--gpu-memory-limit-mib` or `--max-num-seqs auto`, every block that fits beside the calls' state, the
-  steps' working memory and the 1024 MiB margin;
-- with a number of calls and no limit, the blocks of every call at the hard reset, so that no call is closed for
-  memory, or as many as fit if they don't all fit;
-- with `--kv-blocks N`, N blocks.
+The pool holds every block that fits beside the calls' state, the steps' working memory and the 1024 MiB margin,
+up to the blocks of every call at the hard reset: no call could use more. With a number of calls and room for
+those, no call is closed for memory. `--kv-blocks N` sets the pool to N blocks.
 
 `auto` admits as many calls as the pool holds at their expected ages, with a margin. A call whose age is equally
 likely anywhere from 0 to the hard reset, 2,000 chunks, holds 16.1 blocks on average, with a standard deviation
 of 9.0 blocks. So n such calls hold 16.1 × n blocks on average, with a standard deviation of 9.0 × √n. `auto`
-admits the largest n for which the pool holds 16.1 × n + 4 × 9.0 × √n blocks, and at least one block a call.
+admits the largest n for which the pool holds 16.1 × n + 4 × 9.0 × √n blocks, or the whole contexts of the n
+calls if they take fewer (as for a few calls), and at least one block a call.
 In simulations of calls that open and close continuously at such ages, 50 to 150 calls, the most blocks held over
 a whole 2,000-chunk cycle exceeded the average by 3.4 standard deviations in 1 % of 600 runs, and by 4.3 at most.
 Calls that end or reset before the hard reset hold fewer blocks. With another `--hard-reset-chunks`, the average
 and the deviation are those of its ages.
+
+The rule assumes calls of independent ages. Calls that start together grow together: after a restart, or under
+`surogate-turns-bench --calls N` without `--soak`, their contexts reach the end of the pool at the same time, and
+calls are closed with 4429 until enough have ended or reset. With BF16 on an RTX 5090, 53 such calls share 1,120
+blocks, 21 each: 1,344 chunks, or about 7 minutes. With the default `--soft-reset-chunks`, a context resets at its
+first quiet pause after 906 chunks (15 blocks), so only calls without such a pause by then reach that point.
+
+When a number of calls gets fewer blocks than this rule asks for them, as with a tight `--kv-blocks` or a large
+`--max-num-seqs` on a small card, the server starts and prints a warning with the blocks the rule asks for.
 
 On an RTX 5090 of its own, `auto` admits 53 calls with BF16 storage (1,120 blocks, 17.5 GiB) and 98 with FP8
 (1,940 blocks); before the blocks, each call held its whole context from startup, and 37 calls fitted. There, the
@@ -313,8 +320,9 @@ of them. Each step thread keeps a CPU core busy while the server is loaded.
 
 ### Churn soak
 
-In whole calls of continuous speech, the quiet reset keeps most contexts below 906 chunks. A churn soak, as in
-the model's technical report, keeps calls at every age up to the hard reset. Each call starts at an age drawn
+In calls with pauses, a context resets at its first quiet pause after 906 chunks (the default
+`--soft-reset-chunks`), well before the hard reset. A churn soak, as in the model's technical report, keeps calls
+at every age up to the hard reset. Each call starts at an age drawn
 evenly from 0 to 1,990 chunks, and a new call replaces it when it reaches 1,990 chunks. The server runs with
 `--soft-reset-chunks 1999`, so that each call's context holds its whole age. See
 [Measure a server](#measure-a-server).
@@ -342,6 +350,7 @@ latency you need.
 On an RTX 5090 shared with the speech servers, with synthesis kept busy (see
 [A GPU shared with speech recognition and synthesis](#a-gpu-shared-with-speech-recognition-and-synthesis)), the
 same soak at 16, 24 and 32 calls had 99th percentiles of 69, 69 and 85 ms, with no call closed.
+
 ### Measure a server
 
 `make serve-turns-build` also builds `surogate-turns-bench`, which loads a running server with calls:
@@ -411,7 +420,7 @@ then hold at most that many calls; the startup line gives the size.
 At startup the server prints what it holds, for example:
 
 ```
-surogate-turns: holds 12968 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of up to 2000 chunks sharing 212 K/V blocks of 64 chunks (bf16, 3392 MiB), 1 step threads of up to 5 calls (about 274 MiB of working memory, with CUDA graphs); ...
+surogate-turns: holds 12648 MiB on cuda:0 of --gpu-memory-limit-mib 14000: 8046 MiB of weights, 6 call slots (auto) of up to 2000 chunks sharing 192 K/V blocks of 64 chunks (bf16, 3072 MiB), 1 step threads of up to 5 calls (about 274 MiB of working memory, with CUDA graphs); ...
 ```
 
 The server measures its own usage through NVML, as the LLM server does. Inside a container that hides host
@@ -544,8 +553,8 @@ came three chunks (0.96 s) earlier with FP8. Its score was 0.0135 below the thre
 above it with FP8, a threshold near-tie, but a move of more than one chunk is outside what the tests allow. BF16
 therefore stays the default.
 
-FP8 also makes each step slower today: a step converts each call's cached keys and values back to BF16 before its
-attention. In the churn soak with 32 calls on an RTX 5090, a step took 28.2 ms on average instead of 24.7 ms, and
+FP8 also makes each step slower today. Before its attention, a step copies each call's cached keys and values out
+of their blocks into one tensor, with either storage; with FP8 it also converts them back to BF16. In the churn soak with 32 calls on an RTX 5090, a step took 28.2 ms on average instead of 24.7 ms, and
 the 99th percentile was 88 ms instead of 53 ms. On a card of its own, the GPU's compute runs out before BF16's
 memory does (see [Capacity](#capacity)), so FP8 adds no calls there. It holds twice the context in the same
 memory, which can help on a card that is short of memory.

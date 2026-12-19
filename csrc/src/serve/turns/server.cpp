@@ -52,14 +52,14 @@ const char* usage =
     "  --served-model-name NAME   public model ID\n"
     "  --api-key KEY              authenticate requests\n"
     "  --api-key-file PATH        read the key from a file, keeping it off the command line\n"
-    "  --max-num-seqs N|auto      concurrent calls, 1..1024 (default 8); each holds its context on the\n"
-    "                             GPU. auto: as many as the K/V blocks that fit hold at contexts of ages\n"
-    "                             spread evenly up to the hard reset limit, with a margin\n"
+    "  --max-num-seqs N|auto      concurrent calls, 1..1024 (default 8); each holds its GDN state on the\n"
+    "                             GPU and its context in K/V blocks the calls share. auto: as many as\n"
+    "                             the blocks that fit hold at contexts of ages spread evenly up to the\n"
+    "                             hard reset limit, with a margin\n"
     "  --kv-cache-dtype auto|fp8|bf16  attention K/V storage: e4m3 with a power-of-two scale per\n"
     "                             token and head, or bf16 (default auto: bf16)\n"
-    "  --kv-blocks N              K/V blocks of 64 chunks the calls share (default: as many as fit\n"
-    "                             or, with a number of calls and no memory limit, those that hold every\n"
-    "                             call to the hard reset limit, if they fit)\n"
+    "  --kv-blocks N              K/V blocks of 64 chunks the calls share (default: as many as fit, up\n"
+    "                             to those that hold every call to the hard reset limit)\n"
     "  --gpu-memory-limit-mib N   cap everything this server holds on its GPU (weights, call slots,\n"
     "                             working buffers, CUDA context); 1024 MiB of it stay free\n"
     "  --eager-theta X            default eager threshold (default: the model's theta)\n"
@@ -227,14 +227,19 @@ public:
             free_.push_back(std::size_t(i));
         }
     }
-    /// A free slot holding a K/V block; none when every slot is taken or no block is free.
-    std::optional<std::size_t> take() {
+    /// A free slot holding a K/V block; none when every slot is taken or (`no_block` set) no block
+    /// is free.
+    std::optional<std::size_t> take(bool& no_block) {
         std::lock_guard lock(mutex_);
+        no_block = false;
         if (free_.empty()) return std::nullopt;
         const std::size_t slot = free_.front();
         LmState& state = *states_[slot];
         state.length = 0;
-        if (!reserve_kv(state, kTokensPerChunk)) return std::nullopt;
+        if (!reserve_kv(state, kTokensPerChunk)) {
+            no_block = true;
+            return std::nullopt;
+        }
         free_.pop_front();
         return slot;
     }
@@ -323,7 +328,16 @@ private:
             for (std::size_t i = 0; i < batch.size(); ++i) batch[i]->done.set_value(outs[i]);
         } catch (...) {
             // The step's GPU work ends before its calls learn of the failure and give back their slots.
-            const auto error = std::current_exception();
+            auto error = std::current_exception();
+            // Each call takes the K/V blocks of its chunk before the step (Session::begin): a step
+            // that finds none free is a fault, and its calls are not closed as if their context
+            // memory were full.
+            try {
+                std::rethrow_exception(error);
+            } catch (const KvPoolEmpty&) {
+                error = std::make_exception_ptr(std::logic_error("turns: a step needed K/V blocks its calls had not taken"));
+            } catch (...) {
+            }
             try {
                 c10::impl::VirtualGuardImpl impl(model_.device().type());
                 impl.getStream(model_.device()).synchronize();
@@ -412,9 +426,14 @@ void warm_up(const Model& model, LmPool& pool, int rows, bool every_size, Thread
         (void)model.run_batch(inputs, nullptr, mine);
     };
     // Every row's context in the same K/V blocks, as many as one context can hold (their writes
-    // race, nothing reads them): row 0's.
+    // race, nothing reads them): row 0's. They go back once, also if a step throws.
     const int64_t room = pool.shared_rows ? pool.blocks : pool.free_blocks->free();
+    if (room < 1) throw KvPoolEmpty();
     const int64_t longest = std::min(pool.capacity, room * kKvBlockTokens) - kTokensPerChunk;
+    const OnExit release([&] {
+        for (int r = 1; r < rows; ++r) states[std::size_t(r)].blocks.clear();
+        release_kv(states[0]);
+    });
     if (!reserve_kv(states[0], longest + kTokensPerChunk)) throw KvPoolEmpty();
     for (int r = 1; r < rows; ++r) states[std::size_t(r)].blocks = states[0].blocks;
     // Largest first: the caching allocator splits the blocks a larger step freed for a smaller
@@ -425,8 +444,6 @@ void warm_up(const Model& model, LmPool& pool, int rows, bool every_size, Thread
         run(size, kTokensPerChunk, kTokensPerChunk);    // continuing
         run(size, 0, 0);                                // fresh
     }
-    for (int r = 1; r < rows; ++r) states[std::size_t(r)].blocks.clear();
-    release_kv(states[0]);
     for (at::Tensor& conv : pool.conv) conv.zero_();
     for (at::Tensor& rec : pool.rec) rec.zero_();
 }
@@ -689,10 +706,7 @@ int main(int argc, char** argv) {
                    const std::size_t room = budget_free(now.free, now.held, memory_limit);
                    const std::size_t cached = warm.held > scratch + now.held ? warm.held - scratch - now.held : 0;
                    const std::size_t free_room = room > cached ? room - cached : 0;
-                   // A number of calls without a limit takes no more than their whole contexts.
-                   const int64_t whole = int64_t(limit) * kv_blocks_for(int64_t(hard) * kTokensPerChunk);
-                   const PoolPlan plan = plan_pool(free_room, hard, kv_dtype, auto_slots ? 0 : limit, kv_blocks, limit,
-                                                   auto_slots || memory_limit != 0 ? -1 : whole);
+                   const PoolPlan plan = plan_pool(free_room, hard, kv_dtype, auto_slots ? 0 : limit, kv_blocks, limit);
                    fit = plan.slots;
                    fit_blocks = plan.blocks;
                    int low = 0, high = kMaxCalls;
@@ -740,6 +754,12 @@ int main(int argc, char** argv) {
                                         " calls a step hold about " + mib(warm.held - scratch) + "; " + per_call +
                                         (kv_blocks > 0 ? " (--kv-blocks " + std::to_string(kv_blocks) + ")" : "") +
                                         ", and 1024 MiB stay free");
+        if (fit < 1 && kv_blocks > 0 && fit_most < 1)
+            throw std::invalid_argument("--kv-blocks " + std::to_string(kv_blocks) + " does not fit " + within +
+                                        " with one call slot: the weights and " + std::to_string(step_threads) +
+                                        " step threads of up to " + std::to_string(max_batch) +
+                                        " calls a step hold about " + mib(warm.held - scratch) + "; " + per_call +
+                                        ", and 1024 MiB stay free");
         if (fit < 1) {
             throw std::invalid_argument("--max-num-seqs " + std::to_string(limit) +
                                         (kv_blocks > 0 ? " with --kv-blocks " + std::to_string(kv_blocks) : "") +
@@ -779,6 +799,11 @@ int main(int argc, char** argv) {
                   << step_threads << " step threads of up to " << max_batch << " calls (about " << mib(working)
                   << " of working memory" << (use_graphs != nullptr && graphs.any() ? ", with CUDA graphs" : "") << "); eager "
                   << server_policy.eager << ", end " << end_rule << '\n';
+        if (const int64_t need = auto_blocks_needed(limit, hard); !auto_slots && slots->pool().blocks < need)
+            std::cerr << "surogate-turns: warning: " << limit << " calls share " << slots->pool().blocks
+                      << " K/V blocks, and calls of ages spread evenly up to the hard reset limit need about "
+                      << need << " (the rule of --max-num-seqs auto): when the calls' contexts hold every block, "
+                         "a call whose context grows is closed with code 4429\n";
 
         const int64_t kv_total = slots->pool().blocks;
         std::atomic<uint64_t> context_full{0};
@@ -863,10 +888,12 @@ int main(int argc, char** argv) {
                 }
                 policy.probs = probs == "1";
             }
-            const auto slot = slots->take();
+            bool no_block = false;
+            const auto slot = slots->take(no_block);
             if (!slot) {
                 metrics.request_done("turns", false);
-                error(r, "maximum concurrent calls reached", 429);
+                // A free slot but no free K/V block: the open calls' contexts hold every block.
+                error(r, no_block ? "context memory full" : "maximum concurrent calls reached", 429);
                 return;
             }
             metrics.request_done("turns", true);
