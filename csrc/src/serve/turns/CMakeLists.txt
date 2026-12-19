@@ -80,6 +80,15 @@ if(SUROGATE_SERVE_TESTS)
         INSTALL_RPATH "$ORIGIN/../../../torch/lib")
     set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS test_turns_placement)
     add_test(NAME turns_placement COMMAND test_turns_placement)
+    # Step scheduling with a stand-in step: no chunk waits for a later one, no pile-up of step jobs.
+    # CPU only.
+    add_executable(test_turns_step_batcher EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_step_batcher.cpp)
+    target_include_directories(test_turns_step_batcher PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test_turns_step_batcher PRIVATE Threads::Threads)
+    target_compile_options(test_turns_step_batcher PRIVATE -UNDEBUG)
+    set_target_properties(test_turns_step_batcher PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS test_turns_step_batcher)
+    add_test(NAME turns_step_batcher COMMAND test_turns_step_batcher)
     # Front end against the golden windows (needs SUROGATE_TURNS_GOLDEN; exit 77 without).
     add_executable(test_turns_mel EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_mel.cpp)
     target_link_libraries(test_turns_mel PRIVATE sinfer_turns)

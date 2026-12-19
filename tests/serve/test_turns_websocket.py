@@ -515,6 +515,43 @@ def test_context_memory_full(tmp_path):
         server.stop()
 
 
+def test_new_call_starts_under_load(tmp_path):
+    """While 8 calls send two minutes of audio each at once, so that steps run back to back, a new
+    call's ready message comes within a few steps: its start does not wait behind the queued steps.
+    The 8 calls are still running chunks when it comes."""
+    server = Server(tmp_path, "--max-num-seqs", "9", "--step-threads", "1")
+    pcm = _long_pcm(server, 120)
+    chunks_in_call = 374  # session chunks final in 120 s
+    done_at = []
+
+    def burst(_):
+        with server.connect("?probs=1") as connection:
+            assert json.loads(connection.recv(timeout=60))["type"] == "ready"
+            for at in range(0, len(pcm), 64000):
+                connection.send(pcm[at:at + 64000])
+            chunks = 0
+            while chunks < chunks_in_call:
+                message = json.loads(connection.recv(timeout=120))
+                assert message["type"] != "error", message
+                chunks += message["type"] == "chunk"
+            done_at.append(time.monotonic())
+
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            calls = [pool.submit(burst, c) for c in range(8)]
+            time.sleep(3)
+            opened = time.monotonic()
+            with server.connect() as connection:
+                assert json.loads(connection.recv(timeout=120))["type"] == "ready"
+                ready = time.monotonic() - opened
+            for call in calls:
+                call.result()
+        assert ready < 2.0, (ready, [t - opened for t in done_at])
+        assert min(done_at) - opened > ready + 1.0, (ready, [t - opened for t in done_at])
+    finally:
+        server.stop()
+
+
 def test_context_reset_frees_blocks(tmp_path):
     """A call's context takes a second block after 64 chunks and gives it back when it resets (at a
     quiet pause after 70 chunks, at the latest at 80), keeping the first: after a reset the call
