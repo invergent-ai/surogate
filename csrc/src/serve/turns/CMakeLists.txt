@@ -1,9 +1,8 @@
 # Turn detection (Realtime1-Mini-ATD): a LibTorch build like the speech server. The CUDA backend
 # is the installed PyTorch's (libtorch_cuda.so); the CUDA graphs (graphs.cpp) need the CUDA
-# runtime's headers too, and the paged attention kernel (attention.cu) nvcc and the CUDA runtime
-# library, from the CUDA toolkit or from the CUDA wheels PyTorch installs (nvidia-cuda-nvcc,
-# nvidia-nvvm and nvidia-cuda-cccl of PyTorch's CUDA version). The model's Python reference is a
-# validation oracle only, never a dependency.
+# runtime's headers too, and the paged attention kernel (attention.cu) nvcc of PyTorch's CUDA major
+# version (the CUDA toolkit's) and the CUDA runtime library that PyTorch loads. The model's Python
+# reference is a validation oracle only, never a dependency.
 cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -33,28 +32,52 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -c
 add_library(sinfer_turns_chain STATIC EXCLUDE_FROM_ALL decode_chain.cpp)
 target_include_directories(sinfer_turns_chain PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-# The CUDA runtime's headers (with crt/): the toolkit's when the build has one, else those of
-# PyTorch's CUDA wheels (nvidia-cuda-runtime, nvidia-cuda-crt).
+# The CUDA runtime's headers (with crt/): the toolkit's when the build has one, else those of the
+# nvcc that compiles the kernel, else those of PyTorch's CUDA wheels (nvidia-cuda-runtime,
+# nvidia-cuda-crt).
 find_path(SUROGATE_TURNS_CUDA_INCLUDE crt/host_config.h
-    HINTS ${CUDAToolkit_INCLUDE_DIRS} "${TURNS_TORCH_ROOT}/../nvidia/cu13/include"
+    HINTS ${CUDAToolkit_INCLUDE_DIRS} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} "${TURNS_TORCH_ROOT}/../nvidia/cu13/include"
     PATHS /usr/local/cuda/include)
 if(NOT SUROGATE_TURNS_CUDA_INCLUDE)
     message(FATAL_ERROR "surogate-turns needs the CUDA runtime headers (cuda_runtime_api.h, crt/host_config.h): "
                         "install the CUDA toolkit, or pip install nvidia-cuda-runtime nvidia-cuda-crt for "
                         "PyTorch's CUDA version")
 endif()
-# The CUDA runtime library that PyTorch loads (the toolkit's, or the nvidia-cuda-runtime wheel's).
-find_library(SUROGATE_TURNS_CUDART NAMES cudart libcudart.so.13 libcudart.so.12
-    HINTS ${CUDAToolkit_LIBRARY_DIR} "${TURNS_TORCH_ROOT}/../nvidia/cu13/lib" PATHS /usr/local/cuda/lib64)
+# The CUDA runtime library that PyTorch loads: its nvidia wheels' first (cu13 keeps every library
+# in nvidia/cu13/lib, cu12 in nvidia/cuda_runtime/lib), else the toolkit's. NAMES_PER_DIR: the
+# first directory that has one wins, so a system toolkit does not displace PyTorch's.
+find_library(SUROGATE_TURNS_CUDART NAMES libcudart.so.13 libcudart.so.12 cudart NAMES_PER_DIR
+    HINTS "${TURNS_TORCH_ROOT}/../nvidia/cu13/lib" "${TURNS_TORCH_ROOT}/../nvidia/cuda_runtime/lib"
+          ${CUDAToolkit_LIBRARY_DIR} ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES}
+    PATHS /usr/local/cuda/lib64)
 if(NOT SUROGATE_TURNS_CUDART)
     message(FATAL_ERROR "surogate-turns needs the CUDA runtime library (libcudart): install the CUDA toolkit, or "
                         "pip install nvidia-cuda-runtime for PyTorch's CUDA version")
 endif()
+# The kernel's nvcc and that runtime must share a major version.
+get_filename_component(_turns_cudart_real "${SUROGATE_TURNS_CUDART}" REALPATH)
+if(_turns_cudart_real MATCHES "libcudart\\.so\\.([0-9]+)" AND CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\\.")
+    string(REGEX MATCH "libcudart\\.so\\.([0-9]+)" _ "${_turns_cudart_real}")
+    set(_turns_runtime_major "${CMAKE_MATCH_1}")
+    string(REGEX MATCH "^([0-9]+)" _ "${CMAKE_CUDA_COMPILER_VERSION}")
+    if(NOT _turns_runtime_major STREQUAL CMAKE_MATCH_1)
+        message(FATAL_ERROR "surogate-turns: nvcc ${CMAKE_CUDA_COMPILER_VERSION} and the CUDA runtime ${_turns_cudart_real} "
+                            "differ in major version: use the nvcc of PyTorch's CUDA version (CMAKE_CUDA_COMPILER, or "
+                            "the CUDACXX environment variable)")
+    endif()
+endif()
 add_library(sinfer_turns STATIC EXCLUDE_FROM_ALL config.cpp weights.cpp mel.cpp encoder.cpp lm.cpp session.cpp
     graphs.cpp placement.cpp attention.cu)
 set_target_properties(sinfer_turns PROPERTIES CUDA_RUNTIME_LIBRARY None)
-if(DEFINED SUROGATE_SERVE_CUDA_ARCHS)  # in the engine's build: the serve targets' architectures
-    set_target_properties(sinfer_turns PROPERTIES CUDA_ARCHITECTURES "${SUROGATE_SERVE_CUDA_ARCHS}")
+if(DEFINED SUROGATE_SERVE_CUDA_ARCHS)
+    # In the engine's build: the serve targets' architectures, and sm_80 for the A100 and the RTX 30
+    # series, which the turn-detection server ran on before the kernel. On a GPU without an image,
+    # the server uses the matrix products (lm.cpp).
+    set(_turns_archs ${SUROGATE_SERVE_CUDA_ARCHS})
+    if(NOT "80" IN_LIST _turns_archs AND NOT "native" IN_LIST _turns_archs)
+        list(PREPEND _turns_archs 80)
+    endif()
+    set_target_properties(sinfer_turns PROPERTIES CUDA_ARCHITECTURES "${_turns_archs}")
 endif()
 target_include_directories(sinfer_turns PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     "${TURNS_TORCH_ROOT}/include" "${TURNS_TORCH_ROOT}/include/torch/csrc/api/include"
@@ -117,7 +140,6 @@ if(SUROGATE_SERVE_TESTS)
     set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS test_turns_mel)
     add_test(NAME turns_mel COMMAND test_turns_mel)
     set_tests_properties(turns_mel PROPERTIES SKIP_RETURN_CODE 77)
-    # Stage parity on a GPU (needs SUROGATE_TURNS_GOLDEN and SUROGATE_TURNS_MODEL; exit 77 without).
     # The paged attention kernel against the matrix products it replaces. Needs a CUDA GPU.
     add_executable(test_turns_attention EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_attention.cpp)
     target_link_libraries(test_turns_attention PRIVATE sinfer_turns)
@@ -127,6 +149,7 @@ if(SUROGATE_SERVE_TESTS)
     set_property(GLOBAL APPEND PROPERTY SINFER_SERVE_TEST_TARGETS test_turns_attention)
     add_test(NAME turns_attention COMMAND test_turns_attention)
     set_tests_properties(turns_attention PROPERTIES SKIP_RETURN_CODE 77)
+    # Stage parity on a GPU (needs SUROGATE_TURNS_GOLDEN and SUROGATE_TURNS_MODEL; exit 77 without).
     add_executable(test_turns_model EXCLUDE_FROM_ALL ${TURNS_TESTS}/test_turns_model.cpp)
     target_link_libraries(test_turns_model PRIVATE sinfer_turns)
     set_target_properties(test_turns_model PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"

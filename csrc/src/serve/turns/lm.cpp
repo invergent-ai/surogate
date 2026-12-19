@@ -8,7 +8,6 @@
 
 #include "attention.h"
 
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
@@ -65,7 +64,10 @@ void store(const at::Tensor& storage, const at::Tensor& scale, const at::Tensor&
 }
 
 // Steps of several calls attend with the paged attention kernel (attention.h), unless
-// SUROGATE_TURNS_ATTENTION=gemm selects the matrix products that gather each call's cache.
+// SUROGATE_TURNS_ATTENTION=gemm selects the matrix products that gather each call's cache, or the
+// kernel has no image for the GPU's architecture.
+static_assert(kKvBlockTokens == kPagedAttentionBlockTokens && kHeads == 16 && kKvHeads == 4 && kHeadDim == 256,
+              "the paged attention kernel (attention.cu) is built for this geometry");
 bool paged_attention_on() {
     static const bool on = [] {
         const char* v = std::getenv("SUROGATE_TURNS_ATTENTION");
@@ -527,7 +529,7 @@ LanguageModel::Batch LanguageModel::batch(const std::vector<LmState*>& states, i
         calls.tail = at::full({seq, seq}, -std::numeric_limits<float>::infinity(),
                               at::TensorOptions().device(device_).dtype(at::kFloat))
                          .triu(1);
-        if (paged_attention_on() && device_.is_cuda()) {
+        if (paged_attention_on() && device_.is_cuda() && seq == kPagedAttentionSeq && paged_attention_supported()) {
             std::vector<int32_t> meta, blocks;
             for (int64_t r = 0; r < size; ++r) {
                 const LmState& state = *states[std::size_t(r)];
@@ -637,8 +639,10 @@ void LanguageModel::core(int s, Flow& f, Batch& calls) const {
     // Several calls with the paged attention kernel: the continuing calls in one set of launches,
     // reading their caches in place; a fresh context, as below.
     if (calls.attn_calls > 0) {
-        f.attn = at::empty_like(f.q);
-        static const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        TORCH_CHECK(f.scaled.is_contiguous() && f.scaled.size(1) == kHeads && f.scaled.size(3) == kHeadDim,
+                    "turns: paged attention needs contiguous queries [B, 16, 8, 256]");
+        f.attn = at::empty(f.scaled.sizes(), f.scaled.options());
+        const int sms = paged_attention_sms();
         PagedAttention a;
         a.q = f.scaled.data_ptr();
         a.k = pool.k[std::size_t(s)].data_ptr();
@@ -653,8 +657,10 @@ void LanguageModel::core(int s, Flow& f, Batch& calls) const {
         a.meta = calls.attn_meta.data_ptr<int32_t>();
         a.blocks = a.meta + 4 * a.calls;
         const auto floats = at::TensorOptions().device(f.q.device()).dtype(at::kFloat);
-        const at::Tensor partial_max = at::empty({int64_t(a.calls) * kKvHeads * a.splits * 2 * 32}, floats);
-        const at::Tensor partial_out = at::empty({int64_t(a.calls) * kKvHeads * a.splits * 32 * kHeadDim}, floats);
+        // Sized by the bound, so the warm-up's largest step reserves the most a later step needs.
+        const int64_t slots = paged_attention_partials(int(batch), sms);
+        const at::Tensor partial_max = at::empty({slots * 2 * 32}, floats);
+        const at::Tensor partial_out = at::empty({slots * 32 * kHeadDim}, floats);
         a.partial_max = partial_max.data_ptr<float>();
         a.partial_out = partial_out.data_ptr<float>();
         a.out = f.attn.data_ptr();

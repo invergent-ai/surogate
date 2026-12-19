@@ -15,6 +15,9 @@
 
 namespace sinfer::turns {
 
+// The geometry the kernel is built for: the step's tokens per call and the pool's block size.
+constexpr int kPagedAttentionSeq = 8, kPagedAttentionBlockTokens = 512;
+
 struct PagedAttention {
     const void* q = nullptr;        // [B, 16, 8, 256] bf16: the step's queries over 16, all B rows
     const void* k = nullptr;        // a layer's pool storage [4, total_rows, 256]: bf16, or e4m3 bytes
@@ -35,8 +38,20 @@ struct PagedAttention {
     bool fp8 = false;
 };
 
-/// Splits for `calls` calls of up to `max_blocks` blocks on a GPU of `sms` multiprocessors.
+/// Splits for `calls` calls of up to `max_blocks` blocks on a GPU of `sms` multiprocessors; no
+/// split is empty for the longest context.
 int paged_attention_splits(int calls, int max_blocks, int sms);
+
+/// Split slots that cover any step of up to `calls` calls: the scratch holds calls x 4 x splits
+/// of them, which is less than this bound. Sizing the scratch by the bound, the warm-up's largest
+/// step reserves the most any later step needs.
+int64_t paged_attention_partials(int calls, int sms);
+
+/// The current device's multiprocessors (the first call's device, for the process).
+int paged_attention_sms();
+
+/// Whether the kernel has an image for the current device (built for its architecture).
+bool paged_attention_supported();
 
 /// Launches the passes on `stream` (a cudaStream_t). Throws std::runtime_error on a launch error.
 void paged_attention(const PagedAttention& a, void* stream);

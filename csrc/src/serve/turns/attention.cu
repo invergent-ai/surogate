@@ -150,8 +150,7 @@ __global__ void __launch_bounds__(kThreads) split_max(PagedAttention a) {
             if (t0 + j < tokens && visible(call, r, t0 + j)) tile_max = fmaxf(tile_max, sm.s[r * kLdS + j]);
         for (int o = 4; o > 0; o /= 2) tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, o, 8));
         const float next = fmaxf(m, tile_max);
-        if (next == -INFINITY) continue;
-        float sum = 0.0f;
+        float sum = 0.0f;  // nothing visible (next is -inf): 0, and the shuffles below run on every lane
         for (int j = g * 8; j < g * 8 + 8; ++j)
             if (t0 + j < tokens && visible(call, r, t0 + j)) sum += expf(sm.s[r * kLdS + j] - next);
         for (int o = 4; o > 0; o /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, o, 8);
@@ -243,7 +242,33 @@ void check(cudaError_t e, const char* what) {
 int paged_attention_splits(int calls, int max_blocks, int sms) {
     const int target = 2 * std::max(1, sms);
     const int per = std::max(1, calls * kKvHeads);
-    return std::clamp((target + per - 1) / per, 1, std::max(1, max_blocks));
+    const int blocks = std::max(1, max_blocks);
+    const int splits = std::clamp((target + per - 1) / per, 1, blocks);
+    // No empty split: as many as the longest context fills at its blocks per split.
+    const int blocks_per_split = (blocks + splits - 1) / splits;
+    return (blocks + blocks_per_split - 1) / blocks_per_split;
+}
+
+int64_t paged_attention_partials(int calls, int sms) { return 2 * int64_t(std::max(1, sms)) + int64_t(kKvHeads) * calls; }
+
+int paged_attention_sms() {
+    static const int sms = [] {
+        int device = 0, count = 0;
+        check(cudaGetDevice(&device), "device");
+        check(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device), "multiprocessor count");
+        return count;
+    }();
+    return sms;
+}
+
+bool paged_attention_supported() {
+    static const bool supported = [] {
+        cudaFuncAttributes attr;
+        const bool ok = cudaFuncGetAttributes(&attr, split_max) == cudaSuccess;
+        (void)cudaGetLastError();  // no kernel image for this device: not an error of a later call
+        return ok;
+    }();
+    return supported;
 }
 
 void paged_attention(const PagedAttention& a, void* stream) {

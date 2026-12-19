@@ -218,9 +218,11 @@ working memory of the largest step at the longest context, so a step doesn't nee
 Every call needs one model step each 0.32 seconds, as soon as the audio that completes a chunk arrives. The server
 runs the due chunks together: a step takes every call with a chunk waiting, up to `--max-batch` calls in the order
 their chunks completed, and runs their encoder and language model as one batch. A step of one call takes about 18 ms
-on an RTX 5090, and a step of a few calls takes little more. In a step of several calls, each call's attention over
-its cache runs as two matrix products, which cost about a tenth of the reference's attention kernel at 8,000 cached
-tokens, so a long call adds little to a step. As the load grows, each step runs more calls. `--step-threads` runs
+on an RTX 5090, and a step of a few calls takes little more. In a step of several calls, an attention kernel of the
+server's own runs every continuing call's attention in one set of launches per attention layer, reading the keys and
+values in place from the calls' blocks, so a long call adds little to a step. `SUROGATE_TURNS_ATTENTION=gemm`
+selects the matrix products the server used before, which first copy each call's keys and values out of its blocks;
+a GPU that the kernel has no code for uses them too. As the load grows, each step runs more calls. `--step-threads` runs
 several steps at once, each on its own CUDA stream; on an RTX 5090, without CUDA graphs, one thread was fastest,
 because steps that run at once slow each other down.
 
@@ -542,8 +544,8 @@ both sides.
 
 These results hold for a call whose steps run it alone. A step of several calls computes the same operations on
 all their rows at once, but the convolutions and matrix products then run in other kernels, which round
-differently, and each call's attention over its cache runs as two matrix products with an FP32 softmax instead of
-the reference's attention kernel. So a call's results depend slightly on the calls that share its steps. On the
+differently, and the attention over the calls' caches runs in the server's own kernel, with an FP32 softmax,
+instead of the reference's attention kernel. So a call's results depend slightly on the calls that share its steps. On the
 golden calls run 7 or 32 at a time, the turn logits differed from the call alone by up to 0.19 and a
 probability by up to 0.054, and chunks decided differently from the reference only at near-ties of three kinds,
 which the tests allow:
@@ -585,7 +587,8 @@ same state, bit for bit, as one that ran its own preroll in steps of its own.
 
 The tests compare the engine with golden data that `scripts/serve_turns_reference.py` writes from the reference.
 That script imports the checkpoint's Python code, so run it only inside a container without network access, as its
-docstring shows. With the golden data and the checkpoint:
+docstring shows. The build needs the CUDA toolkit of PyTorch's CUDA major version, for the server's one kernel
+(set `CUDACXX` to its nvcc if it isn't on the path). With the golden data and the checkpoint:
 
 ```bash
 make serve-turns-build

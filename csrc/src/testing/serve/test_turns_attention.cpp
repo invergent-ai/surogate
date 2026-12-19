@@ -4,11 +4,11 @@
 // replaces (lm.cpp, LanguageModel::core): random queries, keys and values in a pool of blocks
 // stored as BF16 or as e4m3 with a power-of-two scale per token and head, calls whose contexts
 // end inside, at and just past block boundaries, each split as the server splits it and over
-// one and over every block. Needs a CUDA GPU; skipped (77) without one.
+// one and over every block. Each call's output is gated on its own, so a long call's error is
+// not hidden by the short calls' larger outputs. Needs a CUDA GPU; skipped (77) without one.
 #include "attention.h"
 
 #include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include <cmath>
@@ -83,7 +83,11 @@ int main() {
         const int64_t n = (pasts[std::size_t(c)] + kSeq + kBlock - 1) / kBlock;
         for (int64_t i = 0; i < n; ++i) blocks[std::size_t(c)].push_back(int32_t(order[next++ % pool_blocks].item<int64_t>()));
     }
-    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    if (!paged_attention_supported()) {
+        std::cout << "FAIL the kernel has no image for this GPU's architecture" << std::endl;
+        return 1;
+    }
+    const int sms = paged_attention_sms();
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream(0).stream();
     for (const bool fp8 : {false, true}) {
         for (const double sharpness : {1.0, 6.0}) {
@@ -127,8 +131,8 @@ int main() {
             for (const int splits : {server_splits, 1, max_blocks}) {
                 at::Tensor got = at::zeros({calls + 1, kQ, kSeq, kDim}, bf16);
                 const auto floats = at::TensorOptions().device(device).dtype(at::kFloat);
-                const at::Tensor pm = at::empty({calls * kKv * splits * 2 * 32}, floats);
-                const at::Tensor po = at::empty({calls * kKv * splits * 32 * kDim}, floats);
+                const at::Tensor pm = at::full({calls * kKv * splits * 2 * 32}, std::nan(""), floats);
+                const at::Tensor po = at::full({calls * kKv * splits * 32 * kDim}, std::nan(""), floats);
                 PagedAttention a;
                 a.q = q.data_ptr();
                 a.k = pool.k.data_ptr();
@@ -146,17 +150,21 @@ int main() {
                 a.partial_out = po.data_ptr<float>();
                 a.out = got.data_ptr();
                 paged_attention(a, stream);
-                const at::Tensor diff = at::sub(got.to(at::kFloat), want.to(at::kFloat));
-                const double rel = (diff.norm() / want.to(at::kFloat).norm()).item<double>();
-                const double max_abs = diff.abs().max().item<double>();
-                const double scale = want.to(at::kFloat).abs().max().item<double>();
+                // Per call: the relative L2 error and the largest error relative to the call's largest output.
+                double rel = 0.0, peak = 0.0;
+                for (int64_t c = 0; c < calls; ++c) {
+                    const int64_t row = c < 3 ? c : c + 1;
+                    const at::Tensor w = want.select(0, row).to(at::kFloat), d = at::sub(got.select(0, row).to(at::kFloat), w);
+                    rel = std::max(rel, (d.norm() / w.norm()).item<double>());
+                    peak = std::max(peak, (d.abs().max() / w.abs().max()).item<double>());
+                }
                 const bool fresh_untouched = got.select(0, 3).abs().max().item<double>() == 0.0;
                 const bool finite = at::isfinite(got).all().item<bool>();
-                gate(finite && fresh_untouched && rel <= 4e-3 && max_abs <= 0.02 * scale,
+                gate(finite && fresh_untouched && rel <= 1e-3 && peak <= 1e-2,
                      std::string(fp8 ? "e4m3" : "bf16") + " cache, query scale " + fmt(sharpness) + "/16, " +
                          std::to_string(calls) + " calls, " + std::to_string(splits) + " splits" +
-                         (splits == server_splits ? " (the server's)" : "") + ": rel L2 " + fmt(rel) + ", max abs " +
-                         fmt(max_abs) + " of outputs up to " + fmt(scale));
+                         (splits == server_splits ? " (the server's)" : "") + ": per call, rel L2 at most " + fmt(rel) +
+                         " (gate 1e-3), largest error at most " + fmt(peak) + " of the call's largest output (gate 1e-2)");
             }
         }
     }
