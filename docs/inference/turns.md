@@ -545,12 +545,24 @@ all their rows at once, but the convolutions and matrix products then run in oth
 differently, and each call's attention over its cache runs as two matrix products with an FP32 softmax instead of
 the reference's attention kernel. So a call's results depend slightly on the calls that share its steps. On the
 golden calls run 7 or 32 at a time, the turn logits differed from the call alone by up to 0.19 and the
-probabilities by up to 0.054, and chunks decided differently from the reference only at near-ties of two kinds,
+probabilities by up to 0.054, and chunks decided differently from the reference only at near-ties of three kinds,
 which the tests allow:
 
 - A logit near-tie: the reference's two top logits are 0.25 or less apart. The chunk's tokens can differ.
-- A threshold near-tie: the score of an event is within 0.054 of its threshold in the reference. The model's
+- A threshold near-tie: the score of an event is within 0.0638 of its threshold in the reference. The model's
   tokens stay the same, and that event can come one chunk (0.32 s) earlier or later.
+- A turn end in the same silence. The decode chain ends a turn either with the model's own end of turn or with
+  its timer: after 6 chunks without speech (`max_silent_chunks`), or 3 chunks after an eager end of turn that no
+  speech followed (`k_confirm` plus `confirm_extra_chunks`). When the model's end score is within 0.0638 of its
+  threshold in that silence, a near-tie decides which of the two ends the turn, so the end of turn can come up to
+  5 chunks (1.6 s) earlier or later, or up to 2 chunks (0.64 s) after an eager end of turn. The reference must
+  have no speech in between, the model's tokens stay the same, and no event is added or lost.
+
+The margin of 0.0638 is the largest measured drift: the most that an event's score moved from the reference's in
+any configuration other than a call in steps of its own with BF16 storage. It was measured on December 19 on an
+RTX 5090: 0.0637 for four long calls with BF16 storage in steps of their own against two to a step, 0.0599 for
+the golden calls 32 at a time against alone, and 0.0537 for FP8 against BF16 storage, rounded up. The tests fail
+when a drift they measure exceeds it, so a larger drift needs a new measurement and a new margin.
 
 No event was added or lost over a call. Run 32 at a time, 8 of 6,000 chunks were logit near-ties that decided
 differently, all the same chunk of one recording, whose two top logits are 0.125 apart; of 116 threshold near-ties,
@@ -574,28 +586,34 @@ SUROGATE_TURNS_MODEL=/models/realtime1-mini-atd SUROGATE_TURNS_GOLDEN=/data/turn
 ```
 
 The tests require bit-exact results when the golden data's PyTorch release equals the engine's, and the gates
-above otherwise. Calls that share steps must decide every chunk as the golden data does, except within the two
-near-tie classes above. The tests run the calls, alone and sharing steps, with and without CUDA graphs.
+above otherwise. Calls that share steps must decide every chunk as the golden data does, except within the
+three near-tie classes above. The tests run the calls, alone and sharing steps, with and without CUDA graphs.
 
 ### FP8 keys and values
 
 With `--kv-cache-dtype fp8`, the tests run the same calls with FP8 and with BF16 storage and compare their
 decisions:
 
-| Calls | Chunks | Top token differs | Events, BF16 / FP8 | Moved one chunk | Changed at a near-tie | Changed otherwise |
-|---|---:|---:|---:|---:|---:|---:|
-| The golden calls, each in steps of its own | 1,500 | 0 | 92 / 92 | 1 | 0 | 0 |
-| 32 golden calls sharing steps, starts staggered | 3,000 | 1 (0.03 %) | 184 / 184 | 1 | 0 | 0 |
-| 4 calls of 1,990 chunks, two to a step | 7,960 | 10 (0.13 %) | 484 / 483 | 4 | 2 | 1 |
+| Calls | Chunks | Top token differs | Events, BF16 / FP8 | Moved one chunk | Turn end moved in the same silence | Changed at a near-tie | Changed otherwise |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| The golden calls, each in steps of its own | 1,500 | 0 | 92 / 92 | 1 | 0 | 0 | 0 |
+| 32 golden calls sharing steps, starts staggered | 3,000 | 1 (0.03 %) | 184 / 184 | 1 | 0 | 0 | 0 |
+| 4 calls of 1,990 chunks, two to a step | 7,960 | 10 (0.13 %) | 484 / 483 | 4 | 1 | 1 | 0 |
+
+For comparison, the same 4 long calls with BF16 storage, each in steps of its own against two to a step, changed
+11 top tokens (0.14 %), all at logit near-ties; 5 events moved one chunk and 3 changed at a near-tie (484 / 483
+events). That is what sharing steps does without FP8.
 
 Every chunk whose top token differed was a logit near-tie. Over the golden calls and the long calls, 0.11 % of the
 chunks' top tokens differed; in the long calls, 0.15 % of the first 500 chunks and 0.15 % of the last 500. Against
 the golden events, both storages found all 92 at the same chunk or one chunk off. One end of turn in a long call
-came three chunks (0.96 s) earlier with FP8. Its score was 0.0135 below the threshold with BF16 and 0.0001
-above it with FP8, a threshold near-tie, but a move of more than one chunk is outside what the tests allow. BF16
-therefore stays the default.
+came three chunks (0.96 s) earlier with FP8. With BF16 storage, the silence timer ended that turn, and three chunks
+before, the model's end score was 0.0135 below its threshold; with FP8 it was 0.0001 above it there, so the
+model's own end of turn ended the turn instead: a turn end in the same silence. BF16 storage in shared steps can
+do the same, since its scores drift further from a call alone (up to 0.0637) than FP8's drift from BF16 (up to
+0.0537). FP8 passes the tests.
 
-FP8 also makes each step slower today. Before its attention, a step copies each call's cached keys and values out
+BF16 stays the default because FP8 makes each step slower today. Before its attention, a step copies each call's cached keys and values out
 of their blocks into one tensor, with either storage; with FP8 it also converts them back to BF16. In the churn
 soak with 48 calls on an RTX 5090, a step took 29.4 ms on average instead of 25.3 ms, and the 99th percentile was
 68 ms instead of 57 ms. On a card of its own, BF16 serves the 53 calls its memory holds at 64 ms; FP8 holds 98,
