@@ -414,7 +414,7 @@ struct Dump {
 };
 
 Dump& dump_state() {
-    static Dump d;
+    thread_local Dump d; // per thread: pipeline stages may run on several
     return d;
 }
 
@@ -500,6 +500,14 @@ void Variant::run_visits(const ModelView& model, family::VisitRound& r) {
     if (r.sequence_kv.valid() && r.block != nullptr && r.block->batch > 0) {
         throw std::logic_error("nemochonk: a single-sequence round cannot carry a decode block");
     }
+    // The blocks this engine runs: its pipeline stage's [first_visit, last_visit), all of which it holds, up to the
+    // served depth (load::stage_bind_options; a stage past the depth hands the residual on untouched).
+    if (r.first_visit != w.first_block || r.last_visit != w.stage_last) {
+        throw std::logic_error("nemochonk: the round's blocks [" + std::to_string(r.first_visit) + ", " +
+                               std::to_string(r.last_visit) + ") are not this engine's stage [" +
+                               std::to_string(w.first_block) + ", " + std::to_string(w.stage_last) + ")");
+    }
+    const int end = w.last_block;
     Dump& d = dump_state();
     cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(rd.s, &capturing));
@@ -509,20 +517,20 @@ void Variant::run_visits(const ModelView& model, family::VisitRound& r) {
     // The block-start reads live at round scope: each block's last write leaves the next block's in them.
     Tensor xa = rd.work.alloc(DType::BF16, {D, rd.T});
     Tensor sc = rd.work.alloc(DType::BF16, {D, rd.T});
-    if (r.first_visit < r.last_visit) {
+    if (r.first_visit < end) {
         const load::BlockWeights& first = w.blocks.at(static_cast<std::size_t>(r.first_visit));
         kernels::wide_read(r.x.data, rd.ld, rd.T, attn_read_of(first, xa), shortcut_read_of(first, sc), C::rms_epsilon,
                            rd.s);
     }
-    for (int v = r.first_visit; v < r.last_visit; ++v) {
-        const load::BlockWeights* next = v + 1 < r.last_visit ? &w.blocks.at(static_cast<std::size_t>(v + 1)) : nullptr;
+    for (int v = r.first_visit; v < end; ++v) {
+        const load::BlockWeights* next = v + 1 < end ? &w.blocks.at(static_cast<std::size_t>(v + 1)) : nullptr;
         run_block(rd, w.blocks.at(static_cast<std::size_t>(v)), next, xa, sc);
         d.write(rd, v + 1);
     }
     if (d.active) {
         d.done   = true;
         d.active = false;
-        std::fprintf(stderr, "nemochonk: dumped %d blocks of a %d-column round to %s\n", r.last_visit, rd.T, d.dir);
+        std::fprintf(stderr, "nemochonk: dumped %d blocks of a %d-column round to %s\n", end, rd.T, d.dir);
     }
 }
 
@@ -582,7 +590,8 @@ void Variant::visit_fold(const ModelView& model, std::span<const ops::InklingCon
         const kernels::Lanes lanes{.count = lanes_n, .column = 0, .width = records.width_max, .slots = ints, .slot = 0,
                                    .valid = ints + 64, .persist = true};
         for (const load::BlockWeights& b : w.blocks) {
-            if (b.kind.mixer != load::Mixer::Gdp) { continue; }
+            // A pipeline stage folds the GDP blocks it runs; every stage folds on the same rows.
+            if (b.kind.mixer != load::Mixer::Gdp || !b.resident) { continue; }
             const auto layer = static_cast<std::uint32_t>(b.mixer_index);
             const auto* proj =
                 static_cast<const std::uint16_t*>(records.old) + record_offset(records, b.mixer_index, first, 0);

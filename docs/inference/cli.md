@@ -294,6 +294,9 @@ weights; that memory cannot be swapped out while the model is loaded.
 | `--offload-embeddings` | off | Store the token embeddings in system RAM |
 | `--offload-output-head` | off | Store the output-head weights in system RAM |
 
+NemoChonk-Nano refuses all of these flags; split it over several GPUs with `--devices` instead
+([NemoChonk-Nano in NVFP4](serving-models.md#nemochonk-nano-in-nvfp4)).
+
 Whole-layer and component offload work on one or multiple GPUs. Combine the flags as needed;
 GPU computation and the decode cache still need GPU memory. When a model shares its embeddings
 and output head, offloading either one moves their shared weights to RAM.

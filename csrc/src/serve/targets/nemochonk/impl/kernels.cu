@@ -5,6 +5,7 @@
 #include "targets/nemochonk/impl/kernels.h"
 
 #include "core/device.h"
+#include "ops/kernel/func_attribute.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -1333,11 +1334,9 @@ void launch_experts(const Nvfp4Bank& bank, const ExpertPlan& plan, std::int32_t 
     // min(kExpertTile, tokens) columns of shared memory, which at decode widths keeps several CTAs on an SM.
     const std::int32_t tile_cap = std::min<std::int32_t>(kExpertTile, std::max<std::int32_t>(1, plan.pairs / std::max(k, 1)));
     const std::size_t smem = static_cast<std::size_t>(tile_cap) * bank.columns * 2;
-    static bool configured = false;
-    if (!configured) {
-        CUDA_CHECK(cudaFuncSetAttribute(experts_kernel<Up>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
-        configured = true;
-    }
+    // per device: a pipeline runs this on every stage's card
+    CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+        experts_kernel<Up>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     check(smem <= 96 * 1024, "an expert tile's inputs exceed 96 KiB of shared memory");
     // The two NemoChonk shapes run the coalesced GEMV: up [4096 x 768] (4 threads a row, 128 rows a CTA), down
     // [768 x 4096] (32 threads a row, 32 rows a CTA). Anything else takes the generic kernel.

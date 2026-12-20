@@ -5,6 +5,7 @@
 #include "targets/nemochonk/impl/dsa.h"
 
 #include "core/device.h"
+#include "ops/kernel/func_attribute.cuh"
 
 #include <cub/block/block_scan.cuh>
 #include <cuda_bf16.h>
@@ -846,12 +847,9 @@ void select(const void* q, const void* w, const Columns& columns, const Cache& c
             cudaStream_t stream) {
     if (columns.count <= 0) { return; }
     if (cache.keys == nullptr) { throw std::logic_error("nemochonk dsa: the KV cache has no indexer plane"); }
-    static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(score_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(kScoreSmem)));
-        return true;
-    }();
-    (void)configured;
+    // per device: a pipeline runs this on every stage's card
+    CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+        score_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kScoreSmem)));
     max_keys = std::max(max_keys, 1);
     const std::int32_t stride = score_stride(max_keys); // score rows 16-byte aligned for the top-k's vector loads
     const std::int32_t chunk  = score_chunk(columns.count, columns.batch, stride);
@@ -902,22 +900,14 @@ std::size_t attend_workspace_bytes(std::int32_t count) {
 void attend(const void* q, const std::int32_t* indices, const std::int32_t* counts, const Columns& columns,
             const Cache& cache, float scale, void* workspace, void* out, cudaStream_t stream) {
     if (columns.count <= 0) { return; }
-    static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(attend_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(kAttendSmem)));
-        return true;
-    }();
-    (void)configured;
+    CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+        attend_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kAttendSmem)));
     const int splits = attend_splits(columns.count);
     if (splits == 1 && columns.width >= kTcMinWidth) {
         // prompt-width groups: tensor cores (decode / verify widths keep the CUDA-core kernel below, so speculative
         // rounds attend exactly as plain decode does)
-        static const bool tc_configured = [] {
-            CUDA_CHECK(cudaFuncSetAttribute(attend_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(kTcSmem)));
-            return true;
-        }();
-        (void)tc_configured;
+        CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
+            attend_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kTcSmem)));
         attend_tc_kernel<<<columns.count, kTcThreads, kTcSmem, stream>>>(
             static_cast<const __nv_bfloat16*>(q), indices, counts, columns, cache, scale, static_cast<__nv_bfloat16*>(out));
         CUDA_CHECK(cudaGetLastError());

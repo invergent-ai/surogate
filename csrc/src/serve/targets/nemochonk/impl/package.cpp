@@ -10,6 +10,8 @@
 #include "targets/nemochonk/impl/model.h"
 #include "targets/nemochonk/impl/variant.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -31,6 +33,28 @@ constexpr ModelSamplingDefaults kNemoDefaults{
                      .presence_penalty = 0.0F, .frequency_penalty = 0.0F},
 };
 
+/// SUROGATE_SERVE_NEMO_DEPTH=<N> (parity work only): serve the first N blocks, the LM head reading the residual after
+/// block N - 1; the other blocks are validated only and never run. It makes a model that fits one card out of one
+/// that does not, so that a pipeline split can be checked token for token against the single-card engine.
+std::int32_t served_depth() {
+    const char* raw = std::getenv("SUROGATE_SERVE_NEMO_DEPTH");
+    if (raw == nullptr || *raw == '\0') { return detail::TextConfig::layers; }
+    char* end         = nullptr;
+    const long depth  = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0' || depth < 1 || depth > detail::TextConfig::layers) {
+        throw std::invalid_argument("SUROGATE_SERVE_NEMO_DEPTH must be a block count in 1.." +
+                                    std::to_string(detail::TextConfig::layers));
+    }
+    static const bool announced = [depth] {
+        std::fprintf(stderr, "nemochonk: WARNING SUROGATE_SERVE_NEMO_DEPTH=%ld serves the first %ld of %d blocks "
+                             "(parity checks only; the output is not the model's)\n",
+                     depth, depth, detail::TextConfig::layers);
+        return true;
+    }();
+    (void)announced;
+    return static_cast<std::int32_t>(depth);
+}
+
 } // namespace
 
 ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
@@ -51,14 +75,27 @@ Package::WeightsProfile Package::resolve_weights(const artifact::ArtifactIdentit
 }
 
 Package::LoadPlan Package::plan_load(artifact::Binder& binder, const EngineOptions& options, WeightsProfile weights_profile) {
-    if (options.pipeline_stage_first != 0 || options.pipeline_stage_last != 0) {
-        throw std::invalid_argument("nemochonk: pipeline stages are not served");
+    // A pipeline stage runs blocks [first, last) of the 40 and keeps only those and the globals its place needs
+    // (load::stage_bind_options); the family hands the 3-stream residual across each boundary.
+    const bool stage = options.pipeline_stage_first != 0 || options.pipeline_stage_last != 0;
+    if (stage && options.enable_vision) {
+        throw std::invalid_argument(
+            "nemochonk: images are served on one card only; drop --vision to split the model over --devices");
+    }
+    if (options.host_moe_layers != 0 || options.resident_layer_limit().has_value() || options.offload_vision ||
+        options.offload_embeddings || options.offload_output_head) {
+        throw std::invalid_argument("nemochonk: host-memory offload (--host-moe-layers, --gpu-layers, --offload-*) is "
+                                    "not served for this model; use more cards in --devices");
     }
     if (options.speculative.backend != SpeculativeBackend::None && options.speculative.backend != SpeculativeBackend::Mtp) {
         throw std::invalid_argument("nemochonk: only --spec mtp is served");
     }
     detail::ArtifactLoadPlan plan;
-    plan.bindings.plan     = load::bind_artifact(binder);
+    load::BindOptions bind = load::stage_bind_options(options.pipeline_stage_first, options.pipeline_stage_last,
+                                                      options.speculative.backend == SpeculativeBackend::Mtp,
+                                                      served_depth());
+    bind.draft_head        = family::startup_features(options).optimized_proposal();
+    plan.bindings.plan     = load::bind_artifact(binder, bind);
     family::bind_pixtral_vision(binder, plan.bindings.vision, detail::TextConfig::hidden, options.enable_vision);
     plan.bindings.geometry = detail::served_geometry(binder.reader());
     // The MTP head attends over its own KV plane: one layer, the trunk's MQA shape (1 KV head x 256).

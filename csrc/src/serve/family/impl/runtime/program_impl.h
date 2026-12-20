@@ -3640,9 +3640,14 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                     request.next_token_candidates.data(), request.next_token_candidates.size());
                 schedule_state.candidate_logits = &request.next_token_logits;
             }
-            schedule::sample_from_hidden(schedule_state, sequence.tail_hidden,
-                                         checked_i32(staged.prompt_tokens, "sample position"),
-                                         ops::kSamplePurposePrefill);
+            // Only the stage with the head samples, as a prompt's last chunk does: another
+            // stage's tail hidden is not the model's final hidden, and a stage that keeps no LM
+            // head of its own (NemoChonk-Nano) has none to apply.
+            if (stage_holds_head()) {
+                schedule::sample_from_hidden(schedule_state, sequence.tail_hidden,
+                                             checked_i32(staged.prompt_tokens, "sample position"),
+                                             ops::kSamplePurposePrefill);
+            }
             set_device_i32(io.rope_pos, checked_i32(staged.prompt_tokens, "rope position") +
                                             sequence.rope_delta);
             if (staged.prepare_mtp) {
