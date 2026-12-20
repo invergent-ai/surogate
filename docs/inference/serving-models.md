@@ -415,10 +415,11 @@ indexer keys are stored in the cache, as the release does. `--kv-cache-dtype fp8
 answers on long prompts but decodes about 20% slower than the BF16 cache.
 
 **On several GPUs.** The artifact does not fit one 32 GB card such as an RTX 5090. `--devices` splits
-its 40 blocks into one pipeline stage per card, balanced by the bytes each stage holds. Each stage
-keeps only its own blocks. The first stage holds the embedding. The last holds the LM head and, with
-`--spec mtp`, the MTP head and a second copy of the embedding, because the MTP head embeds the tokens
-it drafts. Without `--spec mtp`, no stage loads the MTP head (one card does not either).
+its 40 blocks into one pipeline stage per card, balanced by the weight bytes each stage holds. Each
+stage keeps only its own blocks: the first stage also holds the embedding, and the last the LM head.
+With `--spec mtp`, the last stage also holds the MTP head and a second copy of the embedding, because
+the MTP head embeds the tokens it drafts. Without `--spec mtp`, no stage loads the MTP head (one card
+does not either).
 
 ```bash
 surogate serve ~/models/nemochonk-nano.sinfer --served-model-name nemochonk-nano --port 8080 \
@@ -428,21 +429,23 @@ surogate serve ~/models/nemochonk-nano.sinfer --served-model-name nemochonk-nano
 
 Measured on RTX 5090 cards with the text-only W8 artifact (54.7 GiB):
 
-| Cards | Settings | KV pool |
+| Cards | Settings (131,072-token context) | KV pool |
 |---|---|---|
-| 4 | `--spec mtp`, 131,072 context, 8 sequences | 1,048,576 tokens, 12.6 GiB to spare per card |
-| 3 | `--spec mtp`, 131,072 context, 8 sequences | 1,048,576 tokens, 8.3 GiB to spare |
-| 2 | no MTP, 131,072 context, 4 sequences | 524,288 tokens |
-| 2 | `--spec mtp --max-num-seqs 2 --max-num-batched-tokens 512` | 215,872 tokens |
+| 4 | `--spec mtp`, 8 sequences | 1,048,576 tokens |
+| 3 | `--spec mtp`, 8 sequences | 1,048,576 tokens |
+| 2 | no MTP, 4 sequences | 524,288 tokens |
+| 2 | `--spec mtp --max-num-batched-tokens 512`, 2 sequences | 215,872 tokens |
 
-With the default batch settings, two cards cannot hold MTP: the stage with the head lacks about
-1 GiB. One user decodes at about 180 tokens/s with MTP and greedy sampling (130 to 230, by prompt),
-and at 125 tokens/s without MTP. With the card's sampling (temperature 1.0) and
-`reasoning_effort` `max`, MTP decodes at 120 to 170 tokens/s. Two, three and four cards, with and
+With MTP, two cards need `--max-num-batched-tokens 512`: at the default the stage with the head
+is a few hundred MiB short. One user decodes at about 180 tokens/s with MTP and greedy sampling
+(130 to 230, by prompt), and at 125 tokens/s without MTP. With the model card's sampling
+(temperature 1.0) and `reasoning_effort` `max`, MTP decodes at 120 to 170 tokens/s. Four users
+decode at about 400 tokens/s in total on two or three cards. Two, three and four cards, with and
 without MTP, give the same greedy tokens: on chats and on prompts of 5,000 and 14,500 tokens, where
 the sparse attention selects keys. A split of the model's first 14 blocks also matches the same
 blocks on one card, token for token. Images are served on one card only: `--vision` is refused
-with `--devices`. `--host-moe-layers` and `--gpu-layers` are refused for this model.
+with `--devices`. Host-memory offload (`--host-moe-layers`, `--gpu-layers` and the `--offload-*`
+flags) is refused for this model.
 
 ## Muse-Glimmer 1.5 in NVFP4
 

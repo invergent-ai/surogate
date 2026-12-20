@@ -102,6 +102,7 @@ BindOptions stage_bind_options(std::int32_t first, std::int32_t last, bool mtp, 
     BindOptions o;
     o.first_block = first;
     o.last_block  = std::max(first, std::min(last, depth));
+    o.stage_last  = last;
     o.head        = last == C::layers;
     o.mtp         = o.head && mtp;
     o.embedding   = first == 0 || o.mtp;
@@ -188,7 +189,8 @@ static void bind_moe(Bind& b, const std::string& n, BlockPlan& p) {
 }
 
 BindingPlan bind_artifact(artifact::Binder& binder, const BindOptions& options) {
-    if (options.first_block < 0 || options.last_block < options.first_block || options.last_block > C::layers) {
+    if (options.first_block < 0 || options.last_block < options.first_block || options.last_block > C::layers ||
+        options.stage_last < options.last_block || options.stage_last > C::layers) {
         throw std::invalid_argument("nemochonk: resident blocks outside 0.." + std::to_string(C::layers));
     }
     Bind b{binder};
@@ -255,9 +257,18 @@ BindingPlan bind_artifact(artifact::Binder& binder, const BindOptions& options) 
         if (out.draft_vocab <= 0 || out.draft_vocab > C::output_rows) {
             throw ArtifactError("nemochonk: text/draft_head without a valid geometry.draft_vocab");
         }
-        out.draft_head = b.linear("text/draft_head", out.draft_vocab, D);
-        out.draft_ids  = b.tensor("text/draft_head_token_ids", NumericFormat::I32,
-                                  {static_cast<std::uint64_t>(out.draft_vocab)});
+        // On the device only where MTP or DFlash drafts with it (every stage then: the family's proposal view is
+        // per stage); validated only otherwise.
+        const artifact::ScopedPlacement placement(keep(options.draft_head));
+        const auto head = b.linear("text/draft_head", out.draft_vocab, D);
+        const auto ids  = b.tensor("text/draft_head_token_ids", NumericFormat::I32,
+                                   {static_cast<std::uint64_t>(out.draft_vocab)});
+        if (options.draft_head) {
+            out.draft_head = head;
+            out.draft_ids  = ids;
+        } else {
+            out.draft_vocab = 0;
+        }
     }
     if (binder.has("mtp/fc")) {
         // Bound either way (every object is consumed); on the device only where the head runs under --spec mtp.
@@ -313,6 +324,7 @@ Weights load_weights(const BindingPlan& plan, const artifact::MaterializedArtifa
     constexpr int D  = C::hidden;
     w.first_block    = plan.options.first_block;
     w.last_block     = plan.options.last_block;
+    w.stage_last     = plan.options.stage_last;
     w.has_embedding  = plan.options.embedding;
     w.has_head       = plan.options.head;
     if (w.has_embedding) { w.embedding = linear(plan.embedding, C::output_rows, D); }

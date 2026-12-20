@@ -414,7 +414,7 @@ struct Dump {
 };
 
 Dump& dump_state() {
-    static Dump d;
+    thread_local Dump d; // per thread: pipeline stages may run on several
     return d;
 }
 
@@ -502,10 +502,10 @@ void Variant::run_visits(const ModelView& model, family::VisitRound& r) {
     }
     // The blocks this engine runs: its pipeline stage's [first_visit, last_visit), all of which it holds, up to the
     // served depth (load::stage_bind_options; a stage past the depth hands the residual on untouched).
-    if (r.first_visit != w.first_block || r.last_visit < w.last_block) {
+    if (r.first_visit != w.first_block || r.last_visit != w.stage_last) {
         throw std::logic_error("nemochonk: the round's blocks [" + std::to_string(r.first_visit) + ", " +
-                               std::to_string(r.last_visit) + ") are not the resident ones [" +
-                               std::to_string(w.first_block) + ", " + std::to_string(w.last_block) + ")");
+                               std::to_string(r.last_visit) + ") are not this engine's stage [" +
+                               std::to_string(w.first_block) + ", " + std::to_string(w.stage_last) + ")");
     }
     const int end = w.last_block;
     Dump& d = dump_state();

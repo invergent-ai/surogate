@@ -82,17 +82,20 @@ Package::LoadPlan Package::plan_load(artifact::Binder& binder, const EngineOptio
         throw std::invalid_argument(
             "nemochonk: images are served on one card only; drop --vision to split the model over --devices");
     }
-    if (options.host_moe_layers != 0 || options.resident_layer_limit().has_value()) {
-        throw std::invalid_argument("nemochonk: --host-moe-layers / --gpu-layers are not served; split the model "
-                                    "over several cards with --devices");
+    if (options.host_moe_layers != 0 || options.resident_layer_limit().has_value() || options.offload_vision ||
+        options.offload_embeddings || options.offload_output_head) {
+        throw std::invalid_argument("nemochonk: host-memory offload (--host-moe-layers, --gpu-layers, --offload-*) is "
+                                    "not served for this model; use more cards in --devices");
     }
     if (options.speculative.backend != SpeculativeBackend::None && options.speculative.backend != SpeculativeBackend::Mtp) {
         throw std::invalid_argument("nemochonk: only --spec mtp is served");
     }
     detail::ArtifactLoadPlan plan;
-    plan.bindings.plan     = load::bind_artifact(
-        binder, load::stage_bind_options(options.pipeline_stage_first, options.pipeline_stage_last,
-                                         options.speculative.backend == SpeculativeBackend::Mtp, served_depth()));
+    load::BindOptions bind = load::stage_bind_options(options.pipeline_stage_first, options.pipeline_stage_last,
+                                                      options.speculative.backend == SpeculativeBackend::Mtp,
+                                                      served_depth());
+    bind.draft_head        = family::startup_features(options).optimized_proposal();
+    plan.bindings.plan     = load::bind_artifact(binder, bind);
     family::bind_pixtral_vision(binder, plan.bindings.vision, detail::TextConfig::hidden, options.enable_vision);
     plan.bindings.geometry = detail::served_geometry(binder.reader());
     // The MTP head attends over its own KV plane: one layer, the trunk's MQA shape (1 KV head x 256).

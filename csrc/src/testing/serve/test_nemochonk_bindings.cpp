@@ -7,11 +7,16 @@
 // (every object consumed and placed once), put every block's objects on exactly the stage that runs it, the
 // embedding on the first stage and (under MTP) the last, and the head and MTP head on the last stage only; together
 // they hold the 1-card plan plus one more copy of the embedding. A depth-truncated plan holds no block past the depth.
+// The package's own plan (Package::plan_load) refuses --vision on a stage and every host-memory offload flag, and
+// plans a stage exactly as the bindings do.
 // No device is touched: placements are planned, never materialised.
 
+#include "api/types.h"
 #include "artifact/binder.h"
 #include "artifact/reader.h"
 #include "targets/nemochonk/impl/load/bindings.h"
+
+#include <api/targets/nemochonk/package.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -68,7 +74,8 @@ void test_rule() {
                 const load::BindOptions o = load::stage_bind_options(bounds[s], bounds[s + 1], mtp);
                 const bool last = s == stages - 1;
                 const std::string at = "stage " + range(bounds[s], bounds[s + 1]) + " mtp " + std::to_string(mtp);
-                require(o.first_block == bounds[s] && o.last_block == bounds[s + 1], at + ": its own blocks");
+                require(o.first_block == bounds[s] && o.last_block == bounds[s + 1] && o.stage_last == bounds[s + 1],
+                        at + ": its own blocks");
                 require(o.head == last && o.mtp == (last && mtp), at + ": head / MTP head on the last stage only");
                 require(o.embedding == (s == 0 || (last && mtp)), at + ": embedding on the first (and the MTP) stage");
                 for (int b = o.first_block; b < o.last_block; ++b) {
@@ -83,7 +90,8 @@ void test_rule() {
     require(load::stage_bind_options(0, 0, false, 12).last_block == 12, "depth 12, one card");
     require(load::stage_bind_options(0, 8, true, 12).last_block == 8, "depth 12, stage [0, 8)");
     const load::BindOptions tail = load::stage_bind_options(8, 40, true, 12);
-    require(tail.first_block == 8 && tail.last_block == 12 && tail.head && tail.mtp, "depth 12, stage [8, 40)");
+    require(tail.first_block == 8 && tail.last_block == 12 && tail.stage_last == 40 && tail.head && tail.mtp,
+            "depth 12, stage [8, 40)");
     const load::BindOptions past = load::stage_bind_options(20, 40, false, 12);
     require(past.first_block == 20 && past.last_block == 20 && past.head, "depth 12, a stage past the depth");
     // Refusals.
@@ -208,6 +216,46 @@ void test_artifact(const Reader& reader) {
     std::printf("depth 12: %.2f GiB on one card\n", static_cast<double>(shallow.bytes) / (1024.0 * 1024.0 * 1024.0));
 }
 
+void test_package(const Reader& reader) {
+    using Package = sinfer::targets::nemochonk::Package;
+    const auto profile = Package::resolve_weights(reader.identity());
+    const auto stage   = [](int first, int last) {
+        sinfer::EngineOptions o;
+        o.pipeline_stage_first = first;
+        o.pipeline_stage_last  = last;
+        o.speculative.backend  = sinfer::SpeculativeBackend::Mtp;
+        return o;
+    };
+    const auto plan_bytes = [&](const sinfer::EngineOptions& o) {
+        Binder binder(reader);
+        return Package::plan_load(binder, o, profile).materialization().device_capacity_bytes;
+    };
+    const auto refused = [&](sinfer::EngineOptions o, const std::string& what) {
+        require_throws([&] { (void)plan_bytes(o); }, what);
+    };
+    const auto with = [&](int first, int last, auto&& change) {
+        sinfer::EngineOptions o = stage(first, last);
+        change(o);
+        return o;
+    };
+    refused(with(0, 20, [](auto& o) { o.enable_vision = true; }), "--vision on a pipeline stage");
+    refused(with(20, 40, [](auto& o) { o.host_moe_layers = 1; }), "--host-moe-layers");
+    refused(with(0, 0, [](auto& o) { o.host_moe_layers = sinfer::EngineOptions::kHostMoeLayersAuto; }),
+            "--host-moe-layers auto");
+    refused(with(0, 0, [](auto& o) { o.gpu_layers = 10; }), "--gpu-layers");
+    refused(with(0, 0, [](auto& o) { o.offload_embeddings = true; }), "--offload-embeddings");
+    refused(with(0, 0, [](auto& o) { o.offload_output_head = true; }), "--offload-output-head");
+    refused(with(0, 0, [](auto& o) { o.offload_vision = true; }), "--offload-vision");
+    // A stage the package plans holds what the bindings place for it (plus the objects' alignment).
+    for (const auto& [first, last] : {std::pair{0, 20}, std::pair{20, 40}, std::pair{13, 27}}) {
+        const std::uint64_t planned = plan_bytes(stage(first, last));
+        const std::uint64_t placed  = place(reader, load::stage_bind_options(first, last, true)).bytes;
+        require(planned >= placed && planned - placed < (16ULL << 20),
+                "package plan of " + range(first, last) + " = the bindings' placement");
+    }
+    std::cout << "package: refusals and stage plans pass\n";
+}
+
 } // namespace
 
 int main() {
@@ -220,6 +268,7 @@ int main() {
         }
         const Reader reader(path);
         test_artifact(reader);
+        test_package(reader);
         std::cout << "PASS\n";
         return 0;
     } catch (const std::exception& error) {

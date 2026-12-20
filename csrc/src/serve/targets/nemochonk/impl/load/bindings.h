@@ -41,9 +41,11 @@ struct ExpertBankPlan {
 struct BindOptions {
     std::int32_t first_block = 0;                   ///< resident blocks [first_block, last_block)
     std::int32_t last_block  = detail::TextConfig::layers;
-    bool embedding = true; ///< text/embedding
-    bool head      = true; ///< text/output_head, text/final_norm, text/readout
-    bool mtp       = true; ///< mtp/* (when the artifact carries the head)
+    std::int32_t stage_last  = detail::TextConfig::layers; ///< the stage's own end (last_block stops at the depth)
+    bool embedding  = true; ///< text/embedding
+    bool head       = true; ///< text/output_head, text/final_norm, text/readout
+    bool mtp        = true; ///< mtp/* (when the artifact carries the head)
+    bool draft_head = true; ///< text/draft_head + its token ids (when the artifact carries them)
 };
 
 /// The placement of the engine that runs blocks [first, last) of the 40 (0 / 0: the whole model, one card).
@@ -152,6 +154,8 @@ struct Weights {
     /// The resident blocks [first_block, last_block); empty when a stage lies past the served depth.
     std::int32_t first_block = 0;
     std::int32_t last_block  = 0;
+    std::int32_t stage_last  = 0; ///< the stage's end: the round's last visit
+
     bool has_embedding = false;
     bool has_head      = false;
     Weight embedding, output_head; ///< empty unless has_embedding / has_head
