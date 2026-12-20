@@ -1752,7 +1752,6 @@ void ProgramImplCore::evict_archived_prefixes() noexcept {
         } catch (...) {}
     }
     archived_prefixes.clear();
-    prune_gpu_prefixes();
     drop_shared_prefixes();
 }
 

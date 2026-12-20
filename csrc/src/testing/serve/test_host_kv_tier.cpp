@@ -176,6 +176,8 @@ void exercise(Instance& instance, bool tier, bool mtp) {
         require(program.host_kv_stats().entries == 1, "a displaced conversation must be archived");
         program.evict_retained_lane(0);
         require(program.host_kv_stats().entries == 1, "evicting a retained lane must not wipe the archive");
+        program.drop_shared_prefixes();
+        require(program.host_kv_stats().entries == 1, "dropping shared prefixes must not wipe the archive");
         const Turn archived = run_turn(1, second, true);
         require(archived.reused >= first.size(), "the archived conversation must still serve its next turn");
         require(identical(archived, gpu), "an archive restore must reproduce the GPU hit");
@@ -240,6 +242,9 @@ void exercise(Instance& instance, bool tier, bool mtp) {
                      return 0.0;
                  }()
               << " ms\n";
+    // Dropping GPU shared prefixes under KV pressure must keep host snapshots intact.
+    program.drop_shared_prefixes();
+    require(program.host_kv_stats().entries == 1, "dropping shared prefixes must not wipe host snapshots");
     // Adapter updates and idle shrink invalidate the tier.
     program.evict_archived_prefixes();
     require(program.host_kv_stats().entries == 0, "invalidation must empty the host index");
