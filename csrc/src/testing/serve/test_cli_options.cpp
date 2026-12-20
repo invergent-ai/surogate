@@ -153,6 +153,13 @@ int main() {
             "--host-expert-bank", "auto", "--model", "other=m.sinfer,spec=mtp,draft-tokens=2"});
         require(s.host_expert_bank == EngineOptions::HostExpertBank::Auto &&
                     s.extra_models.front().speculative.draft_tokens == 2, "server override lost");
+        // --greedy is argmax for the answer of a reply-phase sampler too, as on the server (translate.cpp).
+        const auto greedy = parse(gen, {"generate", "model.sinfer", "--prompt", "x", "--greedy",
+                                        "--reply-temperature", "0.7", "--reply-top-k", "20"});
+        require(greedy.sampling.temperature == 0.0F && greedy.sampling.reply_temperature == 0.0F &&
+                    greedy.sampling.reply_top_k == 20, "--greedy left the reply temperature");
+        require(!parse(gen, {"generate", "model.sinfer", "--prompt", "x", "--greedy"}).sampling.has_reply(),
+                "--greedy armed a reply-phase sampler");
         require(parse(embed, {"embed", "--help"}).help_requested, "embedding help loads a model");
         const auto e = parse(embed, {"embed", "--host", "localhost", "--device", "cpu",
                                      "model.sinfer", "--port", "9000"});

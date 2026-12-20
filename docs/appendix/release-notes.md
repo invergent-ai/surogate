@@ -6,6 +6,14 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 20, 2026: Reply sampling flags in `surogate serve`
+
+### Serving
+
+- **`surogate serve` passes the reply-phase sampling flags through.** `--reply-temperature`, `--reply-top-p`, `--reply-top-k` and `--reply-min-p` were refused as unknown options by `surogate serve` and `surogate serve --generate`, although the engine takes them; only the engine binary started directly accepted them. `--decision-adapter` is passed through as well. The flags and the request fields `reply_temperature` and the like are now documented. See [Sampling defaults](../inference/cli.md#sampling-defaults)
+- **`--greedy` in `--generate` covers the reply temperature.** With a reply-phase sampler, `surogate serve --generate --greedy` drew the answer at the reply temperature; it is now argmax, as on the server
+- **`--decision-adapter` in the server's help**
+
 ## December 20, 2026: NemoChonk-Nano on several GPUs
 
 ### NemoChonk-Nano

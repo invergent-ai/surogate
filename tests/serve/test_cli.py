@@ -301,6 +301,17 @@ def test_invalid_decision_temperature_fails_before_model_load(value):
     assert "invalid decision-temperature" in result.stderr
 
 
+def test_reply_phase_sampling_options_reach_the_server():
+    """The reply-phase sampler's defaults pass through, as a model card's serve command gives them."""
+    args = ["model.sinfer", "--spec", "mtp", "--reply-temperature", "0.7", "--reply-top-p", "0.9", "--reply-top-k", "20",
+            "--reply-min-p", "0", "--enable-auto-tool-choice"]
+    mode, model, native, reuse, frontend = serve._parse_invocation(args)
+    assert (mode, model) == ("server", "model.sinfer")
+    assert native == args[1:]
+    generate = ["--generate", "model.sinfer", "--prompt", "hi", "--reply-temperature", "0.7"]
+    assert serve._parse_invocation(generate)[2] == generate[2:]
+
+
 def test_turn_detection_options_reach_the_server(monkeypatch):
     """--turns prepares the checkpoint and passes the turn policy and limits through as typed."""
     args = ["--turns", "fishaudio/realtime1-mini-atd", "--device", "7", "--eager-theta", "0.8", "--end-rule", "eager",

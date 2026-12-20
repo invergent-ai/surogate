@@ -614,6 +614,39 @@ whole vocabulary available. `min_p` removes tokens with low probability relative
 likely token, and `top_p` keeps the smallest remaining prefix reaching the requested probability
 mass. These filters also apply during speculative decoding.
 
+`--reply-temperature`, `--reply-top-p`, `--reply-top-k` and `--reply-min-p` set server defaults for the request fields
+`reply_temperature`, `reply_top_p`, `reply_top_k` and `reply_min_p`. With any of them, the model's answer is drawn with
+these values and its thought with the ordinary ones, where the engine can tell the two apart (see below). A reply field
+left unset takes the request's own value of that field. Without any of them, in the request or on the server, every
+token is drawn with the ordinary values. For example, `--reply-temperature 0.7` keeps the thought at the request's
+temperature and samples the answer at 0.7. `--greedy` sets the reply temperature to zero as well. `--generate` takes
+the same four flags.
+
+Where the reply values start depends on the model's reasoning tokens and on the prompt. The first case that fits
+applies:
+
+- **Structured output and the thinking guard's continuation.** A JSON schema that applies from the first token, and
+  the answer the thinking guard resumes after a closed thought, are answer throughout: every token is drawn with the
+  reply values, on every model.
+- **A prompt that ends inside a thought**, such as a chat prompt whose template opens the thought. The ordinary
+  values apply until the token that closes the thought, and the reply values after it. A model without a single
+  closing token doesn't use the reply values, and the server prints a warning once.
+- **A model that writes its own opening marker** (Inkling-2, Mistral). The ordinary values apply until its first
+  content token shows what it writes. An opening marker starts a thought, which switches at its closing token. Any
+  other first token starts the answer, and the reply values apply after it. A model whose opening or closing marker
+  isn't a single token (Gemma 4, Muse-Glimmer) doesn't use the reply values, and the server prints a warning once.
+- **A prompt that the chat path didn't render** (`/v1/completions`, token ids), for a model whose prompts open its
+  thoughts, with single-token opening and closing markers. Such a prompt may have opened a thought, so the ordinary
+  values apply until a closing token appears. When the prompt's last reasoning marker is a closing token, the output
+  is answer and drawn with the reply values throughout. Without a single opening token, a closed prompt isn't
+  recognized and the ordinary values apply until the next closing token; without a single closing token, the whole
+  output is drawn with the reply values, a thought the prompt opened included.
+- **Any other output**, such as a chat prompt with thinking off or a model without reasoning tokens, is answer from its
+  first token and drawn with the reply values throughout. If the model writes a thought there anyway, that thought is
+  drawn with the reply values too.
+
+A request with `parallel_decoding` (see [Parallel constrained decoding](api.md#parallel-constrained-decoding)) doesn't use the reply values.
+
 ### Thinking
 
 Without a flag, each model thinks or not as its chat template does by default (Qwen and
