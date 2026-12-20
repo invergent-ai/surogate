@@ -4,10 +4,14 @@
 #include "family/impl/kv_tier/host_pool.h"
 #include "family/impl/kv_tier/keys.h"
 
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <iostream>
+#include <latch>
 #include <numeric>
+#include <set>
+#include <thread>
 #include <vector>
 
 using sinfer::family::detail::CBackend;
@@ -118,6 +122,47 @@ void pool() {
     // Dropping an owner's entries returns their blocks.
     pool->drop_owner(b);
     assert(pool->entries() == 0 && pool->used_bytes() == 0);
+
+    // Partial-eviction guard: if leased + unleased entries sharing a chunk cannot free enough
+    // blocks, acquire() fails without evicting the unleased entry.
+    {
+        auto p  = HostKvPool::create_unpinned(1024, 4);
+        auto oa = p->add_owner();
+        auto ob = p->add_owner();
+        auto s  = p->acquire(chunk(10, 1024), oa);
+        auto ao = p->acquire(chunk(11, 1024), oa);
+        assert(s && s->created && ao && ao->created);
+        const auto pea = p->add_entry(oa, {s->object, ao->object});
+        p->mark_ready(std::vector<HostKvPool::ObjectId>{s->object, ao->object});
+
+        auto s_dup = p->acquire(chunk(10, 1024), ob);
+        auto bo    = p->acquire(chunk(12, 1024), ob);
+        assert(s_dup && !s_dup->created && s_dup->object == s->object && bo && bo->created);
+        const auto peb = p->add_entry(ob, {s_dup->object, bo->object});
+        p->mark_ready(std::vector<HostKvPool::ObjectId>{bo->object});
+        assert(p->used_bytes() == 3 * 1024);
+
+        const std::uint64_t evictions_before = p->evictions();
+        const std::size_t used_before        = p->used_bytes();
+        {
+            // While pea is leased, only bo (1 block) is reclaimable (+ 1 free = 2 < 3 needed).
+            auto lease = p->lease(pea, oa);
+            assert(lease);
+            assert(!p->acquire(chunk(13, 3 * 1024), ob));
+            assert(p->alive(pea) && p->alive(peb));
+            assert(p->evictions() == evictions_before);
+            assert(p->take_dropped(ob).empty());
+            assert(p->used_bytes() == used_before);
+        }
+        // Once pea is unleased, evicting both pea and peb frees their own blocks plus the shared
+        // chunk (3 reclaimable + 1 free = 4), so a 4-block acquire() succeeds.
+        auto full = p->acquire(chunk(14, 4 * 1024), ob);
+        assert(full && full->created);
+        assert(!p->alive(pea) && !p->alive(peb));
+        assert(p->used_bytes() == 4 * 1024);
+        p->release_objects(std::vector<HostKvPool::Placement>{*full});
+        assert(p->used_bytes() == 0);
+    }
     std::cout << "pool: OK\n";
 }
 
@@ -148,6 +193,79 @@ void backend() {
     assert(present == 0 && removed == 1);
     const auto missing = backend.get(std::span<const kvtier::ObjectRef>(&ref, 1), std::span<const kvtier::Span>(&target, 1));
     assert(backend.poll(missing) == SINFER_KVTIER_FAILED);
+
+    // Concurrent put() with identical and overlapping keys + concurrent get(): tickets must be
+    // non-zero and distinct, and erasing all keys must leave zero entries and zero bytes used.
+    {
+        constexpr int kThreads = 4;
+        constexpr int kIters   = 16;
+        auto cpool  = HostKvPool::create_unpinned(64, 64);
+        auto ctable = sinfer::family::detail::host_pool_c_table(cpool.get());
+        CBackend cbackend(&ctable);
+
+        std::vector<kvtier::ObjectRef> refs;
+        std::vector<std::vector<std::uint8_t>> payloads;
+        for (std::uint8_t tag = 20; tag < 25; ++tag) {
+            std::vector<std::uint8_t> buf(64, tag);
+            refs.push_back(chunk(tag, buf.size()));
+            payloads.push_back(std::move(buf));
+        }
+
+        std::vector<std::vector<kvtier::Ticket>> put_tickets(kThreads);
+        std::vector<std::vector<kvtier::Ticket>> get_tickets(kThreads);
+        std::latch start(kThreads);
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                start.arrive_and_wait();
+                for (int iter = 0; iter < kIters; ++iter) {
+                    const std::array<std::size_t, 3> indices{0, static_cast<std::size_t>(1 + t),
+                                                             static_cast<std::size_t>(1 + ((t + 1) % kThreads))};
+                    for (const std::size_t idx : indices) {
+                        const kvtier::Span span{payloads[idx].data(), payloads[idx].size()};
+                        const auto ticket = cbackend.put(std::span<const kvtier::ObjectRef>(&refs[idx], 1),
+                                                         std::span<const kvtier::Span>(&span, 1));
+                        assert(ticket != 0 && cbackend.poll(ticket) == SINFER_KVTIER_DONE);
+                        put_tickets[t].push_back(ticket);
+
+                        std::vector<std::uint8_t> recv(64, 0);
+                        const kvtier::Span out_span{recv.data(), recv.size()};
+                        const auto gticket = cbackend.get(std::span<const kvtier::ObjectRef>(&refs[idx], 1),
+                                                          std::span<const kvtier::Span>(&out_span, 1));
+                        if (cbackend.poll(gticket) == SINFER_KVTIER_DONE) {
+                            assert(gticket != 0 && recv == payloads[idx]);
+                            get_tickets[t].push_back(gticket);
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) { th.join(); }
+
+        std::set<kvtier::Ticket> seen;
+        std::size_t total_puts = 0;
+        for (const auto& vec : put_tickets) {
+            for (const auto ticket : vec) {
+                assert(ticket != 0);
+                assert(seen.insert(ticket).second);
+                ++total_puts;
+            }
+        }
+        for (const auto& vec : get_tickets) {
+            for (const auto ticket : vec) {
+                assert(ticket != 0);
+                assert(seen.insert(ticket).second);
+            }
+        }
+        assert(total_puts == static_cast<std::size_t>(kThreads * kIters * 3));
+
+        std::vector<kvtier::Key> all_keys;
+        for (const auto& r : refs) { all_keys.push_back(r.key); }
+        cbackend.erase(all_keys);
+        assert(cpool->entries() == 0);
+        assert(cpool->used_bytes() == 0);
+    }
     std::cout << "C back end: OK\n";
 }
 
