@@ -107,6 +107,7 @@ _COMMON_VALUES = frozenset("""
     --host-expert-bank --cpu-moe-share --cpu-moe-prefill-share --cpu-moe-min-tokens
     --devices --kv-capacity --spec --draft-tokens --spec-max-lanes
     --temperature --top-p --top-k --min-p --presence-penalty --frequency-penalty --seed
+    --reply-temperature --reply-top-p --reply-top-k --reply-min-p
 """.split())
 _COMMON_SWITCHES = frozenset("""
     --vision --lm-head-draft --full-head-draft --no-thinking --greedy --spec-adaptive
@@ -124,7 +125,7 @@ _VALUE_OPTIONS = {
         --media-preprocess-threads --request-log-jsonl --kv-cache-dtype --kv-cache-dtype-skip-layers
         --default-max-tokens --reasoning-parser --tool-call-parser --chat-template --rope-scaling
         --model-priority --model --lora-modules --max-loras --max-lora-rank --max-expert-lora-rank
-        --decision-temperature --decision-attempts --gpu-memory-limit-mib --openrouter-models-file
+        --decision-temperature --decision-attempts --decision-adapter --gpu-memory-limit-mib --openrouter-models-file
         --kv-admission --kv-admission-headroom --kv-admission-watermark --lora-swap --moe-route
         --overlong-max-tokens --prefix-cache-host-gb --thinking-answer-reserve --thinking-guard-transition
         --system-prompt-append --reasoning-effort

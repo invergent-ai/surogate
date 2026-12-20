@@ -609,6 +609,14 @@ set server defaults. `--seed` sets the random seed, which can also be overridden
 `--greedy` always forces temperature zero, including when a request asks for another value.
 Requests also accept `repetition_penalty`.
 
+`--reply-temperature`, `--reply-top-p`, `--reply-top-k` and `--reply-min-p` set server defaults for the request fields
+`reply_temperature`, `reply_top_p`, `reply_top_k` and `reply_min_p`. With any of them, the answer after the model's
+thought closes is drawn with these values, and the thought with the ordinary ones. A reply field left unset takes the
+request's own value of that field. An output that opens without a thought is drawn with the reply values throughout.
+Without any of them, in the request or on the server, every token is drawn with the ordinary values. For example,
+`--reply-temperature 0.7` keeps the thought at the request's temperature and samples the answer at 0.7. `--generate`
+takes the same four flags.
+
 Sampling honors the requested `top_k` without a fixed candidate cap; `top_k: 0` leaves the
 whole vocabulary available. `min_p` removes tokens with low probability relative to the most
 likely token, and `top_p` keeps the smallest remaining prefix reaching the requested probability
