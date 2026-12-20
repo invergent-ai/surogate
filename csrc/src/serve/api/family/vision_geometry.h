@@ -13,6 +13,9 @@ namespace sinfer::family {
 /// Tower dimensions and execution settings resolved from the checkpoint.
 struct VisionGeometry {
     std::int32_t muse_glimmer = 0;
+    /// Muse-Glimmer 1.5 (`video_compression_ratio` 4): a video frame group's patch features are averaged over
+    /// `video_pool` x `video_pool` blocks after the tower's final norm and before the merge. 0 or 1 pools nothing.
+    std::int32_t video_pool = 0;
     /// Inkling-2's PE-style tower: a CLS token per image, LayerScale residuals, interleaved 2D RoPE and a 2 x 2
     /// merge projector without bias or norm (family/inkling_vision.cpp).
     std::int32_t inkling = 0;
@@ -66,7 +69,7 @@ struct VisionGeometry {
         VisionGeometry g;
         g.override_from(values);
 #define SINFER_GEOMETRY_INT(name) \
-        if (std::string_view(#name) != "muse_glimmer" && std::string_view(#name) != "inkling" && std::string_view(#name) != "pixtral" && std::string_view(#name) != "gemma_pad_token" && std::string_view(#name) != "gemma_version" && std::string_view(#name) != "encoder_free" && \
+        if (std::string_view(#name) != "muse_glimmer" && std::string_view(#name) != "video_pool" && std::string_view(#name) != "inkling" && std::string_view(#name) != "pixtral" && std::string_view(#name) != "gemma_pad_token" && std::string_view(#name) != "gemma_version" && std::string_view(#name) != "encoder_free" && \
             std::string_view(#name) != "clipped_linears" && std::string_view(#name) != "standardize" && \
             std::string_view(#name) != "attention_mode" && std::string_view(#name) != "max_image_tokens" && \
             !(g.encoder_free && std::string_view(#name) == "layers") && \
@@ -84,6 +87,9 @@ struct VisionGeometry {
             g.encoder_free || g.deepstack_layers || g.merge != 2 || g.projector_hidden <= 0 ||
             g.max_image_tokens <= 0 || g.rotary_dim != g.head_dim())) {
             throw std::invalid_argument("invalid Muse-Glimmer vision geometry");
+        }
+        if (g.video_pool && (!g.muse_glimmer || g.video_pool > 2)) {
+            throw std::invalid_argument("video_pool is a Muse-Glimmer vision setting (1 or 2)");
         }
         if (g.inkling && (g.inkling != 1 || g.muse_glimmer || g.gemma_version || g.siglip2 || g.encoder_free ||
             g.deepstack_layers || g.attention_mode || g.merge != 2 || g.projector_hidden <= 0 ||

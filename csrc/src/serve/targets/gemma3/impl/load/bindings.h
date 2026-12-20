@@ -157,6 +157,13 @@ struct DensePostMixerPayload {
     Weight down;
     Tensor post_feedforward_norm;
     float rms_epsilon = 0.0F;
+    /// The pre-feed-forward norm (the family's post-attention slot holds the same tensor) and its
+    /// epsilon, for a Variant whose `post_mixer_norm` leaf normalises itself (Muse-Glimmer 1.5).
+    Tensor pre_feedforward_norm;
+    float input_epsilon = 0.0F;
+    /// `geometry.norm_unit_offset`: the sandwich norms apply `1 + w` (Muse-Glimmer 1.5's safetensors
+    /// release) rather than the stored `w`. Read only by leaves that declare their own norms.
+    bool unit_offset = false;
 };
 
 struct AttentionProjectionPayload {
@@ -169,6 +176,12 @@ struct AttentionProjectionPayload {
     /// the attention side; see `Variant::attention_output_projection`.
     Tensor post_attention_norm;
     float rms_epsilon = 0.0F;
+    /// The layer's input norm and its epsilon, for a Variant whose `attention_norm` leaf normalises
+    /// itself (Muse-Glimmer 1.5); the family's own slot holds the same tensor.
+    Tensor input_norm;
+    float input_epsilon = 0.0F;
+    /// See `DensePostMixerPayload::unit_offset`.
+    bool unit_offset = false;
 };
 
 /// The linear-mixer payload the shared ModelView still names. This target has no

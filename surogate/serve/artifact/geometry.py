@@ -66,6 +66,7 @@ TEXT_INT_FIELDS = (
     "ple_eos_token",
     "ple_image_token",
     "kv_fp4_round_trip",
+    "norm_unit_offset",
 )
 
 TEXT_FLOAT_FIELDS = (
@@ -88,6 +89,7 @@ TEXT_FLOAT_FIELDS = (
 
 VISION_INT_FIELDS = (
     "muse_glimmer",
+    "video_pool",
     "inkling",
     "pixtral",
     "gemma_version", "gemma_pad_token", "encoder_free", "clipped_linears", "standardize", "attention_mode", "max_image_tokens",

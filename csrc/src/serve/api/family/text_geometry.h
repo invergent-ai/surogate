@@ -115,6 +115,10 @@ struct TextGeometry {
     /// 1 when the checkpoint's attention reads its K and V after an FP4 round trip (one E4M3
     /// scale per 16 values, after the key norm and RoPE; ops/kv_fp4_round_trip.h).
     std::int32_t kv_fp4_round_trip = 0;
+    /// 1 when the per-layer sandwich norms are stored zero-centred and applied as `1 + w` in
+    /// FP32 (Muse-Glimmer 1.5 from its safetensors release); the final norm stays `w`. 0 keeps a
+    /// target's own convention, which is how every artifact written before the field binds.
+    std::int32_t norm_unit_offset = 0;
     float hc_epsilon                  = 0.0F;
     /// Positive magnitude of a KDA gate's negative lower bound.
     float kda_gate_bound              = 0.0F;
@@ -351,6 +355,9 @@ struct TextGeometry {
         }
         if (g.kv_fp4_round_trip != 0 && g.kv_fp4_round_trip != 1) {
             throw std::invalid_argument("kv_fp4_round_trip must be 0 or 1");
+        }
+        if (g.norm_unit_offset != 0 && g.norm_unit_offset != 1) {
+            throw std::invalid_argument("norm_unit_offset must be 0 or 1");
         }
         if (g.sliding_rotary_dim > g.head_dim || g.sliding_rotary_dim % 2 ||
             (g.sliding_rotary_dim > 0 && (g.sliding_window <= 0 || g.sliding_rope_theta <= 0))) {

@@ -4,6 +4,7 @@
 
 #include "artifact/linear_storage.h"
 #include "artifact/typed_binding.h"
+#include "family/impl/load/routed_nvfp4.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -63,7 +64,11 @@ WeightPlan bind_weight(artifact::Binder& binder, std::string_view name, NumericF
 /// always did.
 Weight materialized_weight(const artifact::MaterializedArtifact& materialized,
                            const WeightPlan& plan, std::int32_t rows, std::int32_t columns) {
-    return artifact::materialized_linear(materialized, plan.linear, rows, columns);
+    Weight weight = artifact::materialized_linear(materialized, plan.linear, rows, columns);
+    // A weight-only NVFP4 matrix (Muse-Glimmer 1.5's attention projections and head) is served from
+    // Marlin tiles, rewritten in place once here; every other format is left as bound.
+    family::adopt_weight_only_nvfp4(weight, nullptr);
+    return weight;
 }
 
 Tensor materialized_norm(const artifact::MaterializedArtifact& materialized,
@@ -87,6 +92,8 @@ DensePostMixerPayload load_mlp(const MlpPlan& plan,
     out.rms_epsilon = g.post_norm_epsilon > 0 ? g.post_norm_epsilon : g.rms_epsilon;
     out.post_feedforward_norm =
         materialized_norm(materialized, plan.post_feedforward_norm, g.hidden);
+    out.input_epsilon = g.rms_epsilon;
+    out.unit_offset   = g.norm_unit_offset != 0;
     return out;
 }
 
@@ -279,6 +286,10 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         target.post_attention_norm = materialized_norm(backing, source.pre_feedforward_norm,
                                                        g.hidden);
         target.post_mixer          = load_mlp(source.mlp, backing, g);
+        target.post_mixer.pre_feedforward_norm = target.post_attention_norm;
+        target.projection.input_norm           = target.input_norm;
+        target.projection.input_epsilon        = g.rms_epsilon;
+        target.projection.unit_offset          = g.norm_unit_offset != 0;
     }
     static_assert(kGdnLayers == 0, "a Gemma 3 layer is never a linear mixer");
 

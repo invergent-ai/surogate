@@ -1,6 +1,7 @@
 #include "family/impl/frontend/processor.h"
 #include "family/impl/frontend/media_cache.h"
 #include "family/impl/frontend/digest.h"
+#include "family/impl/frontend/inkling_vision.h"
 #include "media/decode/decode.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -43,9 +44,9 @@ std::string role_name(ChatRole role) {
     throw std::invalid_argument("unknown chat role");
 }
 
-std::pair<int, int> image_size(const Image& image, const GemmaProcessorOptions& g, int tokens) {
+std::pair<int, int> image_size(const Image& image, const GemmaProcessorOptions& g, int tokens, int pool = 1) {
     if (g.muse_glimmer) {
-        const int side = g.patch * g.merge;
+        const int side = g.patch * g.merge * pool;
         double nh = double(image.height) / side, nw = double(image.width) / side;
         const double ratio = double(image.height) / image.width;
         if (nh * nw > tokens) { nh = std::sqrt(tokens * ratio); nw = nh / ratio; }
@@ -108,6 +109,44 @@ std::vector<Image> crops(const Image& image, const GemmaProcessorOptions& g) {
     }
     return result;
 }
+/// Muse-Glimmer: each media part's one placeholder in the rendered chat, in order, becomes its expansion (the
+/// image's or frame pair's tokens), the prefix cache's rewrite checkpoint kept on the same text -- processor.cpp's
+/// `expand_placeholders` over Muse's tokens. The template escapes special-token text in content (1.5) or would
+/// let it through as text (1.0); either way a placeholder left over binds no media and is refused.
+RenderedChat expand_muse_media(RenderedChat rendered,
+                               const std::vector<std::pair<std::string, std::string>>& expansions,
+                               std::string_view image_token, std::string_view video_token) {
+    std::size_t search = 0;
+    for (const auto& [needle, replacement] : expansions) {
+        const std::size_t position = rendered.text.find(needle, search);
+        const std::string_view other = needle == image_token ? video_token : image_token;
+        const std::size_t other_position = rendered.text.find(other, search);
+        if (position == std::string::npos || (other_position != std::string::npos && other_position < position)) {
+            throw std::invalid_argument("chat media order does not match rendered placeholders");
+        }
+        if (rendered.rewrite_checkpoint) {
+            const std::size_t boundary = rendered.rewrite_checkpoint->offset;
+            const std::size_t end      = position + needle.size();
+            if (position < boundary && boundary < end) {
+                if (rendered.rewrite_checkpoint->require_exact_tokens) {
+                    throw std::logic_error("rewrite checkpoint intersects a media placeholder");
+                }
+                rendered.rewrite_checkpoint->offset = position;
+            }
+            if (end <= boundary) {
+                rendered.rewrite_checkpoint->offset = boundary - needle.size() + replacement.size();
+            }
+        }
+        rendered.text.replace(position, needle.size(), replacement);
+        search = position + replacement.size();
+    }
+    if (rendered.text.find(image_token, search) != std::string::npos ||
+        rendered.text.find(video_token, search) != std::string::npos) {
+        throw std::invalid_argument("rendered chat has unbound vision placeholders");
+    }
+    return rendered;
+}
+
 } // namespace
 
 ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptions& options,
@@ -121,8 +160,13 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
     auto& stats = out.stats;
     MediaCacheRequestStats cache_stats;
     auto structured = nlohmann::ordered_json::array();
+    // Muse-Glimmer: the template is handed each media part as a part and writes its one placeholder, which
+    // `expand_muse_media` replaces after rendering, as the release's processors do. 1.5's template escapes
+    // special-token text in content, so tokens spliced into it would not survive the render.
+    std::vector<std::pair<std::string, std::string>> muse_expansions;
     for (auto& message : messages) {
         std::string content;
+        auto parts = nlohmann::ordered_json::array();
         for (auto& part : message.parts) {
             check_preparation_control(control);
             if (part.kind == ChatPartKind::Text) {
@@ -130,6 +174,7 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
                 continue;
             }
             const bool video = part.kind == ChatPartKind::Video;
+            const std::size_t media_begin = content.size();
             if (part.media.bytes.size() > options.max_encoded_media_bytes - stats.media_bytes) {
                 throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
                                      "request media bytes exceed processor budget");
@@ -154,6 +199,11 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
                                                 options.video_min_frames, options.video_max_frames, g.muse_glimmer);
                 for (int i : decoded.indices) { times.push_back(i / decoded.fps); }
                 frames = std::move(decoded.frames);
+            } else if (g.muse_glimmer) {
+                // As vLLM's server loads a chat image before Muse's processor sees it: Pillow's pixels, EXIF
+                // orientation applied, transparency pasted onto white (multimodal/image.py rgba_to_rgb).
+                auto decoded = inkling::decode_image(part.media.bytes, policy, inkling::DecodePath::Served);
+                frames.push_back(Image{decoded.width, decoded.height, std::move(decoded.rgb)});
             } else {
                 frames.push_back(media::decode::decode_image(part.media.bytes, policy));
             }
@@ -173,9 +223,10 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
                 const bool video_marker = video && (g.version == 4 || g.muse_glimmer);
                 const int budget        = video_marker ? g.video_tokens : g.image_tokens;
                 const auto append       = [&](const Image& source, std::size_t crop) {
-                    const auto [height, width] = image_size(source, g, budget);
+                    const int pool = video && g.muse_glimmer ? g.video_pool : 1;
+                    const auto [height, width] = image_size(source, g, budget, pool);
                     const auto patches = std::uint64_t(height / g.patch) * (width / g.patch);
-                    const auto tokens  = patches / (g.merge * g.merge);
+                    const auto tokens  = patches / (g.merge * g.merge * pool * pool);
                     if (!patches || tokens > std::uint64_t(budget) ||
                         std::uint64_t(height) * width > options.max_decoded_pixels ||
                         (g.version == 4 && (height / g.patch > g.position_embeddings ||
@@ -274,8 +325,16 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
             }
             if (video && g.muse_glimmer) { content += "<|vid_end|>"; }
             std::vector<std::uint8_t>().swap(part.media.bytes);
+            if (g.muse_glimmer) {
+                if (media_begin) { parts.push_back({{"type", "text"}, {"text", content.substr(0, media_begin)}}); }
+                parts.push_back({{"type", video ? "video" : "image"}});
+                muse_expansions.emplace_back(video ? g.video_token : g.image_token, content.substr(media_begin));
+                content.clear();
+            }
         }
-        nlohmann::ordered_json item{{"role", role_name(message.role)}, {"content", content}};
+        if (!parts.empty() && !content.empty()) { parts.push_back({{"type", "text"}, {"text", content}}); }
+        nlohmann::ordered_json item{{"role", role_name(message.role)}};
+        if (parts.empty()) { item["content"] = content; } else { item["content"] = std::move(parts); }
         if (!message.reasoning_content.empty()) {
             item["reasoning_content"] = message.reasoning_content;
         }
@@ -296,13 +355,17 @@ ProcessedInput process_gemma_vl(const Tokenizer& tokenizer, const ProcessorOptio
     RenderedChat rendered{tokenizer.render_chat_template_json(
         structured.dump(), render_options.tool_jsons, render_options.add_generation_prompt,
         render_options.template_variables)};
+    if (g.muse_glimmer) {
+        rendered = expand_muse_media(std::move(rendered), muse_expansions, g.image_token, g.video_token);
+    }
     out.input_ids = encode_rendered_chat(tokenizer, rendered, control.prefix_cache_scope).input_ids;
     out.token_types.resize(out.input_ids.size(), 0);
     std::size_t cursor = 0;
     for (auto& item : out.vision_items) {
         const int id = item.modality == Modality::Video ? g.video_token_id : options.image_token_id;
         while (cursor < out.input_ids.size() && out.input_ids[cursor] != id) { ++cursor; }
-        const auto count = item.patch_count / (g.merge * g.merge);
+        const int pool = item.modality == Modality::Video && g.muse_glimmer ? g.video_pool : 1;
+        const auto count = item.patch_count / (g.merge * g.merge * pool * pool);
         if (count > out.input_ids.size() - cursor) {
             throw std::invalid_argument("Gemma prompt is missing image tokens");
         }

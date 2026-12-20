@@ -442,7 +442,7 @@ workload: more simultaneous requests or heavy CPU offload can reduce the benefit
 |---|---|
 | `--spec mtp` | Enable MTP on a supported model; supports one or multiple GPUs |
 | `--spec dflash` | Use a compatible separate drafter on one or multiple GPUs; supports BF16 or FP8 caches and can be combined with `--vision`. Qwen3.5, Qwen4-35B-A3B, Inkling-2 and the Gemma 4 mixture take the drafter at preparation; see [Preparing a DFlash pair](serving-models.md#preparing-a-dflash-pair) |
-| `--dflash-model PATH` | Matching separate Muse-Glimmer DFlash GGUF; see [Muse-Glimmer](#muse-glimmer) |
+| `--dflash-model PATH` | Matching separate Muse-Glimmer DFlash assistant: the 1.0 GGUF, or 1.5's assistant directory or repo id; see [Muse-Glimmer](#muse-glimmer) |
 | `--draft-tokens N` | Number of proposed tokens: 1–5 for MTP, 1–15 for DFlash; required with `--spec`. With `--spec-adaptive`, sets the maximum |
 | `--spec-adaptive` | Adjust DFlash draft length to measured throughput. Can temporarily stop drafting and retry it later. Off by default |
 | `--spec-max-lanes N\|all` | MTP checks drafts only while at most N requests are decoding. Default (or `0`) is 1, or `all` on a DGX Spark (GB10) outside a pipeline; `all` keeps checking at every concurrency level. Does not affect DFlash |
@@ -805,6 +805,9 @@ Qwen3-VL image and video serving has been checked with the 2B and 30B-A3B GGUF c
 The complete 235B-A22B checkpoint has not yet been tested.
 
 ### Muse-Glimmer
+
+Muse-Glimmer 1.5 is served from its NVFP4 safetensors release, with its DFlash-2 assistant; see
+[Muse-Glimmer 1.5 in NVFP4](serving-models.md#muse-glimmer-15-in-nvfp4). The rest of this section is about 1.0.
 
 Muse-Glimmer-30B GGUF supports text, image, and video chat. Download the text GGUF and its
 matching `mmproj` from [the model release](https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF), then run:

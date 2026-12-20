@@ -261,7 +261,9 @@ const VisionFp8Block* VisionContext::fp8_block(std::size_t layer, std::int32_t p
 
 std::size_t VisionContext::workspace_bytes(const VisionGeometry& geometry,
                                            const VisionItemControl& item) {
-    if (geometry.muse_glimmer) { return muse_vision_workspace_bytes(geometry,item.merged_count); }
+    if (geometry.muse_glimmer) {
+        return muse_vision_workspace_bytes(geometry, item.merged_count, muse_video_pool(geometry, item.modality));
+    }
     if (geometry.inkling) { return inkling_vision_workspace_bytes(geometry, item.merged_count); }
     if (geometry.pixtral) { return pixtral_vision_workspace_bytes(geometry, item.merged_count); }
     if (geometry.gemma_version) { return gemma_vision_workspace_bytes(geometry,item.merged_count); }
@@ -306,7 +308,13 @@ std::size_t VisionContext::workspace_capacity_bytes(const VisionGeometry& geomet
     if (max_merged_tokens == 0 || max_segments == 0) {
         throw std::invalid_argument("Vision workspace capacity bounds must be positive");
     }
-    if (geometry.muse_glimmer) { return muse_vision_workspace_bytes(geometry, std::min(max_merged_tokens, static_cast<std::uint32_t>(geometry.max_image_tokens))); }
+    if (geometry.muse_glimmer) {
+        // A pooled video item runs pool^2 patches per token through the tower, so its bound is the larger one.
+        const auto tokens = std::min(max_merged_tokens, static_cast<std::uint32_t>(geometry.max_image_tokens));
+        return std::max(muse_vision_workspace_bytes(geometry, tokens, 1),
+                        muse_vision_workspace_bytes(geometry, tokens,
+                                                    muse_video_pool(geometry, PromptModality::Video)));
+    }
     if (geometry.inkling) { return inkling_vision_workspace_bytes(geometry, std::min(max_merged_tokens, static_cast<std::uint32_t>(geometry.max_image_tokens))); }
     if (geometry.pixtral) { return pixtral_vision_workspace_bytes(geometry, std::min(max_merged_tokens, static_cast<std::uint32_t>(geometry.max_image_tokens))); }
     if (geometry.gemma_version) { return gemma_vision_workspace_bytes(geometry, std::min(max_merged_tokens, static_cast<std::uint32_t>(geometry.max_image_tokens))); }

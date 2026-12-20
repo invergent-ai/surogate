@@ -14,7 +14,29 @@ __global__ void pixel_shuffle(const __nv_bfloat16* input, __nv_bfloat16* output,
         output[i] = input[(token * 4 + feature % 4) * h + feature / 4];
     }
 }
+__global__ void mean_columns(const __nv_bfloat16* input, __nv_bfloat16* output, int h, int group, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const int column = i / h, feature = i % h;
+        float sum = 0.F;
+        for (int g = 0; g < group; ++g) { sum += __bfloat162float(input[(column * group + g) * h + feature]); }
+        output[i] = __float2bfloat16_rn(sum / static_cast<float>(group));
+    }
+}
 } // namespace
+
+void muse_mean_columns(const Tensor& input, std::int32_t group, Tensor& output, cudaStream_t stream) {
+    if (input.dtype != DType::BF16 || output.dtype != DType::BF16 || group <= 0 || input.ne[1] % group ||
+        output.ne[0] != input.ne[0] || output.ne[1] != input.ne[1] / group || !input.is_contiguous() ||
+        !output.is_contiguous()) {
+        throw std::invalid_argument("invalid Muse-Glimmer video pooling dimensions");
+    }
+    const int n = output.ne[0] * output.ne[1];
+    mean_columns<<<(n + 255) / 256, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(input.data),
+                                                      static_cast<__nv_bfloat16*>(output.data), input.ne[0],
+                                                      group, n);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void muse_pixel_shuffle(const Tensor& input, Tensor& output, cudaStream_t stream) {
     if (input.dtype != DType::BF16 || output.dtype != DType::BF16 || input.ne[1] % 4 ||

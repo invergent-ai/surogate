@@ -35,7 +35,8 @@ float coordinate(std::int32_t index, std::int32_t size, std::int32_t position_si
 // features into a sequence it is building itself -- run the same tower as serving,
 // against the same control arithmetic, rather than a second implementation of it.
 VisionItemControl build_vision_item_control(const VisionGrid& grid, PromptModality modality,
-                                            std::int32_t position_embeddings, std::int32_t merge, bool factorized) {
+                                            std::int32_t position_embeddings, std::int32_t merge, bool factorized,
+                                            std::int32_t video_pool) {
     const auto position_side = factorized ? position_embeddings : position_embeddings > 0
         ? static_cast<std::int32_t>(std::sqrt(static_cast<double>(position_embeddings))) : 0;
     if (position_side <= 0 || (!factorized && static_cast<std::int64_t>(position_side) * position_side != position_embeddings)) {
@@ -56,7 +57,11 @@ VisionItemControl build_vision_item_control(const VisionGrid& grid, PromptModali
     control.modality       = modality;
     control.grid           = grid;
     control.patch_count    = item_patches;
-    control.merged_count   = item_patches / static_cast<std::size_t>(merge * merge);
+    const std::int32_t pool = modality == PromptModality::Video && video_pool > 1 ? video_pool : 1;
+    if (pool > 4 || h % (merge * pool) != 0 || w % (merge * pool) != 0) {
+        throw std::invalid_argument("vision control grid must divide by the merge times the video pool");
+    }
+    control.merged_count   = item_patches / static_cast<std::size_t>(merge * merge * pool * pool);
     control.segment_length = h * w;
     control.segment_count  = t;
     control.position_ids.resize(item_patches * 2);
@@ -113,7 +118,8 @@ VisionItemControl build_vision_item_control(const VisionGrid& grid, PromptModali
     return control;
 }
 
-VisionControl build_vision_control(const PreparedPromptData& prompt, std::int32_t position_embeddings, std::int32_t merge, bool factorized) {
+VisionControl build_vision_control(const PreparedPromptData& prompt, std::int32_t position_embeddings, std::int32_t merge, bool factorized,
+                                   std::int32_t video_pool) {
     if (prompt.token_ids.size() != prompt.token_types.size()) {
         throw std::invalid_argument("vision control token types must cover the prompt");
     }
@@ -141,7 +147,8 @@ VisionControl build_vision_control(const PreparedPromptData& prompt, std::int32_
             throw std::invalid_argument("vision control token spans do not match modality grid");
         }
 
-        VisionItemControl control = build_vision_item_control(item.grid, item.modality, position_embeddings, merge, factorized);
+        VisionItemControl control = build_vision_item_control(item.grid, item.modality, position_embeddings, merge, factorized,
+                                                                     video_pool);
         control.patch_begin       = item.patch_begin;
 
         std::size_t item_tokens = 0;
