@@ -360,15 +360,14 @@ about as long as with BF16 (18.7 ms on average, against 18.3 ms; 3.1 and 3.0 cal
 takes 19.2 ms and runs 5.9 calls.
 
 Before the delta rule kernel of steps of several calls (see [Capacity](#capacity)), with the same soak, except that
-those runs began measuring earlier (see below), the 99th
-percentile was 52 ms with BF16 at 53 calls, 52 ms with FP8 at 53, and 85 ms with FP8 at 98, whose steps took
-34.5 ms on average and ran 10.6 calls. Those runs began measuring as the calls went live, up to 0.64 s before
-each call's first live chunk, where the soak now begins 0.7 s later.
+those runs began measuring earlier, the 99th percentile was 52 ms with BF16 at 53 calls, 52 ms with FP8 at 53, and
+85 ms with FP8 at 98, whose steps took 34.5 ms on average and ran 10.6 calls. Those runs began measuring as the
+calls went live, up to 0.64 s before each call's first live chunk, where the soak now begins 0.7 s later.
 
 Earlier soaks let each call stream in real time as soon as it had reached its starting age, while the others were
 still taking theirs (383 seconds for 98 calls). The ages bunched, and the calls held more blocks than
-evenly spread ages do, up to all 1,940 with FP8 at 98 calls, where two runs closed 25 and 18 calls with 4429 in the
-10 minutes. With that start and the attention kernel of steps of several calls (see [Capacity](#capacity)), the
+evenly spread ages do: with FP8 at 98 calls, up to all 1,940 blocks of the pool at the time, and two runs closed
+25 and 18 calls with 4429 in the 10 minutes. With that start and the attention kernel of steps of several calls (see [Capacity](#capacity)), the
 99th percentile was 54 ms with BF16 at 53 calls, and with FP8 55 ms at 64 calls, 69 ms at 80, and 81 and 97 ms at
 98 in the two runs. Before the attention kernel, with that start, BF16 had 64 ms at 53 calls and FP8 126 ms at 64.
 These runs came before the delta rule kernel.
@@ -389,7 +388,7 @@ at a given latency depends on the card, the K/V storage and what else runs on th
 | RTX 5090 of its own | FP8, the default | 98 | 53: 46 ms, 98: 43 ms | 98, all that `auto` admits |
 | RTX 5090 of its own | BF16 | 53 | 53: 43 ms | 53, all that `auto` admits |
 | RTX 5090 with the speech servers, synthesis busy, before the attention and delta rule kernels and the soak's even start | BF16 | 36 | 32: 67 ms, 36: 72 ms | 36, all that `auto` admits |
-| RTX 5090 with the speech servers, synthesis busy | FP8, the default | 68 | not measured | not measured: set `--max-num-seqs 36`, or measure |
+| RTX 5090 with the speech servers, synthesis busy | FP8, the default | 68, at the startup of the BF16 runs above | not measured | not measured: set `--max-num-seqs 36`, or measure |
 
 On the card of its own, the attention kernel of steps of several calls (see [Capacity](#capacity)) lowered the 99th
 percentile from 64 ms with BF16 at 53 calls and 126 ms with FP8 at 64 calls, measured with the soak's earlier
@@ -460,7 +459,7 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 | Weights | 7.9 GiB (8,046 MiB) |
 | CUDA context and GPU libraries | about 0.9 GiB |
 | Each step thread's working memory | about 0.25 to 0.45 GiB for steps of up to 8 calls, 1.3 GiB for 32 |
-| Each call | 49.5 MiB of state, and its context: 16 MiB (BF16) or 8.06 MiB (FP8) for each 64 chunks, up to 512 MiB or 258 MiB at the hard reset |
+| Each call | 49.5 MiB of state, and its context: 8.06 MiB (FP8, the default) or 16 MiB (BF16) for each 64 chunks, up to 258 MiB or 512 MiB at the hard reset |
 
 The smallest start, with one call and one step thread, holds 9.5 GiB (9,754 MiB; 9,984 MiB with BF16 storage). The
 defaults, 8 calls in steps of up to 8 calls on one step thread, hold about 11.6 GiB (11,830 MiB; 13,870 MiB with
@@ -642,7 +641,7 @@ three near-tie classes above. The tests run the calls, alone and sharing steps, 
 
 ### FP8 keys and values
 
-With FP8 storage, the default, the tests run the same calls with FP8 and with BF16 storage and compare their
+To check FP8 storage, the default, the tests run the same calls with FP8 and with BF16 storage and compare their
 decisions:
 
 | Calls | Chunks | Top token differs | Events, BF16 / FP8 | Moved one chunk | Turn end moved in the same silence | Changed at a near-tie | Changed otherwise |
@@ -672,7 +671,7 @@ BF16 storage the silence timer ended that turn, and three chunks before, the mod
 threshold; with FP8 it was 0.0001 above it there, so the model's own end of turn ended the turn instead, a turn end
 in the same silence.
 
-FP8 is the default since December 20, 2026. The attention kernel of steps of several calls reads the e4m3 blocks in
+FP8 has been the default since December 20, 2026. The attention kernel of steps of several calls reads the e4m3 blocks in
 place and converts them to BF16 as it goes, and an FP8 step takes about as long as a BF16 one: in the churn soak
 with 53 calls on an RTX 5090, 18.7 ms on average against 18.3 ms (2 % longer), with 99th percentiles of 45.6 and
 43.4 ms. FP8 holds 98 calls on that card, where BF16 holds 53, and the GPU serves them at a 99th percentile of 43
