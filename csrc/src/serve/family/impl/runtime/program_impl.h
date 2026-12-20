@@ -42,6 +42,12 @@
 #include <string>
 
 namespace sinfer::family::detail::SINFER_FAMILY_RUNTIME_NS {
+/// Whether decode CUDA graphs are captured and replayed;
+/// SUROGATE_SERVE_DECODE_GRAPH=0 forces eager decode execution.
+inline bool decode_graph_enabled() {
+    static const bool enabled = family::environment_override("SUROGATE_SERVE_DECODE_GRAPH") != 0;
+    return enabled;
+}
 inline bool round_trace_enabled() {
     static const bool enabled = std::getenv("SUROGATE_SERVE_ROUND_TRACE") != nullptr;
     return enabled;
@@ -2619,57 +2625,58 @@ void ProgramImplCore::prepare_graphs() {
         // adopts between two captures leaves them disagreeing and the next exec
         // update fails with cudaErrorGraphExecUpdateFailure.
         ops::detail::marlin_fp8_close_adoption();
-        for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
-            const bool base_round = kRoundFlavors[flavor];
-            ops::ScopedLoraBaseRound flavor_scope(base_round);
-            DecodeGraphFamily& graphs = ordinary_graphs.of(base_round);
-            graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
-            for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
-                for (const GraphExecutionProfile planned : ordinary_profiles) {
-                    graphs.profiles.emplace_back();
-                    DecodeGraphProfile& profile    = graphs.profiles.back();
-                    profile.batch_size             = batch_size;
-                    profile.min_execution_frontier = planned.min;
-                    profile.max_execution_frontier = planned.max;
-                    profile.topology_class =
-                        planned.topology_class * ordinary_batch_limit + (batch_size - 1U);
-                    const ops::GqaExecutionEnvelope envelope{planned.min + 1, planned.max + 1};
-                    schedule::capture_ordinary_decode_batch(ordinary_state,
-                                                            static_cast<std::int32_t>(batch_size),
-                                                            envelope, profile.definition);
+        if (decode_graph_enabled()) {
+            for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
+                const bool base_round = kRoundFlavors[flavor];
+                ops::ScopedLoraBaseRound flavor_scope(base_round);
+                DecodeGraphFamily& graphs = ordinary_graphs.of(base_round);
+                graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
+                for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
+                    for (const GraphExecutionProfile planned : ordinary_profiles) {
+                        graphs.profiles.emplace_back();
+                        DecodeGraphProfile& profile    = graphs.profiles.back();
+                        profile.batch_size             = batch_size;
+                        profile.min_execution_frontier = planned.min;
+                        profile.max_execution_frontier = planned.max;
+                        profile.topology_class =
+                            planned.topology_class * ordinary_batch_limit + (batch_size - 1U);
+                        const ops::GqaExecutionEnvelope envelope{planned.min + 1, planned.max + 1};
+                        schedule::capture_ordinary_decode_batch(ordinary_state,
+                                                                static_cast<std::int32_t>(batch_size),
+                                                                envelope, profile.definition);
+                    }
                 }
             }
         }
-
         // Round chaining (PATCHES.md #32): the chained flavor of every
         // ordinary profile, captured over the same representative state. A pipeline stage
         // has no sampled tokens to chain (the head lives on the last stage), so it keeps
         // the family empty and always runs single rounds.
-        if (!pipeline_stage()) {
-        for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
-            const bool base_round = kRoundFlavors[flavor];
-            ops::ScopedLoraBaseRound flavor_scope(base_round);
-            schedule::ordinary_decode_batch_chained(ordinary_state, 1,
-                                                    {code_warm.min + 1, code_warm.max + 1}, nullptr);
-            device.synchronize();
-            DecodeGraphFamily& graphs = ordinary_chained_graphs.of(base_round);
-            graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
-            for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
-                for (const GraphExecutionProfile planned : ordinary_profiles) {
-                    graphs.profiles.emplace_back();
-                    DecodeGraphProfile& profile    = graphs.profiles.back();
-                    profile.batch_size             = batch_size;
-                    profile.min_execution_frontier = planned.min;
-                    profile.max_execution_frontier = planned.max;
-                    profile.topology_class =
-                        planned.topology_class * ordinary_batch_limit + (batch_size - 1U);
-                    const ops::GqaExecutionEnvelope envelope{planned.min + 1, planned.max + 1};
-                    schedule::capture_ordinary_decode_batch_chained(
-                        ordinary_state, static_cast<std::int32_t>(batch_size), envelope,
-                        profile.definition);
+        if (!pipeline_stage() && decode_graph_enabled()) {
+            for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
+                const bool base_round = kRoundFlavors[flavor];
+                ops::ScopedLoraBaseRound flavor_scope(base_round);
+                schedule::ordinary_decode_batch_chained(ordinary_state, 1,
+                                                        {code_warm.min + 1, code_warm.max + 1}, nullptr);
+                device.synchronize();
+                DecodeGraphFamily& graphs = ordinary_chained_graphs.of(base_round);
+                graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
+                for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
+                    for (const GraphExecutionProfile planned : ordinary_profiles) {
+                        graphs.profiles.emplace_back();
+                        DecodeGraphProfile& profile    = graphs.profiles.back();
+                        profile.batch_size             = batch_size;
+                        profile.min_execution_frontier = planned.min;
+                        profile.max_execution_frontier = planned.max;
+                        profile.topology_class =
+                            planned.topology_class * ordinary_batch_limit + (batch_size - 1U);
+                        const ops::GqaExecutionEnvelope envelope{planned.min + 1, planned.max + 1};
+                        schedule::capture_ordinary_decode_batch_chained(
+                            ordinary_state, static_cast<std::int32_t>(batch_size), envelope,
+                            profile.definition);
+                    }
                 }
             }
-        }
         } // !pipeline_stage
     }
 
@@ -2728,63 +2735,64 @@ void ProgramImplCore::prepare_graphs() {
             if (narrow_reachable) { warm_narrow(); }
         });
         trace_memory_phase("MTP decode warmed");
-
-        for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
-            const bool base_round = kRoundFlavors[flavor];
-            ops::ScopedLoraBaseRound flavor_scope(base_round);
-            warm_wide();
-            DecodeGraphFamily& graphs = mtp_graphs.of(base_round);
-            graphs.profiles.reserve(planned_profiles.size() * batch_capacity);
-            for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
-                for (const GraphExecutionProfile planned : planned_profiles) {
-                    graphs.profiles.emplace_back();
-                    DecodeGraphProfile& profile    = graphs.profiles.back();
-                    profile.batch_size             = batch_size;
-                    profile.min_execution_frontier = planned.min;
-                    profile.max_execution_frontier = planned.max;
-                    profile.topology_class =
-                        planned.topology_class * batch_capacity + (batch_size - 1U);
-                    schedule::capture_mtp_decode_batch(
-                        mtp_state, static_cast<std::int32_t>(batch_size), draft_window,
-                        mtp_gqa_envelopes(planned.max, draft_window, capacity), profile.definition);
+        if (decode_graph_enabled()) {
+            for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
+                const bool base_round = kRoundFlavors[flavor];
+                ops::ScopedLoraBaseRound flavor_scope(base_round);
+                warm_wide();
+                DecodeGraphFamily& graphs = mtp_graphs.of(base_round);
+                graphs.profiles.reserve(planned_profiles.size() * batch_capacity);
+                for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
+                    for (const GraphExecutionProfile planned : planned_profiles) {
+                        graphs.profiles.emplace_back();
+                        DecodeGraphProfile& profile    = graphs.profiles.back();
+                        profile.batch_size             = batch_size;
+                        profile.min_execution_frontier = planned.min;
+                        profile.max_execution_frontier = planned.max;
+                        profile.topology_class =
+                            planned.topology_class * batch_capacity + (batch_size - 1U);
+                        schedule::capture_mtp_decode_batch(
+                            mtp_state, static_cast<std::int32_t>(batch_size), draft_window,
+                            mtp_gqa_envelopes(planned.max, draft_window, capacity), profile.definition);
+                    }
                 }
-            }
-            // The same bodies with the draft-mask round, replayed only by a round with a constrained row.
-            mtp_state.execution.constraints = speculative_constraints.get();
-            DecodeGraphFamily& constrained = mtp_constrained_graphs.of(base_round);
-            constrained.profiles.reserve(planned_profiles.size() * batch_capacity);
-            for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
-                for (const GraphExecutionProfile planned : planned_profiles) {
-                    constrained.profiles.emplace_back();
-                    DecodeGraphProfile& profile    = constrained.profiles.back();
-                    profile.batch_size             = batch_size;
-                    profile.min_execution_frontier = planned.min;
-                    profile.max_execution_frontier = planned.max;
-                    profile.topology_class =
-                        planned.topology_class * batch_capacity + (batch_size - 1U);
-                    schedule::capture_mtp_decode_batch(
-                        mtp_state, static_cast<std::int32_t>(batch_size), draft_window,
-                        mtp_gqa_envelopes(planned.max, draft_window, capacity), profile.definition);
+                // The same bodies with the draft-mask round, replayed only by a round with a constrained row.
+                mtp_state.execution.constraints = speculative_constraints.get();
+                DecodeGraphFamily& constrained = mtp_constrained_graphs.of(base_round);
+                constrained.profiles.reserve(planned_profiles.size() * batch_capacity);
+                for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
+                    for (const GraphExecutionProfile planned : planned_profiles) {
+                        constrained.profiles.emplace_back();
+                        DecodeGraphProfile& profile    = constrained.profiles.back();
+                        profile.batch_size             = batch_size;
+                        profile.min_execution_frontier = planned.min;
+                        profile.max_execution_frontier = planned.max;
+                        profile.topology_class =
+                            planned.topology_class * batch_capacity + (batch_size - 1U);
+                        schedule::capture_mtp_decode_batch(
+                            mtp_state, static_cast<std::int32_t>(batch_size), draft_window,
+                            mtp_gqa_envelopes(planned.max, draft_window, capacity), profile.definition);
+                    }
                 }
-            }
-            mtp_state.execution.constraints = nullptr;
-            if (!narrow_reachable) { continue; }
-            warm_narrow();
-            DecodeGraphFamily& narrow_graphs = mtp_narrow_graphs.of(base_round);
-            narrow_graphs.profiles.reserve(planned_profiles.size() * batch_capacity);
-            for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
-                for (const GraphExecutionProfile planned : planned_profiles) {
-                    narrow_graphs.profiles.emplace_back();
-                    DecodeGraphProfile& profile    = narrow_graphs.profiles.back();
-                    profile.batch_size             = batch_size;
-                    profile.min_execution_frontier = planned.min;
-                    profile.max_execution_frontier = planned.max;
-                    profile.topology_class =
-                        planned.topology_class * batch_capacity + (batch_size - 1U);
-                    schedule::capture_mtp_decode_batch(
-                        mtp_state, static_cast<std::int32_t>(batch_size), draft_window,
-                        mtp_gqa_envelopes(planned.max, draft_window, capacity), profile.definition,
-                        /*narrow=*/true);
+                mtp_state.execution.constraints = nullptr;
+                if (!narrow_reachable) { continue; }
+                warm_narrow();
+                DecodeGraphFamily& narrow_graphs = mtp_narrow_graphs.of(base_round);
+                narrow_graphs.profiles.reserve(planned_profiles.size() * batch_capacity);
+                for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
+                    for (const GraphExecutionProfile planned : planned_profiles) {
+                        narrow_graphs.profiles.emplace_back();
+                        DecodeGraphProfile& profile    = narrow_graphs.profiles.back();
+                        profile.batch_size             = batch_size;
+                        profile.min_execution_frontier = planned.min;
+                        profile.max_execution_frontier = planned.max;
+                        profile.topology_class =
+                            planned.topology_class * batch_capacity + (batch_size - 1U);
+                        schedule::capture_mtp_decode_batch(
+                            mtp_state, static_cast<std::int32_t>(batch_size), draft_window,
+                            mtp_gqa_envelopes(planned.max, draft_window, capacity), profile.definition,
+                            /*narrow=*/true);
+                    }
                 }
             }
         }
@@ -2811,34 +2819,35 @@ void ProgramImplCore::prepare_graphs() {
                 device.synchronize();
             };
             warm_base_rounds(warm);
+            if (decode_graph_enabled()) {
+                for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
+                    const bool base_round = kRoundFlavors[flavor];
+                    ops::ScopedLoraBaseRound flavor_scope(base_round);
+                    warm();
+                    DecodeGraphFamily& graphs = dflash_graphs[window].of(base_round);
+                    graphs.profiles.reserve(batch_one_profiles.size() * batch_capacity);
+                    for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
+                        const auto planned_profiles =
+                            batch_size == 1 ? batch_one_profiles
+                                            : dflash_graph_profiles(capacity, window, batch_size);
+                        validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
+                        for (const GraphExecutionProfile planned : planned_profiles) {
+                            graphs.profiles.emplace_back();
+                            DecodeGraphProfile& profile    = graphs.profiles.back();
+                            profile.batch_size             = batch_size;
+                            profile.min_execution_frontier = planned.min;
+                            profile.max_execution_frontier = planned.max;
+                            profile.topology_class =
+                                planned.topology_class * batch_capacity + (batch_size - 1U);
+                            const ops::GqaExecutionEnvelope target_envelope{
+                                1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                                       capacity, static_cast<std::uint64_t>(planned.max) + window + 1ULL))};
 
-            for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
-                const bool base_round = kRoundFlavors[flavor];
-                ops::ScopedLoraBaseRound flavor_scope(base_round);
-                warm();
-                DecodeGraphFamily& graphs = dflash_graphs[window].of(base_round);
-                graphs.profiles.reserve(batch_one_profiles.size() * batch_capacity);
-                for (std::uint32_t batch_size = 1; batch_size <= batch_capacity; ++batch_size) {
-                    const auto planned_profiles =
-                        batch_size == 1 ? batch_one_profiles
-                                        : dflash_graph_profiles(capacity, window, batch_size);
-                    validate_graph_profiles(planned_profiles, capacity - 1, "DFlash");
-                    for (const GraphExecutionProfile planned : planned_profiles) {
-                        graphs.profiles.emplace_back();
-                        DecodeGraphProfile& profile    = graphs.profiles.back();
-                        profile.batch_size             = batch_size;
-                        profile.min_execution_frontier = planned.min;
-                        profile.max_execution_frontier = planned.max;
-                        profile.topology_class =
-                            planned.topology_class * batch_capacity + (batch_size - 1U);
-                        const ops::GqaExecutionEnvelope target_envelope{
-                            1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                                   capacity, static_cast<std::uint64_t>(planned.max) + window + 1ULL))};
-
-                        schedule::capture_dflash_decode_batch(
-                            dflash_state, static_cast<std::int32_t>(batch_size), window,
-                            dflash_envelopes(planned.min, planned.max, window), target_envelope,
-                            profile.definition);
+                            schedule::capture_dflash_decode_batch(
+                                dflash_state, static_cast<std::int32_t>(batch_size), window,
+                                dflash_envelopes(planned.min, planned.max, window), target_envelope,
+                                profile.definition);
+                        }
                     }
                 }
             }
@@ -2890,7 +2899,7 @@ void ProgramImplCore::prepare_graphs() {
                 }
             }
         };
-        if (dflash_split.enabled) {
+        if (decode_graph_enabled() && dflash_split.enabled) {
             capture_split(dflash_propose_graphs, draft_window, schedule::DFlashRoundPhase::Propose);
             for (std::uint32_t window = 1; window <= draft_window; ++window) {
                 capture_split(dflash_verify_graphs[window], window, schedule::DFlashRoundPhase::Verify);
@@ -2898,21 +2907,23 @@ void ProgramImplCore::prepare_graphs() {
         }
     }
 
-    for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
-        DecodeGraphFamily& graphs = ordinary_graphs.of(kRoundFlavors[flavor]);
-        if (!graphs.profiles.empty()) {
-            instantiate_graph_family(graphs, flavor == 0 ? "ordinary" : "ordinary base",
-                                     device, prepare_representative);
-        }
-        DecodeGraphFamily& chained = ordinary_chained_graphs.of(kRoundFlavors[flavor]);
-        if (!chained.profiles.empty()) {
-            instantiate_graph_family(chained,
-                                     flavor == 0 ? "ordinary chained" : "ordinary chained base",
-                                     device, prepare_representative);
+    if (decode_graph_enabled()) {
+        for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
+            DecodeGraphFamily& graphs = ordinary_graphs.of(kRoundFlavors[flavor]);
+            if (!graphs.profiles.empty()) {
+                instantiate_graph_family(graphs, flavor == 0 ? "ordinary" : "ordinary base",
+                                         device, prepare_representative);
+            }
+            DecodeGraphFamily& chained = ordinary_chained_graphs.of(kRoundFlavors[flavor]);
+            if (!chained.profiles.empty()) {
+                instantiate_graph_family(chained,
+                                         flavor == 0 ? "ordinary chained" : "ordinary chained base",
+                                         device, prepare_representative);
+            }
         }
     }
     ops::detail::marlin_plane_freeze_scratch();
-    if (speculative_backend == SpeculativeBackend::Mtp) {
+    if (decode_graph_enabled() && speculative_backend == SpeculativeBackend::Mtp) {
         // The narrow round's representative: the same batch, in the narrow ingress shape.
         const auto prepare_narrow = [&](std::uint32_t frontier, std::uint32_t batch_size) {
             prepare_representative(frontier, batch_size);
@@ -2938,7 +2949,7 @@ void ProgramImplCore::prepare_graphs() {
             }
         }
     }
-    if (speculative_backend == SpeculativeBackend::DFlash) {
+    if (decode_graph_enabled() && speculative_backend == SpeculativeBackend::DFlash) {
         for (auto window : dflash_draft_windows(draft_window, adaptive_dflash.has_value(), family::dspark_drafter<Variant>(cfg))) {
             bind_dflash_window(window);
             for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
@@ -3833,7 +3844,7 @@ ProgramImplCore::launch_ordinary_round(std::span<const std::uint32_t> lanes,
         DecodeGraphExecutable* executable = nullptr;
         DecodeGraphExecutable* chained    = nullptr;
         ops::GqaExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + burst};
-        if (use_cuda_graph) {
+        if (use_cuda_graph && decode_graph_enabled()) {
             DecodeGraphFamily& graphs = ordinary_graphs.of(base_round);
             DecodeGraphProfile& profile =
                 select_graph_profile(graphs, static_cast<std::uint32_t>(lanes.size()),
@@ -4387,9 +4398,12 @@ ProgramImplCore::launch_mixed_round(std::span<const std::uint32_t> prefill_lanes
         const auto boundary = staged.chunk_boundary();
         // Target-only packs have no ordinary decode frame. Their lone-prompt graph
         // route is advance_prefill; a packed chunk stays eager even if it fills the window.
+        // Mixed-round graphs look up the active decode band in ordinary_graphs.rounds;
+        // skip graph planning when decode rows are present and decode graphs are off.
         const bool graph_planned = !kNoMixedGraph && !head && !flash && !target_only && staged_count == 1 &&
                                    splits[0] == 0 && staged.use_graph && prefill_graphs.has_value() &&
                                    batch_bucket == rows && graph_nominal > 0 &&
+                                   (rows == 0 || decode_graph_enabled()) &&
                                    (!boundary || staged.cursor >= *boundary ||
                                     staged.cursor + graph_nominal <= *boundary);
         if (graph_planned) {
@@ -5056,7 +5070,7 @@ ProgramImplCore::launch_mtp_round(std::span<const std::uint32_t> lanes,
         DecodeGraphFamily& family =
             (narrow ? mtp_narrow_graphs : constrained_round ? mtp_constrained_graphs : mtp_graphs).of(base_round);
         // A round carrying prompts runs eagerly: the prompts' chunks are not in any graph.
-        if (use_cuda_graph && !family.profiles.empty() && prefill_lanes.empty()) {
+        if (use_cuda_graph && decode_graph_enabled() && !family.profiles.empty() && prefill_lanes.empty()) {
             DecodeGraphProfile& profile =
                 select_graph_profile(family, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, narrow ? "MTP narrow batch" : "MTP batch");
@@ -5517,7 +5531,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
     // A split round (configure_dflash_split): one lane, on its graphs, proposes at the whole
     // window and verifies at the window its drafts' confidence picks.
     const bool split = dflash_split.enabled && !pipeline_dflash_window && lanes.size() == 1 &&
-                       prefill_lanes.empty() && use_cuda_graph;
+                       prefill_lanes.empty() && use_cuda_graph && decode_graph_enabled();
     const auto selected_window =
         split ? draft_window
               : (pipeline_dflash_window ? *pipeline_dflash_window : select_dflash_draft_window(lanes));
@@ -5558,7 +5572,7 @@ ProgramImplCore::launch_dflash_round(std::span<const std::uint32_t> lanes,
         schedule::DFlashEnvelopes envelopes =
             dflash_envelopes(0, maximum_frontier, active_dflash_window);
         ops::GqaExecutionEnvelope target_envelope{1, maximum_target_tokens};
-        if (use_cuda_graph && prefill_lanes.empty()) {
+        if (use_cuda_graph && decode_graph_enabled() && prefill_lanes.empty()) {
             DecodeGraphFamily& graphs = split ? dflash_propose_graphs.of(base_round)
                                               : dflash_graphs[active_dflash_window].of(base_round);
             DecodeGraphProfile& profile = select_graph_profile(
