@@ -34,6 +34,7 @@ class ConverterTarget:
     module: str              # python -m <module> under the vendored sinfer root
     display: str
     gguf_repack: bool = False  # converter accepts --gguf-repack (PATCHES.md #14)
+    vision_prefix: str = "model.visual."  # where the checkpoint keeps its vision tower, if it has one
 
 
 def _sinfer_root() -> Path | None:
@@ -78,6 +79,11 @@ def converter_for_config(config: dict) -> ConverterTarget | None:
                                "Qwen3.5/3.6/3.8", gguf_repack=True)
     # Any size of the plain dense Qwen3: the artifact states its dimensions and the engine
     # binds against those, so the architecture is the gate.
+    # Muse-Glimmer 1.5's ModelOpt release. 1.0 comes as GGUF (the Muse GGUF path below); its safetensors
+    # release is BF16, which this converter refuses by its quantisation config.
+    if model_type == "muse_glimmer" and hidden > 0 and layers > 0:
+        return ConverterTarget("muse_glimmer", "surogate.serve.convert.muse_glimmer.hf", "Muse-Glimmer 1.5",
+                               vision_prefix="model.vision_tower.")
     if model_type in ("qwen3_vl", "qwen3_vl_moe") and hidden > 0 and layers > 0:
         return ConverterTarget("qwen3_vl", "surogate.serve.convert.qwen3_vl.convert", "Qwen3-VL")
     if model_type == "qwen3" and hidden > 0 and layers > 0:
@@ -665,16 +671,16 @@ def _repack_planner(root: Path, target_key: str):
     return plan
 
 
-def _has_vision_tensors(model_dir: Path) -> bool:
-    """True when the HF-layout dir holds any `model.visual.*` weight."""
+def _has_vision_tensors(model_dir: Path, prefix: str = "model.visual.") -> bool:
+    """True when the HF-layout dir holds any weight under `prefix` (the target's vision tower)."""
     index = model_dir / "model.safetensors.index.json"
     if index.is_file():
         weight_map = json.loads(index.read_text()).get("weight_map", {})
-        return any(name.startswith("model.visual.") for name in weight_map)
+        return any(name.startswith(prefix) for name in weight_map)
     for shard in model_dir.glob("*.safetensors"):
         from safetensors import safe_open  # lazy: only for a single-shard dir
         with safe_open(str(shard), framework="pt") as reader:
-            if any(name.startswith("model.visual.") for name in reader.keys()):
+            if any(name.startswith(prefix) for name in reader.keys()):
                 return True
     return False
 
@@ -693,7 +699,7 @@ def _converter_options(root: Path | None, module: str) -> str:
 def _run_converter_cached(model_dir: Path, out: Path, *, echo=print,
                           derived_frontend: bool = False,
                           gguf_repack: Path | None = None,
-                          no_mtp: bool = False) -> Path:
+                          no_mtp: bool = False, extra: tuple[str, ...] = ()) -> Path:
     """Shared converter driver: model_dir (HF layout) → atomic-published `out`."""
     root = _sinfer_root()
     config = _flatten_text_config(json.loads((model_dir / "config.json").read_text()))
@@ -720,7 +726,9 @@ def _run_converter_cached(model_dir: Path, out: Path, *, echo=print,
     # A text-only export of a vision family (every community GGUF of these, so far) carries no
     # visual.* tensors; the artifact then omits vision/* entirely and the loader, which already
     # probes for a tower, refuses only `--vision` against it.
-    if "--no-vision" in _converter_options(root, target.module) and not _has_vision_tensors(model_dir):
+    cmd += list(extra)
+    if ("--no-vision" in _converter_options(root, target.module) and
+            not _has_vision_tensors(model_dir, target.vision_prefix)):
         echo("surogate serve: this checkpoint carries no vision tower — converting text-only "
              "(`--vision` will be unavailable for it).")
         cmd += ["--no-vision"]
@@ -865,8 +873,8 @@ def ensure_engine_weights(spec: str, *, reuse_cache: bool = True, echo=print, mm
     if mmproj is not None and kind != "gguf":
         raise SystemExit("surogate serve: --mmproj requires a text GGUF as the model")
 
-    if dflash_model not in (None, "auto") and kind != "gguf":
-        raise SystemExit("surogate serve: --dflash-model requires a Muse-Glimmer GGUF model")
+    if dflash_model not in (None, "auto") and kind not in ("gguf", "safetensors_dir", "hf_repo_id"):
+        raise SystemExit("surogate serve: --dflash-model requires a Muse-Glimmer model")
 
     if kind == "artifact":
         # Internal/dev passthrough (not a supported product input).
@@ -900,9 +908,60 @@ def ensure_engine_weights(spec: str, *, reuse_cache: bool = True, echo=print, mm
             "  Registered today: Qwen3.6-27B, Qwen3.8-27B (BF16/NVFP4), Qwen3.6-35B-A3B, Qwen3 (any size)."
         )
 
+    if target.key == "muse_glimmer":
+        return _ensure_muse_safetensors(model_dir, spec if kind == "hf_repo_id" else None, target,
+                                        reuse_cache=reuse_cache, echo=echo, dflash_model=dflash_model)
+    if dflash_model not in (None, "auto"):
+        raise SystemExit("surogate serve: --dflash-model requires a Muse-Glimmer model")
     fp = source_fingerprint(model_dir)
     out = cache_dir() / f"{target.key}-{fp}.sinfer"
     if reuse_cache and out.is_file() and out.stat().st_size > 0:
         echo(f"surogate serve: using cached engine weights ({out.name})")
         return out
     return _run_converter_cached(model_dir, out, echo=echo)
+
+
+def _is_dflash2_assistant(path: Path) -> bool:
+    try:
+        config = json.loads((path / "config.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return config.get("architectures") == ["DFlash2DraftModel"]
+
+
+def _find_muse_assistant(model_dir: Path, repo_id: str | None, dflash_model: str, echo) -> Path:
+    """The Muse-Glimmer 1.5 DFlash-2 assistant: the path or repo id given, or with `--spec dflash` alone the one
+    assistant directory beside the model, or the release's `<repo>-assistant` repository."""
+    if dflash_model != "auto":
+        path = Path(dflash_model).expanduser()
+        if not path.exists() and classify_input(dflash_model) == "hf_repo_id":
+            echo(f"surogate serve: resolving Hugging Face repo '{dflash_model}'...")
+            path = resolve_hf_repo(dflash_model)
+        if not _is_dflash2_assistant(path):
+            raise SystemExit(f"surogate serve: {dflash_model} is not a Muse-Glimmer DFlash-2 assistant directory")
+        return path.resolve()
+    beside = [p for p in sorted(model_dir.parent.iterdir()) if p != model_dir and p.is_dir() and _is_dflash2_assistant(p)]
+    if len(beside) == 1:
+        return beside[0].resolve()
+    if len(beside) > 1:
+        raise SystemExit("surogate serve: several DFlash-2 assistants sit beside the model; choose one with "
+                         "--dflash-model PATH")
+    if repo_id:
+        echo(f"surogate serve: resolving Hugging Face repo '{repo_id}-assistant'...")
+        path = resolve_hf_repo(f"{repo_id}-assistant")
+        if _is_dflash2_assistant(path):
+            return path.resolve()
+    raise SystemExit("surogate serve: Muse-Glimmer DFlash needs its assistant; provide --dflash-model PATH")
+
+
+def _ensure_muse_safetensors(model_dir: Path, repo_id: str | None, target: ConverterTarget, *, reuse_cache: bool,
+                             echo, dflash_model) -> Path:
+    """Muse-Glimmer 1.5: the release plus, with `--spec dflash`, its separately published assistant."""
+    draft = _find_muse_assistant(model_dir, repo_id, dflash_model, echo) if dflash_model else None
+    key = source_fingerprint(model_dir) + (":" + source_fingerprint(draft) if draft else "")
+    fp = hashlib.sha256(key.encode()).hexdigest()[:24] if draft else source_fingerprint(model_dir)
+    out = cache_dir() / f"{target.key}-{fp}{'-dflash' if draft else ''}.sinfer"
+    if reuse_cache and out.is_file() and out.stat().st_size > 0:
+        echo(f"surogate serve: using cached engine weights ({out.name})")
+        return out
+    return _run_converter_cached(model_dir, out, echo=echo, extra=("--dflash-model", str(draft)) if draft else ())

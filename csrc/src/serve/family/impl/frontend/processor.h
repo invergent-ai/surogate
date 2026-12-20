@@ -86,6 +86,9 @@ struct GemmaProcessorOptions {
     int image_size = 896, position_embeddings = 0, video_token_id = 0, resample = 2;
     bool muse_glimmer = false, encoder_free = false, pan_and_scan = false;
     int temporal_patch = 1;
+    /// Muse-Glimmer 1.5: a video frame pair's patch features are averaged over `video_pool` x `video_pool` blocks
+    /// before the merge, so its canvas is cut into cells of patch * merge * video_pool pixels, one token each.
+    int video_pool = 1;
     int min_crop_size = 256, max_crops = 4;
     double crop_ratio = 1.2;
     std::string image_token, video_token, boi_token, eoi_token;

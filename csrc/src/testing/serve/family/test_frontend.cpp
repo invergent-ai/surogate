@@ -1449,7 +1449,12 @@ int test_gemma_media_preparation() {
     int failures = 0;
     for (const int version : {3,4,5,6}) { // 5 exercises Gemma 4's encoder-free input.
         const bool unified = version == 5;
-        auto owned = resources("{% for message in messages %}{{ message.content }}{% endfor %}");
+        // Muse's templates take media as parts and write one placeholder each, which the processor expands.
+        auto owned = resources(version == 6
+            ? "{% for message in messages %}{% if message.content is string %}{{ message.content }}{% else %}"
+              "{% for part in message.content %}{% if part.type == 'image' %}<|image_pad|>{% elif part.type == 'video' %}"
+              "<|video_pad|>{% else %}{{ part.text }}{% endif %}{% endfor %}{% endif %}{% endfor %}"
+            : "{% for message in messages %}{{ message.content }}{% endfor %}");
         auto tokenizer_json = nlohmann::json::parse(owned.tokenizer_json);
         auto tokenizer_config = nlohmann::json::parse(owned.tokenizer_config_json);
         tokenizer_json["added_tokens"].push_back(added(40,"00:00 ",false));
@@ -1954,7 +1959,8 @@ int test_thought_tokens_special_closer() {
 // #102: a round may cross the model-opened reasoning boundary repeatedly,
 // including several markers inside one decoded token. Stops snapshot this output.
 int test_muse_output_headers() {
-    const std::string source=" to=self<|message|>thought<atem:invoke>example</atem:invoke><|eom|><|start|>assistant to=weather<|message|>call<|eom|><|start|>assistant to=user<|message|>answer<atem:invoke>example</atem:invoke>";
+    // Muse-Glimmer 1.5's `to=commentary` text before a call is content, not a call to a tool named "commentary".
+    const std::string source=" to=self<|message|>thought<atem:invoke>example</atem:invoke><|eom|><|start|>assistant to=commentary<|message|>Checking. <|eom|><|start|>assistant to=weather<|message|>call<|eom|><|start|>assistant to=user<|message|>answer<atem:invoke>example</atem:invoke>";
     int failures=0;
     for (std::size_t split=0;split<=source.size();++split) {
         auto owned=resources();
@@ -1991,7 +1997,7 @@ int test_muse_output_headers() {
             content+=channel_text(output,sinfer::OutputChannel::Content);
             reasoning+=channel_text(output,sinfer::OutputChannel::Reasoning);
         }
-        failures+=check(content=="answer<atem:invoke>example</atem:invoke>" && reasoning=="thought<atem:invoke>example</atem:invoke>" && tools=="call","Muse split header or eom corrupted output channels");
+        failures+=check(content=="Checking. answer<atem:invoke>example</atem:invoke>" && reasoning=="thought<atem:invoke>example</atem:invoke>" && tools=="call","Muse split header or eom corrupted output channels");
     }
     return failures;
 }

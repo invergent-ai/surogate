@@ -6,6 +6,16 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 19, 2026: Muse-Glimmer 1.5
+
+### Muse-Glimmer 1.5
+
+- **Serve Muse-Glimmer-1.5-30B-NVFP4** from its safetensors release: `surogate serve meta-models/Muse-Glimmer-1.5-30B-NVFP4 --vision --enable-auto-tool-choice --tool-call-parser muse_glimmer`. The ModelOpt mixed-precision export is served as it ships: the MLP in NVFP4 with its static activation scales; the attention projections, embeddings and head as NVFP4 weights over BF16 activations; and the sandwich norms' `1 + w`. Against vLLM with the release's model code, prompt token ids are identical, and teacher-forced loss agrees within 0.005 nats. On a DGX Spark one user decodes at about 14 tokens/s, four at about 52 in total and eight at about 103. See [Muse-Glimmer 1.5 in NVFP4](../inference/serving-models.md#muse-glimmer-15-in-nvfp4)
+- **DFlash-2.** `--spec dflash --draft-tokens 7` drafts with the release's separate assistant, found beside the model or as its `-assistant` repository: about 30 tokens/s for one user (28 to 40 on English and code), and 87 in total for four and 156 for eight. 7 drafted tokens beat 10 and 15 on a DGX Spark
+- **Images and video.** The 50-layer tower runs from the release's MXFP8 and NVFP4 weights. Images are loaded as vLLM's server loads them, transparency pasted onto white, and resized as the release's processor does. Videos are sampled at 2 frames per second, up to 600 frames, in pairs. Each pair's 2 x 2 patch blocks are averaged, as the release's processor does, so a pair costs at most 256 tokens
+- **The 1.5 chat template**, token for token as vLLM renders it: reasoning efforts `low` to `xhigh`, deferred tools, and escaped special-token text. The template engine gained Jinja's `sameas` test, `unique`'s keywords and the `replace` filter. The model's `commentary` messages, written to the user before or between tool calls, come back in `content`
+- **Muse-Glimmer 1.0 images** with transparency are also pasted onto white now, as vLLM does; before, transparent pixels kept their stored colour
+
 ## December 18, 2026: NemoChonk-Nano
 
 ### NemoChonk-Nano

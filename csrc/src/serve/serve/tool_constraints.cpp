@@ -213,19 +213,28 @@ std::string make_tool_constraint(const GenerationRequest& request, ToolCallForma
             return tag(" to=" + recipient + "<|message|>", Json{{"type", "any_text"},
                 {"excludes", Json::array({"<|eom|>", "<|start|>"})}}, "");
         };
+        // Muse-Glimmer 1.5 may tell the user what it is about to do, `to=commentary`, before or between calls.
+        const Json commentary = tag(" to=commentary<|message|>", Json{{"type", "any_text"},
+            {"excludes", Json::array({"<|eom|>", "<|start|>"})}}, "<|eom|><|start|>assistant");
         if (!required) {
             // Auto can alternate calls, visible answers and reasoning. Like
             // vLLM, parallel_tool_calls=false only filters the returned calls.
             tags.push_back(free_message("user"));
+            tags.push_back(free_message("commentary"));
             tags.push_back(tag("<|message|>", Json{{"type", "any_text"},
                 {"excludes", Json::array({"<|eom|>", "<|start|>"})}}, ""));
             if (thinking) { tags.push_back(free_message("self")); }
             calls["tags"] = tags;
             calls["stop_after_first"] = false;
-        } else if (thinking) {
-            Json reasoning = tag(" to=self<|message|>", Json{{"type", "any_text"},
-                {"excludes", Json::array({"<|eom|>", "<|start|>"})}}, "<|eom|><|start|>assistant");
-            calls = sequence(Json::array({Json{{"type", "optional"}, {"content", reasoning}}, calls}));
+        } else {
+            Json prefix = Json::array();
+            if (thinking) {
+                prefix.push_back(Json{{"type", "optional"}, {"content", tag(" to=self<|message|>", Json{{"type", "any_text"},
+                    {"excludes", Json::array({"<|eom|>", "<|start|>"})}}, "<|eom|><|start|>assistant")}});
+            }
+            prefix.push_back(Json{{"type", "optional"}, {"content", commentary}});
+            prefix.push_back(calls);
+            calls = sequence(prefix);
         }
         return Json{{"type", "structural_tag"}, {"format", calls}}.dump();
     }

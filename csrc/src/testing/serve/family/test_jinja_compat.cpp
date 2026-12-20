@@ -98,12 +98,35 @@ void check_glm_tool_results() {
 }
 } // namespace
 
+// `sameas` (Python's `is`), `unique`'s keywords and the `replace` filter (cmake/patch_minja.sh 9-11): Muse-Glimmer
+// 1.5's template tells a tool's `defer_loading: false` from an absent one, dedupes recipient names case-sensitively
+// and escapes special-token text in user content.
+void check_sameas_and_unique() {
+    const Json vars{{"f", false}, {"z", 0}, {"e", ""}, {"t", true}, {"n", nullptr}};
+    expect("{{ f is sameas false }},{{ z is sameas false }},{{ e is sameas false }},{{ n is sameas false }}", vars,
+           "True,False,False,False");
+    expect("{{ t is sameas true }},{{ f is not sameas false }},{{ n is sameas none }},{{ z is not sameas false }}",
+           vars, "True,False,True,True");
+    expect("{{ missing is sameas false }}", vars, "False");
+    expect("{% set flags = namespace(t=false) %}{% set flags.t = flags.t or f is not sameas false %}{{ flags.t }}",
+           vars, "False");
+    expect("{{ ['b', 'B', 'a', 'b'] | unique(case_sensitive=true) | sort(case_sensitive=true) | join(',') }}",
+           Json::object(), "B,a,b");
+    expect("{{ ['b', 'B', 'a', 'b'] | unique | join(',') }}", Json::object(), "b,a");
+    // The `replace` filter (patch 11): Python's str.replace, no rescan of what it inserted, `count` honoured.
+    expect("{{ s | string\n | replace('<|', '< |') | replace('aa', 'a') }}|{{ 7 | replace('7', 'x') }}",
+           {{"s", "<|<| aaaa"}}, "< |< | aa|x");
+    expect("{{ 'a.b.c' | replace('.', '-', 1) }}|{{ 'a.b.c' | replace('.', '', count=5) }}", Json::object(),
+           "a-b.c|abc");
+}
+
 int main(int argc, char** argv) {
     try {
         check_string_indices();
         check_python_whitespace();
         check_python_float_repr();
         check_glm_tool_results();
+        check_sameas_and_unique();
         // Optional full-checkpoint cases, with expected prompts supplied by Jinja2.
         // No weights, CUDA context, or checkpoint copy is needed to compare renderers.
         if (argc == 3) {

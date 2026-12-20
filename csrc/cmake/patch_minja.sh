@@ -307,3 +307,130 @@ PY
   grep -q 'globals.set("sort"' "$header" || {
     echo "patch_minja: the sort filter patch did not apply" >&2; exit 1; }
 fi
+
+# 9. Jinja2's `sameas` test, which takes an argument: `x is sameas false` is Python's `x is False`. Muse-Glimmer
+#    1.5's template tells a tool's `defer_loading: false` from an absent one that way. minja reads one bare name
+#    after `is`, so `sameas false` stops the parse. The test becomes a call of a hidden global that holds for the
+#    same kind of primitive with the same value -- what identity means for the singletons templates compare with
+#    (true, false, none) -- and for the very same list, mapping or callable.
+if ! grep -q '__minja_sameas' "$header"; then
+  python3 - "$header" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+old = """              auto identifier = parseIdentifier();
+              if (!identifier) throw std::runtime_error("Expected identifier after 'is' keyword");
+"""
+new = """              auto identifier = parseIdentifier();
+              if (!identifier) throw std::runtime_error("Expected identifier after 'is' keyword");
+              if (identifier->get_name() == "sameas") {
+                auto other = parseStringConcat();
+                if (!other) throw std::runtime_error("Expected an argument after 'sameas'");
+                ArgumentsExpression sameas_args;
+                sameas_args.args.push_back(std::move(left));
+                sameas_args.args.push_back(std::move(other));
+                std::shared_ptr<Expression> call = std::make_shared<CallExpr>(
+                    location, std::make_shared<VariableExpr>(location, "__minja_sameas"), std::move(sameas_args));
+                if (negated) {
+                  call = std::make_shared<UnaryOpExpr>(location, std::move(call), UnaryOpExpr::Op::LogicalNot);
+                }
+                return call;
+              }
+"""
+assert text.count(old) == 1, "patch_minja: the 'is' anchor was not found"
+text = text.replace(old, new)
+anchor = '  globals.set("raise_exception",'
+assert text.count(anchor) == 1, "patch_minja: the globals anchor was not found"
+sameas = '''  globals.set("__minja_sameas", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+    if (args.args.size() != 2 || !args.kwargs.empty()) throw std::runtime_error("sameas expects one argument");
+    const auto & a = args.args[0];
+    const auto & b = args.args[1];
+    if (a.is_null() || b.is_null()) return Value(a.is_null() && b.is_null());
+    if (a.is_boolean() || b.is_boolean()) return Value(a.is_boolean() && b.is_boolean() && a.to_bool() == b.to_bool());
+    if (a.is_primitive() && b.is_primitive()) {
+      return Value(a.is_string() == b.is_string() && a.is_number_integer() == b.is_number_integer() && a == b);
+    }
+    return Value(a.is_array() == b.is_array() && a.is_object() == b.is_object() && a.is_callable() == b.is_callable() &&
+                 a == b);
+  }));
+'''
+open(path, "w").write(text.replace(anchor, sameas + anchor, 1))
+PY
+  grep -q '__minja_sameas' "$header" || { echo "patch_minja: the sameas patch did not apply" >&2; exit 1; }
+fi
+
+# 10. `unique`'s keywords. Jinja2's `unique(case_sensitive=false, attribute=none)` folds case by default; minja's
+#     takes the list alone, so Muse-Glimmer 1.5's `names | unique(case_sensitive=true)` fails to render.
+if ! grep -q 'unique: unknown argument' "$header"; then
+  python3 - "$header" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+start = text.index('  globals.set("unique", simple_function("unique", { "items" },')
+end = text.index('  }));\n', start) + len('  }));\n')
+unique = '''  globals.set("unique", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+    if (args.args.size() != 1) throw std::runtime_error("unique expects one positional argument");
+    auto & items = args.args[0];
+    if (!items.is_array()) throw std::runtime_error("object is not iterable");
+    bool case_sensitive = false;
+    Value attribute;
+    for (auto & [name, value] : args.kwargs) {
+      if (name == "case_sensitive") case_sensitive = value.to_bool();
+      else if (name == "attribute") attribute = value;
+      else throw std::runtime_error("unique: unknown argument " + name);
+    }
+    std::unordered_set<Value> seen;
+    auto result = Value::array();
+    for (size_t i = 0, n = items.size(); i < n; i++) {
+      Value key = attribute.is_null() ? items.at(i) : items.at(i).get(attribute);
+      if (!case_sensitive && key.is_string()) {
+        auto s = key.get<std::string>();
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+        key = Value(s);
+      }
+      if (seen.insert(key).second) result.push_back(items.at(i));
+    }
+    return result;
+  }));
+'''
+open(path, "w").write(text[:start] + unique + text[end:])
+PY
+  grep -q 'unique: unknown argument' "$header" || { echo "patch_minja: the unique patch did not apply" >&2; exit 1; }
+fi
+
+# 11. Jinja2's `replace` filter. minja has the `str.replace()` method but no filter of that name, so
+#     `value | replace('<|', '< |')` -- Muse-Glimmer 1.5's escaping of user text -- calls null. The filter is
+#     Python's `str(value).replace(old, new, count)`: every occurrence left to right, without rescanning a
+#     replacement, at most `count` times when given. An empty `old` (Python inserts between characters) is refused.
+if ! grep -q 'globals.set("replace"' "$header"; then
+  python3 - "$header" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+anchor = '  globals.set("string", simple_function("string",'
+assert text.count(anchor) == 1, "patch_minja: the string-filter anchor was not found"
+replace = '''  globals.set("replace", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+    if (args.args.size() < 3 || args.args.size() > 4) throw std::runtime_error("replace expects old and new strings");
+    Value count_value = args.args.size() == 4 ? args.args[3] : Value();
+    for (auto & [name, value] : args.kwargs) {
+      if (name == "count" && args.args.size() == 3) count_value = value;
+      else throw std::runtime_error("replace: unknown argument " + name);
+    }
+    auto str = args.args[0].to_str();
+    const auto before = args.args[1].to_str();
+    const auto after = args.args[2].to_str();
+    if (before.empty()) throw std::runtime_error("replace: an empty search string is not supported");
+    int64_t count = count_value.is_null() ? -1 : count_value.get<int64_t>();
+    std::string out;
+    size_t pos = 0;
+    for (size_t hit; count != 0 && (hit = str.find(before, pos)) != std::string::npos; --count) {
+      out.append(str, pos, hit - pos).append(after);
+      pos = hit + before.size();
+    }
+    return Value(out.append(str, pos, std::string::npos));
+  }));
+'''
+open(path, "w").write(text.replace(anchor, replace + anchor, 1))
+PY
+  grep -q 'globals.set("replace"' "$header" || { echo "patch_minja: the replace filter patch did not apply" >&2; exit 1; }
+fi

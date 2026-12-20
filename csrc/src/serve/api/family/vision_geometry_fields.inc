@@ -1,5 +1,6 @@
 // Generated from surogate/serve/artifact/geometry.py. Do not edit.
 SINFER_GEOMETRY_INT(muse_glimmer)
+SINFER_GEOMETRY_INT(video_pool)
 SINFER_GEOMETRY_INT(inkling)
 SINFER_GEOMETRY_INT(pixtral)
 SINFER_GEOMETRY_INT(gemma_version)

@@ -65,6 +65,34 @@ int main() {
                     ++failures;
                 }
             }
+    // Muse-Glimmer 1.5 video pooling (before the RoPE check below rotates `x` in place): each output column is the FP32 mean of `group` adjacent input columns.
+    {
+        constexpr int group = 4;
+        GuardedDeviceBuffer dm(h * (t / group) * 2);
+        Tensor pooled(dm.data(), DType::BF16, {h, t / group});
+        family::muse_mean_columns(x, group, pooled, nullptr);
+        cuda_synchronize();
+        std::vector<double> mean(h * (t / group));
+        for (int column = 0; column < t / group; ++column)
+            for (int channel = 0; channel < h; ++channel) {
+                double sum = 0;
+                for (int i = 0; i < group; ++i) {
+                    sum += inputs[(column * group + i) * h + channel];
+                }
+                mean[column * h + channel] = sum / group;
+            }
+        failures += verify_pointwise("Muse video pooling", from_device_bf16(dm.data(), h * (t / group)), mean,
+                                     PointwiseCriterion{1.e-6, 3.95e-3});
+        bool refused = false;
+        try {
+            Tensor odd(dm.data(), DType::BF16, {h, t / 5});
+            family::muse_mean_columns(x, 5, odd, nullptr);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        failures += refused ? 0 : 1;
+        failures += dm.verify_guards("video pooling guards");
+    }
     std::vector<int> positions(t * 2);
     for (int i = 0; i < t; ++i) {
         positions[i] = i + 1;

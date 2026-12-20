@@ -182,10 +182,16 @@ fi::ProcessorOptions processor_options(const FrontendResources& resources, std::
             throw std::invalid_argument("unsupported temporal patch size");
         }
         if (g.muse_glimmer) {
-            g.video_tokens = 144;
-            options.video_fps = 2.0;
+            // 1.0's conversion states none of these; 1.5's carries its processor's own values.
+            g.video_tokens = image.value("max_video_frame_tokens", 144);
+            g.video_pool = image.value("video_pool", 1);
+            options.video_fps = image.value("video_fps", 2.0);
             options.video_min_frames = 1;
-            options.video_max_frames = 96;
+            options.video_max_frames = image.value("max_video_frames", 96);
+            if (g.video_pool < 1 || g.video_pool > 2 || !(options.video_fps > 0) || options.video_max_frames < 2 ||
+                options.video_max_frames > 1200) {
+                throw std::invalid_argument("unsupported Muse-Glimmer video processor configuration");
+            }
         }
         g.encoder_free = image.value("encoder_free", 0) != 0;
         options.image_token_id = image.at("image_token_id").get<int>();
@@ -1012,7 +1018,9 @@ void feed_muse_text(DecoderState& state, std::string_view text, const StopPolicy
             const auto recipient = header.find("to=");
             const auto name = recipient == std::string::npos ? std::string{} : header.substr(recipient+3);
             state.in_reasoning = name == "self";
-            state.muse_tool = !name.empty() && name != "self" && name != "user";
+            // 1.5's "commentary" is user-visible text before or between tool calls -- the content its template
+            // renders back to that recipient -- so it is content, as "user" is, not a call to a tool of that name.
+            state.muse_tool = !name.empty() && name != "self" && name != "user" && name != "commentary";
             state.muse_header = false;
             pending.erase(0,end+11);
         }

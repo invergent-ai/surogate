@@ -178,7 +178,8 @@ inline constexpr bool is_nvfp4_gemv_only_problem(std::int32_t output_rows, std::
 // launch switch expand it, so a new width is one entry here.
 #define SINFER_NVFP4_FOR_EACH_ACTIVATION_K(X) \
     X(256) X(512) X(1024) X(1536) X(2048) X(2112) X(2560) X(2816) X(3584) X(3840) X(4096) \
-    X(5120) X(5376) X(6144) X(8192) X(9216) X(10240) X(12288) X(15360) X(17408) X(21504)
+    X(5120) X(5376) X(6144) X(6656) X(8192) X(9216) X(10240) X(12288) X(15360) X(17408) \
+    X(19968) X(21504)
 using Nvfp4Activation512Geometry   = Nvfp4ActivationGeometry<512>;
 using Nvfp4Activation1024Geometry  = Nvfp4ActivationGeometry<1024>;
 using Nvfp4Activation2048Geometry  = Nvfp4ActivationGeometry<2048>;

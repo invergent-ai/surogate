@@ -43,5 +43,16 @@ target_sources(sinfer_engine PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/draft_head.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vision_standalone.cpp)
 
+# GCC contracts a*b+c into an FMA by default on aarch64, and did so differently in the unrolled
+# copies of the Gemma / Muse pixel scaling: Muse's two temporal slabs of one still image came out
+# one BF16 step apart at a few pixels on a DGX Spark. Keep the arithmetic as written, as the
+# Python processors compute it.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/impl/frontend/gemma_processor.cpp
+    TARGET_DIRECTORY sinfer_engine
+    PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+
 target_include_directories(sinfer_engine PRIVATE
   ${SERVE_ROOT})

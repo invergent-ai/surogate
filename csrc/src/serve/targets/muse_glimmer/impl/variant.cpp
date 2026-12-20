@@ -23,6 +23,18 @@ void Variant::embed_residual(const ModelView& model, const Tensor& ids, Tensor& 
     ops::rmsnorm_unweighted(raw, model.geometry.rms_epsilon, residual, stream);
 }
 
+void Variant::attention_norm(const Tensor& residual, const FullAttentionProjectionWeights& weights,
+                             Tensor& hidden, WorkspaceArena&, cudaStream_t stream) {
+    ops::rmsnorm(residual, weights.input_norm, weights.input_epsilon, weights.unit_offset, hidden,
+                 stream);
+}
+
+void Variant::post_mixer_norm(const Tensor& residual, const PostMixerWeights& weights,
+                              Tensor& hidden, WorkspaceArena&, cudaStream_t stream) {
+    ops::rmsnorm(residual, weights.pre_feedforward_norm, weights.input_epsilon,
+                 weights.unit_offset, hidden, stream);
+}
+
 void Variant::attention_projection(const Tensor& hidden,
                                    const FullAttentionProjectionWeights& weights, Tensor& query,
                                    Tensor& gate, Tensor& key, Tensor& value,
@@ -42,25 +54,38 @@ void Variant::attention_output_projection(const Tensor& attention, const Weight&
     Tensor projected = work.alloc(DType::BF16, {residual.ne[0], attention.ne[1]});
     ops::linear(attention, weight, projected, kPolicy, work, stream);
     family::apply_lora(weight, 3, attention, projected, stream);
-    ops::rmsnorm_add(projected, weights.post_attention_norm, weights.rms_epsilon, false, residual,
-                     stream);
+    ops::rmsnorm_add(projected, weights.post_attention_norm, weights.rms_epsilon,
+                     weights.unit_offset, residual, stream);
 }
 
 void Variant::post_mixer(const Tensor& hidden, const PostMixerWeights& weights, Tensor& residual,
                          family::TextPhase, WorkspaceArena& work, cudaStream_t stream) {
-    auto scope        = work.scope();
-    Tensor gate       = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
-    Tensor up         = work.alloc(DType::BF16, {weights.up.n, hidden.ne[1]});
-    Tensor activation = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
+    auto scope          = work.scope();
+    const bool fused    = weights.fused_gate_up.qdata != nullptr;
+    const std::int32_t intermediate = fused ? weights.fused_gate_up.n / 2 : weights.gate.n;
+    Tensor activation = work.alloc(DType::BF16, {intermediate, hidden.ne[1]});
     Tensor projected  = work.alloc(DType::BF16, {residual.ne[0], hidden.ne[1]});
-    ops::linear_projections(hidden, {{weights.gate, gate, kPolicy}, {weights.up, up, kPolicy}},
-                            &work, stream);
-    family::apply_lora(weights.gate, 5, hidden, gate, stream);
-    family::apply_lora(weights.up, 6, hidden, up, stream);
-    ops::silu_mul(gate, up, activation, stream);
+    if (fused) {
+        // 1.5's NVFP4 export: gate and up share their second level and activation scale, so the
+        // converter stacks them into one `[gate; up]` matrix. Each output column holds the gate
+        // half then the up half; silu_mul reads the two as strided views. No adapter port exists
+        // on a fused parent (`bind_lora` refuses one).
+        Tensor gate_up = work.alloc(DType::BF16, {2 * intermediate, hidden.ne[1]});
+        ops::linear(hidden, weights.fused_gate_up, gate_up, kPolicy, work, stream);
+        ops::silu_mul(gate_up.slice(0, 0, intermediate), gate_up.slice(0, intermediate, intermediate),
+                      activation, stream);
+    } else {
+        Tensor gate = work.alloc(DType::BF16, {weights.gate.n, hidden.ne[1]});
+        Tensor up   = work.alloc(DType::BF16, {weights.up.n, hidden.ne[1]});
+        ops::linear_projections(hidden, {{weights.gate, gate, kPolicy}, {weights.up, up, kPolicy}},
+                                &work, stream);
+        family::apply_lora(weights.gate, 5, hidden, gate, stream);
+        family::apply_lora(weights.up, 6, hidden, up, stream);
+        ops::silu_mul(gate, up, activation, stream);
+    }
     ops::linear(activation, weights.down, projected, kPolicy, work, stream);
     family::apply_lora(weights.down, 4, activation, projected, stream);
-    ops::rmsnorm_add(projected, weights.post_feedforward_norm, weights.rms_epsilon, false, residual,
-                     stream);
+    ops::rmsnorm_add(projected, weights.post_feedforward_norm, weights.rms_epsilon,
+                     weights.unit_offset, residual, stream);
 }
 } // namespace sinfer::targets::muse_glimmer::detail

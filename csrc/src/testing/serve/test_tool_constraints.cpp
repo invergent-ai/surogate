@@ -82,6 +82,11 @@ int main() {
     assert(!accepts(ToolCallFormat::MuseAtem, " to=user<|message|>Hello!"));
     assert(!accepts(ToolCallFormat::MuseAtem, muse + "<|eom|><|start|>assistant" + muse));
     assert(accepts(ToolCallFormat::MuseAtem, " to=self<|message|>Checking.<|eom|><|start|>assistant" + muse, true));
+    // Muse-Glimmer 1.5's commentary before a required call, after its reasoning or alone; never instead of the call.
+    assert(accepts(ToolCallFormat::MuseAtem, " to=commentary<|message|>Let me check.<|eom|><|start|>assistant" + muse));
+    assert(accepts(ToolCallFormat::MuseAtem, " to=self<|message|>Checking.<|eom|><|start|>assistant to=commentary"
+                                             "<|message|>Let me check.<|eom|><|start|>assistant" + muse, true));
+    assert(!accepts(ToolCallFormat::MuseAtem, " to=commentary<|message|>Let me check."));
     auto wrong_city = muse;
     wrong_city.replace(wrong_city.find("Paris"), 5, "Rome");
     assert(!accepts(ToolCallFormat::MuseAtem, wrong_city));
@@ -93,6 +98,8 @@ int main() {
     request.parallel_tool_calls = false;
     assert(accepts(ToolCallFormat::MuseAtem, muse + "<|eom|><|start|>assistant" + muse));
     assert(accepts(ToolCallFormat::MuseAtem, muse + "<|eom|><|start|>assistant to=user<|message|>Done."));
+    assert(accepts(ToolCallFormat::MuseAtem, " to=commentary<|message|>Checking the weather.<|eom|><|start|>assistant" +
+                                             muse + "<|eom|><|start|>assistant to=user<|message|>Done."));
     assert(accepts(ToolCallFormat::MuseAtem, " to=user<|message|>Example: <atem:invoke>not a call</atem:invoke>"));
     request.tool_choice.mode = ToolChoiceMode::None;
     assert(make_tool_constraint(request, ToolCallFormat::QwenXml, false).empty());
