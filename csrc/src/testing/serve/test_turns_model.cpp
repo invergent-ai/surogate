@@ -20,7 +20,9 @@
 //   model fixtures         the released fixtures (examples/) at their default tolerance
 //   calls sharing steps    1, 7 and 32 calls streamed at once (in step, and staggered),
 //                          their chunks run in shared steps: the end-to-end gate per call; the
-//                          logit and probability differences from the golden data are logged
+//                          logit and probability differences from the golden data are logged; a
+//                          staggered run has calls that switch between steps of one call and of
+//                          several (the GDN states pass between the chunked and recurrent forms)
 //   preroll start          a call started from the shared preroll state: its slot state and its
 //                          first 50 chunks equal the call that ran its preroll, bit for bit; with
 //                          another preroll length or initial state, the start is not used
@@ -93,8 +95,11 @@ constexpr double kFixtureProb = 0.05, kFixtureLogit = 0.20;
 // it, and gates the body of the drift instead (kDriftP999, kDriftP99) and, strictly, the events.
 constexpr double kNearTieGap = 0.25, kThresholdTie = 0.0638;
 // The drift's body: its 99.9th and 99th percentiles for each comparison of the FP8 K/V stage, at
-// most these. Set on 2026-12-19 from that day's measurements on an RTX 5090, with the paged
-// attention kernel and before it (p99.9 0.0306 to 0.0329, p99 0.0082 to 0.0165), plus a margin.
+// most these. Set on 2026-12-19 from that day's measurements on an RTX 5090 with torch 2.11, with the
+// paged attention kernel and before it (p99.9 0.0306 to 0.0329, p99 0.0082 to 0.0165), plus a
+// margin. With the delta rule kernel too (2026-12-20, same card and torch): p99.9 0.0305 to 0.0347,
+// the largest for FP8 in shared steps against BF16 alone, and p99 0.0068 to 0.0170. Another GPU
+// architecture or library release rounds differently and can move them.
 constexpr double kDriftP999 = 0.035, kDriftP99 = 0.02;
 const std::set<std::pair<std::string, int64_t>> kListedChunks = {
     // background_third_party / background_user_silent, top-2 gap 0.125 (no event either way).
@@ -594,6 +599,7 @@ std::vector<std::vector<ChunkOutput>> batched(const Model& model, const std::vec
         std::unique_ptr<Session> session;
         int64_t start = 0, fed = 0, next_chunk = 0;
         std::vector<ChunkOutput> out;
+        int last_kind = 0, switches = 0;  // its last step: 1 of one call, 2 of several; changes between them
     };
     std::vector<Live> live(static_cast<std::size_t>(calls));
     for (int c = 0; c < calls; ++c) {
@@ -622,6 +628,11 @@ std::vector<std::vector<ChunkOutput>> batched(const Model& model, const std::vec
                 replayed += step_graphs != nullptr && step_graphs->covers(inputs);
                 const auto outs = model.run_batch(inputs, nullptr, step_graphs.get());
                 sizes.push_back(int(end - at));
+                const int kind = end - at == 1 ? 1 : 2;
+                for (std::size_t i = at; i < end; ++i) {
+                    due[i]->switches += due[i]->last_kind != 0 && due[i]->last_kind != kind;
+                    due[i]->last_kind = kind;
+                }
                 for (std::size_t i = at; i < end; ++i) {
                     if (auto r = due[i]->session->finish(outs[i - at])) due[i]->out.push_back(*r);
                 }
@@ -661,10 +672,11 @@ std::vector<std::vector<ChunkOutput>> batched(const Model& model, const std::vec
         for (Live& l : live) outs.push_back(std::move(l.out));
         return outs;
     }
-    int bad = 0, listed = 0, threshold_ties = 0, moved = 0, silent_run = 0, short_calls = 0;
+    int bad = 0, listed = 0, threshold_ties = 0, moved = 0, silent_run = 0, short_calls = 0, switching = 0;
     double max_logit = 0, max_prob = 0;
     std::size_t chunks = 0;
     for (Live& l : live) {
+        switching += l.switches > 0;
         const RowCompare c =
             compare_rows(name + " " + l.g->label, l.out, l.g->rows, l.g->settings.chain, max_batch > 1);
         bad += c.bad;
@@ -682,16 +694,19 @@ std::vector<std::vector<ChunkOutput>> batched(const Model& model, const std::vec
     for (int b : sizes) mean += b, largest = std::max(largest, b);
     mean /= std::max<std::size_t>(1, sizes.size());
     // Steps of one call are the end-to-end path: exact when the golden PyTorch is this one. A
-    // staggered run must have mixed fresh and continuing contexts in a step.
+    // staggered run must have mixed fresh and continuing contexts in a step, and calls whose
+    // states passed between steps of one call and steps of several.
     const bool exact = largest > 1 || !same_torch || (max_logit == 0 && max_prob == 0);
-    const bool mixes = calls == 1 || name.find("staggered") == std::string::npos || mixed > 0;
+    const bool staggered = calls > 1 && max_batch > 1 && name.find("staggered") != std::string::npos;
+    const bool mixes = !staggered || (mixed > 0 && switching > 0);
     // With graphs, most steps must replay them (a call's first step, a fresh context, does not).
     const bool replays = !graphs || replayed * 2 > int(sizes.size());
     gate(short_calls == 0 && bad == 0 && exact && mixes && replays,
          "batched " + name + (graphs ? " (CUDA graphs: " + std::to_string(replayed) + " steps replayed)" : "") +
              ": " + std::to_string(calls) + " calls, " + std::to_string(chunks) + " chunks in " +
              std::to_string(sizes.size()) + " steps (mean " + fmt(mean) + ", largest " + std::to_string(largest) +
-             " calls, " + std::to_string(mixed) + " mixing fresh and continuing contexts); " + std::to_string(bad) +
+             " calls, " + std::to_string(mixed) + " mixing fresh and continuing contexts; " + std::to_string(switching) +
+             " calls switching between steps of one call and of several); " + std::to_string(bad) +
              " differ, " + std::to_string(listed) + " listed; " + std::to_string(threshold_ties) +
              " threshold near-ties, " + std::to_string(moved) + " events moved one chunk, " +
              std::to_string(silent_run) + " turn ends within a silent run; batch invariance: logits max " +
@@ -792,8 +807,10 @@ std::vector<std::vector<ChunkOutput>> long_context(const Model& model, const Gol
 
 // FP8 K/V against BF16 K/V: the same calls run with either storage, and the FP8 run's chunks held
 // to the BF16 run's: the golden calls alone, four long calls in steps of two, and 32 golden calls in
-// shared steps. Over the golden calls and the long calls, the top token of at most 0.15 % of the
-// chunks may differ (Fish's figure for its server: at most 0.15 %); in every run, no event may be
+// shared steps. The long calls also run switching between steps of one and steps of two, with
+// either storage, held to BF16 alone by the same gates. Over the golden calls and the long calls,
+// the top token of at most 0.15 % of the chunks may differ (Fish's figure for its server: at most
+// 0.15 %); in every run, no event may be
 // added or lost except at a near-tie of either run: a top-2 logit gap within kNearTieGap at the
 // chunk, or an event class's score within kThresholdTie of its threshold there or at the chunk
 // before (an event one chunk earlier or later there counts as moved, and a turn end within the
@@ -998,11 +1015,14 @@ std::string pct(double part, double whole) { return fmt(whole > 0 ? 100.0 * part
 
 // Two long calls: the golden recordings end to end, in order and reversed, starting from
 // recording 0 (`shift` 0) or from another, to kLongChunks chunks (the hard reset at kMaxChunks, no
-// soft reset), run in steps of two calls with CUDA graphs (`alone`: each in steps of its own).
+// soft reset), run with CUDA graphs in steps of two calls, each in steps of its own (`one`), or
+// switching between the two (`switching`: runs of 1 to 24 chunks either way, drawn with a fixed
+// seed), so that each call's GDN and K/V states pass between steps of one call and steps of two.
 constexpr int64_t kLongChunks = kMaxChunks - 10;
+enum class LongSteps { two, one, switching };
 
 std::vector<std::vector<ChunkOutput>> long_pair(const Model& model, const std::vector<GoldenCall>& golden, KvDtype dtype,
-                                                std::size_t shift, bool alone = false) {
+                                                std::size_t shift, LongSteps steps = LongSteps::two) {
     SessionSettings settings = golden.front().settings;
     settings.chain.hard_reset_chunks = kMaxChunks;
     settings.chain.soft_reset_chunks = kMaxChunks - 1;
@@ -1023,14 +1043,22 @@ std::vector<std::vector<ChunkOutput>> long_pair(const Model& model, const std::v
     std::array<std::unique_ptr<Session>, 2> sessions;
     std::vector<std::vector<ChunkOutput>> out(2);
     for (int c = 0; c < 2; ++c) sessions[c] = std::make_unique<Session>(model, settings, states[c]);
+    std::mt19937 rng(20261220u + unsigned(shift));
+    std::uniform_int_distribution<int> run_length(1, 24);
+    bool together = true;
+    int64_t run_end = 0;
     for (int64_t fed = 0; int64_t(out[0].size()) < kLongChunks; fed += kChunkSamples) {
         for (int c = 0; c < 2; ++c) sessions[c]->append_pcm16(pcm[c].data() + fed, kChunkSamples);
+        if (steps == LongSteps::switching && fed / kChunkSamples >= run_end) {
+            together = !together;
+            run_end = fed / kChunkSamples + run_length(rng);
+        }
         for (;;) {
             std::vector<int> due;
             for (int c = 0; c < 2; ++c)
                 if (sessions[c]->due()) due.push_back(c);
             if (due.empty()) break;
-            if (alone) {  // `alone`: each call in steps of its own
+            if (steps == LongSteps::one || (steps == LongSteps::switching && !together)) {  // each call in steps of its own
                 for (int c : due) {
                     const auto outs = model.run_batch({sessions[c]->begin()}, nullptr, &step_graphs);
                     if (auto r = sessions[c]->finish(outs[0])) out[std::size_t(c)].push_back(*r);
@@ -1128,11 +1156,16 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
                                      KvDtype::BFloat16, shared_blocks, false);
     const auto shared_fp8 = batched(model, golden, 32, 32, staggered, "fp8, B=32 staggered", true, KvDtype::Fp8E4M3,
                                     shared_blocks, false);
-    std::vector<std::vector<ChunkOutput>> long_bf16, long_fp8, long_alone;
+    std::vector<std::vector<ChunkOutput>> long_bf16, long_fp8, long_alone, switch_bf16, switch_fp8;
     for (std::size_t shift : {std::size_t(0), golden.size() / 4}) {
         for (auto& out : long_pair(model, golden, KvDtype::BFloat16, shift)) long_bf16.push_back(std::move(out));
         for (auto& out : long_pair(model, golden, KvDtype::Fp8E4M3, shift)) long_fp8.push_back(std::move(out));
-        for (auto& out : long_pair(model, golden, KvDtype::BFloat16, shift, true)) long_alone.push_back(std::move(out));
+        for (auto& out : long_pair(model, golden, KvDtype::BFloat16, shift, LongSteps::one))
+            long_alone.push_back(std::move(out));
+        for (auto& out : long_pair(model, golden, KvDtype::BFloat16, shift, LongSteps::switching))
+            switch_bf16.push_back(std::move(out));
+        for (auto& out : long_pair(model, golden, KvDtype::Fp8E4M3, shift, LongSteps::switching))
+            switch_fp8.push_back(std::move(out));
     }
 
     Fidelity alone, shared, longer, first500, last500;
@@ -1154,11 +1187,13 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
     const AggregatorParams& agg = chain.aggregator;
     // The same long calls in BF16, each in steps of its own against steps of two: what batching alone
     // changes, the baseline for FP8's changes. And the aggregator scores' drift of either.
-    Fidelity batching, both;
+    // And the same long calls switching between steps of one and steps of two, against steps of one.
+    Fidelity batching, both, switching;
     std::vector<std::string> batching_notes, traces;
-    std::vector<double> drift_fp8, drift_batching, drift_both;
+    std::vector<double> drift_fp8, drift_batching, drift_both, drift_switch_bf16, drift_switch_fp8;
     for (std::size_t c = 0; c < long_bf16.size(); ++c) {
-        std::vector<std::pair<std::size_t, int>> outside_fp8, outside_batching, outside_both;
+        std::vector<std::pair<std::size_t, int>> outside_fp8, outside_batching, outside_both, outside_switch_bf16,
+            outside_switch_fp8;
         longer.add(agree(long_bf16[c], long_fp8[c], chain, 0, std::numeric_limits<std::size_t>::max(), &notes,
                          "long call " + std::to_string(c), &outside_fp8));
         first500.add(agree(long_bf16[c], long_fp8[c], chain, 0, 500));
@@ -1167,15 +1202,26 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
                            &batching_notes, "long call " + std::to_string(c) + ", bf16 steps of one", &outside_batching));
         both.add(agree(long_alone[c], long_fp8[c], chain, 0, std::numeric_limits<std::size_t>::max(), &batching_notes,
                        "long call " + std::to_string(c) + ", fp8 steps of two against bf16 alone", &outside_both));
+        switching.add(agree(long_alone[c], switch_bf16[c], chain, 0, std::numeric_limits<std::size_t>::max(),
+                            &batching_notes, "long call " + std::to_string(c) + ", bf16 switching against bf16 alone",
+                            &outside_switch_bf16));
+        switching.add(agree(long_alone[c], switch_fp8[c], chain, 0, std::numeric_limits<std::size_t>::max(),
+                            &batching_notes, "long call " + std::to_string(c) + ", fp8 switching against bf16 alone",
+                            &outside_switch_fp8));
         add_drift(drift_fp8, long_bf16[c], long_fp8[c]);
         add_drift(drift_batching, long_bf16[c], long_alone[c]);
         add_drift(drift_both, long_alone[c], long_fp8[c]);  // FP8 in steps of two against BF16 alone
+        add_drift(drift_switch_bf16, long_alone[c], switch_bf16[c]);
+        add_drift(drift_switch_fp8, long_alone[c], switch_fp8[c]);
         for (const auto& [which, outside] : {std::pair{"fp8", &outside_fp8}, std::pair{"bf16 steps of one", &outside_batching},
-                                             std::pair{"fp8 against bf16 alone", &outside_both}})
+                                             std::pair{"fp8 against bf16 alone", &outside_both},
+                                             std::pair{"bf16 switching against bf16 alone", &outside_switch_bf16},
+                                             std::pair{"fp8 switching against bf16 alone", &outside_switch_fp8}})
             for (const auto& [k, e] : *outside)
                 traces.push_back("long call " + std::to_string(c) + " chunk " + std::to_string(k) + " (" + which +
-                                 "), bf16 pairs / fp8 / bf16 alone, " +
-                                 score_trace({&long_bf16[c], &long_fp8[c], &long_alone[c]}, k, e, agg));
+                                 "), bf16 pairs / fp8 / bf16 alone / bf16 switching / fp8 switching, " +
+                                 score_trace({&long_bf16[c], &long_fp8[c], &long_alone[c], &switch_bf16[c], &switch_fp8[c]},
+                                             k, e, agg));
     }
     // The drift of either over the golden calls too: FP8 against BF16 alone and in shared steps of
     // 32, and BF16 in shared steps of 32 against alone.
@@ -1224,6 +1270,11 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
                               "in steps of two",
                               both)
               << std::endl;
+    std::cout << "  " << line("bf16 and fp8 K/V switching between steps of one and two against bf16 alone, " +
+                                      std::to_string(long_bf16.size()) + " calls of " + std::to_string(kLongChunks) +
+                                      " chunks",
+                              switching)
+              << std::endl;
     std::cout << "  aggregator score drift (per chunk and event class), long calls: fp8 against bf16: "
               << drift_text(drift_fp8) << "; bf16 in steps of one against steps of two: " << drift_text(drift_batching)
               << std::endl;
@@ -1233,6 +1284,8 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
     std::cout << "  aggregator score drift, fp8 in shared steps against bf16 alone (golden calls in steps of 32, long "
                  "calls in steps of two): "
               << drift_text(drift_both) << std::endl;
+    std::cout << "  aggregator score drift, long calls switching between steps of one and two against bf16 alone: bf16 "
+              << drift_text(drift_switch_bf16) << "; fp8 " << drift_text(drift_switch_fp8) << std::endl;
     std::cout << "  long calls, first 500 chunks: " << pct(double(first500.differ), double(first500.chunks))
               << " differ; last 500 chunks: " << pct(double(last500.differ), double(last500.chunks)) << " differ"
               << std::endl;
@@ -1245,7 +1298,9 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
                                   std::pair{"bf16 steps of one against steps of two, long calls", &drift_batching},
                                   std::pair{"fp8 against bf16, golden calls", &drift_fp8_golden},
                                   std::pair{"bf16 B=32 against alone, golden calls", &drift_batching_golden},
-                                  std::pair{"fp8 in shared steps against bf16 alone", &drift_both}}) {
+                                  std::pair{"fp8 in shared steps against bf16 alone", &drift_both},
+                                  std::pair{"bf16 switching steps against bf16 alone, long calls", &drift_switch_bf16},
+                                  std::pair{"fp8 switching steps against bf16 alone, long calls", &drift_switch_fp8}}) {
         const double p999 = drift_at(*d, 0.999), p99 = drift_at(*d, 0.99);
         gate(!d->empty() && p999 <= kDriftP999 && p99 <= kDriftP99,
              std::string("aggregator score drift, ") + name + ": p99.9 " + fmt(p999) + " (at most " + fmt(kDriftP999) +
@@ -1253,16 +1308,18 @@ void kv_fp8_fidelity(const Model& model, const std::vector<GoldenCall>& golden) 
     }
     // The events, strictly: the disagreement, and no event added, lost or moved outside the near-tie
     // classes in any comparison: FP8 against BF16 (alone, in shared steps, in steps of two), BF16 in
-    // steps of one against two, and FP8 in shared steps against BF16 alone.
+    // steps of one against two, FP8 in shared steps against BF16 alone, and BF16 and FP8 switching
+    // between steps of one and two against BF16 alone.
     const double rate = double(gated.differ) / double(std::max<std::size_t>(1, gated.chunks));
-    const std::size_t outside = gated.bad + shared.bad + batching.bad + both.bad;
+    const std::size_t outside = gated.bad + shared.bad + batching.bad + both.bad + switching.bad;
     gate(gated.chunks > 0 && rate <= kFp8Disagreement && outside == 0,
          "fp8 K/V against bf16 K/V, golden calls alone and long calls: " + std::to_string(gated.differ) + " of " +
              std::to_string(gated.chunks) + " chunks' top tokens differ (" +
              pct(double(gated.differ), double(gated.chunks)) + ", at most " + pct(kFp8Disagreement, 1.0) + "); " +
              std::to_string(outside) + " events added, lost or moved outside the near-tie classes in any comparison: "
-             "fp8 against bf16 alone, in shared steps and in steps of two, bf16 in steps of one against two, and fp8 "
-             "in shared steps against bf16 alone");
+             "fp8 against bf16 alone, in shared steps and in steps of two, bf16 in steps of one against two, fp8 "
+             "in shared steps against bf16 alone, and bf16 and fp8 switching between steps of one and two against bf16 "
+             "alone");
 }
 
 // The reference's cached keys and values at its state snapshots, and how e4m3 holds them: their
