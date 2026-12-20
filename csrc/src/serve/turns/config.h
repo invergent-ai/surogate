@@ -65,6 +65,24 @@ inline constexpr int64_t kVocab = 252288;
 inline constexpr int kTokensPerChunk = 8;  // [next, audio_start, pad x4, audio_end, state]
 inline constexpr int kMaxChunks = 2000;    // turn_detection.max_chunks: the context ceiling
 
+/// How the attention layers' keys and values are stored. Fp8E4M3: e4m3 values, each (token, KV
+/// head) row of 256 with a power-of-two scale (bf16) that puts its largest magnitude in (224, 448];
+/// reading them back multiplies exactly, so e4m3's rounding is the only change.
+enum class KvDtype { BFloat16, Fp8E4M3 };
+
+/// K/V is held in blocks of 64 chunks (512 tokens) for every attention layer, handed to the calls
+/// on demand.
+inline constexpr int64_t kKvBlockChunks = 64;
+inline constexpr int64_t kKvBlockTokens = kKvBlockChunks * kTokensPerChunk;
+/// The K/V storage of `--kv-cache-dtype auto`. FP8: it holds about twice the calls of BF16 in the
+/// same memory, and its steps take about as long (2 % longer at 53 calls on an RTX 5090). It changes
+/// the top token of about 0.1 % of the chunks, all at logit near-ties, and no event outside the
+/// tests' near-tie classes (test_turns_model's kv_fp8_fidelity). BF16 is the reference's storage:
+/// with it, a call in steps of its own gives the reference's results bit for bit.
+inline constexpr KvDtype kDefaultKvDtype = KvDtype::Fp8E4M3;
+/// K/V blocks a context of `tokens` tokens holds.
+inline constexpr int64_t kv_blocks_for(int64_t tokens) { return (tokens + kKvBlockTokens - 1) / kKvBlockTokens; }
+
 inline constexpr bool is_attention_layer(int layer) {
     return layer % kFullAttentionInterval == kFullAttentionInterval - 1;
 }

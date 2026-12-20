@@ -132,6 +132,11 @@ bool start_fits(const PrerollStart* start, const Model& model, const SessionSett
            start->chunks < settings.preroll_chunks;
 }
 
+bool start_fits(const PrerollStart* start, const Model& model, const SessionSettings& settings, const LmState& state) {
+    return start_fits(start, model, settings) && state.pool != nullptr &&
+           start->state.pool->kv_dtype == state.pool->kv_dtype;
+}
+
 }  // namespace
 
 Session::Session(const Model& model, const SessionSettings& settings, LmState& state, const PrerollStart* start)
@@ -144,14 +149,14 @@ Session::Session(const Model& model, const SessionSettings& settings, LmState& s
 Session::Session(const Model& model, const SessionSettings& settings, LmState& state, const PrerollStart* start,
                  NoCapacityCheck)
     : model_(model), settings_(settings), state_(state),
-      mel_(start_fits(start, model, settings) ? start->mel : StreamingMel(model.mel_tables(), model.config())),
+      mel_(start_fits(start, model, settings, state) ? start->mel : StreamingMel(model.mel_tables(), model.config())),
       chain_(settings.chain), next_token_(model.config().turn_ids[settings.chain.initial_state]) {
     if (settings_.preroll_chunks < 0) throw std::invalid_argument("preroll chunks must be >= 0");
     if (settings_.preroll_chunks >= settings_.chain.hard_reset_chunks) {
         throw std::invalid_argument("the preroll must be shorter than the hard reset limit");
     }
     state_.length = 0;
-    if (!start_fits(start, model, settings)) {
+    if (!start_fits(start, model, settings, state_)) {
         // The preroll: engine chunks 0 .. p-1 hear digital silence, then the caller's audio follows.
         const std::vector<float> zeros(std::size_t(settings_.preroll_chunks) * kChunkSamples, 0.0f);
         mel_.append(zeros.data(), zeros.size());
@@ -161,27 +166,26 @@ Session::Session(const Model& model, const SessionSettings& settings, LmState& s
     // states whole, the K/V of their positions), the clock and the counters after them.
     const int64_t tokens = start->chunks * kTokensPerChunk;
     if (state_.capacity < tokens) throw std::invalid_argument("session state is smaller than the preroll");
+    if (!reserve_kv(state_, tokens)) throw KvPoolEmpty();
     for (std::size_t i = 0; i < state_.conv.size(); ++i) {
         state_.conv[i].copy_(start->state.conv[i]);
         state_.rec[i].copy_(start->state.rec[i]);
     }
-    for (std::size_t i = 0; i < state_.k.size(); ++i) {
-        state_.k[i].slice(2, 0, tokens).copy_(start->state.k[i].slice(2, 0, tokens));
-        state_.v[i].slice(2, 0, tokens).copy_(start->state.v[i].slice(2, 0, tokens));
-    }
+    copy_kv(start->state, state_, tokens);
     state_.length = tokens;
     engine_chunk_ = ctx_chunk_ = start->chunks;
     preroll_tokens_ = start->tokens;
     next_token_ = start->next_token;
 }
 
-std::shared_ptr<const PrerollStart> Session::preroll_start(const Model& model, const SessionSettings& settings) {
+std::shared_ptr<const PrerollStart> Session::preroll_start(const Model& model, const SessionSettings& settings,
+                                                          KvDtype kv_dtype) {
     c10::InferenceMode guard;
     // The last preroll chunk's window ends 240 samples into the caller's audio (its last two STFT
     // frames reach past the preroll), so the start holds the chunks before it.
     const int64_t chunks = int64_t(settings.preroll_chunks) - 1;
     if (chunks < 1) return nullptr;
-    LmState state = model.lm().new_state(chunks * kTokensPerChunk);
+    LmState state = model.lm().new_state(chunks * kTokensPerChunk, kv_dtype);
     Session session(model, settings, state, nullptr, NoCapacityCheck{});
     while (session.due()) (void)session.step();
     if (session.engine_chunk_ != chunks || session.state_.length != chunks * kTokensPerChunk)
@@ -235,6 +239,7 @@ StepInput Session::begin() {
         if (ctx_chunk_ >= settings_.chain.hard_reset_chunks) {
             throw std::logic_error("turns: context reached the hard reset limit");
         }
+        if (!reserve_kv(state_, state_.length + kTokensPerChunk)) throw KvPoolEmpty();
         StepInput in{mel_.next_window(ctx_start_chunk_ * kChunkFrames),
                      {next_token_, c.audio_start, c.audio_pad, c.audio_pad, c.audio_pad, c.audio_pad, c.audio_end,
                       playing ? c.playing : c.idle},
@@ -290,6 +295,7 @@ std::optional<ChunkOutput> Session::complete(const StepOutput& out) {
         // reset_context: a new context starts with the last background token; the audio clock
         // goes on, and the mel window blanks what came before.
         state_.length = 0;
+        release_kv(state_, 1);  // the first block stays: the new context starts in it
         next_token_ = c.turn_ids[r.chain.reset->prefix];
         ctx_start_chunk_ = engine_chunk_;
         ctx_chunk_ = 0;

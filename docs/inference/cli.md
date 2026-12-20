@@ -906,7 +906,9 @@ Serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU: a voice agent streams the 
 | `--device N` | `0` | CUDA device |
 | `--served-model-name NAME` | model argument | Model ID that `/v1/models` lists |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` on every endpoint |
-| `--max-num-seqs N\|auto` | 8 | Concurrent calls (1-256); each holds its context on the GPU from startup. `auto`: as many as fit; a number that doesn't fit is refused |
+| `--max-num-seqs N\|auto` | 8 | Concurrent calls (1-1024). Each holds 49.5 MiB of state from startup and takes K/V blocks as its context grows. `auto`: as many as the blocks that fit hold at contexts spread evenly up to the hard reset, with a margin. This is a memory bound: for a latency bound, set a number; see [Context memory](turns.md#context-memory) and [Calls a card serves](turns.md#calls-a-card-serves) |
+| `--kv-cache-dtype auto\|fp8\|bf16` | `auto` (`fp8`) | Attention K/V storage: e4m3 with a power-of-two scale per token and head, or BF16, the reference's. `fp8_e4m3` is the same as `fp8` |
+| `--kv-blocks N` | as many as fit | K/V blocks of 64 chunks that the calls share. Without it, as many as fit, up to the blocks of every call's whole context |
 | `--gpu-memory-limit-mib N` | whole card | Cap everything the server holds on its GPU, as for the LLM server (see [Sharing a GPU](#sharing-a-gpu)); 1024 MiB of it stay free |
 | `--eager-theta X` | the model's (0.6) | Default threshold of the `eager` event, in (0, 2] |
 | `--end-rule model\|eager` | `model` | Default end rule: the model's own, or an end only after an `eager` event |
@@ -923,6 +925,8 @@ Serves Fish Audio's Realtime1-Mini-ATD on a CUDA GPU: a voice agent streams the 
 |---|---|
 | `SUROGATE_SERVE_CACHE` | Prepared-model cache directory; default `~/.cache/surogate/serve` |
 | `SUROGATE_TURNS_BIN` | Path of the `surogate-turns` binary that `surogate serve --turns` starts; default: the built one |
+| `SUROGATE_TURNS_ATTENTION` | `gemm`: steps of several turn-detection calls attend with matrix products over a copy of each call's cache instead of the server's attention kernel; for comparisons. See [Capacity](turns.md#capacity) |
+| `SUROGATE_TURNS_GDN` | `chunked`: steps of several turn-detection calls run the Gated DeltaNet layers' delta rule in the reference's chunked form instead of the server's recurrent kernel; for comparisons. See [Capacity](turns.md#capacity) |
 | `SUROGATE_CONVERT_DEVICE` | Override the preparation device, such as `cuda:1` or `cpu`; otherwise follows the serving GPU |
 | `SUROGATE_SERVE_ELASTIC_KV_HEADROOM_MIB` | GPU memory kept free when sharing caches across models; default 1024 MiB |
 | `SUROGATE_SERVE_DFLASH_Q4` | `1`: a DFlash drafter's W8 projections get 4-bit copies that its decode-width calls read. Drafts only change acceptance, never the output, since the target verifies each one; off by default |

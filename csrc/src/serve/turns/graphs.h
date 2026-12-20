@@ -21,11 +21,11 @@ public:
     /// the current CUDA stream (not the default stream). Every size first runs once without a
     /// graph; the device's cached memory is then released (at::accelerator::emptyCache), and each
     /// size is captured and replayed once. The slots it runs on (the first `max_batch`, or slot 0
-    /// of a warm-up pool) are left with unspecified contents. No other thread may run CUDA work on
-    /// the device meanwhile: the release would stall it, or be skipped while another thread
-    /// captures or allocates to a graph pool. A pool whose contexts
-    /// hold fewer than two chunks gets no graphs. The graphs share one memory pool: replay them
-    /// only on this stream, from one thread at a time.
+    /// of a warm-up pool) are left with unspecified contents; the K/V blocks they take are given
+    /// back. No other thread may run CUDA work on the device meanwhile: the release would stall
+    /// it, or be skipped while another thread captures or allocates to a graph pool. A pool whose
+    /// contexts hold fewer than two chunks gets no graphs. The graphs share one memory pool:
+    /// replay them only on this stream, from one thread at a time.
     StepGraphs(const Model& model, const LmPool& pool, int max_batch);
     ~StepGraphs();
     StepGraphs(const StepGraphs&) = delete;

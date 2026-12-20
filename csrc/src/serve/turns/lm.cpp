@@ -3,12 +3,19 @@
 // Op for op as the reference (transformers 5.18/5.19 Qwen3.5 Gated DeltaNet, MLP and
 // zero-centred RMSNorm; the checkpoint's gated attention and 1-D rotary; SDPA through
 // transformers' sdpa_attention_forward), with the same shapes and dtypes, so the kernels see
-// the same problems.
+// the same problems. Steps of several calls attend with the paged attention kernel and run the
+// gated delta rule with the recurrent kernel instead (attention.h, delta_rule.h).
 #include "lm.h"
+
+#include "attention.h"
+#include "delta_rule.h"
+
+#include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -28,6 +35,97 @@ at::Tensor one_plus(const at::Tensor& w) { return at::add(w.to(at::kFloat), 1.0)
 
 at::Tensor l2norm(const at::Tensor& x) {
     return at::mul(x, at::rsqrt(at::add(at::sum(at::mul(x, x), {-1}, true), 1e-6)));
+}
+
+// K/V storage. The pool's [4, blocks x 512, 256] view of a layer's keys or values, row
+// block x 512 + offset holding a block's position offset; scales [4, blocks x 512].
+constexpr double kFp8Max = 448.0;
+
+at::Tensor flat(const at::Tensor& store) { return store.view({kKvHeads, -1, kHeadDim}); }
+
+// e4m3 storage as its bytes: PyTorch's CUDA index_copy_ and index_select take no FP8 tensors, and
+// moving the bytes is the same copy.
+at::Tensor bytes(const at::Tensor& t) {
+    return t.scalar_type() == at::kFloat8_e4m3fn ? t.view(at::kByte) : t;
+}
+
+// Stores `x` [4, n, 256] bf16 in rows `rows` [n] of a layer's storage: as it is, or (with
+// `scale`) as e4m3 with each row's power-of-two scale, the smallest that keeps its largest
+// magnitude within 448. Dividing by it is exact, so the conversion's rounding is the only one.
+void store(const at::Tensor& storage, const at::Tensor& scale, const at::Tensor& x, const at::Tensor& rows) {
+    if (!scale.defined()) {
+        flat(storage).index_copy_(1, rows, x);
+        return;
+    }
+    const at::Tensor amax = x.abs().amax(-1).to(at::kFloat);  // [4, n]
+    at::Tensor s = at::exp2(at::ceil(at::log2(at::clamp_min(at::div(amax, kFp8Max), std::ldexp(1.0, -126)))));
+    s = at::where(at::gt(amax, at::mul(s, kFp8Max)), at::mul(s, 2.0), s);  // a rounded log2 never overflows
+    const at::Tensor q = at::div(x.to(at::kFloat), s.unsqueeze(-1)).to(at::kFloat8_e4m3fn);
+    flat(bytes(storage)).index_copy_(1, rows, bytes(q));
+    scale.view({kKvHeads, -1}).index_copy_(1, rows, s.to(at::kBFloat16));
+}
+
+// Steps of several calls attend with the paged attention kernel (attention.h), unless
+// SUROGATE_TURNS_ATTENTION=gemm selects the matrix products that gather each call's cache, or the
+// kernel has no image for the GPU's architecture.
+static_assert(kKvBlockTokens == kPagedAttentionBlockTokens && kHeads == 16 && kKvHeads == 4 && kHeadDim == 256,
+              "the paged attention kernel (attention.cu) is built for this geometry");
+bool paged_attention_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("SUROGATE_TURNS_ATTENTION");
+        return v == nullptr || std::string(v) != "gemm";
+    }();
+    return on;
+}
+
+// Steps of several calls run the gated delta rule with the recurrent kernel (delta_rule.h),
+// unless SUROGATE_TURNS_GDN=chunked selects the reference's chunked form, or the kernel has no
+// image for the GPU's architecture. A step of one call always runs the chunked form.
+static_assert(kLinKeyHeads == kDeltaRuleKeyHeads && kLinValueHeads == kDeltaRuleValueHeads &&
+                  kLinKeyDim == kDeltaRuleDim && kLinValueDim == kDeltaRuleDim && kTokensPerChunk == kDeltaRuleSeq,
+              "the delta rule kernel (delta_rule.cu) is built for this geometry");
+bool delta_rule_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("SUROGATE_TURNS_GDN");
+        return v == nullptr || std::string(v) != "chunked";
+    }();
+    return on;
+}
+
+// The first `tokens` positions of the context in `blocks` [n] (int64, on the device), as stored.
+at::Tensor gather(const at::Tensor& storage, const at::Tensor& blocks, int64_t tokens) {
+    const at::Tensor picked = bytes(storage).index_select(1, blocks).view(storage.scalar_type());
+    return picked.view({kKvHeads, -1, kHeadDim}).slice(1, 0, tokens);
+}
+
+// The same as bf16 values: e4m3 times its power-of-two scale is exact in bf16.
+at::Tensor gather_values(const at::Tensor& storage, const at::Tensor& scale, const at::Tensor& blocks,
+                         int64_t tokens) {
+    const at::Tensor x = gather(storage, blocks, tokens);
+    if (!scale.defined()) return x;
+    const at::Tensor s = scale.index_select(1, blocks).view({kKvHeads, -1}).slice(1, 0, tokens);
+    return at::mul(x.to(at::kBFloat16), s.unsqueeze(-1));
+}
+
+at::Tensor scale_of(const LmPool& pool, int layer, bool values) {
+    if (pool.kv_dtype != KvDtype::Fp8E4M3) return at::Tensor();
+    return values ? pool.v_scale[std::size_t(layer)] : pool.k_scale[std::size_t(layer)];
+}
+
+// The pool rows of positions from .. from + count of `state`'s context.
+void rows_of(const LmState& state, int64_t from, int64_t count, std::vector<int64_t>& out) {
+    for (int64_t p = from; p < from + count; ++p)
+        out.push_back(int64_t(state.blocks.at(std::size_t(p / kKvBlockTokens))) * kKvBlockTokens + p % kKvBlockTokens);
+}
+
+at::Tensor device_longs(const std::vector<int64_t>& values, const at::Device& device) {
+    return at::tensor(values, at::TensorOptions().dtype(at::kLong)).to(device);
+}
+
+at::Tensor blocks_of(const LmState& state, int64_t tokens, const at::Device& device) {
+    const int64_t n = kv_blocks_for(tokens);
+    if (n > int64_t(state.blocks.size())) throw std::logic_error("turns: a context without the K/V blocks it reads");
+    return device_longs(std::vector<int64_t>(state.blocks.begin(), state.blocks.begin() + n), device);
 }
 
 at::Tensor rotate_half(const at::Tensor& x) {
@@ -165,20 +263,57 @@ LanguageModel::LanguageModel(const Checkpoint& ck, const ModelConfig& config, co
     inv_freq_ = inv_freq(device);
 }
 
-LmPool LanguageModel::new_pool(int64_t slots, int64_t capacity) const {
+KvBlockList::KvBlockList(int64_t blocks) : total_(blocks) {
+    for (int64_t b = blocks - 1; b >= 0; --b) free_.push_back(int32_t(b));  // handed out from block 0 up
+}
+
+bool KvBlockList::take(int64_t count, std::vector<int32_t>& to) {
+    std::lock_guard lock(mutex_);
+    if (count > int64_t(free_.size())) return false;
+    for (int64_t i = 0; i < count; ++i) {
+        to.push_back(free_.back());
+        free_.pop_back();
+    }
+    return true;
+}
+
+void KvBlockList::give(const int32_t* blocks, std::size_t count) {
+    std::lock_guard lock(mutex_);
+    // Last taken, first given again: a call's blocks go back in the order a new context takes them.
+    for (std::size_t i = count; i > 0; --i) free_.push_back(blocks[i - 1]);
+}
+
+int64_t KvBlockList::free() const {
+    std::lock_guard lock(mutex_);
+    return int64_t(free_.size());
+}
+
+LmPool LanguageModel::new_pool(int64_t slots, int64_t capacity, KvDtype dtype, int64_t blocks) const {
     if (slots < 1) throw std::invalid_argument("a context pool needs at least one slot");
+    if (blocks < 0) blocks = slots * kv_blocks_for(capacity);
+    if (blocks < 1 || blocks > std::numeric_limits<int32_t>::max())
+        throw std::invalid_argument("a context pool needs at least one K/V block");
     LmPool p;
     const auto bf16 = at::TensorOptions().device(device_).dtype(at::kBFloat16);
     for (int i = 0; i < kLinearLayers; ++i) {
         p.conv.push_back(at::zeros({slots, kConvDim, kConvKernel}, bf16));
         p.rec.push_back(at::zeros({slots, kLinValueHeads, kLinKeyDim, kLinValueDim}, bf16.dtype(at::kFloat)));
     }
+    const bool fp8 = dtype == KvDtype::Fp8E4M3;
+    const auto kv = bf16.dtype(fp8 ? at::kFloat8_e4m3fn : at::kBFloat16);
     for (int i = 0; i < kAttentionLayers; ++i) {
-        p.k.push_back(at::empty({slots, kKvHeads, capacity, kHeadDim}, bf16));
-        p.v.push_back(at::empty({slots, kKvHeads, capacity, kHeadDim}, bf16));
+        p.k.push_back(at::empty({kKvHeads, blocks, kKvBlockTokens, kHeadDim}, kv));
+        p.v.push_back(at::empty({kKvHeads, blocks, kKvBlockTokens, kHeadDim}, kv));
+        if (fp8) {
+            p.k_scale.push_back(at::empty({kKvHeads, blocks, kKvBlockTokens}, bf16));
+            p.v_scale.push_back(at::empty({kKvHeads, blocks, kKvBlockTokens}, bf16));
+        }
     }
+    p.kv_dtype = dtype;
     p.slots = slots;
     p.capacity = capacity;
+    p.blocks = blocks;
+    p.free_blocks = std::make_shared<KvBlockList>(blocks);
     return p;
 }
 
@@ -188,16 +323,80 @@ LmState pool_state(const LmPool& pool, int64_t slot) {
     const auto row = [&](const at::Tensor& t) { return t.slice(0, slot, slot + 1); };
     for (const auto& t : pool.conv) s.conv.push_back(row(t));
     for (const auto& t : pool.rec) s.rec.push_back(row(t));
-    for (const auto& t : pool.k) s.k.push_back(row(t));
-    for (const auto& t : pool.v) s.v.push_back(row(t));
+    if (pool.shared_rows)
+        for (int64_t b = 0; b < pool.blocks; ++b) s.blocks.push_back(int32_t(b));
     s.capacity = pool.capacity;
     s.pool = &pool;
     s.slot = slot;
     return s;
 }
 
-LmState LanguageModel::new_state(int64_t capacity) const {
-    auto pool = std::make_shared<LmPool>(new_pool(1, capacity));
+bool reserve_kv(LmState& state, int64_t tokens) {
+    if (tokens > state.capacity) throw std::runtime_error("turns: context longer than the KV capacity");
+    const int64_t need = kv_blocks_for(tokens) - int64_t(state.blocks.size());
+    if (need <= 0) return true;
+    if (state.pool == nullptr || state.pool->shared_rows) return false;
+    return state.pool->free_blocks->take(need, state.blocks);
+}
+
+void release_kv(LmState& state, std::size_t keep) {
+    if (state.blocks.size() <= keep) return;
+    if (state.pool != nullptr && !state.pool->shared_rows)
+        state.pool->free_blocks->give(state.blocks.data() + keep, state.blocks.size() - keep);
+    state.blocks.resize(keep);
+}
+
+at::Tensor cached_kv(const LmState& state, int layer, bool values, int64_t tokens) {
+    const LmPool& pool = *state.pool;
+    const at::Tensor& storage = values ? pool.v.at(std::size_t(layer)) : pool.k.at(std::size_t(layer));
+    return gather(storage, blocks_of(state, tokens, storage.device()), tokens);
+}
+
+at::Tensor cached_kv_scales(const LmState& state, int layer, bool values, int64_t tokens) {
+    const at::Tensor scale = scale_of(*state.pool, layer, values);
+    if (!scale.defined()) return scale;
+    return scale.index_select(1, blocks_of(state, tokens, scale.device())).view({kKvHeads, -1}).slice(1, 0, tokens);
+}
+
+at::Tensor read_kv(const LmState& state, int layer, bool values, int64_t tokens) {
+    const LmPool& pool = *state.pool;
+    const at::Tensor& storage = values ? pool.v.at(std::size_t(layer)) : pool.k.at(std::size_t(layer));
+    return gather_values(storage, scale_of(pool, layer, values), blocks_of(state, tokens, storage.device()), tokens);
+}
+
+void write_kv(LmState& state, int layer, const at::Tensor& k, const at::Tensor& v, int64_t from) {
+    const LmPool& pool = *state.pool;
+    const int64_t count = k.size(2);
+    if (from + count > int64_t(state.blocks.size()) * kKvBlockTokens)
+        throw std::logic_error("turns: K/V written past the context's blocks");
+    std::vector<int64_t> rows;
+    rows_of(state, from, count, rows);
+    const at::Tensor index = device_longs(rows, k.device());
+    store(pool.k.at(std::size_t(layer)), scale_of(pool, layer, false), k.select(0, 0), index);
+    store(pool.v.at(std::size_t(layer)), scale_of(pool, layer, true), v.select(0, 0), index);
+}
+
+void copy_kv(const LmState& from, LmState& to, int64_t tokens) {
+    if (from.pool->kv_dtype != to.pool->kv_dtype) throw std::invalid_argument("turns: K/V copied between dtypes");
+    if (tokens > int64_t(to.blocks.size()) * kKvBlockTokens)
+        throw std::logic_error("turns: K/V copied past the context's blocks");
+    if (tokens == 0) return;
+    std::vector<int64_t> rows;
+    rows_of(to, 0, tokens, rows);
+    const at::Tensor index = device_longs(rows, to.pool->k.front().device());
+    for (int l = 0; l < kAttentionLayers; ++l) {
+        for (bool values : {false, true}) {
+            const at::Tensor& dst = values ? to.pool->v[std::size_t(l)] : to.pool->k[std::size_t(l)];
+            flat(bytes(dst)).index_copy_(1, index, bytes(cached_kv(from, l, values, tokens)));
+            const at::Tensor scale = scale_of(*to.pool, l, values);
+            if (scale.defined())
+                scale.view({kKvHeads, -1}).index_copy_(1, index, cached_kv_scales(from, l, values, tokens));
+        }
+    }
+}
+
+LmState LanguageModel::new_state(int64_t capacity, KvDtype dtype) const {
+    auto pool = std::make_shared<LmPool>(new_pool(1, capacity, dtype));
     LmState s = pool_state(*pool, 0);
     s.owned = std::move(pool);
     return s;
@@ -267,19 +466,47 @@ at::Tensor LanguageModel::gdn(const at::Tensor& x, const Linear& w, Batch& calls
     conv = at::silu(conv).to(full.scalar_type());
     mixed = conv.slice(-1, full_len - seq).transpose(1, 2);  // [1, 8, 8192]
 
-    const int64_t key_dim = int64_t(kLinKeyHeads) * kLinKeyDim;
-    at::Tensor query = mixed.slice(-1, 0, key_dim).reshape({batch, seq, -1, kLinKeyDim});
-    at::Tensor key = mixed.slice(-1, key_dim, 2 * key_dim).reshape({batch, seq, -1, kLinKeyDim});
-    const at::Tensor value = mixed.slice(-1, 2 * key_dim).reshape({batch, seq, -1, kLinValueDim});
     const at::Tensor beta = at::sigmoid(b);
     const at::Tensor g = at::mul(w.neg_a, at::softplus(at::add(a.to(at::kFloat), w.dt_bias)));
-    query = query.repeat_interleave(kLinValueHeads / kLinKeyHeads, 2);
-    key = key.repeat_interleave(kLinValueHeads / kLinKeyHeads, 2);
-
-    auto [core, last] = chunk_gated_delta_rule(
-        query, key, value, g, beta,
-        calls.all_fresh ? at::Tensor() : gather(true));
-    scatter(true, last);
+    at::Tensor core;
+    if (calls.size > 1 && seq == kDeltaRuleSeq && delta_rule_on() && x.is_cuda() && delta_rule_supported()) {
+        // Several calls: the recurrence in one launch, on the states in their pool slots.
+        const at::Tensor& state = calls.pool->rec[std::size_t(slot)];
+        TORCH_CHECK(mixed.scalar_type() == at::kBFloat16 && g.scalar_type() == at::kFloat && g.is_contiguous() &&
+                        beta.scalar_type() == at::kBFloat16 && beta.is_contiguous() && calls.by_index &&
+                        calls.index.scalar_type() == at::kLong && calls.index.is_contiguous() &&
+                        state.scalar_type() == at::kFloat && state.is_contiguous(),
+                    "turns: the delta rule kernel's inputs");
+        core = at::empty({batch, seq, kLinValueHeads, kLinValueDim}, mixed.options());
+        DeltaRule d;
+        d.mixed = mixed.data_ptr();
+        d.mixed_stride_b = mixed.stride(0);
+        d.mixed_stride_t = mixed.stride(1);
+        d.mixed_stride_c = mixed.stride(2);
+        d.g = g.data_ptr<float>();
+        d.beta = beta.data_ptr();
+        d.state = state.data_ptr<float>();
+        d.slots = calls.index.data_ptr<int64_t>();
+        d.all_fresh = calls.all_fresh;
+        if (calls.any_fresh && !calls.all_fresh) {
+            d.fresh_rows = calls.fresh_rows.data_ptr<int64_t>();
+            d.fresh = int(calls.fresh_rows.numel());
+        }
+        d.out = core.data_ptr();
+        d.batch = int(batch);
+        delta_rule(d, at::cuda::getCurrentCUDAStream(x.device().index()).stream());
+    } else {
+        const int64_t key_dim = int64_t(kLinKeyHeads) * kLinKeyDim;
+        at::Tensor query = mixed.slice(-1, 0, key_dim).reshape({batch, seq, -1, kLinKeyDim});
+        at::Tensor key = mixed.slice(-1, key_dim, 2 * key_dim).reshape({batch, seq, -1, kLinKeyDim});
+        const at::Tensor value = mixed.slice(-1, 2 * key_dim).reshape({batch, seq, -1, kLinValueDim});
+        query = query.repeat_interleave(kLinValueHeads / kLinKeyHeads, 2);
+        key = key.repeat_interleave(kLinValueHeads / kLinKeyHeads, 2);
+        auto [out, last] = chunk_gated_delta_rule(query, key, value, g, beta,
+                                                  calls.all_fresh ? at::Tensor() : gather(true));
+        scatter(true, last);
+        core = out;
+    }
 
     // Qwen3_5RMSNormGated over head_v_dim, then out_proj.
     const at::Tensor c = core.reshape({-1, kLinValueDim});
@@ -297,14 +524,27 @@ LanguageModel::Batch LanguageModel::batch(const std::vector<LmState*>& states, i
     Batch calls{states, size};
     calls.by_index = index.defined() || size > 1;
     const auto longs = at::TensorOptions().device(device_).dtype(at::kLong);
-    std::vector<int64_t> slots, fresh;
+    std::vector<int64_t> slots, fresh, kv;  // kv: the new tokens' pool rows, then each row's blocks
+    std::vector<int64_t> block_counts;
     for (int64_t r = 0; r < size; ++r) {
-        const LmState& state = *states[std::size_t(r)];
+        LmState& state = *states[std::size_t(r)];
         calls.lengths.push_back(state.length);
         slots.push_back(state.slot);
         if (state.length == 0) fresh.push_back(r);
-        if (state.length + seq > state.capacity) throw std::runtime_error("turns: context longer than the KV capacity");
+        if (!reserve_kv(state, state.length + seq)) throw KvPoolEmpty();
+        rows_of(state, state.length, seq, kv);
     }
+    for (int64_t r = 0; r < size; ++r) {
+        const LmState& state = *states[std::size_t(r)];
+        const int64_t n = kv_blocks_for(state.length + seq);
+        kv.insert(kv.end(), state.blocks.begin(), state.blocks.begin() + n);
+        block_counts.push_back(n);
+    }
+    // One copy to the device for every row's K/V positions.
+    const at::Tensor kv_index = device_longs(kv, device_);
+    calls.kv_rows = kv_index.slice(0, 0, size * seq);
+    for (int64_t r = 0, first = size * seq; r < size; first += block_counts[std::size_t(r)], ++r)
+        calls.kv_blocks.push_back(kv_index.slice(0, first, first + block_counts[std::size_t(r)]));
     calls.all_fresh = int64_t(fresh.size()) == size;
     calls.any_fresh = !fresh.empty();
     if (calls.by_index) {
@@ -333,6 +573,20 @@ LanguageModel::Batch LanguageModel::batch(const std::vector<LmState*>& states, i
         calls.tail = at::full({seq, seq}, -std::numeric_limits<float>::infinity(),
                               at::TensorOptions().device(device_).dtype(at::kFloat))
                          .triu(1);
+        if (paged_attention_on() && device_.is_cuda() && seq == kPagedAttentionSeq && paged_attention_supported()) {
+            std::vector<int32_t> meta, blocks;
+            for (int64_t r = 0; r < size; ++r) {
+                const LmState& state = *states[std::size_t(r)];
+                if (calls.lengths[std::size_t(r)] == 0) continue;
+                const int n = int(block_counts[std::size_t(r)]);
+                meta.insert(meta.end(), {int32_t(r), int32_t(calls.lengths[std::size_t(r)]), int32_t(blocks.size()), n});
+                blocks.insert(blocks.end(), state.blocks.begin(), state.blocks.begin() + n);
+                calls.attn_max_blocks = std::max(calls.attn_max_blocks, n);
+                ++calls.attn_calls;
+            }
+            meta.insert(meta.end(), blocks.begin(), blocks.end());
+            calls.attn_meta = at::tensor(meta, at::TensorOptions().dtype(at::kInt)).to(device_, /*non_blocking=*/false);
+        }
     }
     return calls;
 }
@@ -419,16 +673,56 @@ void LanguageModel::segment(int s, Flow& f, Batch& calls, LmTrace* trace) const 
 
 void LanguageModel::core(int s, Flow& f, Batch& calls) const {
     const int64_t batch = f.q.size(0), seq = f.q.size(2);
-    // Each call attends over its own cache.
+    // The calls' new K/V into their blocks, all rows at once.
+    const LmPool& pool = *calls.states[0]->pool;
+    const at::Tensor k_scale = scale_of(pool, s, false), v_scale = scale_of(pool, s, true);
+    const auto rows = [&](const at::Tensor& t) { return t.transpose(0, 1).reshape({kKvHeads, batch * seq, kHeadDim}); };
+    store(pool.k[std::size_t(s)], k_scale, rows(f.k), calls.kv_rows);
+    store(pool.v[std::size_t(s)], v_scale, rows(f.v), calls.kv_rows);
     const double scale = std::pow(double(kHeadDim), -0.5);
+    // Several calls with the paged attention kernel: the continuing calls in one set of launches,
+    // reading their caches in place; a fresh context, as below.
+    if (calls.attn_calls > 0) {
+        TORCH_CHECK(f.scaled.is_contiguous() && f.scaled.size(1) == kHeads && f.scaled.size(3) == kHeadDim,
+                    "turns: paged attention needs contiguous queries [B, 16, 8, 256]");
+        f.attn = at::empty(f.scaled.sizes(), f.scaled.options());
+        const int sms = paged_attention_sms();
+        PagedAttention a;
+        a.q = f.scaled.data_ptr();
+        a.k = pool.k[std::size_t(s)].data_ptr();
+        a.v = pool.v[std::size_t(s)].data_ptr();
+        a.fp8 = k_scale.defined();
+        a.k_scale = a.fp8 ? k_scale.data_ptr() : nullptr;
+        a.v_scale = a.fp8 ? v_scale.data_ptr() : nullptr;
+        a.total_rows = pool.k[std::size_t(s)].numel() / (kKvHeads * kHeadDim);
+        a.calls = calls.attn_calls;
+        a.max_blocks = calls.attn_max_blocks;
+        a.splits = paged_attention_splits(a.calls, a.max_blocks, sms);
+        a.meta = calls.attn_meta.data_ptr<int32_t>();
+        a.blocks = a.meta + 4 * a.calls;
+        const auto floats = at::TensorOptions().device(f.q.device()).dtype(at::kFloat);
+        // Sized by the bound, so the warm-up's largest step reserves the most a later step needs.
+        const int64_t slots = paged_attention_partials(int(batch), sms);
+        const at::Tensor partial_max = at::empty({slots * 2 * 32}, floats);
+        const at::Tensor partial_out = at::empty({slots * 32 * kHeadDim}, floats);
+        a.partial_max = partial_max.data_ptr<float>();
+        a.partial_out = partial_out.data_ptr<float>();
+        a.out = f.attn.data_ptr();
+        paged_attention(a, at::cuda::getCurrentCUDAStream(f.q.device().index()).stream());
+        for (int64_t r = 0; r < batch; ++r) {
+            if (calls.states[std::size_t(r)]->length != 0) continue;
+            f.attn.slice(0, r, r + 1).copy_(at::scaled_dot_product_attention(
+                f.q.slice(0, r, r + 1), f.k.slice(0, r, r + 1).contiguous(), f.v.slice(0, r, r + 1).contiguous(), {},
+                0.0, /*is_causal=*/true, scale, /*enable_gqa=*/true));
+        }
+        return;
+    }
+    // Each call attends over its own cache.
     std::vector<at::Tensor> outs;
     for (int64_t r = 0; r < batch; ++r) {
-        LmState& state = *calls.states[std::size_t(r)];
+        const LmState& state = *calls.states[std::size_t(r)];
         const at::Tensor qr = f.q.slice(0, r, r + 1), kr = f.k.slice(0, r, r + 1), vr = f.v.slice(0, r, r + 1);
         const int64_t past = state.length;
-        if (past + seq > state.capacity) throw std::runtime_error("turns: context longer than the KV capacity");
-        state.k[s].slice(2, past, past + seq).copy_(kr);
-        state.v[s].slice(2, past, past + seq).copy_(vr);
         if (past == 0) {
             // No cached tokens: no mask, is_causal, GQA inside SDPA (use_gqa_in_sdpa).
             outs.push_back(at::scaled_dot_product_attention(qr, kr.contiguous(), vr.contiguous(), {}, 0.0,
@@ -440,8 +734,9 @@ void LanguageModel::core(int s, Flow& f, Batch& calls) const {
             // 10x more at 8,000 cached tokens; the outputs differ in their last bits, as the batched
             // GEMMs' do (docs/inference/turns.md, "Parity with the reference").
             const int64_t kv_len = past + seq, rep = kHeads / kKvHeads;
-            const at::Tensor kc = state.k[s].select(0, 0).slice(1, 0, kv_len);  // [4, kv_len, 256]
-            const at::Tensor vc = state.v[s].select(0, 0).slice(1, 0, kv_len);
+            const at::Tensor& blocks = calls.kv_blocks[std::size_t(r)];
+            const at::Tensor kc = gather_values(pool.k[std::size_t(s)], k_scale, blocks, kv_len);  // [4, kv_len, 256]
+            const at::Tensor vc = gather_values(pool.v[std::size_t(s)], v_scale, blocks, kv_len);
             const at::Tensor qg = f.scaled.select(0, r).reshape({kKvHeads, rep * seq, kHeadDim});
             const at::Tensor scores = at::bmm(qg, kc.transpose(1, 2), at::kFloat);  // [4, 4 x 8, kv_len]
             scores.view({kKvHeads, rep, seq, kv_len}).slice(-1, past).add_(calls.tail);
@@ -451,11 +746,14 @@ void LanguageModel::core(int s, Flow& f, Batch& calls) const {
             // A boolean causal mask over the cache and repeat_kv to 16 heads.
             const int64_t kv_len = past + seq;
             const int64_t rep = kHeads / kKvHeads;
-            auto repeat_kv = [&](const at::Tensor& t) {
-                return t.slice(2, 0, kv_len).unsqueeze(2).expand({1, kKvHeads, rep, kv_len, kHeadDim})
+            const at::Tensor& blocks = calls.kv_blocks[std::size_t(r)];
+            auto repeat_kv = [&](const at::Tensor& t) {  // t [4, kv_len, 256]
+                return t.unsqueeze(0).unsqueeze(2).expand({1, kKvHeads, rep, kv_len, kHeadDim})
                     .reshape({1, kHeads, kv_len, kHeadDim});
             };
-            outs.push_back(at::scaled_dot_product_attention(qr, repeat_kv(state.k[s]), repeat_kv(state.v[s]),
+            const at::Tensor kc = gather_values(pool.k[std::size_t(s)], k_scale, blocks, kv_len);
+            const at::Tensor vc = gather_values(pool.v[std::size_t(s)], v_scale, blocks, kv_len);
+            outs.push_back(at::scaled_dot_product_attention(qr, repeat_kv(kc), repeat_kv(vc),
                                                             calls.masks[std::size_t(r)], 0.0, /*is_causal=*/false,
                                                             scale));
         }

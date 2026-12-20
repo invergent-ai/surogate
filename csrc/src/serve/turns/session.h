@@ -96,7 +96,7 @@ struct PrerollStart {
     int preroll_chunks = 0;
     int64_t first_token = 0;  // the first chunk's leading id (the chain's initial state)
     int64_t chunks = 0;       // the engine chunks it holds
-    LmState state;            // their context, in a pool of its own (chunks x 8 tokens)
+    LmState state;            // their context, in a pool of its own (chunks x 8 tokens) of the calls' K/V dtype
     StreamingMel mel;         // the audio clock after them, the preroll's silence appended
     std::deque<int> tokens;   // their raw tokens
     int64_t next_token = 0;
@@ -116,12 +116,17 @@ struct ChunkOutput {
 class Session {
 public:
     /// `state` must hold the context of `settings.chain.hard_reset_chunks` chunks. With `start`
-    /// made for the model and settings (see PrerollStart), the session begins after its chunks.
+    /// made for the model, the settings and the state's K/V dtype (see PrerollStart), the session
+    /// begins after its chunks. The state takes K/V blocks from its pool as its context grows,
+    /// and gives back all but the first when the context resets (KvPoolEmpty when none is free).
     Session(const Model& model, const SessionSettings& settings, LmState& state, const PrerollStart* start = nullptr);
 
-    /// The preroll start for `settings` (one call a step, on the current stream); none when the
-    /// preroll has fewer than two chunks.
-    static std::shared_ptr<const PrerollStart> preroll_start(const Model& model, const SessionSettings& settings);
+    /// The preroll start for `settings` and K/V stored as `kv_dtype` (one call a step, on the
+    /// current stream); none when the preroll has fewer than two chunks. `kv_dtype` must be the
+    /// pool's: a start of another dtype does not fit, and every call then runs its own preroll. Its
+    /// default is the reference's storage, not the server's (kDefaultKvDtype).
+    static std::shared_ptr<const PrerollStart> preroll_start(const Model& model, const SessionSettings& settings,
+                                                             KvDtype kv_dtype = KvDtype::BFloat16);
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
@@ -141,8 +146,9 @@ public:
     std::optional<ChunkOutput> step(StepTrace* trace = nullptr);
 
     /// step() in two halves, for a step shared with other calls: begin() gives the chunk's
-    /// input, finish() takes its output. Between them the session takes no other step; abort()
-    /// marks it failed when the shared step threw.
+    /// input, with the K/V blocks it needs taken (KvPoolEmpty if the pool has none free), finish()
+    /// takes its output. Between them the session takes no other step; abort() marks it failed
+    /// when the shared step threw.
     StepInput begin();
     std::optional<ChunkOutput> finish(const StepOutput& out);
     void abort();
