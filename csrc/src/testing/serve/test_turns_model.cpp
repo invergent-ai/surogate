@@ -95,8 +95,11 @@ constexpr double kFixtureProb = 0.05, kFixtureLogit = 0.20;
 // it, and gates the body of the drift instead (kDriftP999, kDriftP99) and, strictly, the events.
 constexpr double kNearTieGap = 0.25, kThresholdTie = 0.0638;
 // The drift's body: its 99.9th and 99th percentiles for each comparison of the FP8 K/V stage, at
-// most these. Set on 2026-12-19 from that day's measurements on an RTX 5090, with the paged
-// attention kernel and before it (p99.9 0.0306 to 0.0329, p99 0.0082 to 0.0165), plus a margin.
+// most these. Set on 2026-12-19 from that day's measurements on an RTX 5090 with torch 2.11, with the
+// paged attention kernel and before it (p99.9 0.0306 to 0.0329, p99 0.0082 to 0.0165), plus a
+// margin. With the delta rule kernel too (2026-12-20, same card and torch): p99.9 0.0305 to 0.0347,
+// the largest for FP8 in shared steps against BF16 alone, and p99 0.0068 to 0.0170. Another GPU
+// architecture or library release rounds differently and can move them.
 constexpr double kDriftP999 = 0.035, kDriftP99 = 0.02;
 const std::set<std::pair<std::string, int64_t>> kListedChunks = {
     // background_third_party / background_user_silent, top-2 gap 0.125 (no event either way).

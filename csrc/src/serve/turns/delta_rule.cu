@@ -114,6 +114,10 @@ bool delta_rule_supported() {
 
 void delta_rule(const DeltaRule& d, void* stream) {
     if (d.batch <= 0) return;
+    if (d.batch > 65535) throw std::runtime_error("turns: delta rule: more than 65535 calls in a step");
+    if (d.mixed == nullptr || d.g == nullptr || d.beta == nullptr || d.state == nullptr || d.slots == nullptr ||
+        d.out == nullptr || (d.fresh > 0 && d.fresh_rows == nullptr))
+        throw std::runtime_error("turns: delta rule: an input is missing");
     recurrence<<<dim3(kTiles, kValueHeads, d.batch), kThreads, 0, static_cast<cudaStream_t>(stream)>>>(d);
     check(cudaGetLastError(), "launch");
 }

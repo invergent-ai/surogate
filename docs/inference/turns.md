@@ -225,7 +225,7 @@ selects the matrix products the server used before, which first copy each call's
 a GPU that the kernel has no code for uses them too. A second kernel of the server's own runs the delta rule of the
 24 Gated DeltaNet layers for every call of such a step in one launch per layer: token by token in FP32, on each
 call's state in place in its slot. The reference's chunked form, which a step of one call keeps, pads a chunk's 8
-tokens to 64 and first copies each call's state out of its slot. `SUROGATE_TURNS_GDN=chunked` selects the chunked
+tokens to 64, and in a step of several calls it would first copy each call's state out of its slot and back. `SUROGATE_TURNS_GDN=chunked` selects the chunked
 form for every step; a GPU that the kernel has no code for uses it too. As the load grows, each step runs more calls. `--step-threads` runs
 several steps at once, each on its own CUDA stream; on an RTX 5090, without CUDA graphs, one thread was fastest,
 because steps that run at once slow each other down.
@@ -459,7 +459,7 @@ Turn detection can have a GPU of its own, or share one with other servers. Its m
 | Each call | 49.5 MiB of state, and its context: 16 MiB (BF16) or 8.06 MiB (FP8) for each 64 chunks, up to 512 MiB or 258 MiB at the hard reset |
 
 The smallest start, with one call and one step thread, holds 9.8 GiB (9,984 MiB). The defaults, 8 calls in steps of
-up to 8 calls on one step thread, hold about 13.6 GiB: with a number of calls and no limit, the pool holds every
+up to 8 calls on one step thread, hold about 13.5 GiB: with a number of calls and no limit, the pool holds every
 call's whole context.
 
 Two flags control the memory:

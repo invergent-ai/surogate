@@ -187,11 +187,11 @@ int main() {
             worst.out_peak = std::max(worst.out_peak, e.out_peak);
             worst.state_rel = std::max(worst.state_rel, e.state_rel);
         }
-        gate(switches >= 16 && worst.out_rel <= 2e-3 && worst.out_peak <= 1e-2 && worst.state_rel <= 1e-4,
+        gate(switches >= 16 && worst.out_rel <= 2e-3 && worst.out_peak <= 1e-2 && worst.state_rel <= 1e-5,
              "48 steps of 4 calls, " + std::to_string(kernel_steps) + " through the kernel, " + std::to_string(switches) +
                  " switches between the forms: per step and call, outputs rel L2 at most " + fmt(worst.out_rel) +
                  " (gate 2e-3), largest error " + fmt(worst.out_peak) + " (gate 1e-2), states rel L2 " +
-                 fmt(worst.state_rel) + " (gate 1e-4)");
+                 fmt(worst.state_rel) + " (gate 1e-5)");
     }
     std::cout << (failures == 0 ? "turns delta rule: ok" : "turns delta rule: FAILED") << std::endl;
     return failures == 0 ? 0 : 1;
