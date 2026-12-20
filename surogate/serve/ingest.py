@@ -929,6 +929,17 @@ def _is_dflash2_assistant(path: Path) -> bool:
     return config.get("architectures") == ["DFlash2DraftModel"]
 
 
+def _drafts_for(assistant: Path, model_dir: Path) -> bool:
+    """Whether a DFlash-2 assistant was made for this model: other models' drafters often sit in the same directory."""
+    try:
+        draft = json.loads((assistant / "config.json").read_text())
+        config = json.loads((model_dir / "config.json").read_text())
+    except (OSError, ValueError):
+        return False
+    target = config.get("text_config") or config
+    return all(target.get(key) is not None and draft.get(key) == target[key] for key in ("hidden_size", "vocab_size"))
+
+
 def _find_muse_assistant(model_dir: Path, repo_id: str | None, dflash_model: str, echo) -> Path:
     """The Muse-Glimmer 1.5 DFlash-2 assistant: the path or repo id given, or with `--spec dflash` alone the one
     assistant directory beside the model, or the release's `<repo>-assistant` repository."""
@@ -940,7 +951,8 @@ def _find_muse_assistant(model_dir: Path, repo_id: str | None, dflash_model: str
         if not _is_dflash2_assistant(path):
             raise SystemExit(f"surogate serve: {dflash_model} is not a Muse-Glimmer DFlash-2 assistant directory")
         return path.resolve()
-    beside = [p for p in sorted(model_dir.parent.iterdir()) if p != model_dir and p.is_dir() and _is_dflash2_assistant(p)]
+    beside = [p for p in sorted(model_dir.parent.iterdir())
+              if p != model_dir and p.is_dir() and _is_dflash2_assistant(p) and _drafts_for(p, model_dir)]
     if len(beside) == 1:
         return beside[0].resolve()
     if len(beside) > 1:

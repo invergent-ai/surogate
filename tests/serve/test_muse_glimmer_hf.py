@@ -224,11 +224,19 @@ def test_serve_sees_the_muse_tower_and_finds_its_assistant(tmp_path):
         {"weight_map": {"model.vision_tower.ln_pre.weight": "a.safetensors", "lm_head.weight": "a.safetensors"}}))
     assert ingest._has_vision_tensors(model, "model.vision_tower.")
     assert not ingest._has_vision_tensors(model)
+    (model / "config.json").write_text(json.dumps({"text_config": {"hidden_size": 6656, "vocab_size": 202048}}))
+
+    def drafter(name, hidden, vocab):
+        path = tmp_path / name
+        path.mkdir()
+        (path / "config.json").write_text(json.dumps(
+            {"architectures": ["DFlash2DraftModel"], "hidden_size": hidden, "vocab_size": vocab}))
+        return path
+
+    drafter("another-model-dflash2", 2048, 248320)  # another model's drafter beside it is never taken
     with pytest.raises(SystemExit):
         ingest._find_muse_assistant(model, None, "auto", print)
-    assistant = tmp_path / "Muse-Glimmer-1.5-30B-NVFP4-assistant"
-    assistant.mkdir()
-    (assistant / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"]}))
+    assistant = drafter("Muse-Glimmer-1.5-30B-NVFP4-assistant", 6656, 202048)
     (tmp_path / "other").mkdir()
     assert ingest._find_muse_assistant(model, None, "auto", print) == assistant.resolve()
     assert ingest._find_muse_assistant(model, None, str(assistant), print) == assistant.resolve()
