@@ -360,15 +360,14 @@ about as long as with BF16 (18.7 ms on average, against 18.3 ms; 3.1 and 3.0 cal
 takes 19.2 ms and runs 5.9 calls.
 
 Before the delta rule kernel of steps of several calls (see [Capacity](#capacity)), with the same soak, except that
-those runs began measuring earlier, the 99th
-percentile was 52 ms with BF16 at 53 calls, 52 ms with FP8 at 53, and 85 ms with FP8 at 98, whose steps took
-34.5 ms on average and ran 10.6 calls. Those runs began measuring as the calls went live, up to 0.64 s before
-each call's first live chunk, where the soak now begins 0.7 s later.
+those runs began measuring earlier, the 99th percentile was 52 ms with BF16 at 53 calls, 52 ms with FP8 at 53, and
+85 ms with FP8 at 98, whose steps took 34.5 ms on average and ran 10.6 calls. Those runs began measuring as the
+calls went live, up to 0.64 s before each call's first live chunk, where the soak now begins 0.7 s later.
 
 Earlier soaks let each call stream in real time as soon as it had reached its starting age, while the others were
 still taking theirs (383 seconds for 98 calls). The ages bunched, and the calls held more blocks than
-evenly spread ages do, up to all 1,940 of the pool then with FP8 at 98 calls, where two runs closed 25 and 18 calls with 4429 in the
-10 minutes. With that start and the attention kernel of steps of several calls (see [Capacity](#capacity)), the
+evenly spread ages do: with FP8 at 98 calls, up to all 1,940 blocks of the pool at the time, and two runs closed
+25 and 18 calls with 4429 in the 10 minutes. With that start and the attention kernel of steps of several calls (see [Capacity](#capacity)), the
 99th percentile was 54 ms with BF16 at 53 calls, and with FP8 55 ms at 64 calls, 69 ms at 80, and 81 and 97 ms at
 98 in the two runs. Before the attention kernel, with that start, BF16 had 64 ms at 53 calls and FP8 126 ms at 64.
 These runs came before the delta rule kernel.
@@ -389,7 +388,7 @@ at a given latency depends on the card, the K/V storage and what else runs on th
 | RTX 5090 of its own | FP8, the default | 98 | 53: 46 ms, 98: 43 ms | 98, all that `auto` admits |
 | RTX 5090 of its own | BF16 | 53 | 53: 43 ms | 53, all that `auto` admits |
 | RTX 5090 with the speech servers, synthesis busy, before the attention and delta rule kernels and the soak's even start | BF16 | 36 | 32: 67 ms, 36: 72 ms | 36, all that `auto` admits |
-| RTX 5090 with the speech servers, synthesis busy | FP8, the default | 68, counted in the runs above | not measured | not measured: set `--max-num-seqs 36`, or measure |
+| RTX 5090 with the speech servers, synthesis busy | FP8, the default | 68, at the startup of the BF16 runs above | not measured | not measured: set `--max-num-seqs 36`, or measure |
 
 On the card of its own, the attention kernel of steps of several calls (see [Capacity](#capacity)) lowered the 99th
 percentile from 64 ms with BF16 at 53 calls and 126 ms with FP8 at 64 calls, measured with the soak's earlier
