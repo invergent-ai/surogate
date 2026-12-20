@@ -553,10 +553,12 @@ def test_placement_within_a_memory_limit(tmp_path):
     """--max-num-seqs auto fits the slots in --gpu-memory-limit-mib; the process stays within it.
 
     With the default --max-batch 32, fewer slots fit than a step could hold: the server measures the
-    working memory of steps as large as the slots instead, and fits the slots again."""
+    working memory of steps as large as the slots instead, and fits the slots again. The storage is the
+    default, FP8."""
     server = Server(tmp_path, "--gpu-memory-limit-mib", str(LIMIT_MIB), "--max-num-seqs", "auto")
     try:
         line = next(line for line in server.log.read_text().splitlines() if " holds " in line)
+        assert " K/V blocks of 64 chunks (fp8, " in line, line
         held, slots, batch = re.search(r"holds (\d+) MiB .* (\d+) call slots \(auto\) .* up to (\d+) calls",
                                        line).groups()
         assert 2 <= int(batch) <= int(slots) < 32 and int(held) + 1024 <= LIMIT_MIB, line
@@ -603,9 +605,10 @@ def test_context_memory_full(tmp_path):
     """Two calls share three K/V blocks: each holds one from its start, the first to pass 64 chunks
     takes the third, and the other, needing one when none is free, is closed with code 4429 while
     the first goes on to its last chunk. The blocks all come back with the calls, and the warm-ups and
-    CUDA graph captures at startup hold none. FP8 storage, so that the server runs it too."""
+    CUDA graph captures at startup hold none. BF16 storage, so that the server runs it too: the tests
+    without --kv-cache-dtype run the default, FP8."""
     server = Server(tmp_path, "--max-num-seqs", "2", "--kv-blocks", "3", "--max-batch", "2", "--step-threads", "1",
-                    "--kv-cache-dtype", "fp8")
+                    "--kv-cache-dtype", "bf16")
     pcm = _long_pcm(server, 30)
     chunks_in_call = 93  # session chunks final in 30 s
 

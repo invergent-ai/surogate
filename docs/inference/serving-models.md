@@ -763,9 +763,12 @@ surogate serve --turns fishaudio/realtime1-mini-atd --device 0 \
 
 The agent opens one WebSocket per call at `/v1/audio/turns`, streams the caller's 16 kHz PCM16 audio, sends
 `{"playing": true|false}` when its own reply starts and stops, and reads events such as
-`{"type": "end", "at": 7.055}`. Each call holds a context slot of about 0.55 GiB on the GPU, reserved at startup
-for `--max-num-seqs` calls; one RTX 5090 keeps up with 32 calls. To share a GPU with the speech servers or
-an LLM, give it `--gpu-memory-limit-mib` and `--max-num-seqs auto`; see [Placement](turns.md#placement). See
+`{"type": "end", "at": 7.055}`. Each call holds 49.5 MiB of state on the GPU from startup and takes its context
+in blocks shared by all calls as it grows, up to 258 MiB with FP8 storage, the default. With `--max-num-seqs auto`,
+one RTX 5090 of its own admits 98 calls and serves them at a 99th percentile of 43 ms; see
+[Calls a card serves](turns.md#calls-a-card-serves). To share a GPU with the speech servers or an LLM, give it
+`--gpu-memory-limit-mib` and `--max-num-seqs auto` or a number of calls the shared card serves at your latency; see
+[Placement](turns.md#placement) and [Calls a card serves](turns.md#calls-a-card-serves). See
 [Turn detection](turns.md) for the protocol, the two end rules and capacity.
 
 Next: the [OpenAI-compatible API](api.md) covers the requests these servers answer, and the

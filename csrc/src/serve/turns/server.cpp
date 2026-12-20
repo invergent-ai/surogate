@@ -58,7 +58,7 @@ const char* usage =
     "                             the blocks that fit hold at contexts of ages spread evenly up to the\n"
     "                             hard reset limit, with a margin\n"
     "  --kv-cache-dtype auto|fp8|bf16  attention K/V storage: e4m3 with a power-of-two scale per\n"
-    "                             token and head, or bf16 (default auto: bf16)\n"
+    "                             token and head, or bf16, the reference's (default auto: fp8)\n"
     "  --kv-blocks N              K/V blocks of 64 chunks the calls share (default: as many as fit, up\n"
     "                             to those that hold every call to the hard reset limit)\n"
     "  --gpu-memory-limit-mib N   cap everything this server holds on its GPU (weights, call slots,\n"
