@@ -122,7 +122,8 @@ Placed place(const Reader& reader, const load::BindOptions& options) {
     require(plan.mtp.has_value() == (options.mtp && reader.find("mtp/fc") != nullptr), "MTP plan follows the option");
     for (int b = 0; b < kBlocks; ++b) {
         const bool resident = b >= options.first_block && b < options.last_block;
-        require(plan.blocks[static_cast<std::size_t>(b)].resident == resident, "block " + std::to_string(b) + " residency");
+        require(plan.blocks[static_cast<std::size_t>(b)].resident == resident,
+                "block " + std::to_string(b) + " residency");
     }
     return out;
 }
