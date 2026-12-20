@@ -699,9 +699,9 @@ template <class Target>
 std::vector<int> balanced_stage_bounds(const EngineOptions& options, artifact::Reader& reader,
                                        int layers, int stage_count) {
     const auto weights_profile = Target::resolve_weights(reader.identity());
-    const auto planned_through = [&](int last) {
+    const auto planned = [&](int first, int last) {
         EngineOptions probe        = options;
-        probe.pipeline_stage_first = 0;
+        probe.pipeline_stage_first = first;
         probe.pipeline_stage_last  = last;
         // Weigh a layer by what it *is*, not by what an offload policy would leave of it:
         // planning with offload on makes every mixture layer look like its norms, and the
@@ -716,14 +716,33 @@ std::vector<int> balanced_stage_bounds(const EngineOptions& options, artifact::R
     };
 
     std::vector<std::uint64_t> marginal(static_cast<std::size_t>(layers), 0);
-    std::uint64_t previous = planned_through(1);
-    marginal[0]            = previous;
-    for (int l = 1; l < layers; ++l) {
-        const std::uint64_t through = planned_through(l + 1);
-        // A layer cannot weigh less than nothing; if a target's planning is not monotone in the
-        // range, fall back to an even share rather than inventing a negative.
-        marginal[static_cast<std::size_t>(l)] = through > previous ? through - previous : 0;
-        previous                              = through;
+    if constexpr (requires { Target::pipeline_weighs_one_layer_stages; }) {
+        // A target that places its globals by a stage's place in the pipeline, not on every stage
+        // (NemoChonk-Nano: the embedding on the first stage and again on the one running the MTP
+        // head, which embeds its drafts), is weighed one layer at a time, each as a stage of its
+        // own: prefix differences would cancel that second copy against the first stage's, and
+        // the last stage would come out the heaviest by exactly it. What every stage holds alike
+        // is taken out of each layer, so it does not weigh a long stage more than a short one.
+        static_assert(Target::pipeline_weighs_one_layer_stages);
+        std::uint64_t shared = 0;
+        if (layers >= 4) {
+            const std::uint64_t one = planned(1, 2), two = planned(2, 3), both = planned(1, 3);
+            shared = one + two > both ? one + two - both : 0;
+        }
+        for (int l = 0; l < layers; ++l) {
+            const std::uint64_t alone             = planned(l, l + 1);
+            marginal[static_cast<std::size_t>(l)] = alone > shared ? alone - shared : 0;
+        }
+    } else {
+        std::uint64_t previous = planned(0, 1);
+        marginal[0]            = previous;
+        for (int l = 1; l < layers; ++l) {
+            const std::uint64_t through = planned(0, l + 1);
+            // A layer cannot weigh less than nothing; if a target's planning is not monotone in the
+            // range, fall back to an even share rather than inventing a negative.
+            marginal[static_cast<std::size_t>(l)] = through > previous ? through - previous : 0;
+            previous                              = through;
+        }
     }
     const auto geometry = Target::declared_geometry(reader);
     std::vector<int> sources(static_cast<std::size_t>(layers));
@@ -1130,6 +1149,8 @@ ConstructedTarget construct_pipeline_target(const EngineOptions& requested) {
     dispatch.template operator()<Qwen3_5Moe, LoadedQwen3_5Moe, Qwen3_5MoeInstance>(constructed);
     // Inkling-2: the stages split the 48 visits (2-card design).
     dispatch.template operator()<Inkling2, LoadedInkling2, Inkling2Instance>(constructed);
+    // NemoChonk-Nano: the stages split the 40 blocks, balanced by their bytes.
+    dispatch.template operator()<NemoChonk, LoadedNemoChonk, NemoChonkInstance>(constructed);
     if (constructed.has_value()) { return std::move(*constructed); }
     throw std::runtime_error("pipeline parallelism is not wired for artifact '" + identity.model_id + "'");
 }

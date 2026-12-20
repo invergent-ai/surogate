@@ -59,6 +59,9 @@ struct Package {
     static constexpr std::string_view model_id   = model_ids[0];
     static constexpr std::string_view target_key = "nemochonk";
     static constexpr ops::LinearPolicy linear_policy = ops::LinearPolicy::A16Only;
+    /// A pipeline split weighs each block as a stage of its own (registry balanced_stage_bounds): the stage with
+    /// the MTP head keeps a second copy of the embedding.
+    static constexpr bool pipeline_weighs_one_layer_stages = true;
 
     [[nodiscard]] static std::uint32_t maximum_context() noexcept;
 

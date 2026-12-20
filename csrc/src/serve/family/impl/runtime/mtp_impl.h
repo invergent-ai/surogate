@@ -144,11 +144,17 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
             // exported for the next stage -- and nothing more. Accept, select, align and
             // propose are the head stage's; what it decides reaches this stage as host
             // integers (adopt_speculative_outcome, then resolve_pending_batch).
-            if (state.execution.replay_records == nullptr) {
-                throw std::logic_error("speculative target verify has no ReplaySSM record storage");
+            // A visit-schedule target records and folds its own linear state (Variant::visit_fold), as on the
+            // head stage (target_verify_accept): it has no ReplaySSM records.
+            if constexpr (family::visit_schedule<Variant>()) {
+                card.set_gdn_state_action(GdnStateAction::UpdateInPlace, nullptr);
+            } else {
+                if (state.execution.replay_records == nullptr) {
+                    throw std::logic_error("speculative target verify has no ReplaySSM record storage");
+                }
+                card.set_gdn_state_action(GdnStateAction::RecordForReplay,
+                                          state.execution.replay_records);
             }
-            card.set_gdn_state_action(GdnStateAction::RecordForReplay,
-                                      state.execution.replay_records);
             ops::ScopedLoraColumns adapter(adapter_columns);
             card.target_verify_batch(verify_ids, target_positions, target_rope, target_valid,
                                      text_rows, lanes, envelopes.target_verify, target_hidden,

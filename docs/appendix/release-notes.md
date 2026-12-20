@@ -6,6 +6,14 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 20, 2026: NemoChonk-Nano on several GPUs
+
+### NemoChonk-Nano
+
+- **Serve NemoChonk-Nano over several GPUs.** `--devices` splits its 40 blocks into one pipeline stage per card, balanced by the bytes each stage holds. Each stage keeps only its own blocks. The embedding is on the first stage; the LM head, the MTP head and a second copy of the embedding, which the MTP head drafts from, are on the last. On RTX 5090 cards, three or four cards serve 131,072-token contexts to eight sequences with `--spec mtp --draft-tokens 3`. Two cards serve it without MTP, or with MTP at `--max-num-seqs 2 --max-num-batched-tokens 512`. One user decodes at about 180 tokens/s with MTP and greedy sampling. Two, three and four cards give the same greedy tokens, with and without MTP, and a split of the first 14 blocks matches them on one card. Images stay on one card. See [NemoChonk-Nano in NVFP4](../inference/serving-models.md#nemochonk-nano-in-nvfp4)
+- **No MTP head without MTP.** Started without `--spec mtp`, the engine no longer loads the MTP head, about 1.8 GiB, on one card either
+- **Kernel settings per device.** The sparse-attention and expert kernels set their shared-memory limit on every card they run on, instead of only on the first
+
 ## December 20, 2026: Muse-Glimmer 1.5
 
 ### Muse-Glimmer 1.5

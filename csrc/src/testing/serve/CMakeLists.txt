@@ -398,6 +398,10 @@ sinfer_add_test(sinfer_inkling2_artifact_formats_test
 sinfer_add_test(sinfer_inkling2_bindings_test
   SOURCES test_inkling2_bindings.cpp ${SERVE_ROOT}/targets/inkling2/impl/load/bindings.cpp
   LIBRARIES sinfer_artifact)
+# NemoChonk-Nano: what each pipeline stage keeps on its device (artifact checks with NEMOCHONK_ARTIFACT).
+sinfer_add_test(sinfer_nemochonk_bindings_test
+  SOURCES test_nemochonk_bindings.cpp ${SERVE_ROOT}/targets/nemochonk/impl/load/bindings.cpp
+  LIBRARIES sinfer_artifact)
 # Inkling-2 decision adapter: the host heads against the System 1.5 reference (arguments: adapter dir, fixture dir).
 sinfer_add_test(sinfer_inkling2_decision_heads_test
   SOURCES test_inkling2_decision_heads.cpp

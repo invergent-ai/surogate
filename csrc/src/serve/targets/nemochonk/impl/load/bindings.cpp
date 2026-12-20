@@ -7,8 +7,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <stdexcept>
 #include <string>
 
 namespace sinfer::targets::nemochonk::load {
@@ -67,6 +69,11 @@ struct Bind {
 
 const void* data(const artifact::MaterializedArtifact& m, ObjectHandle h) { return m.device_data(h); }
 
+/// The placement of a group this engine keeps (the one in force) or does not (validated only).
+artifact::TensorPlacement keep(bool kept) {
+    return kept ? artifact::ScopedPlacement::current() : artifact::TensorPlacement::ValidateOnly;
+}
+
 kernels::Nvfp4Bank bank_of(const artifact::MaterializedArtifact& m, const ExpertBankPlan& p, std::int32_t rows,
                            std::int32_t columns) {
     kernels::Nvfp4Bank b;
@@ -82,6 +89,24 @@ kernels::Nvfp4Bank bank_of(const artifact::MaterializedArtifact& m, const Expert
 }
 
 } // namespace
+
+BindOptions stage_bind_options(std::int32_t first, std::int32_t last, bool mtp, std::int32_t depth) {
+    if (first == 0 && last == 0) { last = C::layers; }
+    if (first < 0 || last <= first || last > C::layers) {
+        throw std::invalid_argument("nemochonk: a pipeline stage covers blocks [first, last) of 0.." +
+                                    std::to_string(C::layers));
+    }
+    if (depth < 1 || depth > C::layers) {
+        throw std::invalid_argument("nemochonk: the served depth is 1.." + std::to_string(C::layers) + " blocks");
+    }
+    BindOptions o;
+    o.first_block = first;
+    o.last_block  = std::max(first, std::min(last, depth));
+    o.head        = last == C::layers;
+    o.mtp         = o.head && mtp;
+    o.embedding   = first == 0 || o.mtp;
+    return o;
+}
 
 std::vector<BlockSchedule> parse_schedule(std::span<const std::byte> json) {
     Json doc;
@@ -162,22 +187,34 @@ static void bind_moe(Bind& b, const std::string& n, BlockPlan& p) {
     p.experts_w2    = b.bank(n + "moe/w2", C::latent, C::expert_hidden);
 }
 
-BindingPlan bind_artifact(artifact::Binder& binder) {
+BindingPlan bind_artifact(artifact::Binder& binder, const BindOptions& options) {
+    if (options.first_block < 0 || options.last_block < options.first_block || options.last_block > C::layers) {
+        throw std::invalid_argument("nemochonk: resident blocks outside 0.." + std::to_string(C::layers));
+    }
     Bind b{binder};
     BindingPlan out;
+    out.options = options;
     out.config = artifact::bind_raw_resource(binder, "nemochonk/config.json");
     out.params = artifact::bind_raw_resource(binder, "nemochonk/params.json");
     const std::vector<BlockSchedule> schedule = parse_schedule(binder.payload(out.config).data);
     out.frontend    = family::bind_text_only_frontend_resources(binder);
     constexpr int D = C::hidden;
-    out.embedding   = b.bf16_linear("text/embedding", C::output_rows, D);
-    out.output_head = b.linear("text/output_head", C::output_rows, D);
-    out.final_norm  = b.bf16("text/final_norm", {D});
-    out.readout     = b.bf16("text/readout", {C::streams});
+    {
+        const artifact::ScopedPlacement placement(keep(options.embedding));
+        out.embedding = b.bf16_linear("text/embedding", C::output_rows, D);
+    }
+    {
+        const artifact::ScopedPlacement placement(keep(options.head));
+        out.output_head = b.linear("text/output_head", C::output_rows, D);
+        out.final_norm  = b.bf16("text/final_norm", {D});
+        out.readout     = b.bf16("text/readout", {C::streams});
+    }
     std::int32_t gdp = 0, mqa = 0;
     for (int i = 0; i < C::layers; ++i) {
         BlockPlan p;
-        p.kind = schedule[static_cast<std::size_t>(i)];
+        p.kind     = schedule[static_cast<std::size_t>(i)];
+        p.resident = i >= options.first_block && i < options.last_block;
+        const artifact::ScopedPlacement placement(keep(p.resident));
         const std::string n = "text/blocks/" + std::to_string(i) + "/";
         p.attn_read      = b.bf16(n + "attn_read", {C::streams});
         p.attn_write     = b.bf16(n + "attn_write", {C::streams});
@@ -223,6 +260,8 @@ BindingPlan bind_artifact(artifact::Binder& binder) {
                                   {static_cast<std::uint64_t>(out.draft_vocab)});
     }
     if (binder.has("mtp/fc")) {
+        // Bound either way (every object is consumed); on the device only where the head runs under --spec mtp.
+        const artifact::ScopedPlacement placement(keep(options.mtp));
         MtpPlan m;
         m.block.kind     = BlockSchedule{Mixer::Mqa, Ffn::Moe};
         m.block.attn_norm = b.bf16("mtp/attn_norm", {D});
@@ -233,7 +272,7 @@ BindingPlan bind_artifact(artifact::Binder& binder) {
         m.norm_e = b.bf16("mtp/norm_e", {D});
         m.norm_h = b.bf16("mtp/norm_h", {D});
         m.norm   = b.bf16("mtp/norm", {D});
-        out.mtp  = std::move(m);
+        if (options.mtp) { out.mtp = std::move(m); }
     }
     return out;
 }
@@ -272,17 +311,25 @@ Weights load_weights(const BindingPlan& plan, const artifact::MaterializedArtifa
         return artifact::materialized_linear(m, binding, rows, columns);
     };
     constexpr int D  = C::hidden;
-    w.embedding      = linear(plan.embedding, C::output_rows, D);
-    w.output_head    = linear(plan.output_head, C::output_rows, D);
-    w.final_norm     = data(m, plan.final_norm);
-    w.readout        = data(m, plan.readout);
+    w.first_block    = plan.options.first_block;
+    w.last_block     = plan.options.last_block;
+    w.has_embedding  = plan.options.embedding;
+    w.has_head       = plan.options.head;
+    if (w.has_embedding) { w.embedding = linear(plan.embedding, C::output_rows, D); }
+    if (w.has_head) {
+        w.output_head = linear(plan.output_head, C::output_rows, D);
+        w.final_norm  = data(m, plan.final_norm);
+        w.readout     = data(m, plan.readout);
+    }
     w.blocks.resize(plan.blocks.size());
     for (std::size_t i = 0; i < plan.blocks.size(); ++i) {
         const BlockPlan& p = plan.blocks[i];
         BlockWeights& t    = w.blocks[i];
         t.kind             = p.kind;
+        t.resident         = p.resident;
         t.index            = static_cast<std::int32_t>(i);
         t.mixer_index      = p.mixer_index;
+        if (!p.resident) { continue; } // another stage's block: its objects were validated only
         t.attn_read        = data(m, p.attn_read);
         t.attn_write       = data(m, p.attn_write);
         t.attn_retention   = data(m, p.attn_retention);
