@@ -609,30 +609,38 @@ set server defaults. `--seed` sets the random seed, which can also be overridden
 `--greedy` always forces temperature zero, including when a request asks for another value.
 Requests also accept `repetition_penalty`.
 
+Sampling honors the requested `top_k` without a fixed candidate cap; `top_k: 0` leaves the
+whole vocabulary available. `min_p` removes tokens with low probability relative to the most
+likely token, and `top_p` keeps the smallest remaining prefix reaching the requested probability
+mass. These filters also apply during speculative decoding.
+
 `--reply-temperature`, `--reply-top-p`, `--reply-top-k` and `--reply-min-p` set server defaults for the request fields
-`reply_temperature`, `reply_top_p`, `reply_top_k` and `reply_min_p`. With any of them, the tokens after the token
-that closes the model's thought are drawn with these values, and the thought with the ordinary ones. A reply field
+`reply_temperature`, `reply_top_p`, `reply_top_k` and `reply_min_p`. With any of them, the model's answer is drawn with
+these values and its thought with the ordinary ones, where the engine can tell the two apart (see below). A reply field
 left unset takes the request's own value of that field. Without any of them, in the request or on the server, every
 token is drawn with the ordinary values. For example, `--reply-temperature 0.7` keeps the thought at the request's
 temperature and samples the answer at 0.7. `--greedy` sets the reply temperature to zero as well. `--generate` takes
 the same four flags.
 
-Where the answer starts depends on the model and the prompt:
+Where the reply values start depends on the model's reasoning tokens and on the prompt:
 
-- A chat prompt that leaves no thought open, with thinking off for example, is answered with the reply values from
-  its first token.
-- A model that writes its own thought-opening token (Inkling-2, Gemma 4) draws its first token with the ordinary
-  values. If that token doesn't open a thought, the rest of the answer is drawn with the reply values.
-- A prompt that the chat path didn't render (`/v1/completions`, token ids) keeps the ordinary values until a closing
-  token appears, unless the prompt itself ends with a closed thought.
-- A model without a single thought-closing token (Muse-Glimmer, for example), or one that opens its own thought
-  without a single opening token, ignores the reply values: every token is drawn with the ordinary values, and the
-  server prints a warning once.
-
-Sampling honors the requested `top_k` without a fixed candidate cap; `top_k: 0` leaves the
-whole vocabulary available. `min_p` removes tokens with low probability relative to the most
-likely token, and `top_p` keeps the smallest remaining prefix reaching the requested probability
-mass. These filters also apply during speculative decoding.
+- **Structured output and the thinking guard's continuation.** A JSON schema that applies from the first token, and
+  the answer the thinking guard resumes after a closed thought, are answer throughout: every token is drawn with the
+  reply values.
+- **A prompt that ends inside a thought**, such as a chat prompt whose template opens the thought. The ordinary
+  values apply until the token that closes the thought, and the reply values after it. A model without a single
+  closing token doesn't use the reply values, and the server prints a warning once.
+- **A model that writes its own opening marker** (Inkling-2, Mistral). The ordinary values apply until its first
+  content token shows what it writes. An opening marker starts a thought, which switches at its closing token. Any
+  other first token starts the answer, and the reply values apply after it. A model whose opening or closing marker
+  isn't a single token (Gemma 4, Muse-Glimmer) doesn't use the reply values, and the server prints a warning once.
+- **A prompt that the chat path didn't render** (`/v1/completions`, token ids), for a model whose prompts open its
+  thoughts. Such a prompt may have opened a thought, so the ordinary values apply until a closing token appears. When
+  the prompt's last reasoning marker is a closing token, the output is answer and drawn with the reply values
+  throughout.
+- **Any other output**, such as a chat prompt with thinking off or a model without reasoning tokens, is answer from its
+  first token and drawn with the reply values throughout. If the model writes a thought there anyway, that thought is
+  drawn with the reply values too.
 
 ### Thinking
 
