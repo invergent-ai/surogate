@@ -74,10 +74,12 @@ enum class KvDtype { BFloat16, Fp8E4M3 };
 /// on demand.
 inline constexpr int64_t kKvBlockChunks = 64;
 inline constexpr int64_t kKvBlockTokens = kKvBlockChunks * kTokensPerChunk;
-/// The K/V storage of `--kv-cache-dtype auto`. BF16: FP8 storage changes the top token of about
-/// 0.1 % of the chunks, all at logit near-ties, but on one of four 1,990-chunk test calls it moved
-/// an end of turn by three chunks (a threshold near-tie), past the one chunk the tests allow.
-inline constexpr KvDtype kDefaultKvDtype = KvDtype::BFloat16;
+/// The K/V storage of `--kv-cache-dtype auto`. FP8: it holds about twice the calls of BF16 in the
+/// same memory, and its steps take about as long (2 % longer at 53 calls on an RTX 5090). It changes
+/// the top token of about 0.1 % of the chunks, all at logit near-ties, and no event outside the
+/// tests' near-tie classes (test_turns_model's kv_fp8_fidelity). BF16 is the reference's storage:
+/// with it, a call in steps of its own gives the reference's results bit for bit.
+inline constexpr KvDtype kDefaultKvDtype = KvDtype::Fp8E4M3;
 /// K/V blocks a context of `tokens` tokens holds.
 inline constexpr int64_t kv_blocks_for(int64_t tokens) { return (tokens + kKvBlockTokens - 1) / kKvBlockTokens; }
 
