@@ -622,11 +622,12 @@ token is drawn with the ordinary values. For example, `--reply-temperature 0.7` 
 temperature and samples the answer at 0.7. `--greedy` sets the reply temperature to zero as well. `--generate` takes
 the same four flags.
 
-Where the reply values start depends on the model's reasoning tokens and on the prompt:
+Where the reply values start depends on the model's reasoning tokens and on the prompt. The first case that fits
+applies:
 
 - **Structured output and the thinking guard's continuation.** A JSON schema that applies from the first token, and
   the answer the thinking guard resumes after a closed thought, are answer throughout: every token is drawn with the
-  reply values.
+  reply values, on every model.
 - **A prompt that ends inside a thought**, such as a chat prompt whose template opens the thought. The ordinary
   values apply until the token that closes the thought, and the reply values after it. A model without a single
   closing token doesn't use the reply values, and the server prints a warning once.
@@ -635,12 +636,16 @@ Where the reply values start depends on the model's reasoning tokens and on the 
   other first token starts the answer, and the reply values apply after it. A model whose opening or closing marker
   isn't a single token (Gemma 4, Muse-Glimmer) doesn't use the reply values, and the server prints a warning once.
 - **A prompt that the chat path didn't render** (`/v1/completions`, token ids), for a model whose prompts open its
-  thoughts. Such a prompt may have opened a thought, so the ordinary values apply until a closing token appears. When
-  the prompt's last reasoning marker is a closing token, the output is answer and drawn with the reply values
-  throughout.
+  thoughts, with single-token opening and closing markers. Such a prompt may have opened a thought, so the ordinary
+  values apply until a closing token appears. When the prompt's last reasoning marker is a closing token, the output
+  is answer and drawn with the reply values throughout. Without a single opening token, a closed prompt isn't
+  recognized and the ordinary values apply until the next closing token; without a single closing token, the whole
+  output is drawn with the reply values, a thought the prompt opened included.
 - **Any other output**, such as a chat prompt with thinking off or a model without reasoning tokens, is answer from its
   first token and drawn with the reply values throughout. If the model writes a thought there anyway, that thought is
   drawn with the reply values too.
+
+A request with `parallel_decoding` (see [Parallel constrained decoding](api.md#parallel-constrained-decoding)) doesn't use the reply values.
 
 ### Thinking
 
