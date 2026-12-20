@@ -122,7 +122,9 @@ public:
     Session(const Model& model, const SessionSettings& settings, LmState& state, const PrerollStart* start = nullptr);
 
     /// The preroll start for `settings` and K/V stored as `kv_dtype` (one call a step, on the
-    /// current stream); none when the preroll has fewer than two chunks.
+    /// current stream); none when the preroll has fewer than two chunks. `kv_dtype` must be the
+    /// pool's: a start of another dtype does not fit, and every call then runs its own preroll. Its
+    /// default is the reference's storage, not the server's (kDefaultKvDtype).
     static std::shared_ptr<const PrerollStart> preroll_start(const Model& model, const SessionSettings& settings,
                                                              KvDtype kv_dtype = KvDtype::BFloat16);
     Session(const Session&) = delete;

@@ -57,8 +57,8 @@ working memory of the steps is already reserved.
 Each call begins with the model's preroll: `--preroll-chunks` chunks of silence (four, 1.28 s) before the caller's
 audio. The preroll is the same for every call, so the server runs it once at startup and copies its state into
 each new call's slot: the language model's caches, and the audio front end's and the decoder's state. The start
-runs in steps of one call, so every call starts from the state the reference computes for the preroll, bit for
-bit, whatever other calls are running. Only the last preroll chunk still runs per call: its window reaches 15 ms
+runs in steps of one call, so every call starts from the same state, bit for bit, as a call that ran its preroll
+alone, whatever other calls are running; with `--kv-cache-dtype bf16`, that is the state the reference computes. Only the last preroll chunk still runs per call: its window reaches 15 ms
 into the caller's audio.
 
 | Flag | Default | Meaning |
@@ -305,15 +305,15 @@ graphs, and the results are the same, bit for bit. A step of one call then takes
 RTX 5090.
 
 The capture and its measurement add about 6.5 seconds to the startup: 13.6 s instead of 7.1 s with
-`--max-num-seqs auto` on an RTX 5090. The steps' working memory and the graphs share one memory pool per step
+`--max-num-seqs auto` and BF16 storage on an RTX 5090. The steps' working memory and the graphs share one memory pool per step
 thread, since a step runs either its graphs or its other work at any one time, so the graphs add about 0.36 GiB
 to what the server holds for steps of 32 calls (1,364 MiB of working memory instead of 1,000), and less for
 smaller steps. That can cost a slot: on an RTX 5090 of its own, `auto` starts 53 slots with BF16 storage instead of
 54, and with BF16 and a limit of 24,700 MiB, 32 slots instead of 33; a `--max-num-seqs` that only just fitted without
 graphs may be refused. `--cuda-graphs off` runs every step without graphs.
 
-Measured before the kernels of steps of several calls (see [Capacity](#capacity)), on one RTX 5090 with 6 CPU
-cores and [`surogate-turns-bench`](#measure-a-server): calls of continuous
+Measured before the kernels of steps of several calls (see [Capacity](#capacity)), with BF16 storage, the default
+then, on one RTX 5090 with 6 CPU cores and [`surogate-turns-bench`](#measure-a-server): calls of continuous
 speech that send audio in real time in 40 ms pieces, each starting at a random point of a chunk, from the piece
 that completes a chunk to that chunk's answer. GPU busy is the share of time the GPU ran a kernel, as `nvidia-smi`
 reports it, while all the calls stream. One step thread, the default:
@@ -389,6 +389,7 @@ at a given latency depends on the card, the K/V storage and what else runs on th
 | RTX 5090 of its own | FP8, the default | 98 | 53: 46 ms, 98: 43 ms | 98, all that `auto` admits |
 | RTX 5090 of its own | BF16 | 53 | 53: 43 ms | 53, all that `auto` admits |
 | RTX 5090 with the speech servers, synthesis busy, before the attention and delta rule kernels and the soak's even start | BF16 | 36 | 32: 67 ms, 36: 72 ms | 36, all that `auto` admits |
+| RTX 5090 with the speech servers, synthesis busy | FP8, the default | 68 | not measured | not measured: set `--max-num-seqs 36`, or measure |
 
 On the card of its own, the attention kernel of steps of several calls (see [Capacity](#capacity)) lowered the 99th
 percentile from 64 ms with BF16 at 53 calls and 126 ms with FP8 at 64 calls, measured with the soak's earlier
@@ -523,7 +524,10 @@ detection shared 6 CPU cores. Synthesis was kept busy with two requests at a tim
 [churn soak](#churn-soak), 32 calls had a 99th percentile of 67 ms (median 43 ms, largest 96 ms), and the 36
 calls that `auto` admits had 72 ms (median 45 ms, largest 106 ms), with no call closed. Each synthesis request
 took 9.3 s on average in these runs, against 6.1 s in the runs before the step-job fix of December 19, whose calls streamed only part of the time. So a
-card shared with busy speech synthesis serves all the calls that `auto` admits at a 99th percentile under 100 ms.
+card shared with busy speech synthesis serves all the calls that `auto` admits with BF16 storage at a 99th
+percentile under 100 ms. With FP8 storage, the default, `auto` admits 68 calls on that card, which has not been
+measured with synthesis busy: give such a card `--max-num-seqs 36`, or measure it in its own setting (see
+[Measure a server](#measure-a-server)).
 These runs came before the attention and delta rule kernels of steps of several calls, and with the soak's earlier
 start, whose ages bunched above an even spread (see [Churn soak](#churn-soak)).
 
@@ -559,7 +563,9 @@ The engine computes each stage with the same operations, in the same order and d
 PyTorch reference: the log-mel front end, the audio encoder, the language model, and the decode chain. With the
 PyTorch release the engine links (2.11), every stage matches the reference bit for bit: log-mel windows, encoder
 outputs, hidden states of every layer, attention and DeltaNet caches, the turn logits and probabilities, and every
-token, event, rule and reset of the decode chain.
+token, event, rule and reset of the decode chain. These results are with BF16 storage of the keys and values
+(`--kv-cache-dtype bf16`); the default, FP8, rounds them and changes a few decisions at near-ties (see
+[FP8 keys and values](#fp8-keys-and-values)).
 
 Another PyTorch release can pick other cuDNN algorithms for the encoder's BF16 convolutions. Their last-bit
 differences grow through the encoder's 32 layers: against PyTorch 2.14 the encoder outputs differ by up to 11 %
@@ -568,8 +574,7 @@ chunks of nine calls then decided differently, each at a probability tie or with
 autotuning (`benchmark` mode) can find the reference's algorithms, but not reliably from run to run, so the engine
 keeps cuDNN's deterministic heuristics. For bit-exact parity, compare with a reference that uses the same PyTorch
 release. Bit-exactness was verified on an RTX 5090; on another GPU, the libraries can choose other kernels for
-both sides. These results are with BF16 storage of the keys and values (`--kv-cache-dtype bf16`); the default, FP8,
-rounds them and changes a few decisions at near-ties (see [FP8 keys and values](#fp8-keys-and-values)).
+both sides.
 
 These results hold for a call whose steps run it alone. A step of several calls computes the same operations on
 all their rows at once, but the convolutions and matrix products then run in other kernels, which round
@@ -613,8 +618,8 @@ differently, all the same chunk of one recording, whose two top logits are 0.125
 2 moved their event by one chunk, the same eager end of turn in two copies of one recording, whose score is 0.001
 from its threshold. With 7 calls at a time, none of 878 chunks differed. One call run to about 12,000 tokens in
 steps shared with another had the raw tokens of the call run alone at all but two of 1,500 chunks, both logit
-near-ties. `--max-batch 1` runs each
-call in steps of its own, and keeps it bit-exact.
+near-ties. `--max-batch 1 --kv-cache-dtype bf16` runs each
+call in steps of its own with the reference's storage, and keeps it bit-exact.
 
 [CUDA graphs](#cuda-graphs) don't change these results: a replayed step computes the same operations on the same
 data as the step without graphs, and the tests require the same outputs from both, bit for bit, for steps of 1 to

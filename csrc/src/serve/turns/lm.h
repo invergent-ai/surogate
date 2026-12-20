@@ -121,7 +121,9 @@ public:
     LanguageModel(const Checkpoint& checkpoint, const ModelConfig& config, const at::Device& device);
 
     /// State for one call holding up to `capacity_tokens` context tokens, in a pool of its own
-    /// with the blocks for them.
+    /// with the blocks for them. The `dtype` defaults here and in new_pool are the reference's
+    /// storage, for the tests and tools; they are not the server's default (kDefaultKvDtype), so
+    /// server code passes the dtype it serves.
     LmState new_state(int64_t capacity_tokens, KvDtype dtype = KvDtype::BFloat16) const;
 
     /// Contexts for `slots` calls of up to `capacity_tokens` tokens each, zeroed GDN states, and
