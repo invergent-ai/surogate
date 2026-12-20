@@ -610,12 +610,24 @@ set server defaults. `--seed` sets the random seed, which can also be overridden
 Requests also accept `repetition_penalty`.
 
 `--reply-temperature`, `--reply-top-p`, `--reply-top-k` and `--reply-min-p` set server defaults for the request fields
-`reply_temperature`, `reply_top_p`, `reply_top_k` and `reply_min_p`. With any of them, the answer after the model's
-thought closes is drawn with these values, and the thought with the ordinary ones. A reply field left unset takes the
-request's own value of that field. An output that opens without a thought is drawn with the reply values throughout.
-Without any of them, in the request or on the server, every token is drawn with the ordinary values. For example,
-`--reply-temperature 0.7` keeps the thought at the request's temperature and samples the answer at 0.7. `--generate`
-takes the same four flags.
+`reply_temperature`, `reply_top_p`, `reply_top_k` and `reply_min_p`. With any of them, the tokens after the token
+that closes the model's thought are drawn with these values, and the thought with the ordinary ones. A reply field
+left unset takes the request's own value of that field. Without any of them, in the request or on the server, every
+token is drawn with the ordinary values. For example, `--reply-temperature 0.7` keeps the thought at the request's
+temperature and samples the answer at 0.7. `--greedy` sets the reply temperature to zero as well. `--generate` takes
+the same four flags.
+
+Where the answer starts depends on the model and the prompt:
+
+- A chat prompt that leaves no thought open, with thinking off for example, is answered with the reply values from
+  its first token.
+- A model that writes its own thought-opening token (Inkling-2, Gemma 4) draws its first token with the ordinary
+  values. If that token doesn't open a thought, the rest of the answer is drawn with the reply values.
+- A prompt that the chat path didn't render (`/v1/completions`, token ids) keeps the ordinary values until a closing
+  token appears, unless the prompt itself ends with a closed thought.
+- A model without a single thought-closing token (Muse-Glimmer, for example), or one that opens its own thought
+  without a single opening token, ignores the reply values: every token is drawn with the ordinary values, and the
+  server prints a warning once.
 
 Sampling honors the requested `top_k` without a fixed candidate cap; `top_k: 0` leaves the
 whole vocabulary available. `min_p` removes tokens with low probability relative to the most
