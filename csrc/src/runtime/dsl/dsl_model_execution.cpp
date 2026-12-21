@@ -103,6 +103,8 @@ static const CausalLMExecutionProfile& causal_lm_profile() {
     return profile;
 }
 
+namespace {
+
 /// dispatch-PP: the packed documents of an unchunked window, read from the staged position ids (a position reset
 /// starts a document), masked from each other for the length of one stage call, as forward() masks them; cleared when
 /// the call ends, also when it throws. Chunked windows carry their document geometry in the chunk metadata instead.
@@ -123,6 +125,8 @@ private:
     IGraphExecutor& mExecutor;
     bool mActive;
 };
+
+}  // namespace
 
 void DslModel::forward(Tensor inputs, Tensor position_ids, NCCLCommunicator& comm, int micro_step) {
     if (!mExecutor) {

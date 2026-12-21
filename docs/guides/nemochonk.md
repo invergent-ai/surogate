@@ -50,7 +50,7 @@ What fits on 32 GB cards:
   `[TOOL_CALLS]name[ARGS]{…}`, and `</s>`. `loss_scale` selects the trained tokens as for other models:
   `thinking_only` and `final_only` split a turn at `[/THINK]`, and train nothing on a turn without a thought. A
   conversation with two assistant messages in a row is dropped, because the renderer merges them.
-- **Packing.** `sample_packing: true` packs several conversations into a row. Each stage keeps them apart (see [Packed documents](dispatch-pp.md#packed-documents)), so a packed row trains as its conversations would alone. Pack short conversations only. Rows split with `sequence_chunks` must hold one conversation each, and a conversation past 2,048 tokens in a packed row trains dense attention.
+- **Packing.** `sample_packing: true` packs several conversations into a row. Each stage keeps them apart (see [Packed documents](dispatch-pp.md#packed-documents)): a conversation in a packed row trains as it would alone. Packing at tokenization splits a conversation that does not fit the rest of a row, so pack conversations that are short against `sequence_len`. Rows split with `sequence_chunks` must hold one conversation each, and a conversation past 2,048 tokens in a packed row trains dense attention.
 
 ## Serve the adapter
 

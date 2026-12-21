@@ -653,3 +653,19 @@ def test_dispatch_pp_keeps_packed_documents_apart(mini, tmp_path, monkeypatch):
           f"{norm_alone:.5f}")
     assert abs(loss_packed - loss_alone) < 2e-3 * abs(loss_alone), (loss_packed, loss_alone)
     assert abs(norm_packed - norm_alone) < 1e-2 * norm_alone, (norm_packed, norm_alone)
+
+
+def test_dispatch_pp_refuses_packed_rows_in_windows(mini, tmp_path, monkeypatch):
+    """Under sequence chunks only attention keeps packed documents apart: the gated delta product and the convolutions
+    would carry one document's state into the next. A packed row with supervised tokens after a document start is
+    refused before any work, and the trainer stays usable for rows of one document."""
+    seq = 512
+    a, _, _ = _row(120, seq, seed=21)
+    b, _, _ = _row(100, seq, seed=22)
+    trainer, los, his = _dpp_trainer(mini["view"], tmp_path, seq, "2,2", monkeypatch, chunks=2, packing=True)
+    inp, tgt, pos = _packed([a, b], seq)
+    with pytest.raises(ValueError, match="packs several documents"):
+        trainer.dispatch_pp_forward_logprobs_multigpu(inp, tgt, los, his, 1, position_ids=pos)
+    one, one_t, one_p = _packed([a], seq)  # one document and its padding segment: not refused
+    lp = np.asarray(trainer.dispatch_pp_forward_logprobs_multigpu(one, one_t, los, his, 1, position_ids=one_p))
+    assert np.isfinite(lp[0, : len(a) - 1]).all() and (lp[0, : len(a) - 1] < 0).all()
