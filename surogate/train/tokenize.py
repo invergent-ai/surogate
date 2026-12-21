@@ -52,6 +52,7 @@ def _dataset_config_to_dict(ds_config) -> dict:
         base["messages_field"] = ds_config.messages_field
         base["system_field"] = ds_config.system_field
         base["tools_field"] = ds_config.tools_field
+        base["reasoning_effort_field"] = ds_config.reasoning_effort_field
         base["message_property_mappings"] = ds_config.message_property_mappings
     return base
 
@@ -471,7 +472,8 @@ def debug_labels(input_ids, labels, tokenizer, text_only=False):
 
 # Bump when the rendering of a conversation changes, so cached tokenizations are rebuilt.
 # 2: rendered with every message field and the tools (byte-exact with apply_chat_template).
-RENDERER_VERSION = 2
+# 3: rendered at the row's own reasoning effort.
+RENDERER_VERSION = 3
 
 
 def _conversation_json(messages) -> str:
@@ -494,6 +496,27 @@ def _tool_jsons(tools) -> list[str] | None:
     if isinstance(tools, str):
         tools = json.loads(tools)
     return [json.dumps(t, ensure_ascii=False) for t in tools] if tools else None
+
+
+def _encode_conversations(native_tokenizer, messages_batch, tools_batch=None, efforts_batch=None, strategy="default"):
+    """Encode a batch of conversations, each at its own reasoning effort ("" or None = the model's default).
+    The native call takes one effort, so rows are encoded per effort; the results keep the batch's order."""
+    conversations = [_conversation_json(msgs) for msgs in messages_batch]
+    tools = [_tool_jsons(t) for t in tools_batch] if tools_batch is not None else None
+    rows_of = {}
+    for i in range(len(conversations)):
+        rows_of.setdefault((efforts_batch[i] if efforts_batch is not None else None) or None, []).append(i)
+    results = [None] * len(conversations)
+    for effort, rows in rows_of.items():
+        encoded = native_tokenizer.encode_for_training_json_batch(
+            [conversations[i] for i in rows],
+            [tools[i] for i in rows] if tools is not None else None,
+            strategy=strategy,
+            reasoning_effort=effort,
+        )
+        for i, result in zip(rows, encoded, strict=True):
+            results[i] = result
+    return results
 
 
 def _encode_and_prepare_native(
@@ -520,12 +543,10 @@ def _encode_and_prepare_native(
     n_empty = 0
     n_total = len(dataset)
 
-    def encode_batch(messages_batch, tools_batch):
+    def encode_batch(messages_batch, tools_batch, efforts_batch):
         """Submit to C++ encoder (releases GIL internally). A conversation the chat template
         cannot split into turns comes back empty (counted below as an empty result)."""
-        conversations = [_conversation_json(msgs) for msgs in messages_batch]
-        tools = [_tool_jsons(t) for t in tools_batch] if tools_batch is not None else None
-        return native_tokenizer.encode_for_training_json_batch(conversations, tools, strategy=loss_strategy)
+        return _encode_conversations(native_tokenizer, messages_batch, tools_batch, efforts_batch, loss_strategy)
 
     def collect_results(results):
         """Convert encoding results to numpy arrays."""
@@ -554,9 +575,10 @@ def _encode_and_prepare_native(
             for batch in dataset.iter(batch_size=batch_size):
                 messages_batch = batch["messages"]
                 tools_batch = batch.get("tools")
+                efforts_batch = batch.get("reasoning_effort")
 
                 # Submit encoding to thread (C++ releases GIL)
-                future = executor.submit(encode_batch, messages_batch, tools_batch)
+                future = executor.submit(encode_batch, messages_batch, tools_batch, efforts_batch)
 
                 # While C++ encodes current batch, collect previous results
                 if pending_future is not None:
@@ -671,10 +693,8 @@ class TokenizeDatasets(SurogateCommand):
             for batch in train_dataset.iter(batch_size=1):
                 if count >= 5:
                     break
-                msgs = batch["messages"][0]
-                tools = batch.get("tools", [None])[0]
-                [result] = native_tok.encode_for_training_json_batch(
-                    [_conversation_json(msgs)], [_tool_jsons(tools)], strategy=loss_strategy
+                [result] = _encode_conversations(
+                    native_tok, batch["messages"], batch.get("tools"), batch.get("reasoning_effort"), loss_strategy
                 )
                 if result["input_ids"]:
                     debug_labels(result["input_ids"], result["labels"], native_tok)

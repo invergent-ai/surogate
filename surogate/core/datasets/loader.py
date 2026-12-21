@@ -296,6 +296,14 @@ def concat_datasets(datasets: list[HfDataset]) -> HfDataset | None:
     if len(datasets) == 1:
         return datasets[0]
 
+    # A column only some datasets have is dropped below. The effort must survive that: a row of a dataset
+    # without it is rendered at the model's default effort (""), not every row of the run.
+    if any("reasoning_effort" in ds.column_names for ds in datasets):
+        datasets = [
+            ds if "reasoning_effort" in ds.column_names else ds.add_column("reasoning_effort", [""] * len(ds))
+            for ds in datasets
+        ]
+
     # Essential columns that should be kept for training
     # These are the columns that preprocessors actually use
     essential_columns = {

@@ -45,7 +45,7 @@ What fits on 32 GB cards:
 - **Data.** Use chat data (`type: conversation`, see [Datasets](datasets.md#conversation)). The release has no chat
   template. Its prompt is mistral_common's token-level encoding, which the serving engine ports. The trainer renders
   conversations with that same renderer, so a trained turn is token for token what the engine serves. The prompt has
-  `<s>`, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]` with the reasoning effort (`high`, the served default) and
+  `<s>`, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]` with the row's reasoning effort (its `reasoning_effort` column: `low`, `high` or `max`; `high`, the served default, without one) and
   `[INST]`. The trained turn has `[THINK]`…`[/THINK]` from `reasoning_content`, the answer or
   `[TOOL_CALLS]name[ARGS]{…}`, and `</s>`. `loss_scale` selects the trained tokens as for other models:
   `thinking_only` and `final_only` split a turn at `[/THINK]`, and train nothing on a turn without a thought. A

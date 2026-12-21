@@ -69,6 +69,12 @@ datasets:
     split: train_sft
 ```
 
+An optional `reasoning_effort` column (`reasoning_effort_field`) holds the effort each row was collected at, for models whose prompt carries it. The row is then rendered at that effort. A row with no value is rendered at the model's default effort.
+
+```json
+{"reasoning_effort": "low", "messages": [{"role": "user", "content": "2 + 2?"}, {"role": "assistant", "reasoning_content": "Simple sum.", "content": "4"}]}
+```
+
 ## Preference
 
 For offline DPO with [`surogate dpo`](../reference/cli.md#dpo). Each row has a `prompt` (a string or a chat messages list) and two competing responses, `chosen` and `rejected`. The loss applies only to the response tokens.
