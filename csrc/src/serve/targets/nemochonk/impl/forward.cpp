@@ -14,7 +14,9 @@
 #include "api/ops/gqa_attention.h"
 #include "api/ops/inkling_mix.h"
 #include "api/ops/linear.h"
+#include "api/ops/lora_store.h"
 #include "core/device.h"
+#include "family/impl/lora_hook.h"
 #include "core/paged_kv_cache.h"
 
 #include <algorithm>
@@ -63,6 +65,37 @@ Tensor alloc(Round& rd, DType dtype, std::int32_t rows, std::int32_t columns) {
 /// A dense projection (BF16 or W8G32 row-split); W8's split-K routes take their scratch from the round's arena.
 void linear(Round& rd, const Tensor& x, const Weight& w, Tensor& out) {
     ops::linear(x, w, out, ops::LinearPolicy::A16Only, rd.work, rd.s);
+}
+
+/// An adapter round's delta on a projection just computed (nothing without a bank for (w, port) or outside an
+/// adapter round): the bindings are package.cpp's bind_lora.
+void lora(Round& rd, const Weight& w, std::int32_t port, const Tensor& x, Tensor& out) {
+    family::apply_lora(w, port, x, out, rd.s);
+}
+
+/// The routed experts' adapters of this round for block `b`, or false (no adapter round, or no bank table).
+bool expert_adapters(const load::BlockWeights& b, std::int32_t T, kernels::ExpertLora& out) {
+    if (!ops::lora_active()) { return false; }
+    const ops::LoraRound& round = ops::lora_current_round();
+    if (!round.valid()) { return false; }
+    const ops::LoraStore& store = ops::lora_store_for_current_device();
+    const ops::LoraBank* table  = store.bank_table(b.experts_w1.codes);
+    if (table == nullptr) { return false; }
+    const ops::LoraBank* host = store.host_bank_table(b.experts_w1.codes);
+    if (host != nullptr && (host[0].k != C::latent || host[0].n != C::expert_hidden || host[1].k != C::expert_hidden ||
+                            host[1].n != C::latent || host[0].rank > kernels::kMaxExpertLoraRank)) {
+        throw std::logic_error("nemochonk expert LoRA: the bank table does not hold (w1, w2) of the experts' shapes");
+    }
+    out          = {};
+    out.table    = table;
+    out.max_rank = host != nullptr ? host[0].rank : store.max_rank();
+    if (round.slots != nullptr) {
+        if (round.slots->ne[0] < T) { throw std::logic_error("nemochonk expert LoRA: the round's slots miss columns"); }
+        out.token_slot = static_cast<const std::int32_t*>(round.slots->data);
+    } else {
+        out.uniform_slot = round.uniform_cell;
+    }
+    return true;
 }
 
 } // namespace
@@ -125,6 +158,16 @@ void gdp(Round& rd, const load::BlockWeights& b, const Tensor& xa, Tensor& u) {
     const std::int32_t ld = b.gdp_in.n; // stored rows: 18528, or 18560 padded
     Tensor proj = alloc(rd, DType::BF16, ld, T);
     linear(rd, xa, b.gdp_in, proj);
+    { // the trainer's four adapters over the fused rows: wqkv | wo_gate | w_decay | w_beta (before the verify records)
+        Tensor qkv_rows = proj.slice(0, 0, C::gdp_conv_rows);
+        Tensor gate_rows = proj.slice(0, C::gdp_gate_row, C::gdp_out_rows);
+        Tensor decay_rows = proj.slice(0, C::gdp_decay_row, C::gdp_heads);
+        Tensor beta_rows = proj.slice(0, C::gdp_beta_row, C::gdp_heads * C::gdp_householder);
+        lora(rd, b.gdp_in, kGdpQkvPort, xa, qkv_rows);
+        lora(rd, b.gdp_in, kGdpGatePort, xa, gate_rows);
+        lora(rd, b.gdp_in, kGdpDecayPort, xa, decay_rows);
+        lora(rd, b.gdp_in, kGdpBetaPort, xa, beta_rows);
+    }
     for (const Group& g : rd.groups) {
         if (!g.record) { continue; }
         // The verify block's in_proj columns, lane b's at [visit][b][0, width): the commit replays the accepted ones.
@@ -178,6 +221,7 @@ void gdp(Round& rd, const load::BlockWeights& b, const Tensor& xa, Tensor& u) {
         if (seg != nullptr && seg->capture_slot >= 0) { copy_state(rd, layer, seg->state_slot, seg->capture_slot); }
     }
     linear(rd, o, b.gdp_wo, u);
+    lora(rd, b.gdp_wo, 0, o, u);
 }
 
 dsa::Cache dsa_cache(const PagedKVBatchLayerView& cache) {
@@ -210,6 +254,7 @@ void mqa(Round& rd, const load::BlockWeights& b, const Tensor& xa, Tensor& u, co
     ops::linear_rows(xa, b.wqkv, 0, q, &rd.work, rd.s);
     ops::linear_rows(xa, b.wqkv, C::q_rows, k, &rd.work, rd.s);
     ops::linear_rows(xa, b.wqkv, C::q_rows + C::head_dim, v, &rd.work, rd.s);
+    family::apply_lora_qkv(b.wqkv, xa, q, k, v, rd.s); // ports 0 / 1 / 2: wq / wk / wv
     // The indexer projections run the batch-invariant GEMM (an element's bits follow its own column only): on cuBLASLt
     // a verify round's 4 columns and a decode step's 1 round differently, which flips near-tied top-2048 selections and
     // broke speculative decoding's match with plain decode past 2048 keys.
@@ -285,6 +330,7 @@ void mqa(Round& rd, const load::BlockWeights& b, const Tensor& xa, Tensor& u, co
                     col_ptr(out, C::q_rows, g.column), rd.s);
     }
     linear(rd, out, b.wo, u);
+    lora(rd, b.wo, 0, out, u);
 }
 
 // ---- FFNs -------------------------------------------------------------------------------------------------------
@@ -293,8 +339,10 @@ void dense_ffn(Round& rd, const Weight& w1, const Weight& w2, std::int32_t hidde
     auto scope = rd.work.scope();
     Tensor h = alloc(rd, DType::BF16, hidden, rd.T);
     linear(rd, x, w1, h);
+    lora(rd, w1, 0, x, h);
     kernels::clamped_relu2(h.data, static_cast<std::int64_t>(hidden) * rd.T, C::clamp, rd.s);
     linear(rd, h, w2, out);
+    lora(rd, w2, 0, h, out);
 }
 
 void routed(Round& rd, const load::BlockWeights& b, const Tensor& sc, Tensor& out) {
@@ -309,23 +357,37 @@ void routed(Round& rd, const load::BlockWeights& b, const Tensor& sc, Tensor& ou
                    static_cast<std::int32_t*>(ids.data), static_cast<float*>(wts.data), rd.s);
     Tensor z = alloc(rd, DType::BF16, C::latent, T);
     linear(rd, sc, b.latent_down, z);
+    lora(rd, b.latent_down, 0, sc, z);
     Tensor plan_bytes = rd.work.alloc(DType::U8, {static_cast<std::int32_t>(kernels::expert_plan_bytes(P, C::experts))});
     kernels::ExpertPlan plan = kernels::carve_expert_plan(plan_bytes.data, P, C::experts);
     // prompt-width rounds: 64-pair tiles on tensor cores; decode / verify widths: the GEMV (8-pair tiles)
     if (T >= kernels::kExpertMmaMinTokens) { plan.tile = kernels::kExpertMmaTile; }
     kernels::plan_experts(static_cast<const std::int32_t*>(ids.data), P, C::experts, plan, rd.s);
     Tensor h = alloc(rd, DType::BF16, C::expert_hidden, P);
-    kernels::experts_up(b.experts_w1, plan, static_cast<const std::int32_t*>(ids.data), K, z.data, C::clamp, h.data,
-                        rd.s);
+    const auto* id = static_cast<const std::int32_t*>(ids.data);
+    kernels::ExpertLora adapters;
+    const bool adapted = expert_adapters(b, T, adapters);
+    if (adapted) { // the delta goes in before the activation: raw bf16(W1 z), + B1 A1 z, then clamped_relu2
+        kernels::experts_up_raw(b.experts_w1, plan, id, K, z.data, h.data, rd.s);
+        kernels::experts_lora(adapters, 0, plan, id, K, z.data, C::latent, /*gather=*/true, h.data, /*fp32_out=*/false,
+                              C::expert_hidden, rd.s);
+        kernels::clamped_relu2(h.data, static_cast<std::int64_t>(C::expert_hidden) * P, C::clamp, rd.s);
+    } else {
+        kernels::experts_up(b.experts_w1, plan, id, K, z.data, C::clamp, h.data, rd.s);
+    }
     Tensor y = alloc(rd, DType::FP32, C::latent, P);
-    kernels::experts_down(b.experts_w2, plan, static_cast<const std::int32_t*>(ids.data), K, h.data,
-                          static_cast<float*>(y.data), rd.s);
+    kernels::experts_down(b.experts_w2, plan, id, K, h.data, static_cast<float*>(y.data), rd.s);
+    if (adapted) {
+        kernels::experts_lora(adapters, 1, plan, id, K, h.data, C::expert_hidden, /*gather=*/false, y.data,
+                              /*fp32_out=*/true, C::latent, rd.s);
+    }
     Tensor lat = alloc(rd, DType::BF16, C::latent, T);
     kernels::combine_experts(static_cast<const float*>(y.data), C::latent, T, K, static_cast<const float*>(wts.data),
                              plan, lat.data, rd.s);
     Tensor latn = alloc(rd, DType::BF16, C::latent, T);
     kernels::rmsnorm(lat.data, C::latent, T, b.latent_norm, C::rms_epsilon, latn.data, rd.s);
     linear(rd, latn, b.latent_up, out);
+    lora(rd, b.latent_up, 0, latn, out);
     if (rd.r != nullptr && rd.r->routing.ids != nullptr && rd.r->routing.top_k == K) {
         CUDA_CHECK(cudaMemcpyAsync(rd.r->routing.ids + static_cast<std::int64_t>(b.index) * rd.r->routing.columns * K,
                                    ids.data, static_cast<std::size_t>(P) * 4, cudaMemcpyDeviceToDevice, rd.s));
