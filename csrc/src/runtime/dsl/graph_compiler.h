@@ -208,6 +208,7 @@ enum class CompiledOpType : std::uint8_t {
     Qwen4Ple,
     Qwen4PleBackward,
     QsaSelect,
+    NemochonkDsaSelect,
     // NemoChonk-Nano wide residual and clamped ReLU² (ops/nemochonk_ops.cpp)
     NemochonkWideRead,
     NemochonkWideReadBackward,

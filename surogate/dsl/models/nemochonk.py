@@ -11,14 +11,17 @@ The residual is ``num_streams`` (3) parallel streams; the embedding fills each w
 (StreamBroadcast), every sublayer reads / writes them through frozen logits, and the LM head reads them through
 the readout logits and the final RMSNorm (no 1 + w anywhere).
 
-Deliberately not in this first version (each is a later step):
-  * the DSA indexer: MQA trains DENSE attention, which is the served function only while a query sees at most
-    ``dsa_top_k`` (2,048) keys; the indexer tensors are not declared (frozen, unused);
-  * the MTP head and the vision tower (not declared; their tensors are unused).
+The MQA blocks follow the frozen DSA indexer as served: a query that sees more than ``dsa_top_k`` (2,048) positions
+attends to the 2,048 its indexer selects (nemochonk_dsa_select + flash_attention's sparse route, csrc
+runtime/ops/nemochonk_dsa.cpp); below that the selection is everything and the dense kernels run unchanged.
+SUROGATE_TRAIN_DSA=0 builds dense attention instead (on / off comparisons).
+
+Deliberately not in this version: the MTP head and the vision tower (not declared; their tensors are unused).
 """
 
 from __future__ import annotations
 
+import os
 import warnings
 from dataclasses import dataclass
 
@@ -118,9 +121,16 @@ def _build_nemochonk_block_mappings() -> dict[str, object]:
         "lin_dt_bias": f"{a}.decay.dt_bias",
         "lin_norm_weight": f"{a}.o_norm.weight",
         "lin_out_weight": f"{a}.wo.weight",
-        # MQA mixer (DSA indexer not declared).
+        # MQA mixer and its frozen DSA indexer.
         "qkv_weight": fuse(f"{a}.wq.weight", f"{a}.wk.weight", f"{a}.wv.weight", dim=0),
         "out_weight": f"{a}.wo.weight",
+        "indexer_wq_weight": f"{a}.indexer.wq_b.weight",
+        "indexer_wk_weight": f"{a}.indexer.wk.weight",
+        "indexer_weights_weight": f"{a}.indexer.weights_proj.weight",
+        "indexer_q_norm_weight": f"{a}.indexer.q_input_norm.weight",
+        "indexer_q_norm_bias": f"{a}.indexer.q_input_norm.bias",
+        "indexer_k_norm_weight": f"{a}.indexer.k_norm.weight",
+        "indexer_k_norm_bias": f"{a}.indexer.k_norm.bias",
         # FFN connection (dense: under the "-" sublayer; MoE: under the mixer's).
         **_connection("ffn", "ffn_layer", "ffn"),
         # Dense FFN.
@@ -186,10 +196,26 @@ _NEMOCHONK_CONFIG_MAPPING: dict[str, str] = {
     "max_seq": "max_position_embeddings",
     "tie_word_embeddings": "tie_word_embeddings",
     "dsa_top_k": "dsa_top_k",
+    "dsa_n_heads": "dsa_n_heads",
+    "dsa_head_dim": "dsa_head_dim",
+    "dsa_norm_eps": "dsa_norm_eps",
     # The release computes its logits in FP32; the runtime reads this key (csrc build_runtime_config) and gives the
     # LM head an FP32 logits buffer.
     "unemb_logits_in_fp32": "unemb_logits_in_fp32",
 }
+
+
+def _dsa_unsupported(heads: int, head_dim: int, top_k: int, query_heads: int, kv_heads: int,
+                     head_size: int) -> str | None:
+    """What the DSA training kernels (kernels/nemochonk_dsa.cu, kernels/triton/qwen4_qsa.py at block 1) do not cover, or
+    None."""
+    pow2 = lambda n: n > 0 and n & (n - 1) == 0  # noqa: E731
+    if (heads, head_dim, top_k) != (4, 128, 2048):
+        return f"an indexer of {heads} heads of {head_dim} selecting {top_k} positions"
+    if not (pow2(query_heads) and pow2(head_size) and kv_heads > 0 and query_heads % kv_heads == 0
+            and pow2(query_heads // kv_heads)):
+        return f"attention of {query_heads} query / {kv_heads} key-value heads of {head_size}"
+    return None
 
 
 def _resolve_schedule(
@@ -279,6 +305,9 @@ class NemoChonkModel(nn.Model):
         max_seq: int = 1048576,
         tie_word_embeddings: bool = False,
         dsa_top_k: int = 2048,
+        dsa_n_heads: int = 4,
+        dsa_head_dim: int = 128,
+        dsa_norm_eps: float = 1e-6,
         chunk_size: int = 64,
         ep_size: int = 1,
         sequence_len: int | None = None,
@@ -331,6 +360,9 @@ class NemoChonkModel(nn.Model):
         self.max_seq = max_seq
         self.tie_word_embeddings = False
         self.dsa_top_k = dsa_top_k
+        self.dsa_n_heads = dsa_n_heads
+        self.dsa_head_dim = dsa_head_dim
+        self.dsa_norm_eps = float(dsa_norm_eps)
         # FP32 logits (the release's unemb_logits_in_fp32): the runtime's LM head writes FP32 logits, the loss reads
         # them (csrc DslRuntimeConfig::logits_fp32).
         self.unemb_logits_in_fp32 = bool(unemb_logits_in_fp32)
@@ -365,20 +397,7 @@ class NemoChonkModel(nn.Model):
         self.n_moe_layers = sum(1 for plan in plans if plan.ffn == "moe")
         self.has_mqa_blocks = any(plan.mixer == "mqa" for plan in plans)
 
-        if self.has_mqa_blocks:
-            if sequence_len is None:
-                warnings.warn(
-                    f"nemochonk: MQA trains DENSE attention; the served model attends to the DSA indexer's top "
-                    f"{dsa_top_k} keys per query, the same function only while a query sees at most {dsa_top_k} keys "
-                    f"(keep training sequences at {dsa_top_k} tokens or less for an exact match)",
-                    stacklevel=2,
-                )
-            elif int(sequence_len) > int(dsa_top_k):
-                warnings.warn(
-                    f"nemochonk: sequence_len {sequence_len} > {dsa_top_k}: MQA trains DENSE attention, while the "
-                    f"served model attends to the DSA indexer's top {dsa_top_k} keys per query past {dsa_top_k} keys",
-                    stacklevel=2,
-                )
+        dsa_indexer = self._dsa_indexer(sequence_len) if self.has_mqa_blocks else None
 
         block_kwargs = dict(
             d_model=d_model,
@@ -404,6 +423,7 @@ class NemoChonkModel(nn.Model):
             routed_scaling_factor=routed_scaling_factor,
             relu2_clamp=relu2_clamp,
             ep_size=ep_size,
+            dsa_indexer=dsa_indexer,
         )
         block_configs = []
         for block_type, block_cls in NEMOCHONK_BLOCK_CLASSES.items():
@@ -423,6 +443,33 @@ class NemoChonkModel(nn.Model):
         # The LM head's input: the readout of the streams, then the final RMSNorm (norm.weight).
         self.readout = NemoChonkConnection(d_model, num_streams, max_forget, eps)
         self.lm_head = LMHead(vocab_size, d_model)
+
+    def _dsa_indexer(self, sequence_len: int | None) -> dict | None:
+        """The DSA indexer geometry for the MQA blocks, or None for dense attention.
+
+        SUROGATE_TRAIN_DSA: "0" = dense attention; "1" = sparse as served, an error where the trainer cannot follow
+        (an unsupported geometry here, an uncovered layout at run time); unset = sparse where the trainer can follow,
+        dense with a warning elsewhere. Dense attention is the served function only while a query sees at most
+        dsa_top_k positions."""
+        mode = os.environ.get("SUROGATE_TRAIN_DSA", "")
+        if mode not in ("", "0", "1"):
+            raise ValueError(f"SUROGATE_TRAIN_DSA must be 0, 1 or unset, got {mode!r}")
+        top_k = int(self.dsa_top_k)
+        dense_note = (f"MQA trains DENSE attention, the served function only while a query sees at most {top_k} "
+                      f"positions (past that the served model attends to its DSA indexer's top {top_k})")
+        if mode == "0":
+            if sequence_len is None or int(sequence_len) > top_k:
+                warnings.warn(f"nemochonk: SUROGATE_TRAIN_DSA=0: {dense_note}", stacklevel=3)
+            return None
+        problem = _dsa_unsupported(int(self.dsa_n_heads), int(self.dsa_head_dim), top_k, int(self.num_query_heads),
+                                   int(self.num_kv_heads), int(self.head_size))
+        if problem is None:
+            return dict(heads=int(self.dsa_n_heads), head_dim=int(self.dsa_head_dim), top_k=top_k,
+                        eps=self.dsa_norm_eps)
+        if mode == "1":
+            raise ValueError(f"nemochonk: DSA sparse attention has no training kernels for {problem}")
+        warnings.warn(f"nemochonk: no DSA kernels for {problem}: {dense_note}", stacklevel=3)
+        return None
 
     def forward(self, token_ids, position_ids, targets):
         G = ActivationScope.GLOBAL

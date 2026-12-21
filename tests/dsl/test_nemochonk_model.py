@@ -119,6 +119,14 @@ SPEC_TENSORS: dict[str, tuple[str, tuple[int, ...]]] = {
     "layers.5.attention.wk.weight": ("BF16", (256, 3072)),
     "layers.5.attention.wv.weight": ("BF16", (256, 3072)),
     "layers.5.attention.wo.weight": ("BF16", (3072, 4096)),
+    # the DSA indexer (read from the release's shard headers)
+    "layers.5.attention.indexer.wq_b.weight": ("BF16", (512, 3072)),
+    "layers.5.attention.indexer.wk.weight": ("BF16", (128, 3072)),
+    "layers.5.attention.indexer.weights_proj.weight": ("BF16", (4, 3072)),
+    "layers.5.attention.indexer.q_input_norm.weight": ("BF16", (3072,)),
+    "layers.5.attention.indexer.q_input_norm.bias": ("BF16", (3072,)),
+    "layers.5.attention.indexer.k_norm.weight": ("BF16", (128,)),
+    "layers.5.attention.indexer.k_norm.bias": ("BF16", (128,)),
     "layers.5.shortcut_moe_reader.read_logit": ("BF16", (3,)),
     "layers.5.shortcut_moe_pre_norm.weight": ("BF16", (3072,)),
     "layers.5.gate.weight": ("BF16", (512, 3072)),
@@ -330,7 +338,7 @@ def test_lora_targets_and_frozen_params():
         field = _field(name)
         targets = [t["name"] for t in info.get("lora_targets", [])]
         assert targets == LORA_TARGETS.get(field, []), name
-        frozen = field.endswith(("_logit", "norm_weight")) or field in (
+        frozen = field.endswith(("_logit", "norm_weight")) or field.startswith("indexer_") or field in (
             "final_norm", "router_weight", "e_score_correction_bias")
         assert bool(info.get("frozen")) == frozen, name
     qkv = module["forward"]["params"]["blocks[3].qkv_weight"]["lora_targets"]
@@ -375,6 +383,47 @@ def test_forward_follows_the_engine_block():
     assert topk["inputs"][1] == "blocks[3].e_score_correction_bias"
     gdr = next(op for op in module["forward"]["operations"] if op["name"] == "chunk_gated_delta_rule")
     assert gdr["attrs"]["use_qk_l2norm_in_kernel"] is True
+
+
+@needs_ops
+def test_mqa_attends_to_the_dsa_selection(monkeypatch):
+    """The MQA blocks run the frozen indexer (nemochonk_dsa_select) and hand its selection to flash_attention's sparse
+    route (int_params [top_k, 1]); SUROGATE_TRAIN_DSA=0 builds the dense graph."""
+    monkeypatch.delenv("SUROGATE_TRAIN_DSA", raising=False)
+    config = _view().view_config(RELEASE_PARAMS, 4)
+    assert (config["dsa_top_k"], config["dsa_n_heads"], config["dsa_head_dim"], config["dsa_norm_eps"]) == (
+        2048, 4, 128, 1e-6)
+    module = _compile(config)
+    ops = module["forward"]["operations"]
+    select = [op for op in ops if (op.get("kernel_type") or op["name"]) == "nemochonk_dsa_select"]
+    assert len(select) == 1
+    assert select[0]["inputs"] == [
+        "blocks[3].x_flat", "blocks[3].indexer_wq_weight", "blocks[3].indexer_wk_weight",
+        "blocks[3].indexer_weights_weight", "blocks[3].indexer_q_norm_weight", "blocks[3].indexer_q_norm_bias",
+        "blocks[3].indexer_k_norm_weight", "blocks[3].indexer_k_norm_bias"]
+    assert select[0]["outputs"] == ["blocks[3].dsa_selection"]
+    assert select[0]["attrs"]["int_params"] == [4, 128, 2048] and select[0]["attrs"]["eps"] == 1e-6
+    attn = next(op for op in ops if op["name"] == "flash_attention")
+    assert attn["inputs"][1] == "blocks[3].dsa_selection" and attn["attrs"]["int_params"] == [2048, 1]
+    mapping = module["hf_mapping"]
+    assert mapping["blocks[3].indexer_wq_weight"] == "layers.5.attention.indexer.wq_b.weight"
+    assert mapping["blocks[3].indexer_k_norm_bias"] == "layers.5.attention.indexer.k_norm.bias"
+
+    monkeypatch.setenv("SUROGATE_TRAIN_DSA", "0")
+    with pytest.warns(UserWarning, match="DENSE"):
+        dense = _compile(config)
+    ops = dense["forward"]["operations"]
+    assert not any((op.get("kernel_type") or op["name"]) == "nemochonk_dsa_select" for op in ops)
+    attn = next(op for op in ops if op["name"] == "flash_attention")
+    assert len(attn["inputs"]) == 1 and "int_params" not in attn["attrs"]
+    assert not any("indexer" in name for name in dense["forward"]["params"])
+
+    monkeypatch.setenv("SUROGATE_TRAIN_DSA", "2")
+    with pytest.raises(Exception, match="SUROGATE_TRAIN_DSA"):
+        _compile(config)
+    monkeypatch.setenv("SUROGATE_TRAIN_DSA", "1")
+    with pytest.raises(Exception, match="no training kernels"):
+        _compile({**config, "num_attention_heads": 12})
 
 
 def test_layer_placeholders_refuse_a_missing_sublayer():

@@ -722,6 +722,9 @@ public:
     /// whose prefix exceeds the dense budget (flash_attention carries the selection as input 1 and the marker attr
     /// int_params = [top_k, block]).
     void dispatch_qsa_select(const CompiledOp& op);
+    /// NemoChonk-Nano's DSA indexer (ops/nemochonk_dsa.cpp): each row's 2,048 selected positions, for flash_attention's
+    /// sparse route with int_params = [top_k, 1].
+    void dispatch_nemochonk_dsa_select(const CompiledOp& op);
     /// The QSA route of the current window: `fold` = the indexer keeps this window's block keys (every window of a
     /// chunked row that can attend sparsely, packed windows included, so a later sparse window never reads keys this
     /// row did not compute); `sparse` = this window attends to the selected blocks. Layouts the sparse path does not
@@ -978,17 +981,19 @@ private:
         std::size_t window_elems = 0;  ///< T * Hkv * Hs: one window's rows
     };
     std::unordered_map<int, ChunkAttnState> mChunkAttn;  ///< by layer_idx
-    /// Chunked-sequence carry for a QSA layer (ops/qwen4_qsa.cpp): the indexer's block keys of the whole row, one per
-    /// block of 4 positions (BF16 [num_chunks * T / 4, head_dim]); window c writes its own blocks.
+    /// Chunked-sequence carry for an indexer layer: the indexer's keys of the whole row, `window` BF16 elements per
+    /// window; window c writes its own. Qwen4's QSA (ops/qwen4_qsa.cpp): one block key per 4 positions (BF16
+    /// [num_chunks * T / 4, head_dim]). NemoChonk-Nano's DSA (ops/nemochonk_dsa.cpp): one 256-byte cell per position
+    /// (128 e4m3 codes and an FP32 scale, held as 128 BF16 elements).
     struct ChunkQsaState {
         nv_bfloat16* keys = nullptr;
         std::size_t elems = 0;          ///< whole row
-        std::size_t window_elems = 0;   ///< one window's blocks
+        std::size_t window_elems = 0;   ///< one window's keys
     };
     std::unordered_map<int, ChunkQsaState> mChunkQsa;  ///< by layer_idx
-    ChunkQsaState& chunk_qsa_state(int layer_idx, int head_dim);
+    ChunkQsaState& chunk_qsa_state(int layer_idx, std::size_t window);
     /// save_sequence_chunk_state's host copies, by (slot, layer, part); part 0
-    /// K, 1 V, 2 GDN state slots, 3 conv tails, 4 / 5 PLE history / tails, 6 QSA block keys.
+    /// K, 1 V, 2 GDN state slots, 3 conv tails, 4 / 5 PLE history / tails, 6 QSA block keys / DSA keys.
     struct ChunkSnapshot {
         void* host = nullptr;    ///< pinned
         std::size_t cap = 0;     ///< bytes allocated

@@ -85,6 +85,7 @@ lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_p
 | `SUROGATE_NO_GRAD_RETIRE` | Env var; `1`: a forward that keeps no saves (log-prob scoring) recycles a layer's op buffers once the next layer ran. Off by default; set for Qwen4-35B-A3B. Not for models whose later layers read an earlier layer's buffers (shared K/V). These Qwen4 switches are set once per process by the IR builder. |
 | `SUROGATE_TRAIN_KV_FP4_ROUND_TRIP` | Env var; `0` switches Qwen4-35B-A3B's K/V FP4 round trip off (on / off comparisons only; the model is trained with it). |
 | `SUROGATE_TRAIN_QSA` | Env var, read when the graph is built: unset trains Qwen4-35B-A3B's full attention sparse past 2,051 positions, as served; `0` builds it dense; `1` turns each dense fallback past 2,051 positions, and an indexer or attention geometry the training kernels do not cover, into an error. Other values are refused. See [Qwen4-35B-A3B: sparse attention as served](#qwen4-35b-a3b-sparse-attention-as-served). |
+| `SUROGATE_TRAIN_DSA` | Env var, read when the graph is built: the same switch for NemoChonk-Nano's DSA sparse attention. Unset trains its MQA layers sparse past 2,048 positions, as served; `0` builds them dense; `1` turns each dense fallback into an error. See [NemoChonk-Nano: DSA sparse attention as served](#nemochonk-nano-dsa-sparse-attention-as-served). |
 | `SUROGATE_TRAIN_W4A4_EMULATION` | Env var; `1`: routed NVFP4 experts read their inputs after the serving engine's W4A4 activation quantization (per-expert static input scales via `set_moe_act_input_scales`), so trainer log-probs match a W4A4-served model. Off by default. |
 | `sequence_chunks` | Runs each row as windows of `sequence_len / sequence_chunks` tokens through every stage. See [Long sequences](#long-sequences-chunked-up-to-131k). |
 
@@ -215,6 +216,24 @@ so by default the trainer computes the same selection and attends sparsely past 
 
 To match a model served on the W4A4 expert route as well, add `SUROGATE_TRAIN_W4A4_EMULATION=1` (see
 [Key parameters](#key-parameters)).
+
+### NemoChonk-Nano: DSA sparse attention as served
+
+NemoChonk-Nano's MQA layers are served with DSA sparse attention. A frozen indexer scores every earlier position,
+and once a query sees more than 2,048 positions, it attends only to the 2,048 highest-scoring ones. By default the
+trainer computes the same selection and attends sparsely past it, the same way as for Qwen4-35B-A3B above:
+
+- **The selection** runs the serving engine's indexer kernels: the LayerNorm'd queries, the e4m3 queries and keys
+  under power-of-two scales, the FP8 tensor-core scores, and the top 2,048 with ties to the lower position. The
+  indexer's projections run through cuBLASLt. The engine uses its own batch-invariant GEMM there, so a query or key
+  can differ from the engine's in its last BF16 bit.
+- **The attention** runs the QSA kernels above with a block of one position: a deterministic backward, and the indexer
+  keys of a chunked row's earlier windows carried in its chunk state (256 bytes per position and MQA layer).
+- **Layouts** are as for QSA: rows of up to 2,048 positions and the windows within that length run the dense kernels
+  unchanged; one unpacked row per micro-batch of at most 262,144 positions attends sparsely; other layouts attend
+  densely with one warning each, or fail under `SUROGATE_TRAIN_DSA=1`.
+- **Memory.** The saved selection costs 8 KB per token per MQA layer. A window's sparse backward reserves a bitmask
+  of 32 KB per row of the window, sized for a 262,144-position history. Use windows of 1,024 tokens on 32 GB cards.
 
 ### FP8 weight streaming (`recipe: fp8_hybrid`)
 

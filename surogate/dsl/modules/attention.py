@@ -1458,6 +1458,7 @@ class NemotronAttention(Module):
         max_seq: int,
         attention_bias: bool = False,
         use_rope: bool = False,
+        dsa_indexer: dict | None = None,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -1467,6 +1468,9 @@ class NemotronAttention(Module):
         self.max_seq = max_seq
         self.attention_bias = attention_bias
         self.use_rope = use_rope
+        # NemoChonk-Nano's DSA: dict(heads, head_dim, top_k, eps) of the frozen indexer whose position selection the
+        # attention follows past top_k positions (csrc runtime/ops/nemochonk_dsa.cpp); None = dense.
+        self.dsa_indexer = dict(dsa_indexer) if dsa_indexer else None
 
         self.C = Dim("C")
         self.Hq = Dim("Hq")
@@ -1580,12 +1584,18 @@ class NemotronAttention(Module):
         else:
             attn_input = qkv
 
+        dsa_mask, dsa = None, None
+        if self.dsa_indexer is not None:
+            dsa_mask, dsa = self._trace_dsa_select(tracer, x_flat)
+
         # FlashAttention
         attn_out, lse = g.flash_attention(
             attn_input,
             causal=True,
             out_name=att_slot,
             lse_name=tracer.prefixed("lse"),
+            qsa_mask=dsa_mask,
+            qsa=dsa,
         )
 
         # Output projection
@@ -1616,6 +1626,44 @@ class NemotronAttention(Module):
         )
 
         return Proxy(att_out_slot, out)
+
+    def _trace_dsa_select(self, tracer: Tracer, x_flat):
+        """The frozen DSA indexer: each row's selected positions [B, T, top_k + 1] for the attention (no gradient).
+        The attention reads them through the sparse route of flash_attention with a block of 1 position."""
+        g = tracer.graph
+        idx = self.dsa_indexer
+        heads, head_dim, top_k = (int(idx[k]) for k in ("heads", "head_dim", "top_k"))
+        frozen = dict(frozen=True, quantizable=False)
+        tracer.register_param("indexer_wq_weight", (heads * head_dim, "C"), **frozen)
+        tracer.register_param("indexer_wk_weight", (head_dim, "C"), **frozen)
+        tracer.register_param("indexer_weights_weight", (heads, "C"), **frozen)
+        tracer.register_param("indexer_q_norm_weight", ("C",), **frozen)
+        tracer.register_param("indexer_q_norm_bias", ("C",), **frozen)
+        tracer.register_param("indexer_k_norm_weight", (head_dim,), **frozen)
+        tracer.register_param("indexer_k_norm_bias", (head_dim,), **frozen)
+        mask_slot = tracer.register_activation(
+            "dsa_selection",
+            ("B", "T", top_k + 1),
+            dtype="int32",
+            save=True,
+            share_policy="per_layer",
+            description="DSA position selection of the window's rows (ascending positions, -1 padded)",
+        )
+        mask = g.custom(
+            "nemochonk_dsa_select",
+            x_flat,
+            tracer.prefixed("indexer_wq_weight"),
+            tracer.prefixed("indexer_wk_weight"),
+            tracer.prefixed("indexer_weights_weight"),
+            tracer.prefixed("indexer_q_norm_weight"),
+            tracer.prefixed("indexer_q_norm_bias"),
+            tracer.prefixed("indexer_k_norm_weight"),
+            tracer.prefixed("indexer_k_norm_bias"),
+            out_name=mask_slot,
+            eps=float(idx["eps"]),
+            int_params=[heads, head_dim, top_k],
+        )
+        return mask, (top_k, 1)
 
 
 class LagunaAttention(Module):

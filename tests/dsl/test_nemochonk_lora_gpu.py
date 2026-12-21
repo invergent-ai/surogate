@@ -10,7 +10,10 @@ same points); its GDP is the plain per-token recurrence, not the chunked kernel.
 Checks: per-token log-probs agree (mean |difference| < 0.03 nats, with and without the adapter); every adapter
 tensor's gradient points the same way as autograd's through the reference (cosine > 0.98 per tensor for the dense
 groups, > 0.98 over each layer's stack of expert adapters) with one common norm ratio (the trainer's gradient is of
-the summed token loss). Skipped without CUDA or without the extension.
+the summed token loss). A row longer than the DSA budget (2,048 positions) is checked the same way: the reference's MQA
+then attends, past 2,048 positions, only to the positions its DSA indexer selects (the serving engine's arithmetic:
+LayerNorm'd queries, e4m3 keys and queries under power-of-two scales, the top 2,048 scores, ties to the lower
+position), and its log-probs differ from those of dense attention there. Skipped without CUDA or without the extension.
 """
 
 from __future__ import annotations
@@ -82,20 +85,20 @@ def _random_tensor(name: str, dtype: str, shape: tuple[int, ...], g: torch.Gener
     return (torch.randn(shape, generator=g) * 0.05).to(BF)
 
 
-@pytest.fixture(scope="module")
-def mini(tmp_path_factory):
+def _build_mini(root: Path, scales: dict[str, float] | None = None) -> dict:
     try:
         from safetensors.torch import save_file
         from tokenizers import Tokenizer, models
     except ImportError:
         pytest.skip("safetensors / tokenizers not installed")
-    root = tmp_path_factory.mktemp("nemochonk")
     view = _view_module()
     release = root / "release"
     release.mkdir()
     (release / "params.json").write_text(json.dumps(PARAMS))
     g = torch.Generator().manual_seed(7)
     tensors = {n: _random_tensor(n, d, s, g) for n, (d, s) in sorted(view.expected_tensors(PARAMS).items())}
+    for name, factor in (scales or {}).items():
+        tensors[name] = (tensors[name].to(F32) * factor).to(tensors[name].dtype)
     shard = "consolidated-00001-of-00001.safetensors"
     save_file(tensors, str(release / shard))
     (release / "consolidated.safetensors.index.json").write_text(
@@ -110,6 +113,19 @@ def mini(tmp_path_factory):
     return {"root": root, "release": release, "view": out, "tensors": tensors}
 
 
+@pytest.fixture(scope="module")
+def mini(tmp_path_factory):
+    return _build_mini(tmp_path_factory.mktemp("nemochonk"))
+
+
+@pytest.fixture(scope="module")
+def mini_sharp(tmp_path_factory):
+    """The same model with the MQA's queries and keys 4x larger: peaked attention, so the positions the DSA indexer
+    leaves out change the attention output and the log-probs."""
+    a = "layers.2.attention."
+    return _build_mini(tmp_path_factory.mktemp("nemochonk_sharp"), {a + "wq.weight": 4.0, a + "wk.weight": 4.0})
+
+
 # ---- the reference --------------------------------------------------------------------------------------------------
 
 E2M1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6], dtype=F32)
@@ -119,9 +135,26 @@ def bfr(x):
     return x.to(BF).to(F32)
 
 
+TOPK = PARAMS["dsa"]["topk"]
+
+
+def ue8m0(amax):
+    """amax / 448 (FP32) rounded up to a power of two (the indexer's scales)."""
+    bits = (amax.float() / 448.0).contiguous().view(torch.int32)
+    return ((bits + 0x007FFFFF) & 0x7F800000).view(torch.float32)
+
+
+def e4m3_scaled(x):
+    """x [..., d] -> (e4m3 values of x / scale, scale [...]) with one power-of-two scale per row."""
+    scale = ue8m0(x.abs().amax(-1))
+    inv = torch.where(scale == 0, torch.zeros_like(scale), 1.0 / scale)
+    return (x * inv[..., None]).to(torch.float8_e4m3fn).to(F32), scale
+
+
 class Reference:
-    def __init__(self, tensors, adapter=None, scale=ALPHA / RANK, dev="cuda"):
+    def __init__(self, tensors, adapter=None, scale=ALPHA / RANK, dev="cuda", dsa=True):
         self.t = {k: v.to(dev) for k, v in tensors.items()}
+        self.dsa = dsa
         self.ad = adapter or {}
         self.scale, self.dev = scale, dev
         p = PARAMS
@@ -206,13 +239,48 @@ class Reference:
         y = bfr(y.reshape(n, H * DV) * self.T(a + "o_norm.weight").to(F32))
         return self.lin(y, self.T(a + "wo.weight"), a + "wo")
 
+    @torch.no_grad()
+    def dsa_hidden(self, xa, a):
+        """[n, n] True where a query does NOT attend: later positions, and past TOPK positions the ones its DSA indexer
+        leaves out (the frozen indexer: no gradient)."""
+        n = xa.shape[0]
+        hidden = torch.triu(torch.ones(n, n, dtype=torch.bool, device=self.dev), 1)
+        if not self.dsa or n <= TOPK:
+            return hidden
+        ix, dsa = a + "indexer.", PARAMS["dsa"]
+        heads, hd, eps = dsa["n_heads"], dsa["head_dim"], dsa["norm_eps"]
+
+        def layernorm(x, w, b):
+            mean = x.mean(-1, keepdim=True)
+            var = ((x - mean) ** 2).mean(-1, keepdim=True)
+            return bfr((x - mean) * torch.rsqrt(var + eps) * w.to(F32) + b.to(F32))
+
+        x = xa.detach()
+        key = layernorm(bfr(x @ self.T(ix + "wk.weight").to(F32).t()), self.T(ix + "k_norm.weight"),
+                        self.T(ix + "k_norm.bias"))
+        k8, k_scale = e4m3_scaled(key)
+        qin = layernorm(x, self.T(ix + "q_input_norm.weight"), self.T(ix + "q_input_norm.bias"))
+        q = bfr(qin @ self.T(ix + "wq_b.weight").to(F32).t()).view(n, heads, hd)
+        w = bfr(x @ self.T(ix + "weights_proj.weight").to(F32).t())
+        q8, q_scale = e4m3_scaled(q)
+        wq = (w * q_scale) * (torch.tensor(hd ** -0.5, dtype=F32) * heads ** -0.5)
+        v = torch.einsum("thd,sd->ths", q8.double(), k8.double()).float().clamp_min(0) * wq[..., None]
+        score = ((v[:, 0] + v[:, 1]) + (v[:, 2] + v[:, 3])) * k_scale[None, :]
+        score = score.masked_fill(hidden, float("-inf"))
+        order = torch.argsort(-score.double(), dim=1, stable=True)  # equal scores: the lower position first
+        keep = torch.zeros_like(hidden)
+        keep.scatter_(1, order[:, :TOPK], True)
+        rows = torch.arange(n, device=self.dev) >= TOPK  # queries that see more than TOPK positions
+        hidden[rows] |= ~keep[rows]
+        return hidden
+
     def mqa(self, xa, a):
         n, hd = xa.shape[0], PARAMS["head_dim"]
         q = self.lin(xa, self.T(a + "wq.weight"), a + "wq").view(n, -1, hd).transpose(0, 1)
         k = self.lin(xa, self.T(a + "wk.weight"), a + "wk").view(n, 1, hd).transpose(0, 1)
         v = self.lin(xa, self.T(a + "wv.weight"), a + "wv").view(n, 1, hd).transpose(0, 1)
         s = (q @ k.transpose(1, 2)) * hd ** -0.5
-        s = s.masked_fill(torch.triu(torch.ones(n, n, dtype=torch.bool, device=self.dev), 1), float("-inf"))
+        s = s.masked_fill(self.dsa_hidden(xa, a), float("-inf"))
         o = bfr(torch.softmax(s, -1) @ v)
         return self.lin(o.transpose(0, 1).reshape(n, -1), self.T(a + "wo.weight"), a + "wo")
 
@@ -319,8 +387,6 @@ def _ref_logprobs(ref: Reference, ids):
 
 
 def test_forward_and_lora_gradients_match_the_reference(mini, tmp_path):
-    from safetensors.torch import load_file, save_file
-
     seq, n = 256, 200
     trainer = _trainer(mini["view"], tmp_path, seq)
     ids, inp, tgt = _row(n, seq, seed=3)
@@ -332,7 +398,38 @@ def test_forward_and_lora_gradients_match_the_reference(mini, tmp_path):
     d_base = float(np.mean(np.abs(base - want)))
     assert d_base < 0.03, d_base
 
-    # 2. a random adapter on every target group, through export -> import
+    _check_adapter(trainer, mini, tmp_path, ids, inp, tgt, n, base)
+
+
+def test_a_long_row_follows_the_dsa_selection(mini_sharp, tmp_path):
+    """2,600 positions: past 2,048 the MQA attends to the indexer's selection, in the trainer as in the reference;
+    the reference with dense attention differs there by much more than the trainer does from the sparse one."""
+    mini = mini_sharp
+    seq, n = 2688, 2600
+    trainer = _trainer(mini["view"], tmp_path, seq)
+    ids, inp, tgt = _row(n, seq, seed=11)
+    base = np.asarray(trainer.compute_logprobs(inp, tgt, False, None, None))[0, : n - 1]
+    with torch.no_grad():
+        want = _ref_logprobs(Reference(mini["tensors"]), ids).cpu().numpy()
+        dense = _ref_logprobs(Reference(mini["tensors"], dsa=False), ids).cpu().numpy()
+    late = slice(TOPK, n - 1)  # targets predicted from positions that see more than 2,048 positions
+    d_all = float(np.mean(np.abs(base - want)))
+    d_late = float(np.mean(np.abs(base[late] - want[late])))
+    selection_effect = float(np.mean(np.abs(dense[late] - want[late])))
+    d_dense = float(np.mean(np.abs(base[late] - dense[late])))
+    print(f"long row: |trainer - sparse ref| {d_all:.4f} (late {d_late:.4f}); |trainer - dense ref| late "
+          f"{d_dense:.4f}; |dense ref - sparse ref| late {selection_effect:.4f}")
+    assert d_all < 0.03 and d_late < 0.03, (d_all, d_late)
+    assert d_dense > 3 * d_late and selection_effect > 3 * d_late, (d_dense, selection_effect, d_late)
+
+    _check_adapter(trainer, mini, tmp_path, ids, inp, tgt, n, base)
+
+
+def _check_adapter(trainer, mini, tmp_path, ids, inp, tgt, n, base):
+    """A random adapter on every target group, through export -> import: log-probs against the reference, then the
+    trainer's LoRA gradients against autograd through it."""
+    from safetensors.torch import load_file, save_file
+
     trainer.export_adapter(str(tmp_path / "zero"))
     zero = load_file(str(tmp_path / "zero" / "adapter_model.safetensors"))
     g = torch.Generator().manual_seed(5)
@@ -355,7 +452,7 @@ def test_forward_and_lora_gradients_match_the_reference(mini, tmp_path):
     assert d_lora < 0.03, d_lora
     assert float(np.mean(np.abs(lora - base))) > 5 * d_lora  # the adapter matters
 
-    # 3. gradients: the trainer's (summed token loss) against autograd of the mean loss
+    # gradients: the trainer's (summed token loss) against autograd of the mean loss
     trainer.step(inp, tgt)
     grads = {k: torch.utils.dlpack.from_dlpack(v).float().cpu() for k, v in trainer.get_lora_gradients(0).items()}
     (-lp.mean()).backward()
@@ -384,5 +481,9 @@ def test_forward_and_lora_gradients_match_the_reference(mini, tmp_path):
         assert cos > 0.98, (key, cos)
         ratios.append(float(t.norm() / r.norm()))
     med = float(np.median(ratios))
+    mqa = [c for c in cos_dense if ".attention.w" in c[1] and "wqkv" not in c[1] and not any(
+        g in c[1] for g in ("wo_gate", "w_decay", "w_beta"))]
+    print(f"adapter: |trainer - ref| {d_lora:.4f}; gradient cosine min {worst[0]:.4f} ({worst[1]}), MQA min "
+          f"{min(mqa)[0] if mqa else float('nan'):.4f}; norm ratio / targets {med / (n - 1):.4f}")
     assert abs(med / (n - 1) - 1) < 0.05, med  # the summed loss over n - 1 targets
     assert max(abs(x / med - 1) for x in ratios) < 0.05, ratios

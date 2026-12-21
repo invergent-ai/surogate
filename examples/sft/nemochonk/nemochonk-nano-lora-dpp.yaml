@@ -11,7 +11,8 @@ parallelism: dispatch_pp
 offload_master: true
 recipe: bf16
 
-# The MQA layers train dense attention, the served function up to 2,048 tokens (DSA top-2,048 beyond).
+# Past 2,048 tokens the MQA layers attend to the DSA indexer's top 2,048 positions, as served. For longer rows raise
+# sequence_len and add sequence_chunks for windows of 1,024 tokens (e.g. sequence_len: 32768, sequence_chunks: 32).
 sequence_len: 2048
 sample_packing: false        # dispatch-PP does not mask packed documents from each other (docs/guides/dispatch-pp.md)
 per_device_train_batch_size: 1

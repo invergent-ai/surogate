@@ -19,6 +19,10 @@
 // identity); a longer one runs the sparse kernels (Triton, surogate/kernels/triton/qwen4_qsa.py): out / lse over the
 // selected keys, and a deterministic backward (dQ per row tile, dK / dV per key tile added once into the FP32
 // prefix accumulators, the window's own rows emitted as the dense kv-prefix path does).
+//
+// NemoChonk-Nano's DSA (ops/nemochonk_dsa.cpp) shares the route and the sparse attention with block = 1: its
+// selection lists single positions (top_k of them, -1 padded to top_k + 1), and its fallbacks answer to
+// SUROGATE_TRAIN_DSA.
 #include "runtime/ops/qwen4_qsa.h"
 
 #include "runtime/executor/compiled_ops.h"
@@ -91,23 +95,27 @@ void validate(const Geometry& g) {
     }
 }
 
-/// A window past the dense budget in a layout the sparse path does not cover. SUROGATE_TRAIN_QSA=1 asks for the
-/// served attention everywhere: an error. Otherwise the window attends densely (the trainer's attention without QSA),
-/// said once per layout per process.
-void dense_fallback(const char* layout, long limit) {
-    const char* env = std::getenv("SUROGATE_TRAIN_QSA");
+/// A window past the dense budget in a layout the sparse path does not cover. SUROGATE_TRAIN_QSA=1 (Qwen4's QSA,
+/// blocks of 4) or SUROGATE_TRAIN_DSA=1 (NemoChonk-Nano's DSA, block 1) asks for the served attention everywhere: an
+/// error. Otherwise the window attends densely (the trainer's attention without the indexer), said once per layout per
+/// process.
+void dense_fallback(const char* layout, long limit, int block) {
+    const bool dsa = block == 1;
+    const char* name = dsa ? "DSA" : "QSA";
+    const char* var = dsa ? "SUROGATE_TRAIN_DSA" : "SUROGATE_TRAIN_QSA";
+    const char* env = std::getenv(var);
     if (env != nullptr && std::strcmp(env, "1") == 0) {
-        throw std::runtime_error(fmt::format("QSA: {} past {} positions have no sparse attention in training "
-                                             "(SUROGATE_TRAIN_QSA=1)", layout, limit));
+        throw std::runtime_error(fmt::format("{}: {} past {} positions have no sparse attention in training ({}=1)",
+                                             name, layout, limit, var));
     }
     static std::mutex mutex;
     static std::set<std::string> said;
     const std::lock_guard<std::mutex> lock(mutex);
-    if (said.insert(layout).second) {
+    if (said.insert(std::string(name) + layout).second) {
         std::fprintf(stderr,
-                     "[surogate] QSA: %s past %ld positions attend densely; the served model attends sparsely there "
-                     "(SUROGATE_TRAIN_QSA=1 makes this an error)\n",
-                     layout, limit);
+                     "[surogate] %s: %s past %ld positions attend densely; the served model attends sparsely there "
+                     "(%s=1 makes this an error)\n",
+                     name, layout, limit, var);
     }
 }
 
@@ -257,7 +265,7 @@ struct AttentionBuffers {
 
 AttentionBuffers carve_attention(Carve& c, const Qwen4QsaKernels& kernels, const qsa::AttentionArgs& a, bool backward) {
     AttentionBuffers b{};
-    b.words = qwen4_qsa_mask_words(a.kv_len);
+    b.words = sparse_attention_mask_words(a.kv_len, a.block);
     b.width = a.top_k / a.block + 1;  // the budget and the open tail
     const int R = kernels.tile_rows();
     const int blocks = (a.kv_len + a.block - 1) / a.block;
@@ -290,6 +298,7 @@ Qwen4QsaKernels::Args kernel_args(const qsa::AttentionArgs& a, const AttentionBu
     k.T = a.T;
     k.p0 = a.p0;
     k.kv_len = a.kv_len;
+    k.block = a.block;
     k.scale = a.scale;
     return k;
 }
@@ -361,7 +370,7 @@ void attention_backward(const Qwen4QsaKernels& kernels, const AttentionArgs& a, 
 long attention_backward_stack_bound(long rows, long hq, long hkv, long hs, int top_k, int block) {
     constexpr long kHistory = kMaxHistory;
     const long width = top_k / block + 1;
-    const long words = qwen4_qsa_mask_words(static_cast<int>(kHistory));
+    const long words = sparse_attention_mask_words(static_cast<int>(kHistory), block);
     const auto carved = [](long bytes) { return (bytes + 255) / 256 * 256; };
     // mask, tile lists (at most a row's width per row), tile counts, row lists, key-tile offsets / counts (at most
     // one tile per key), delta: carve_attention's buffers at their largest.
@@ -382,7 +391,7 @@ CompiledExecutor::QsaRoute CompiledExecutor::qsa_route(int top_k, int block) {
         long longest = 0;
         for (int row = 0; row < mB; ++row)
             longest = std::max<long>(longest, mExecutionRequest->decode_state(row)->length + mT);
-        if (longest > limit) dense_fallback("in-process decoding steps", limit);
+        if (longest > limit) dense_fallback("in-process decoding steps", limit, block);
         return r;
     }
     const long total = chunk ? static_cast<long>(mChunkCount) * mT : mT;
@@ -400,14 +409,16 @@ CompiledExecutor::QsaRoute CompiledExecutor::qsa_route(int top_k, int block) {
                         (chunk && mChunkPack.kv_len > 0 && (mChunkPack.num_segs > 1 || mChunkPack.win_start > 0));
     if (packed) {
         const long longest = chunk && mChunkPack.kv_len > 0 ? mChunkPack.max_k : mMaxDocSeqlen;
-        if (longest > limit) dense_fallback(uncovered ? uncovered : "packed documents (padding segments included)", limit);
+        if (longest > limit) {
+            dense_fallback(uncovered ? uncovered : "packed documents (padding segments included)", limit, block);
+        }
         // A packed window of a row the route covers still keeps its block keys: then every window before a sparse
         // one has folded its keys in this row, whatever the positions.
         r.fold = chunk && uncovered == nullptr;
         return r;
     }
     if (uncovered != nullptr) {
-        dense_fallback(uncovered, limit);
+        dense_fallback(uncovered, limit, block);
         return r;
     }
     r.fold = true;
@@ -467,7 +478,7 @@ void CompiledExecutor::dispatch_qsa_select(const CompiledOp& op) {
     Tensor local_keys;
     nv_bfloat16* block_keys = nullptr;  // every block from position 0
     if (chunk) {
-        auto& st = chunk_qsa_state(op_layer_idx(op), g.head_dim);
+        auto& st = chunk_qsa_state(op_layer_idx(op), static_cast<std::size_t>(T / g.block) * g.head_dim);
         block_keys = st.keys;
         qwen4_qsa_fold_blocks(st.keys + static_cast<std::size_t>(mChunkIdx) * st.window_elems,
                               raw_keys.get<nv_bfloat16>(), static_cast<int>(T), k_gain, g.eps, rope, stream);

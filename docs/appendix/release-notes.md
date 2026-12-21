@@ -6,6 +6,17 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 21, 2026: NemoChonk-Nano trains long rows as served
+
+### Training
+
+- **DSA sparse attention in training.** Past 2,048 positions, NemoChonk-Nano's MQA layers attend only to the 2,048 positions their frozen DSA indexer selects. The trainer now does the same, so rows longer than 2,048 tokens train the function the engine serves instead of dense attention.
+  - The selection runs the serving engine's indexer kernels: e4m3 queries and keys under power-of-two scales, FP8 tensor-core scores, and the top 2,048 with ties to the lower position.
+  - The attention forward and backward run over the selected positions only, with a deterministic backward. They reuse the QSA training kernels with a block of one position.
+  - Chunked rows (`sequence_chunks`) carry the indexer keys of their earlier windows. On six RTX 5090s, a step of 6 rows of 5,000 to 30,000 tokens in windows of 1,024 takes the same time and memory as dense attention.
+  - `SUROGATE_TRAIN_DSA=0` trains dense attention, and `1` makes every dense fallback an error.
+  - See [NemoChonk-Nano: DSA sparse attention as served](../guides/dispatch-pp.md#nemochonk-nano-dsa-sparse-attention-as-served).
+
 ## December 21, 2026: Fine-tune NemoChonk-Nano
 
 ### Training

@@ -1157,6 +1157,29 @@ void qwen4_qsa_tile_union(int* lists, int list_stride, int* counts, const std::u
 /// row_lists[offsets[t] .. offsets[t] + counts[t]); offsets has key_tiles + 1 entries.
 void qwen4_qsa_key_tile_rows(int* row_lists, int* offsets, int* counts, const std::uint32_t* mask, int mask_stride,
                              int rows, int key_tiles, int tile_blocks, cudaStream_t stream);
+/// Words of a key bitmask row over a `keys`-position history at `block` positions per bit (QSA: 4, DSA: 1).
+int sparse_attention_mask_words(int keys, int block);
+/// NemoChonk-Nano's DSA indexer selection (kernels/nemochonk_dsa.cu): the serving engine's kernels (serve
+/// targets/nemochonk/impl/dsa.cu), operation for operation. Indexer: 4 heads of 128, top 2,048 positions. The keys of
+/// one row sit in a plane of 256-byte cells, cell s = position s (128 e4m3 codes, the FP32 scale at byte 128).
+/// out [T, D] = bf16(LayerNorm(x [T, D]) * w + b), FP32 statistics.
+void nemochonk_dsa_layernorm(nv_bfloat16* out, const nv_bfloat16* x, const nv_bfloat16* w, const nv_bfloat16* b, int D,
+                             long T, float eps, cudaStream_t stream);
+/// out [T, 4] = bf16(x [T, D] . W [4, D]^T) in the engine's thread order.
+void nemochonk_dsa_head_weights(nv_bfloat16* out, const nv_bfloat16* x, const nv_bfloat16* W, int D, long T,
+                                cudaStream_t stream);
+/// Cells [0, T) of `keys` (the caller offsets it to the rows' first position) from the raw keys [T, 128]:
+/// bf16(LayerNorm(raw) * norm + norm_bias), as e4m3 codes under a power-of-two scale from the key's amax.
+void nemochonk_dsa_append_keys(std::uint8_t* keys, const nv_bfloat16* raw_keys, const nv_bfloat16* norm,
+                               const nv_bfloat16* norm_bias, float eps, long T, cudaStream_t stream);
+/// Workspace bytes of nemochonk_dsa_select for `rows` rows over a `kv_len`-position history.
+std::size_t nemochonk_dsa_select_workspace_bytes(int rows, int kv_len);
+/// Each row's 2,048 highest-scoring positions s <= its own (all of them below 2,048), ascending, -1 padded to `width`
+/// (>= 2,048) in lists [rows, width]. Row r sits at position p0 + r; queries [rows, 4, 128] and head weights [rows, 4]
+/// BF16; `keys` holds the cells of positions [0, kv_len) (p0 + rows <= kv_len).
+void nemochonk_dsa_select(int* lists, int width, const nv_bfloat16* queries, const nv_bfloat16* weights,
+                          const std::uint8_t* keys, int rows, int p0, int kv_len, std::byte* workspace,
+                          std::size_t workspace_bytes, cudaStream_t stream);
 /// W4A4 emulation for routed NVFP4 experts (the serving engine's TRT-LLM MoE runner quantizes the expert inputs to
 /// FP4 before its block-scaled GEMMs). `in` holds `rows` expert-sorted rows of K BF16 values (row r belongs to the
 /// expert e with expert_offsets[e] <= r < expert_offsets[e + 1]); each block of 16 is quantized as the runner does

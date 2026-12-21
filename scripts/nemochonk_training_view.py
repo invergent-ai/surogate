@@ -130,6 +130,9 @@ def view_config(params: dict, n_blocks: int | None = None, tokens: dict | None =
         "routed_scaling_factor": float(moe["routed_scale"]),
         "relu2_clamp": float(p["squared_relu_tanh_clamp_scale"]),
         "dsa_top_k": dsa["topk"],
+        "dsa_n_heads": dsa["n_heads"],
+        "dsa_head_dim": dsa["head_dim"],
+        "dsa_norm_eps": float(dsa["norm_eps"]),
         "max_position_embeddings": int(p["max_position_embeddings"]),
         "tie_word_embeddings": False,
         "unemb_logits_in_fp32": bool(p.get("unemb_logits_in_fp32")),
@@ -184,8 +187,9 @@ def expected_tensors(params: dict, n_blocks: int | None = None) -> dict[str, tup
     """Release name -> (safetensors dtype, shape) of every tensor the view's declaration reads (the routed experts
     as ModelOpt NVFP4: U8 codes two per byte, E4M3 scales per 16, an FP32 second-level scale)."""
     p = params
-    gdp, moe = p["gdp"], p["moe"]
+    gdp, moe, dsa = p["gdp"], p["moe"], p["dsa"]
     D, V, S = p["dim"], p["vocab_size"], p["residual"]["wide_residual"]["num_residuals"]
+    IH, ID = dsa["n_heads"], dsa["head_dim"]
     H, K, Vd, N, CK = gdp["n_qk_heads"], gdp["qk_head_dim"], gdp["v_head_dim"], gdp["num_householder"], \
         gdp["conv_kernel_size"]
     Hq, Hkv, hd = p["n_heads"], p["n_kv_heads"], p["head_dim"]
@@ -233,6 +237,14 @@ def expected_tensors(params: dict, n_blocks: int | None = None) -> dict[str, tup
                 f"{a}.wk.weight": (bf16, (Hkv * hd, D)),
                 f"{a}.wv.weight": (bf16, (Hkv * hd, D)),
                 f"{a}.wo.weight": (bf16, (D, Hq * hd)),
+                # the frozen DSA indexer
+                f"{a}.indexer.wq_b.weight": (bf16, (IH * ID, D)),
+                f"{a}.indexer.wk.weight": (bf16, (ID, D)),
+                f"{a}.indexer.weights_proj.weight": (bf16, (IH, D)),
+                f"{a}.indexer.q_input_norm.weight": (bf16, (D,)),
+                f"{a}.indexer.q_input_norm.bias": (bf16, (D,)),
+                f"{a}.indexer.k_norm.weight": (bf16, (ID,)),
+                f"{a}.indexer.k_norm.bias": (bf16, (ID,)),
             })
         if b.ffn == "none":
             continue

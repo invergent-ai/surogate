@@ -1,7 +1,8 @@
 // Copyright (c) 2026, Invergent SA
 // SPDX-License-Identifier: Apache-2.0
 //
-// Qwen4 QSA sparse attention kernels (Triton, surogate/kernels/triton/qwen4_qsa.py), loaded from the JIT manifests.
+// Sparse attention kernels over an indexer's selection (Triton, surogate/kernels/triton/qwen4_qsa.py), loaded from the
+// JIT manifests: Qwen4's QSA (blocks of 4 positions) or NemoChonk-Nano's DSA (single positions).
 #pragma once
 
 #include <array>
@@ -26,6 +27,8 @@ public:
     [[nodiscard]] int tile_rows() const;
     /// Keys per dK / dV program.
     [[nodiscard]] int key_tile() const;
+    /// Positions per selected entry the kernels were compiled for (QSA 4, DSA 1).
+    [[nodiscard]] int block() const;
 
     /// Pointers are device addresses; row r of the window sits at absolute position p0 + r.
     struct Args {
@@ -41,6 +44,7 @@ public:
         int T = 0;
         int p0 = 0;
         int kv_len = 0;
+        int block = 0;     ///< positions per selected entry (checked against the compiled kernels)
         float scale = 0.0F;
     };
     void forward(const Args& a, const void* lists, const void* counts, int list_stride, void* out, void* lse,
