@@ -35,6 +35,7 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
   - The attention forward and backward run over the selected positions only, with a deterministic backward. They reuse the QSA training kernels with a block of one position.
   - Chunked rows (`sequence_chunks`) carry the indexer keys of their earlier windows. On six RTX 5090s, a step of 6 rows of 5,000 to 30,000 tokens in windows of 1,024 takes the same time and memory as dense attention.
   - `SUROGATE_TRAIN_DSA=0` trains dense attention, and `1` makes every dense fallback an error.
+  - On rows of 5,000 and 30,000 tokens, the trainer's log-probs differ from the serving engine's by 0.07 on average past position 2,048, against 0.09 when the trainer attends densely. The earlier advice to keep fine-tunes at 2,048 tokens per row is lifted for unpacked rows of up to 30,000 tokens.
   - See [NemoChonk-Nano: DSA sparse attention as served](../guides/dispatch-pp.md#nemochonk-nano-dsa-sparse-attention-as-served).
 
 ## December 21, 2026: Fine-tune NemoChonk-Nano
