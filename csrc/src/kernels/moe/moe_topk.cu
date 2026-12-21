@@ -3,6 +3,9 @@
 
 #include "kernels/moe/moe_common.cuh"
 
+#include <stdexcept>
+#include <string>
+
 // Split from src/kernels/moe_kernels.cu: moe_topk.cu.
 
 // ============================================================================
@@ -16,7 +19,9 @@
 //
 // Outputs: expert indices (int32) and routing weights (float/bf16).
 
-constexpr int MOE_TOPK_MAX_K = 8;
+// Largest supported top_k. Every per-token register array below is sized by it; a larger top_k is refused on the
+// host (moe_topk_check_k) instead of reading past those arrays.
+constexpr int MOE_TOPK_MAX_K = 16;
 constexpr int MOE_WARP_SIZE = 32;
 
 // Insert a (val, idx) pair into a descending-sorted register array of size K.
@@ -265,10 +270,10 @@ __global__ void moe_topk_backward_kernel(float* __restrict__ d_probs,           
                                          bool normalize_weights,
                                          bool softmax_weights,
                                          bool full_softmax_weights) {
-    constexpr int MAX_K = 8;
+    constexpr int MAX_K = MOE_TOPK_MAX_K;
     int token_idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (token_idx >= num_tokens) return;
-    if (top_k <= 0 || top_k > MAX_K) return;
+    if (top_k <= 0 || top_k > MAX_K) return;  // refused on the host (moe_topk_check_k)
 
     float* d_row = d_probs + token_idx * num_experts;
     const float* p_row = probs + token_idx * num_experts;
@@ -391,6 +396,13 @@ __global__ void moe_topk_backward_kernel(float* __restrict__ d_probs,           
     }
 }
 
+static void moe_topk_check_k(int top_k, const char* who) {
+    if (top_k < 1 || top_k > MOE_TOPK_MAX_K) {
+        throw std::runtime_error(std::string(who) + ": top_k " + std::to_string(top_k) + " outside [1, " +
+                                 std::to_string(MOE_TOPK_MAX_K) + "]");
+    }
+}
+
 // Dispatch helper: select template K and launch warp-per-token kernel
 template <typename T>
 static void moe_topk_forward_dispatch(int* expert_indices,
@@ -406,6 +418,7 @@ static void moe_topk_forward_dispatch(int* expert_indices,
                                       bool sort_by_index,
                                       float rounding_scale,
                                       cudaStream_t stream) {
+    moe_topk_check_k(top_k, "moe_topk_forward");
     // 8 warps per block = 256 threads, each warp handles one token
     constexpr int warps_per_block = 8;
     constexpr int block_size = warps_per_block * MOE_WARP_SIZE;
@@ -443,6 +456,28 @@ static void moe_topk_forward_dispatch(int* expert_indices,
             break;
         case 4:
             moe_topk_forward_kernel<T, 4><<<grid_size, block_size, 0, stream>>>(expert_indices,
+                                                                                routing_weights,
+                                                                                scores,
+                                                                                correction_bias,
+                                                                                num_tokens,
+                                                                                num_experts,
+                                                                                top_k,
+                                                                                normalize_weights,
+                                                                                softmax_weights,
+                                                                                full_softmax_weights,
+                                                                                sort_by_index,
+                                                                                rounding_scale);
+            break;
+        case 9:
+        case 10:
+        case 11:
+        case 12:
+        case 13:
+        case 14:
+        case 15:
+        case 16:
+            // K=16 covers top_k 9..16 (e.g. 10 of 512 routed experts).
+            moe_topk_forward_kernel<T, 16><<<grid_size, block_size, 0, stream>>>(expert_indices,
                                                                                 routing_weights,
                                                                                 scores,
                                                                                 correction_bias,
@@ -615,6 +650,7 @@ static void moe_topk_replay_launch(int* expert_indices,
                                    int* bad_rows,
                                    cudaStream_t stream) {
     if (num_tokens <= 0 || top_k <= 0) return;
+    moe_topk_check_k(top_k, "moe_topk_replay");
     const int block_size = 256;
     const int grid_size = (num_tokens + block_size - 1) / block_size;
     moe_topk_replay_kernel<T><<<grid_size, block_size, 0, stream>>>(expert_indices,
@@ -686,6 +722,8 @@ void moe_topk_backward(float* d_probs,
                        bool softmax_weights,
                        bool full_softmax_weights,
                        cudaStream_t stream) {
+    if (num_tokens <= 0) return;
+    moe_topk_check_k(top_k, "moe_topk_backward");
     int block_size = 256;
     int grid_size = (num_tokens + block_size - 1) / block_size;
     moe_topk_backward_kernel<<<grid_size, block_size, 0, stream>>>(d_probs,

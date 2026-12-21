@@ -3,6 +3,9 @@
 
 #include "kernels/moe/moe_common.cuh"
 
+#include <stdexcept>
+#include <string>
+
 // Split from src/kernels/moe_kernels.cu: moe_dispatch_permute.cu.
 
 // ============================================================================
@@ -177,6 +180,16 @@ __global__ void moe_permute_tokens_kernel(T* __restrict__ out,                  
 }
 
 // Unpermute and weight-combine expert outputs back to token order
+// Largest top_k the combine kernels hold in registers (the routing weights and positions of one token).
+constexpr int kMoeCombineMaxK = 16;
+
+static void moe_combine_check_k(int top_k) {
+    if (top_k < 1 || top_k > kMoeCombineMaxK) {
+        throw std::runtime_error("moe_unpermute_and_combine: top_k " + std::to_string(top_k) + " outside [1, " +
+                                 std::to_string(kMoeCombineMaxK) + "]");
+    }
+}
+
 template <typename T>
 __global__ void moe_unpermute_and_combine_kernel(T* __restrict__ out,                    // (num_tokens, hidden_size)
                                                  const T* __restrict__ expert_out,       // (total_tokens, hidden_size)
@@ -195,7 +208,7 @@ __global__ void moe_unpermute_and_combine_kernel(T* __restrict__ out,           
     const T* weights_ptr = routing_weights + token_idx * top_k;
 
     // Pre-load routing weights and expert positions into registers
-    constexpr int MAX_K = 8;
+    constexpr int MAX_K = kMoeCombineMaxK;  // larger top_k refused on the host
     float w[MAX_K];
     int expert_pos[MAX_K];
     for (int k = 0; k < top_k && k < MAX_K; k++) {
@@ -207,19 +220,25 @@ __global__ void moe_unpermute_and_combine_kernel(T* __restrict__ out,           
     // Vectorized accumulation with 128-bit loads/stores
     int d = threadIdx.x * x128::size;
     for (; d + x128::size <= hidden_size; d += blockDim.x * x128::size) {
-        x128 acc_vec;
+        // Accumulate in FP32 and round once: rounding the running sum to T after every expert lost up to
+        // top_k - 1 extra roundings per element in BF16.
+        float acc[x128::size];
         for (int i = 0; i < x128::size; i++) {
-            acc_vec[i] = static_cast<T>(0);
+            acc[i] = 0.0f;
         }
 
         for (int k = 0; k < top_k && k < MAX_K; k++) {
             if (expert_pos[k] < 0 || expert_pos[k] >= total_tokens) continue;
             x128 val = x128::load(expert_out + expert_pos[k] * hidden_size + d);
             for (int i = 0; i < x128::size; i++) {
-                acc_vec[i] = static_cast<T>(static_cast<float>(acc_vec[i]) + w[k] * static_cast<float>(val[i]));
+                acc[i] += w[k] * static_cast<float>(val[i]);
             }
         }
 
+        x128 acc_vec;
+        for (int i = 0; i < x128::size; i++) {
+            acc_vec[i] = static_cast<T>(acc[i]);
+        }
         acc_vec.store(dst + d);
     }
 
@@ -254,7 +273,7 @@ moe_unpermute_and_combine_kernel_mixed(T* __restrict__ out,                     
     const float* weights_ptr = routing_weights + token_idx * top_k;
 
     // Pre-load routing weights and expert positions into registers
-    constexpr int MAX_K = 8;
+    constexpr int MAX_K = kMoeCombineMaxK;  // larger top_k refused on the host
     float w[MAX_K];
     int expert_pos[MAX_K];
     for (int k = 0; k < top_k && k < MAX_K; k++) {
@@ -266,19 +285,25 @@ moe_unpermute_and_combine_kernel_mixed(T* __restrict__ out,                     
     // Vectorized accumulation with 128-bit loads/stores
     int d = threadIdx.x * x128::size;
     for (; d + x128::size <= hidden_size; d += blockDim.x * x128::size) {
-        x128 acc_vec;
+        // Accumulate in FP32 and round once: rounding the running sum to T after every expert lost up to
+        // top_k - 1 extra roundings per element in BF16.
+        float acc[x128::size];
         for (int i = 0; i < x128::size; i++) {
-            acc_vec[i] = static_cast<T>(0);
+            acc[i] = 0.0f;
         }
 
         for (int k = 0; k < top_k && k < MAX_K; k++) {
             if (expert_pos[k] < 0 || expert_pos[k] >= total_tokens) continue;
             x128 val = x128::load(expert_out + expert_pos[k] * hidden_size + d);
             for (int i = 0; i < x128::size; i++) {
-                acc_vec[i] = static_cast<T>(static_cast<float>(acc_vec[i]) + w[k] * static_cast<float>(val[i]));
+                acc[i] += w[k] * static_cast<float>(val[i]);
             }
         }
 
+        x128 acc_vec;
+        for (int i = 0; i < x128::size; i++) {
+            acc_vec[i] = static_cast<T>(acc[i]);
+        }
         acc_vec.store(dst + d);
     }
 
@@ -578,6 +603,7 @@ void moe_unpermute_and_combine(nv_bfloat16* out,
                                int hidden_size,
                                int top_k,
                                cudaStream_t stream) {
+    moe_combine_check_k(top_k);
     int block_size = 256;
     int grid_size = num_tokens;
     moe_unpermute_and_combine_kernel<nv_bfloat16><<<grid_size, block_size, 0, stream>>>(out,
@@ -599,6 +625,7 @@ void moe_unpermute_and_combine(nv_bfloat16* out,
                                int hidden_size,
                                int top_k,
                                cudaStream_t stream) {
+    moe_combine_check_k(top_k);
     int block_size = 256;
     int grid_size = num_tokens;
     moe_unpermute_and_combine_kernel_mixed<nv_bfloat16><<<grid_size, block_size, 0, stream>>>(out,
@@ -620,6 +647,7 @@ void moe_unpermute_and_combine(float* out,
                                int hidden_size,
                                int top_k,
                                cudaStream_t stream) {
+    moe_combine_check_k(top_k);
     int block_size = 256;
     int grid_size = num_tokens;
     moe_unpermute_and_combine_kernel<float><<<grid_size, block_size, 0, stream>>>(out,
