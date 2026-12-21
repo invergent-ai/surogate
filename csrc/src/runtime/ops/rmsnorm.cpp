@@ -118,7 +118,10 @@ void CompiledExecutor::dispatch_rmsnorm_backward(const CompiledOp& op) {
 
     // A frozen norm weight (LoRA training, NemoChonk's final norm) has no weight-gradient output: skip the dweight
     // reduction and hand the kernel a typed null view (an untyped default tensor fails its dtype dispatch).
-    const bool has_dweight = d_weight_buf.Data != nullptr;
+    const bool has_dweight = op.outputs.size() > 1 && !op.outputs[1].name.empty();
+    if (has_dweight && d_weight_buf.Data == nullptr) {
+        throw std::runtime_error("rmsnorm_backward: weight gradient " + op.outputs[1].name + " has no storage");
+    }
     if (!has_dweight) {
         d_weight_buf = Tensor::from_pointer(nullptr, mRunState.DeviceId, x.DType, std::vector<long>{C});
     }

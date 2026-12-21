@@ -603,6 +603,7 @@ void moe_unpermute_and_combine(nv_bfloat16* out,
                                int hidden_size,
                                int top_k,
                                cudaStream_t stream) {
+    if (num_tokens <= 0) return;
     moe_combine_check_k(top_k);
     int block_size = 256;
     int grid_size = num_tokens;
@@ -625,6 +626,7 @@ void moe_unpermute_and_combine(nv_bfloat16* out,
                                int hidden_size,
                                int top_k,
                                cudaStream_t stream) {
+    if (num_tokens <= 0) return;
     moe_combine_check_k(top_k);
     int block_size = 256;
     int grid_size = num_tokens;
@@ -647,6 +649,7 @@ void moe_unpermute_and_combine(float* out,
                                int hidden_size,
                                int top_k,
                                cudaStream_t stream) {
+    if (num_tokens <= 0) return;
     moe_combine_check_k(top_k);
     int block_size = 256;
     int grid_size = num_tokens;

@@ -148,6 +148,9 @@ private:
     /// Pool lookup key: the element count. Every pooled buffer is BF16 and acquire() gives it the requested shape,
     /// so weights of equal size share buffers whatever their layout (an expert stack's up [E, I, L] and down
     /// [E, L, I]: keyed by (M, K) they never did, and one dequant slot still held two stacks).
+    /// Only evicted buffers enter the pool, so a weight's live view is never handed out; a view kept past its
+    /// weight's eviction (a saved copy of the pointer) was already unsafe under (M, K) keys and stays so: ops
+    /// resolve frozen weights again when they run (the backward rules reference parameters by name).
     static uint64_t shape_key(int M, int K) {
         return static_cast<uint64_t>(M) * static_cast<uint64_t>(K > 0 ? K : 1);
     }

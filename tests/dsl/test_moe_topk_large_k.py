@@ -52,7 +52,7 @@ def _topk_reference(scores, bias, k, normalize):
 
 
 @requires_cuda
-@pytest.mark.parametrize("top_k", [4, 8, 10, 16])
+@pytest.mark.parametrize("top_k", [4, 8, 9, 10, 13, 16])
 @pytest.mark.parametrize("normalize", [True, False])
 def test_topk_forward_matches_reference(top_k: int, normalize: bool) -> None:
     ext = _ext()
@@ -84,7 +84,7 @@ def test_topk_forward_refuses_top_k_above_limit() -> None:
 
 
 @requires_cuda
-@pytest.mark.parametrize("top_k", [8, 10, 16])
+@pytest.mark.parametrize("top_k", [8, 9, 10, 16])
 def test_topk_backward_matches_autograd(top_k: int) -> None:
     ext = _ext()
     tokens, experts = 129, 512
@@ -130,3 +130,26 @@ def test_combine_sums_every_expert_in_fp32(top_k: int) -> None:
     if top_k > 8:
         partial = (rows[:, :8] * weights[:, :8].unsqueeze(-1)).sum(1).to(BF16).to(F32)
         assert (out - partial).abs().max() > 0.1
+
+
+@requires_cuda
+@pytest.mark.parametrize("top_k", [8, 10])
+def test_combine_rounds_once(top_k: int) -> None:
+    """1 + (top_k - 1) * 2^-9: each 2^-9 is below half a BF16 unit at 1.0, so a sum rounded to BF16 after every expert
+    stays at 1.0, while one FP32 sum rounded once lands on the BF16 value nearest 1 + (top_k - 1) * 2^-9."""
+    ext = _ext()
+    tokens, hidden = 3, 64
+    total = tokens * top_k
+    rows = torch.full((total, hidden), 2.0**-9)
+    rows[0::top_k] = 1.0  # each token's first expert
+    expert_out = rows.to(BF16)
+    weights = torch.ones(tokens, top_k, dtype=F32)
+    scatter = torch.arange(total, dtype=torch.int32)
+    out = torch.zeros(tokens, hidden, dtype=BF16, device="cuda")
+    eo_d, w_d, sc_d = expert_out.cuda(), weights.cuda(), scatter.cuda()
+    ext._moe_unpermute_and_combine_bf16(out.data_ptr(), eo_d.data_ptr(), w_d.data_ptr(), sc_d.data_ptr(), tokens,
+                                        total, hidden, top_k, _stream())
+    torch.cuda.synchronize()
+    want = torch.tensor(1.0 + (top_k - 1) * 2.0**-9).to(BF16).item()
+    assert want != 1.0
+    assert torch.all(out.cpu().to(F32) == want), out[0, :4]

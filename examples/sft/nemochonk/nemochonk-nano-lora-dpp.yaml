@@ -39,7 +39,8 @@ lora_target_modules:
   - out_proj                 # GDP wo
   - up_proj                  # dense / shared / latent / expert up
   - down_proj                # dense / shared / latent / expert down
-qlora_offload_experts: true
+qlora_offload_experts: true  # as measured; under stage residency each card still keeps its own experts on device
+lmhead_chunks: 4             # FP32 logits: the LM head and its loss run in 4 chunks of the row
 router_aux_loss_coef: 0.0    # the router is frozen
 router_z_loss_coef: 0.0
 recompute: false
