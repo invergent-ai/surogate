@@ -173,8 +173,8 @@ class ConversationDatasetConfig(DatasetConfig):
         self.messages_field = cfg["messages_field"] or "messages"
         self.completion_field = cfg["completion_field"]
         self.tools_field = cfg["tools_field"]
-        # Only require the column when the user explicitly asked for it.
-        self._reasoning_effort_field_explicit = cfg["reasoning_effort_field"] is not None
+        # The column is only required when the user names it.
+        self.reasoning_effort_field_named = cfg["reasoning_effort_field"] is not None
         self.reasoning_effort_field = cfg["reasoning_effort_field"] or "reasoning_effort"
         self.message_property_mappings = cfg["message_property_mappings"] or {
             "role": "role",
@@ -203,7 +203,7 @@ class ConversationDatasetConfig(DatasetConfig):
                 f"Tools field '{self.tools_field}' is missing from the dataset. Dataset columns: {columns}."
             )
 
-        if self._reasoning_effort_field_explicit and self.reasoning_effort_field not in columns:
+        if self.reasoning_effort_field_named and self.reasoning_effort_field not in columns:
             raise ValueError(
                 f"Reasoning-effort field '{self.reasoning_effort_field}' is missing from the dataset. "
                 f"Dataset columns: {columns}."

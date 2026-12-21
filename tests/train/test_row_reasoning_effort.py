@@ -10,10 +10,10 @@ import json
 import numpy as np
 import pytest
 from datasets import Dataset as HfDataset
+from datasets import Value
 
-from surogate.core.config.dataset_config import ConversationDatasetConfig
-from surogate.core.datasets.loader import concat_datasets
-from surogate.core.datasets.preprocessor.conversation import ConversationPreprocessor
+from surogate.core.config.dataset_config import ConversationDatasetConfig, create_dataset_config
+from surogate.core.datasets.loader import concat_datasets, pre_process
 from surogate.train.tokenize import _encode_and_prepare_native, _encode_conversations
 from surogate.utils.dict import DictDefault
 
@@ -66,22 +66,41 @@ def test_a_dataset_without_the_column_is_one_call_at_the_default():
 
 @pytest.mark.parametrize("column, kw", [("reasoning_effort", {}), ("effort", {"reasoning_effort_field": "effort"})])
 def test_the_column_reaches_the_encoder(column, kw):
-    ds = ConversationPreprocessor(config(**kw))(HfDataset.from_list(rows(["max", None, "low"], column)))
+    ds = pre_process(HfDataset.from_list(rows(["max", None, "low"], column)), config(**kw))
     tok = RecordingTokenizer()
     tokens, _, _ = _encode_and_prepare_native(tok, ds)
     np.testing.assert_array_equal(np.stack(tokens)[:, :2], [[103, 0], [100, 1], [101, 2]])
 
 
-def test_mixing_with_a_dataset_that_has_no_effort_keeps_the_efforts():
-    a = HfDataset.from_list([{"messages": turns(0), "reasoning_effort": "max"}])
-    b = HfDataset.from_list([{"messages": turns(1)}])
-    both = concat_datasets([a, b])
-    assert both["reasoning_effort"][:] == ["max", ""]
+def text(cfg_type="text", **kw):
+    return create_dataset_config(DictDefault({"path": "x", "type": cfg_type, **kw}))
 
 
-def test_a_named_column_must_exist_and_an_effort_must_be_text():
-    config().validate_columns(["messages"])
+def test_mixing_datasets_keeps_the_efforts():
+    """A dataset with efforts, one without, one whose strings arrive as large_string, and text rows with an unrelated
+    column of the same name: every conversation keeps its own effort, everything else is at the default."""
+    wide = HfDataset.from_list(rows(["low"])).cast_column("reasoning_effort", Value("large_string"))
+    parts = [
+        pre_process(HfDataset.from_list(rows(["max", None])), config()),
+        pre_process(HfDataset.from_list([{"messages": turns(5)}]), config()),
+        pre_process(wide, config()),
+        pre_process(HfDataset.from_list([{"text": "question 9", "reasoning_effort": 3}]), text(text_field="text")),
+    ]
+    both = concat_datasets(parts)
+    assert both["reasoning_effort"][:] == ["max", "", "", "low", ""]
+    tok = RecordingTokenizer()
+    tokens, _, _ = _encode_and_prepare_native(tok, both)
+    np.testing.assert_array_equal(np.stack(tokens)[:, :2], [[103, 0], [100, 1], [100, 5], [101, 0], [100, 9]])
+
+
+def test_a_named_column_must_exist_and_hold_text():
+    ds = HfDataset.from_list(rows([1, 2]))
     with pytest.raises(ValueError, match="Reasoning-effort field 'effort' is missing"):
-        config(reasoning_effort_field="effort").validate_columns(["messages"])
-    with pytest.raises(ValueError, match="must be a string"):
-        ConversationPreprocessor(config()).preprocess_batch([{"messages": turns(0), "reasoning_effort": 3}])
+        pre_process(ds, config(reasoning_effort_field="effort"))
+    with pytest.raises(ValueError, match="must hold text"):
+        pre_process(ds, config(reasoning_effort_field="reasoning_effort"))
+
+
+def test_an_unrelated_column_of_that_name_is_ignored():
+    out = pre_process(HfDataset.from_list(rows([1, 2])), config())
+    assert out["reasoning_effort"][:] == ["", ""]
