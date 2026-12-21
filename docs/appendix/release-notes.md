@@ -6,6 +6,26 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 21, 2026: Fine-tune NemoChonk-Nano
+
+### Training
+
+- **LoRA fine-tuning of NemoChonk-Nano** (NemoChonk-Nano-95B-A7B-Preview-NVFP4A16) from its release, on six 32 GB GPUs with dispatch pipeline parallelism.
+  - Every projection takes an adapter: the GDP and MQA mixers, the dense FFNs, the shared expert, the latent projections, and the 512 NVFP4 routed experts.
+  - `scripts/nemochonk_training_view.py` writes the directory the trainer loads.
+  - Adapters export under the release's module names, which the engine serves.
+  - The trainer's log-probs and LoRA gradients agree with an independent reference.
+  - A training step on six RTX 5090s takes about 4 s for 6 rows of 1,024 tokens.
+  - See [Fine-tuning NemoChonk-Nano](../guides/nemochonk.md).
+- **Mistral chat rendering for training.** Checkpoints that ship no chat template, but spell the Mistral tekken v15 protocol markers as special tokens, now render training conversations with the serving engine's own Mistral renderer. The trained tokens are the served prompt's tokens. That covers system prompts, tools, `[MODEL_SETTINGS]`, `[THINK]` and tool calls.
+- **MoE routing with more than 8 experts per token.** The routing kernels sized their per-token arrays for 8 entries, and the combine summed at most 8 experts. A model routing to more experts read past those arrays and dropped its 9th and later experts. Up to 16 now work, and more are refused.
+  - The combine now sums in FP32 and rounds once. This changes the numerics of top-8 models such as Qwen MoE models slightly: their combined expert output is now closer to an FP32 sum.
+- **Fixes.**
+  - The dequant buffer pool shares buffers of equal size across layouts. An expert stack's up and down weights held two buffers with one slot.
+  - The RMSNorm backward of a frozen weight no longer fails.
+  - A split's zero gradient now runs under dispatch-PP.
+  - SFT evaluation under dispatch-PP scores through the stage pipeline instead of running the whole model on every GPU.
+
 ## December 21, 2026: NemoChonk-Nano adapters in the engine
 
 ### NemoChonk-Nano
