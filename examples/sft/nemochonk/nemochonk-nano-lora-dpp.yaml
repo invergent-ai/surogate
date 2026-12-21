@@ -1,0 +1,56 @@
+# NemoChonk-Nano-95B-A7B-Preview-NVFP4A16: LoRA on six 32 GB GPUs with dispatch pipeline parallelism.
+# Write the training view first (docs/guides/nemochonk.md):
+#   python scripts/nemochonk_training_view.py --release /path/to/NemoChonk-Nano --out /path/to/nemochonk-view
+# and set, before `surogate sft`:
+#   SUROGATE_DISPATCH_STAGE_PLAN=8,6,6,7,6,7  SUROGATE_DISPATCH_STAGE_RESIDENCY=1
+#   SUROGATE_DISPATCH_PREFETCH_BLOCKS=2       SUROGATE_QLORA_DEQUANT_SLOTS=1
+model: /path/to/nemochonk-view
+output_dir: ./outputs/sft/nemochonk/nemochonk-nano-lora-dpp
+gpus: 6
+parallelism: dispatch_pp
+offload_master: true
+recipe: bf16
+
+# The MQA layers train dense attention, the served function up to 2,048 tokens (DSA top-2,048 beyond).
+sequence_len: 2048
+sample_packing: false        # dispatch-PP does not mask packed documents from each other (docs/guides/dispatch-pp.md)
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+max_steps: 200
+eval_steps: 25
+save_steps: 50
+learning_rate: 1e-4
+warmup_ratio: 0.1
+
+lora: true
+lora_rank: 16
+lora_alpha: 32
+lora_expert_rank: 4          # the routed experts' adapters (8 also fits six cards; 16 needs eight)
+lora_dtype: fp32
+lora_target_modules:
+  - q_proj                   # MQA wq
+  - k_proj                   # MQA wk
+  - v_proj                   # MQA wv
+  - o_proj                   # MQA wo
+  - in_proj_qkv              # GDP wqkv
+  - in_proj_z                # GDP wo_gate
+  - in_proj_a                # GDP w_decay
+  - in_proj_b                # GDP w_beta
+  - out_proj                 # GDP wo
+  - up_proj                  # dense / shared / latent / expert up
+  - down_proj                # dense / shared / latent / expert down
+qlora_offload_experts: true  # as measured; under stage residency each card still keeps its own experts on device
+lmhead_chunks: 4             # FP32 logits: the LM head and its loss run in 4 chunks of the row
+router_aux_loss_coef: 0.0    # the router is frozen
+router_z_loss_coef: 0.0
+recompute: false
+
+# Conversations are rendered by the serving engine's Mistral renderer (the release has no chat template).
+datasets:
+  - path: /path/to/train.jsonl
+    type: conversation
+    messages_field: messages
+validation_datasets:
+  - path: /path/to/val.jsonl
+    type: conversation
+    messages_field: messages

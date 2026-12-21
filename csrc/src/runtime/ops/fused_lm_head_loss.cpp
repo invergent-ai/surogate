@@ -838,11 +838,24 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
             mRunState.temp_free(*capped_logits_ptr);
         }
 
+        // FP32 logits (unemb_logits_in_fp32): the cross-entropy backward left dlogits in FP32; the dW / dx GEMMs
+        // take operands of one dtype, so dlogits is rounded once to xF's dtype for them (what every BF16-logits
+        // model feeds them). A no-op view when the logits already have xF's dtype.
+        Tensor dlogits_gemm = logits;
+        if (logits.DType == ETensorDType::FP32 && xF_slice.DType == ETensorDType::BF16) {
+            dlogits_gemm = mRunState.temp_alloc(ETensorDType::BF16, {nano_batch_size, static_cast<long>(V)},
+                                                "lm_head_dlogits_bf16");
+            convert_dtype(dlogits_gemm.get<nv_bfloat16>(),
+                          logits.get<float>(),
+                          static_cast<std::size_t>(nano_batch_size) * static_cast<std::size_t>(V),
+                          mRunState.MainStream);
+        }
+
         if (d_weight_ptr) {
             const bool accumulate = d_weight_accumulate || (nano_step != 0);
             matmul(*d_weight_ptr,
                    xF_slice,
-                   logits,
+                   dlogits_gemm,
                    std::nullopt,
                    nullptr,
                    nullptr,
@@ -865,10 +878,10 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
             d_xF_slice.Sizes[1] = C;
             d_xF_slice.Rank = 2;
 
-            if (!lm_head_dx_matmul(d_xF_slice, logits, weight_name, V, C, static_cast<int>(nano_batch_size))) {
+            if (!lm_head_dx_matmul(d_xF_slice, dlogits_gemm, weight_name, V, C, static_cast<int>(nano_batch_size))) {
                 matmul(d_xF_slice,
                        weight,
-                       logits,
+                       dlogits_gemm,
                        std::nullopt,
                        nullptr,
                        nullptr,
@@ -881,6 +894,9 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward(const CompiledOp& op
                        false,
                        mRunState.MainStream);
             }
+        }
+        if (dlogits_gemm.Data != logits.Data) {
+            mRunState.temp_free(dlogits_gemm);
         }
     }
 
@@ -1308,11 +1324,22 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
             mRunState.temp_free(*capped_logits_ptr);
         }
 
+        // FP32 logits: dlogits rounded once to xF's dtype for the dW / dx GEMMs (see the non-compact backward).
+        Tensor dlogits_gemm = logits;
+        if (logits.DType == ETensorDType::FP32 && xF_slice.DType == ETensorDType::BF16) {
+            dlogits_gemm =
+                mRunState.temp_alloc(ETensorDType::BF16, {nano, static_cast<long>(V)}, "lmhead_bwd_dlogits_bf16");
+            convert_dtype(dlogits_gemm.get<nv_bfloat16>(),
+                          logits.get<float>(),
+                          static_cast<std::size_t>(nano) * static_cast<std::size_t>(V),
+                          mRunState.MainStream);
+        }
+
         if (d_weight_ptr) {
             const bool accumulate = d_weight_accumulate || (start != 0);
             matmul(*d_weight_ptr,
                    xF_slice,
-                   logits,
+                   dlogits_gemm,
                    std::nullopt,
                    nullptr,
                    nullptr,
@@ -1334,10 +1361,10 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
             d_xF_slice.Sizes[1] = C;
             d_xF_slice.Rank = 2;
 
-            if (!lm_head_dx_matmul(d_xF_slice, logits, weight_name, V, C, static_cast<int>(nano))) {
+            if (!lm_head_dx_matmul(d_xF_slice, dlogits_gemm, weight_name, V, C, static_cast<int>(nano))) {
                 matmul(d_xF_slice,
                        weight,
-                       logits,
+                       dlogits_gemm,
                        std::nullopt,
                        nullptr,
                        nullptr,
@@ -1350,6 +1377,9 @@ void CompiledExecutor::dispatch_fused_lm_head_loss_backward_compact(const Compil
                        false,
                        mRunState.MainStream);
             }
+        }
+        if (dlogits_gemm.Data != logits.Data) {
+            mRunState.temp_free(dlogits_gemm);
         }
     }
 

@@ -394,6 +394,89 @@ class GraphBuilder:
         )
         return self._make_output(out)
 
+    def nemochonk_clamped_relu2(
+        self,
+        x: str | GraphRef,
+        *,
+        clamp: float = 16.0,
+        out_name: str | None = None,
+    ) -> GraphRef:
+        """NemoChonk-Nano clamped ReLU²: y = bf16(r * r), r = max(bf16(clamp * tanh(x / clamp)), 0)."""
+        if not clamp > 0:
+            raise ValueError(f"nemochonk_clamped_relu2: clamp must be positive, got {clamp}")
+        out = out_name if out_name else self._fresh_name("clamped_relu2")
+        self._add_node(
+            GraphNode(
+                op="nemochonk_clamped_relu2",
+                inputs=[self._resolve_input(x)],
+                outputs=[out],
+                attrs={"clamp": float(clamp)},
+            )
+        )
+        return self._make_output(out)
+
+    def nemochonk_wide_read(
+        self,
+        x: str | GraphRef,
+        read_logit: str | GraphRef,
+        *,
+        streams: int = 3,
+        out_name: str | None = None,
+    ) -> GraphRef:
+        """NemoChonk-Nano read of the wide residual x [..., streams*D] (stream s at columns [s*D, (s+1)*D)):
+        y [..., D] = bf16(sum_s x_s * sigmoid(read_logit_s)), FP32 products and sums in stream order.
+
+        read_logit [streams] is a frozen base parameter (no gradient). The engine fuses an RMSNorm after the read;
+        apply the rmsnorm op to the result.
+        """
+        if not 1 <= int(streams) <= 4:
+            raise ValueError(f"nemochonk_wide_read: streams must be 1..4, got {streams}")
+        out = out_name if out_name else self._fresh_name("wide_read")
+        self._add_node(
+            GraphNode(
+                op="nemochonk_wide_read",
+                inputs=[self._resolve_input(x), self._resolve_input(read_logit)],
+                outputs=[out],
+                attrs={"streams": int(streams)},
+            )
+        )
+        return self._make_output(out)
+
+    def nemochonk_wide_write(
+        self,
+        x: str | GraphRef,
+        u: str | GraphRef,
+        write_logit: str | GraphRef,
+        retention_logit: str | GraphRef,
+        *,
+        streams: int = 3,
+        max_forget: float = 0.1,
+        out_name: str | None = None,
+    ) -> GraphRef:
+        """NemoChonk-Nano write into the wide residual x [..., streams*D] of a block's update u [..., D]:
+        x'_s = bf16(x_s * ret_s + u * wr_s), wr_s = 2 sigmoid(write_logit_s),
+        ret_s = 1 - max_forget * sigmoid(-retention_logit_s).
+
+        write_logit / retention_logit [streams] are frozen base parameters (no gradient).
+        """
+        if not 1 <= int(streams) <= 4:
+            raise ValueError(f"nemochonk_wide_write: streams must be 1..4, got {streams}")
+        out = out_name if out_name else self._fresh_name("wide_write")
+        self._add_node(
+            GraphNode(
+                op="nemochonk_wide_write",
+                inputs=[
+                    self._resolve_input(x),
+                    self._resolve_input(u),
+                    self._resolve_input(write_logit),
+                    self._resolve_input(retention_logit),
+                ],
+                outputs=[out],
+                attrs={"streams": int(streams), "max_forget": float(max_forget)},
+            )
+        )
+        return self._make_output(out)
+
     def gelu(self, x: str | GraphRef, *, approximate: str = "tanh", out_name: str | None = None) -> GraphRef:
         """GELU activation, with either tanh approximation or the exact erf formula."""
         if approximate not in ("tanh", "none"):

@@ -302,6 +302,15 @@ struct BufferPlan {
 
     long MoeM = 0;
     long MoeMUp = 0;
+    /// The width the routed experts read and write: C, except in a latent MoE (NemoChonk: 768 against C = 3072).
+    long MoeIOWidth = 0;
+    /// False when the model asks the plan to follow its graph (moe_plan_from_graph) and the graph holds no routed
+    /// experts (a truncated view without MoE blocks): no MoE temps or slack then. True for every other model.
+    bool MoeInGraph = true;
+    /// The model asked the plan to follow its graph (moe_plan_from_graph, NemoChonk only). With LoRA (lora_only) its
+    /// routed experts are a frozen pre-quantized base, dequantised into the weight manager's own buffers, so no expert
+    /// weight copy lands on the stack (moe_op_internal_estimate leaves the expert weight terms out).
+    bool MoePlanFromGraph = false;
     long NumExperts = 0;
     long TopK = 0;
     int EPSize = 1;
@@ -332,7 +341,7 @@ struct BufferPlan {
         return !per_layer_dims.empty();
     }
     [[nodiscard]] bool has_moe() const {
-        return NumExperts > 0;
+        return NumExperts > 0 && MoeInGraph;
     }
     [[nodiscard]] const BlockSchemaLayerSummary* schema_layer(int i) const;
     [[nodiscard]] const BlockSchemaSlotSummary* schema_slot(int i, std::string_view name) const;

@@ -65,8 +65,11 @@ def remote_code_entries(model_dir: str) -> list[str]:
 
 
 #: Model types whose checkpoints ship Python the trainer never needs (Qwen4: its tokenizer and processor; the
-#: release also carries the tokenizer as tokenizer.json). Refused by default; see check_no_remote_code.
-_REFUSE_REMOTE_CODE_MODEL_TYPES = frozenset({"qwen4", "qwen4_moe", "qwen4_moe_text"})
+#: release also carries the tokenizer as tokenizer.json). Refused by default; see check_no_remote_code. These
+#: types also have no transformers class to rely on: _load_config reads their config.json as a plain config.
+#: NemoChonk-Nano (``nemochonk``) is trained from a view of its Mistral-format release
+#: (scripts/nemochonk_training_view.py) whose model_type no transformers version knows.
+_REFUSE_REMOTE_CODE_MODEL_TYPES = frozenset({"qwen4", "qwen4_moe", "qwen4_moe_text", "nemochonk"})
 
 
 def _config_model_type(model_dir: str) -> str | None:

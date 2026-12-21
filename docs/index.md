@@ -93,6 +93,7 @@ The full list, in reading order.
 - [Long Context Training](guides/long-context.md)
 - [Mixture-of-Experts (MoE) Models](guides/moe.md)
 - [Fine-tuning MiniCPM5 and Spark-X2.5](guides/minicpm5-spark.md)
+- [Fine-tuning NemoChonk-Nano](guides/nemochonk.md)
 - [Knowledge Distillation](guides/distillation.md)
 - [GRPO training](guides/rl-training.md)
 - [RL Environments](guides/rl-environments.md)

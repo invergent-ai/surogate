@@ -75,7 +75,9 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_down(const CompiledOp& op) {
         }
     }
     int num_experts = num_experts_for_offsets;
-    const int hidden_size = static_cast<int>(mConfig.HiddenSize);
+    // The experts' output width: the down weight [E, out, M] says it (a latent MoE writes its latent width, not the
+    // hidden size); the hidden size only when the weight carries no such shape.
+    const int hidden_size = moe_expert_weight_width(weights, 1, mConfig.HiddenSize);
     // Use MoeIntermediateSize for MoE models (may differ from IntermediateSize)
     const int intermediate_size = (mConfig.MoeIntermediateSize > 0) ? static_cast<int>(mConfig.MoeIntermediateSize)
                                                                     : static_cast<int>(mConfig.IntermediateSize);
@@ -714,7 +716,8 @@ void CompiledExecutor::dispatch_moe_grouped_gemm_down_backward(const CompiledOp&
 
     if (mFfnTileOffsets.Data) expert_offsets_ptr = mFfnTileOffsets.get<int>();
     int num_experts = num_experts_for_offsets;
-    const int hidden_size = static_cast<int>(mConfig.HiddenSize);
+    // The experts' output width from the down weight [E, out, M] (a latent MoE's latent width); see the forward.
+    const int hidden_size = moe_expert_weight_width(weights, 1, mConfig.HiddenSize);
     // Use MoeIntermediateSize for MoE models (may differ from IntermediateSize)
     const int intermediate_size = (mConfig.MoeIntermediateSize > 0) ? static_cast<int>(mConfig.MoeIntermediateSize)
                                                                     : static_cast<int>(mConfig.IntermediateSize);

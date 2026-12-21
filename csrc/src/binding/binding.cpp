@@ -37,6 +37,7 @@
 #include "utilities/dtype.h"
 #include "tokenizer/tok_profile.h"
 #include "tokenizer/tokenizer.h"
+#include "tokenizer/mistral_training.h"
 #include "runtime/attention/mem_eff/mem_eff_dispatch.h"
 #include "kernels/glm5.h"
 #include "runtime/jit/kimi_delta_rule_kernels.h"
@@ -4322,7 +4323,10 @@ NB_MODULE(_surogate, m) {
                 std::vector<tokenizer::TrainingEncoded> results;
                 {
                     nb::gil_scoped_release release;
-                    results = self.encode_for_training_json_batch(batch, strategy, variables);
+                    // Mistral tekken v15 (NemoChonk-Nano) ships no template: the serving engine's own renderer.
+                    results = tokenizer::is_mistral_v15(self)
+                                  ? tokenizer::mistral_encode_for_training_batch(self, batch, strategy, variables)
+                                  : self.encode_for_training_json_batch(batch, strategy, variables);
                 }
                 nb::list out;
                 for (auto& r : results) {
@@ -4591,6 +4595,61 @@ NB_MODULE(_surogate, m) {
                                                   static_cast<std::byte*>(ws), s);
                      CUDA_CHECK(cudaFreeAsync(ws, s));
                  });
+    }
+
+    // NemoChonk-Nano wide residual and clamped ReLU² kernels (kernels/nemochonk_ops.cu) over raw device addresses
+    // (tensor.data_ptr()), BF16 tensors and BF16 logits, for the op tests (tests/dsl/test_nemochonk_ops_reference.py).
+    {
+        using P = std::uintptr_t;
+        using BF = nv_bfloat16;
+        const auto bf = [](P p) { return reinterpret_cast<BF*>(p); };
+        const auto cs = [](P p) { return reinterpret_cast<cudaStream_t>(p); };
+        m.def("_nemochonk_wide_read", [bf, cs](P y, P x, P read_logit, long N, int D, int streams, P stream) {
+            nemochonk_wide_read(bf(y), bf(x), bf(read_logit), N, D, streams, cs(stream));
+        });
+        m.def("_nemochonk_wide_read_backward",
+              [bf, cs](P dx, P dy, P read_logit, long N, int D, int streams, P stream) {
+                  nemochonk_wide_read_backward(bf(dx), bf(dy), bf(read_logit), N, D, streams, cs(stream));
+              });
+        m.def("_nemochonk_wide_write",
+              [bf, cs](P out, P x, P u, P write_logit, P retention_logit, float max_forget, long N, int D, int streams,
+                       P stream) {
+                  nemochonk_wide_write(bf(out), bf(x), bf(u), bf(write_logit), bf(retention_logit), max_forget, N, D,
+                                       streams, cs(stream));
+              });
+        m.def("_nemochonk_wide_write_backward",
+              [bf, cs](P dx, P du, P dout, P write_logit, P retention_logit, float max_forget, long N, int D,
+                       int streams, P stream) {
+                  nemochonk_wide_write_backward(bf(dx), bf(du), bf(dout), bf(write_logit), bf(retention_logit),
+                                                max_forget, N, D, streams, cs(stream));
+              });
+        m.def("_nemochonk_clamped_relu2", [bf, cs](P y, P x, long n, float clamp, P stream) {
+            nemochonk_clamped_relu2(bf(y), bf(x), n, clamp, cs(stream));
+        });
+        m.def("_nemochonk_clamped_relu2_backward", [bf, cs](P dx, P x, P dy, long n, float clamp, P stream) {
+            nemochonk_clamped_relu2_backward(bf(dx), bf(x), bf(dy), n, clamp, cs(stream));
+        });
+        // MoE routing kernels at top_k > 8 (NemoChonk routes 10 of 512): FP32 scores / weights, BF16 combine.
+        const auto f32 = [](P p) { return reinterpret_cast<float*>(p); };
+        const auto i32 = [](P p) { return reinterpret_cast<int*>(p); };
+        m.def("_moe_topk_forward_f32",
+              [f32, i32, cs](P indices, P weights, P scores, P bias, int tokens, int experts, int top_k, bool normalize,
+                             P stream) {
+                  moe_topk_forward(i32(indices), f32(weights), f32(scores), bias ? f32(bias) : nullptr, tokens, experts,
+                                   top_k, normalize, false, false, false, 0.0f, cs(stream));
+              });
+        m.def("_moe_topk_backward_f32",
+              [f32, i32, cs](P d_probs, P d_weights, P probs, P indices, int tokens, int experts, int top_k,
+                             bool normalize, P stream) {
+                  moe_topk_backward(f32(d_probs), f32(d_weights), f32(probs), i32(indices), tokens, experts, top_k,
+                                    normalize, false, false, cs(stream));
+              });
+        m.def("_moe_unpermute_and_combine_bf16",
+              [bf, f32, i32, cs](P out, P expert_out, P weights, P scatter, int tokens, int total, int hidden, int top_k,
+                                 P stream) {
+                  moe_unpermute_and_combine(bf(out), bf(expert_out), f32(weights), i32(scatter), tokens, total, hidden,
+                                            top_k, cs(stream));
+              });
     }
 
     nb::class_<KimiDeltaRuleKernels>(m, "_KdaKernels")

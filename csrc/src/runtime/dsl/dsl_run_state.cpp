@@ -617,7 +617,11 @@ void DslRunState::allocate_non_block_state(const PretrainedConfig& cfg) {
         // Output buffer (persistent; avoids large stack pressure for full fine-tuning).
         const long lmhead_chunks = static_cast<long>(mLMHeadChunks);
         const long out_size = (B * T) / lmhead_chunks;
-        mNonBlockActivations.output = mAllocator->allocate(dtype, "output", EAllocationType::ON_DEVICE, {out_size, V});
+        // FP32 logits where the model asks for them (unemb_logits_in_fp32: the LM head GEMM writes FP32, the loss
+        // reads FP32); the activation dtype for every other model.
+        const auto logits_dtype = mRuntimeConfig.logits_fp32 ? ETensorDType::FP32 : dtype;
+        mNonBlockActivations.output =
+            mAllocator->allocate(logits_dtype, "output", EAllocationType::ON_DEVICE, {out_size, V});
     }
 
     // RoPE frequencies (if not using fused RoPE).

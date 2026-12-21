@@ -90,6 +90,11 @@ class KernelType(str, Enum):
     MAMBA_CONV1D = "mamba_conv1d"
     MAMBA_SELECTIVE_SCAN = "mamba_selective_scan"
 
+    # NemoChonk-Nano wide residual and clamped ReLU²
+    NEMOCHONK_WIDE_READ = "nemochonk_wide_read"
+    NEMOCHONK_WIDE_WRITE = "nemochonk_wide_write"
+    NEMOCHONK_CLAMPED_RELU2 = "nemochonk_clamped_relu2"
+
     # Utility
     ZEROS = "zeros"
     ONES = "ones"

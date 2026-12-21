@@ -1071,6 +1071,45 @@ void qwen4_ple_backward(nv_bfloat16* d_residual, float* d_n, float* d_tail_out, 
 void kv_fp4_round_trip(nv_bfloat16* x, long rows, int row_channels, int region_start, int region_len,
                        cudaStream_t stream);
 
+/// NemoChonk-Nano's wide residual and clamped ReLU² (kernels/nemochonk_ops.cu): the forward arithmetic of the serving
+/// engine's NemoChonk kernels (serve/targets/nemochonk/impl/kernels.cu: the read of read_norm_kernel, write_kernel,
+/// clamped_relu2_kernel), value for value. The residual holds `streams` (1..4) streams of width D per row: x [N,
+/// streams*D] BF16, stream s at columns [s*D, (s+1)*D). Logits are [streams], BF16 (the checkpoint's) or FP32 holding
+/// BF16 values. bf() = BF16 -> FP32, products and sums are rounded one by one (no contraction).
+///
+/// wide_read:  y [N, D] = bf16(sum_s x_s * f_s) in stream order, f_s = sigmoid(read_logit_s).
+/// backward:   dx_s = bf16(dy * f_s). No logit gradient.
+void nemochonk_wide_read(nv_bfloat16* y, const nv_bfloat16* x, const nv_bfloat16* read_logit, long N, int D,
+                         int streams, cudaStream_t stream);
+void nemochonk_wide_read(nv_bfloat16* y, const nv_bfloat16* x, const float* read_logit, long N, int D, int streams,
+                         cudaStream_t stream);
+void nemochonk_wide_read_backward(nv_bfloat16* dx, const nv_bfloat16* dy, const nv_bfloat16* read_logit, long N,
+                                  int D, int streams, cudaStream_t stream);
+void nemochonk_wide_read_backward(nv_bfloat16* dx, const nv_bfloat16* dy, const float* read_logit, long N, int D,
+                                  int streams, cudaStream_t stream);
+/// wide_write: out_s = bf16(x_s * ret_s + u * wr_s), wr_s = 2 sigmoid(write_logit_s),
+///             ret_s = 1 - max_forget * sigmoid(-retention_logit_s); u [N, D]. `out` may be `x` (in place).
+/// backward:   dx_s = bf16(dout_s * ret_s); du = bf16(sum_s dout_s * wr_s) (FP32, stream order). dx or du may be
+///             null (not wanted); dx may be dout. No logit gradients.
+void nemochonk_wide_write(nv_bfloat16* out, const nv_bfloat16* x, const nv_bfloat16* u,
+                          const nv_bfloat16* write_logit, const nv_bfloat16* retention_logit, float max_forget, long N,
+                          int D, int streams, cudaStream_t stream);
+void nemochonk_wide_write(nv_bfloat16* out, const nv_bfloat16* x, const nv_bfloat16* u, const float* write_logit,
+                          const float* retention_logit, float max_forget, long N, int D, int streams,
+                          cudaStream_t stream);
+void nemochonk_wide_write_backward(nv_bfloat16* dx, nv_bfloat16* du, const nv_bfloat16* dout,
+                                   const nv_bfloat16* write_logit, const nv_bfloat16* retention_logit,
+                                   float max_forget, long N, int D, int streams, cudaStream_t stream);
+void nemochonk_wide_write_backward(nv_bfloat16* dx, nv_bfloat16* du, const nv_bfloat16* dout, const float* write_logit,
+                                   const float* retention_logit, float max_forget, long N, int D, int streams,
+                                   cudaStream_t stream);
+/// clamped ReLU², elementwise over n values: y = bf16(r * r), r = max(bf16(clamp * tanh(x / clamp)), 0).
+/// backward: dx = bf16(dy * 2 * max(clamp * tanh(x / clamp), 0) * (1 - tanh(x / clamp)^2)) in FP32 (the unrounded
+/// clamp * tanh). `y` may be `x`, `dx` may be `dy`.
+void nemochonk_clamped_relu2(nv_bfloat16* y, const nv_bfloat16* x, long n, float clamp, cudaStream_t stream);
+void nemochonk_clamped_relu2_backward(nv_bfloat16* dx, const nv_bfloat16* x, const nv_bfloat16* dy, long n,
+                                      float clamp, cudaStream_t stream);
+
 /// Qwen4's QSA indexer selection (kernels/qwen4_qsa.cu): the serving engine's arithmetic (ops/qsa_indexer), operation
 /// for operation. Indexer width 128, blocks of 4 cells. RoPE positions of token t on axis a:
 /// positions[(axes == 3 ? a * axis_stride : 0) + t]; height_pairs / width_pairs are the interleaved MRoPE sections.
