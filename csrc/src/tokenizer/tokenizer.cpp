@@ -1107,6 +1107,10 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids,
     return result;
 }
 
+bool Tokenizer::has_chat_template() const {
+    return static_cast<bool>(impl_->chat_tmpl_root);
+}
+
 int32_t Tokenizer::encode_single_token(const std::string& token_bytes) const {
     std::vector<uint8_t> key(token_bytes.begin(), token_bytes.end());
     auto it = impl_->encoder.find(key);

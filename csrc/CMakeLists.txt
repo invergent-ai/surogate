@@ -547,6 +547,10 @@ target_sources(surogate-common PRIVATE
     src/tokenizer/tok_profile.cpp
     src/tokenizer/unicode.cpp
     src/tokenizer/unicode_data.cpp
+    # Mistral tekken v15 training encodes through the serving engine's renderer (CPU only)
+    src/tokenizer/mistral_training.cpp
+    src/serve/family/impl/frontend/mistral_render.cpp
+    src/serve/family/impl/frontend/inkling_json.cpp
 
     # JIT kernel loader (Triton, CuTe, etc.)
     src/runtime/jit/jit_kernel.cpp
@@ -743,6 +747,13 @@ target_link_libraries(surogate-common PUBLIC ${MULTI_GPU_DEPS})
 target_compile_definitions(surogate-common PUBLIC ${MULTI_GPU_DEFS})
 target_include_directories(surogate-common PRIVATE ${CUDNN_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src/shims ${FLASH_ATTN_DIR}/src)
 target_include_directories(surogate-common PUBLIC src src/runtime src/third_party ${cutlass_SOURCE_DIR}/include ${cutlass_SOURCE_DIR}/tools/util/include ${backward_SOURCE_DIR} ${minja_SOURCE_DIR}/include)
+# The serving engine's Mistral renderer (and its JSON), compiled for the tokenizer's Mistral training encodes: only
+# these sources see the serve tree's include root.
+set_source_files_properties(src/tokenizer/mistral_training.cpp
+                            src/serve/family/impl/frontend/mistral_render.cpp
+                            src/serve/family/impl/frontend/inkling_json.cpp
+                            TARGET_DIRECTORY surogate-common
+                            PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/serve")
 
 # backward-cpp for stack traces
 if(BACKWARD_HAS_DW)

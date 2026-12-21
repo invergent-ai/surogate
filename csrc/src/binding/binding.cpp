@@ -37,6 +37,7 @@
 #include "utilities/dtype.h"
 #include "tokenizer/tok_profile.h"
 #include "tokenizer/tokenizer.h"
+#include "tokenizer/mistral_training.h"
 #include "runtime/attention/mem_eff/mem_eff_dispatch.h"
 #include "kernels/glm5.h"
 #include "runtime/jit/kimi_delta_rule_kernels.h"
@@ -4322,7 +4323,10 @@ NB_MODULE(_surogate, m) {
                 std::vector<tokenizer::TrainingEncoded> results;
                 {
                     nb::gil_scoped_release release;
-                    results = self.encode_for_training_json_batch(batch, strategy, variables);
+                    // Mistral tekken v15 (NemoChonk-Nano) ships no template: the serving engine's own renderer.
+                    results = tokenizer::is_mistral_v15(self)
+                                  ? tokenizer::mistral_encode_for_training_batch(self, batch, strategy, variables)
+                                  : self.encode_for_training_json_batch(batch, strategy, variables);
                 }
                 nb::list out;
                 for (auto& r : results) {
