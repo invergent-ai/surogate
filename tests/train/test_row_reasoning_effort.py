@@ -104,3 +104,12 @@ def test_a_named_column_must_exist_and_hold_text():
 def test_an_unrelated_column_of_that_name_is_ignored():
     out = pre_process(HfDataset.from_list(rows([1, 2])), config())
     assert out["reasoning_effort"][:] == ["", ""]
+
+
+@pytest.mark.parametrize("column", ["messages", "conversations"])
+def test_auto_datasets_with_chat_data_keep_the_effort(column):
+    data = [{column: turns(i), "reasoning_effort": e} for i, e in enumerate(["max", None, "low"])]
+    out = pre_process(HfDataset.from_list(data), text("auto"))
+    tok = RecordingTokenizer()
+    tokens, _, _ = _encode_and_prepare_native(tok, out)
+    np.testing.assert_array_equal(np.stack(tokens)[:, :2], [[103, 0], [100, 1], [101, 2]])

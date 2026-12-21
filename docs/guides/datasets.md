@@ -69,7 +69,7 @@ datasets:
     split: train_sft
 ```
 
-An optional `reasoning_effort` column (`reasoning_effort_field`) holds the effort each row was collected at, for models whose prompt carries it. The row is then rendered at that effort. A row with no value is rendered at the model's default effort. A row whose effort the model does not know is dropped, like any conversation that cannot be rendered. Datasets with images do not use the column.
+An optional `reasoning_effort` column (`reasoning_effort_field`) holds the effort each row was collected at, for models whose prompt carries it. The row is then rendered at that effort. A row with no value is rendered at the model's default effort. A row whose effort the model does not know is dropped, like any conversation that cannot be rendered. `type: auto` reads the column too when it finds chat data. Datasets with images do not use it.
 
 ```json
 {"reasoning_effort": "low", "messages": [{"role": "user", "content": "2 + 2?"}, {"role": "assistant", "reasoning_content": "Simple sum.", "content": "4"}]}

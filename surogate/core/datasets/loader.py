@@ -211,10 +211,14 @@ def _settle_reasoning_effort(dataset: DATASET_TYPE, ds_config: DatasetConfig) ->
     """The optional per-row effort column, checked before any row is mapped (a preprocessor skips the rows it
     cannot read). Only conversations are rendered with an effort: other dataset types lose a column of that name."""
     dataset = RowPreprocessor.get_features_dataset(dataset)
-    if ds_config.type != SurogateDatasetType.conversation:
+    chat = ds_config.type == SurogateDatasetType.conversation or (  # auto reads these columns as chat data
+        ds_config.type == SurogateDatasetType.auto
+        and any(c in dataset.features for c in ("messages", "conversation", "conversations"))
+    )
+    if not chat:
         return dataset.remove_columns("reasoning_effort") if "reasoning_effort" in dataset.features else dataset
-    field = ds_config.reasoning_effort_field
-    named = ds_config.reasoning_effort_field_named  # by the user, against the default name
+    field = getattr(ds_config, "reasoning_effort_field", None) or "reasoning_effort"
+    named = getattr(ds_config, "reasoning_effort_field_named", False)  # by the user, against the default name
     if field not in dataset.features:
         if named:
             raise ValueError(
