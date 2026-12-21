@@ -97,8 +97,10 @@ def test_topk_backward_matches_autograd(top_k: int) -> None:
     (sel / sel.sum(-1, keepdim=True)).backward(dw)
     d_ref = p.grad
     d = torch.zeros(tokens, experts, dtype=F32, device="cuda")
-    ext._moe_topk_backward_f32(d.data_ptr(), dw.cuda().data_ptr(), scores.cuda().data_ptr(),
-                               ids.to(torch.int32).cuda().data_ptr(), tokens, experts, top_k, True, _stream())
+    # Device copies held in names: a temporary's memory would be freed (and reused) before the kernel runs.
+    dw_d, p_d, ids_d = dw.cuda(), scores.cuda(), ids.to(torch.int32).cuda()
+    ext._moe_topk_backward_f32(d.data_ptr(), dw_d.data_ptr(), p_d.data_ptr(), ids_d.data_ptr(), tokens, experts,
+                               top_k, True, _stream())
     torch.cuda.synchronize()
     torch.testing.assert_close(d.cpu(), d_ref, rtol=1e-5, atol=1e-6)
 
@@ -116,8 +118,9 @@ def test_combine_sums_every_expert_in_fp32(top_k: int) -> None:
     rows = expert_out.to(F32)[scatter.long()].view(tokens, top_k, hidden)
     ref = (rows * weights.unsqueeze(-1)).sum(1).to(BF16)
     out = torch.zeros(tokens, hidden, dtype=BF16, device="cuda")
-    ext._moe_unpermute_and_combine_bf16(out.data_ptr(), expert_out.cuda().data_ptr(), weights.cuda().data_ptr(),
-                                        scatter.cuda().data_ptr(), tokens, total, hidden, top_k, _stream())
+    eo_d, w_d, sc_d = expert_out.cuda(), weights.cuda(), scatter.cuda()
+    ext._moe_unpermute_and_combine_bf16(out.data_ptr(), eo_d.data_ptr(), w_d.data_ptr(), sc_d.data_ptr(), tokens,
+                                        total, hidden, top_k, _stream())
     torch.cuda.synchronize()
     out = out.cpu().to(F32)
     # One rounding of an FP32 sum: equal to the reference except where the two FP32 sums (different association)

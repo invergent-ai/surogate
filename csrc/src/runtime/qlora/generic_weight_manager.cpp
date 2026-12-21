@@ -143,9 +143,14 @@ Tensor DequantBufferPool::acquire(int M, int K, const std::vector<long>& shape) 
     if (it != mPool.end() && !it->second.empty()) {
         Tensor buf = std::move(it->second.back());
         it->second.pop_back();
-        // Reshape to desired shape if needed (same total elements, different layout)
-        if (!shape.empty() && buf.Rank != static_cast<int>(shape.size())) {
+        // The requested shape (same element count; the pool is keyed by it, not by the layout).
+        if (!shape.empty()) {
             buf = Tensor::from_pointer(buf.Data, buf.Device, buf.DType, shape);
+        } else if (K > 0) {
+            buf = Tensor::from_pointer(buf.Data, buf.Device, buf.DType,
+                                       std::vector<long>{static_cast<long>(M), static_cast<long>(K)});
+        } else {
+            buf = Tensor::from_pointer(buf.Data, buf.Device, buf.DType, std::vector<long>{static_cast<long>(M)});
         }
         return buf;
     }

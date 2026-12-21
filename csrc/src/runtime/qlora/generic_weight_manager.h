@@ -145,9 +145,11 @@ public:
     [[nodiscard]] size_t pooled_bytes() const;
 
 private:
-    /// Shape key for pool lookup: packs (M, K) into a single uint64_t.
+    /// Pool lookup key: the element count. Every pooled buffer is BF16 and acquire() gives it the requested shape,
+    /// so weights of equal size share buffers whatever their layout (an expert stack's up [E, I, L] and down
+    /// [E, L, I]: keyed by (M, K) they never did, and one dequant slot still held two stacks).
     static uint64_t shape_key(int M, int K) {
-        return (static_cast<uint64_t>(M) << 32) | static_cast<uint32_t>(K);
+        return static_cast<uint64_t>(M) * static_cast<uint64_t>(K > 0 ? K : 1);
     }
 
     std::shared_ptr<TensorAllocator> mAllocator;
