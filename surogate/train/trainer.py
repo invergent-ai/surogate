@@ -1980,7 +1980,7 @@ class SurogateTrainerWrapper:
             with (Path(self.config.output_dir) / "batch-audit.jsonl").open("a") as audit:
                 audit.write(json.dumps(record) + "\n")
 
-    def _dispatch_pp_eval_loss(self, in_tokens: np.ndarray, out_tokens: np.ndarray) -> float:
+    def _dispatch_pp_eval_loss(self, in_tokens: np.ndarray, out_tokens: np.ndarray) -> float | None:
         """Mean token cross-entropy of one eval batch, scored by the dispatch-PP log-prob pass (LoRA on)."""
         rows = in_tokens.shape[0]
         bsz = self.config.per_device_train_batch_size
@@ -1992,7 +1992,7 @@ class SurogateTrainerWrapper:
         ).reshape(out_tokens.shape)
         mask = out_tokens != -100
         count = int(mask.sum())
-        return float(-lp[mask].sum() / count) if count else 0.0
+        return float(-lp[mask].sum() / count) if count else None
 
     def run_evaluation(
         self, in_tokens: np.ndarray, out_tokens: np.ndarray, pos_ids: np.ndarray | None, max_steps: int
@@ -2026,6 +2026,8 @@ class SurogateTrainerWrapper:
                 # validate() runs the whole graph on every GPU, which a dispatch-PP model does not fit (each GPU holds
                 # its own stages): score the batch through the stage pipeline instead, the adapter applied.
                 loss = self._dispatch_pp_eval_loss(in_tokens, out_tokens)
+                if loss is None:  # a batch with no target token
+                    continue
             elif pos_ids is not None:
                 loss = self.trainer.validate(in_tokens, out_tokens, pos_ids)
             else:

@@ -16,14 +16,13 @@ namespace tokenizer {
 [[nodiscard]] bool is_mistral_v15(const Tokenizer& tok);
 
 /// encode_for_training_json for such a checkpoint. The whole conversation is rendered by the engine's renderer (BOS
-/// first; `variables.reasoning_effort` fills [MODEL_SETTINGS], default "high"); an assistant turn is the served prompt
-/// before it continued by the turn (continue_final_message) and the </s> that ends it. Earlier turns are written as the
-/// engine writes history, so a conversation whose history the renderer writes differently from the turn as trained
-/// (consecutive assistant messages, which merge) throws;
-/// each assistant turn is the difference between the renders of the messages before it and through it, and both must
-/// be prefixes of the whole render, else the conversation throws. Trainable per `strategy`: DEFAULT every assistant
-/// turn, LAST_ROUND the last one, THINKING_ONLY an assistant turn through its [/THINK], FINAL_ONLY after it (all of a
-/// turn without a thought), ALL every token. labels[0] is always -100.
+/// first; `variables.reasoning_effort` fills [MODEL_SETTINGS], default "high"); a final assistant message is written as
+/// the served prompt continued by it (continue_final_message) plus the </s> that ends the turn, earlier ones as the
+/// engine writes history. An assistant turn runs from the end of the render of the messages before it (which must be a
+/// prefix of the whole) through its </s>; consecutive assistant messages, which the renderer merges, make the
+/// conversation throw. Trainable per `strategy`: DEFAULT every assistant turn, LAST_ROUND the last one, THINKING_ONLY a
+/// turn through its [/THINK], FINAL_ONLY after it (a turn without a thought trains nothing under either, as on the
+/// template path), ALL every token. labels[0] is always -100.
 [[nodiscard]] TrainingEncoded mistral_encode_for_training(const Tokenizer& tok, const std::string& messages_json,
                                                           const std::vector<std::string>& tool_jsons,
                                                           LossStrategy strategy, const ChatTemplateVariables& variables);

@@ -98,7 +98,7 @@ TrainingEncoded mistral_encode_for_training(const Tokenizer& tok, const std::str
     const PyValue* tools_ptr = tools.items.empty() ? nullptr : &tools;
     const std::vector<int> full = r.render(messages, messages.items.size(), tools_ptr, variables.reasoning_effort);
 
-    // Assistant turns: [start, end) of each, from the renders before and through it.
+    // Assistant turns: [start, end) of each: from the end of the prompt before it through its </s>.
     struct Span {
         std::size_t start, end;
     };
@@ -108,12 +108,19 @@ TrainingEncoded mistral_encode_for_training(const Tokenizer& tok, const std::str
         if (role == nullptr || !role->is_string() || role->text != "assistant") continue;
         if (i == 0) throw std::invalid_argument("a conversation cannot open with an assistant message");
         const std::vector<int> before = r.render(messages, i, tools_ptr, variables.reasoning_effort);
-        const std::vector<int> through = r.render(messages, i + 1, tools_ptr, variables.reasoning_effort);
-        if (!is_prefix(before, through) || !is_prefix(through, full) || through.size() <= before.size()) {
+        if (!is_prefix(before, full)) {
             throw std::invalid_argument("the renderer does not split this conversation at assistant message " +
                                         std::to_string(i));
         }
-        spans.push_back({before.size(), through.size()});
+        // The turn runs through the first </s> after the prompt before it (text is encoded without special-token
+        // matching, so </s> appears only where a turn ends). Taken from the whole render, not from a render that
+        // stops at this turn: continue mode strips a final message's trailing spaces, history does not.
+        std::size_t end = before.size();
+        while (end < full.size() && full[end] != r.special.eos) ++end;
+        if (end == full.size()) {
+            throw std::invalid_argument("assistant message " + std::to_string(i) + " has no end of turn");
+        }
+        spans.push_back({before.size(), end + 1});
     }
 
     TrainingEncoded out;
@@ -133,13 +140,15 @@ TrainingEncoded mistral_encode_for_training(const Tokenizer& tok, const std::str
         case LossStrategy::THINKING_ONLY:
         case LossStrategy::FINAL_ONLY:
             for (const Span& s : spans) {
-                std::size_t split = s.start;  // first token after [/THINK]; s.start when the turn has no thought
+                // As the template path: a turn without a thought trains nothing under either strategy.
+                std::size_t split = s.end;
                 for (std::size_t k = s.start; k < s.end; ++k) {
                     if (full[k] == r.special.think_end) {
                         split = k + 1;
                         break;
                     }
                 }
+                if (split == s.end) continue;
                 if (strategy == LossStrategy::THINKING_ONLY) {
                     keep(s.start, split);
                 } else {

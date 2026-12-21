@@ -105,7 +105,7 @@ def test_strategies(tok):
     ids, labels = _encode(tok, CHAT, strategy="thinking_only")
     assert _trained(tok, ids, labels) == "[THINK]Greet back.[/THINK]"
     ids, labels = _encode(tok, CHAT, strategy="final_only")
-    assert _trained(tok, ids, labels) == "Hello!</s>|Bye.</s>"
+    assert _trained(tok, ids, labels) == "Hello!</s>"  # the second turn has no thought
     ids, labels = _encode(tok, CHAT, strategy="all")
     assert labels[0] == -100 and labels[1:] == ids[1:]
 
@@ -128,6 +128,30 @@ def test_effort_and_tools(tok):
     assert "[TOOL_RESULTS]18 C[/TOOL_RESULTS]" in text
 
 
+def test_history_turn_with_trailing_space(tok):
+    # History keeps a turn's trailing space; a turn rendered alone (continue mode) would strip it.
+    chat = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello "},
+            {"role": "user", "content": "Bye"}, {"role": "assistant", "content": "Bye."}]
+    ids, labels = _encode(tok, chat)
+    assert ids, "a history turn ending in a space must not drop the conversation"
+    assert _trained(tok, ids, labels) == "Hello </s>|Bye.</s>"
+
+
+def test_final_turn_with_tool_calls(tok):
+    tools = [{"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}]
+    chat = [{"role": "user", "content": "Call f"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "abcdefghi", "type": "function",
+                                                                "function": {"name": "f", "arguments": "{}"}}]}]
+    ids, labels = _encode(tok, chat, tools=tools)
+    assert _trained(tok, ids, labels) == "[TOOL_CALLS]f[ARGS]{}</s>"
+
+
+def test_final_only_skips_a_turn_without_a_thought(tok):
+    chat = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Plain."}]
+    ids, labels = _encode(tok, chat, strategy="final_only")
+    assert all(x == -100 for x in labels)
+
+
 def test_unsplittable_conversation_is_dropped(tok):
     # Consecutive assistant messages merge in the renderer: the first turn is not a prefix of the conversation.
     chat = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "A"},
@@ -140,4 +164,5 @@ def test_a_chat_template_keeps_its_template(tmp_path):
     path = _write_tokenizer(tmp_path / "t", chat_template="{% for m in messages %}{{ m['content'] }}{% endfor %}")
     tok = _native().from_pretrained(str(path))
     ids, _ = _encode(tok, [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Yo"}])
+    assert _text(tok, ids).endswith("HiYo")
     assert "[INST]" not in _text(tok, ids)
