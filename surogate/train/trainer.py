@@ -1980,6 +1980,20 @@ class SurogateTrainerWrapper:
             with (Path(self.config.output_dir) / "batch-audit.jsonl").open("a") as audit:
                 audit.write(json.dumps(record) + "\n")
 
+    def _dispatch_pp_eval_loss(self, in_tokens: np.ndarray, out_tokens: np.ndarray) -> float:
+        """Mean token cross-entropy of one eval batch, scored by the dispatch-PP log-prob pass (LoRA on)."""
+        rows = in_tokens.shape[0]
+        bsz = self.config.per_device_train_batch_size
+        lp = np.asarray(
+            self.trainer.dispatch_pp_forward_logprobs_multigpu(
+                in_tokens, out_tokens, self._dpp_los, self._dpp_his, rows // bsz, keep_boundaries=False,
+                base_model=False,
+            )
+        ).reshape(out_tokens.shape)
+        mask = out_tokens != -100
+        count = int(mask.sum())
+        return float(-lp[mask].sum() / count) if count else 0.0
+
     def run_evaluation(
         self, in_tokens: np.ndarray, out_tokens: np.ndarray, pos_ids: np.ndarray | None, max_steps: int
     ) -> tuple[float, int, int]:
@@ -2006,9 +2020,15 @@ class SurogateTrainerWrapper:
         while self.eval_loader.has_next() and (max_steps < 0 or batches < max_steps):
             if pos_ids is not None:
                 self.eval_loader.load_batch(in_tokens, out_tokens, pos_ids)
-                loss = self.trainer.validate(in_tokens, out_tokens, pos_ids)
             else:
                 self.eval_loader.load_batch(in_tokens, out_tokens)
+            if self._dispatch_pp:
+                # validate() runs the whole graph on every GPU, which a dispatch-PP model does not fit (each GPU holds
+                # its own stages): score the batch through the stage pipeline instead, the adapter applied.
+                loss = self._dispatch_pp_eval_loss(in_tokens, out_tokens)
+            elif pos_ids is not None:
+                loss = self.trainer.validate(in_tokens, out_tokens, pos_ids)
+            else:
                 loss = self.trainer.validate(in_tokens, out_tokens)
             total_loss += loss
             batches += 1
