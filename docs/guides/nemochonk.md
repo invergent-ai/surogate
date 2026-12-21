@@ -40,9 +40,14 @@ What fits on 32 GB cards:
 - **Expert adapter rank.** At rank 16, every routed expert's adapter adds about 80 M parameters per MoE block. On six cards, set `lora_expert_rank: 4` (measured: 28.4 to 28.8 GB per card at 1,024 tokens per row) or 8. The other modules keep `lora_rank`. Rank 16 on the experts needs eight cards, with at most 4 MoE blocks on each.
 - **Sequence length.** The MQA layers train dense attention. The served model attends to the DSA indexer's top 2,048 keys per query. Below 2,048 tokens that is the same function, so keep training rows at 2,048 tokens or less. The trainer warns about this when it builds the model.
 - **Router losses.** Set `router_aux_loss_coef: 0` and `router_z_loss_coef: 0`. The router is frozen.
-- **Data.** The training view has no chat template, so `type: conversation` and chat rows under `type: auto` are not
-  rendered for this model. Use `type: text` rows (see [Datasets](datasets.md#text)), with conversations already
-  rendered in the format the engine serves.
+- **Data.** Use chat data (`type: conversation`, see [Datasets](datasets.md#conversation)). The release has no chat
+  template. Its prompt is mistral_common's token-level encoding, which the serving engine ports. The trainer renders
+  conversations with that same renderer, so a trained turn is token for token what the engine serves. The prompt has
+  `<s>`, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]` with the reasoning effort (`high` unless set) and
+  `[INST]`. The trained turn has `[THINK]`…`[/THINK]` from `reasoning_content`, the answer or
+  `[TOOL_CALLS]name[ARGS]{…}`, and `</s>`. `loss_scale` selects the trained tokens as for other models:
+  `thinking_only` and `final_only` split a turn at `[/THINK]`. A conversation with two assistant messages in a row
+  is dropped, because the renderer merges them.
 
 ## Serve the adapter
 

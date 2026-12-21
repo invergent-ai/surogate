@@ -45,12 +45,12 @@ router_aux_loss_coef: 0.0    # the router is frozen
 router_z_loss_coef: 0.0
 recompute: false
 
-# The training view has no chat template: give text rows, conversations rendered in the served chat format.
+# Conversations are rendered by the serving engine's Mistral renderer (the release has no chat template).
 datasets:
   - path: /path/to/train.jsonl
-    type: text
-    text_field: text
+    type: conversation
+    messages_field: messages
 validation_datasets:
   - path: /path/to/val.jsonl
-    type: text
-    text_field: text
+    type: conversation
+    messages_field: messages
