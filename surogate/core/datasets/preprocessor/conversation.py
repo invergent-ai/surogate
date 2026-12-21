@@ -17,6 +17,7 @@ class ConversationPreprocessor(RowPreprocessor):
         self.completion_field = dataset_config.completion_field
         self.system_field = dataset_config.system_field or "system"
         self.tools_field = dataset_config.tools_field or "tools"
+        self.reasoning_effort_field = dataset_config.reasoning_effort_field
         self.columns[self.messages_field] = "messages"
         if self.completion_field:
             self.columns[self.completion_field] = "completion"
@@ -31,6 +32,7 @@ class ConversationPreprocessor(RowPreprocessor):
         row["messages"] = self.get_conversation_thread(row)
         # Every row carries the column ("" without tools) so every shard has the same schema.
         row["tools"] = self._get_tools(row) or ""
+        row["reasoning_effort"] = self._get_reasoning_effort(row)
         return row
 
     def get_conversation_thread(self, row):
@@ -120,6 +122,15 @@ class ConversationPreprocessor(RowPreprocessor):
 
         raise ValueError(f"Unknown tools format. Please convert it into a list[dict].\nCurrent format: {type(tools)}")
 
+    def _get_reasoning_effort(self, row) -> str:
+        """The effort the row is rendered at, "" for the model's default."""
+        effort = row.get(self.reasoning_effort_field)
+        if effort is None:
+            return ""
+        if not isinstance(effort, str):
+            raise ValueError(f"The reasoning effort must be a string (for example \"high\"), got {type(effort)}.")
+        return effort.strip()
+
     def preprocess_batch(self, rows: list[dict[str, Any]]) -> list[dict[str, Any] | None]:
         """Process a batch of conversation dataset rows efficiently.
 
@@ -131,7 +142,7 @@ class ConversationPreprocessor(RowPreprocessor):
             rows: List of input row dictionaries
 
         Returns:
-            List of processed dictionaries with 'messages' and optionally 'tools' fields
+            List of processed dictionaries with 'messages', 'tools' and 'reasoning_effort' fields
         """
         results = []
 
@@ -142,6 +153,7 @@ class ConversationPreprocessor(RowPreprocessor):
 
             # Every row carries the column ("" without tools) so every shard has the same schema.
             result["tools"] = self._get_tools(row) or ""
+            result["reasoning_effort"] = self._get_reasoning_effort(row)
 
             results.append(result)
 

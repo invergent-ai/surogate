@@ -440,6 +440,7 @@ For multi-turn conversational datasets in chat format.
 | `system_field`              | string | `null`                                        | Name of the column containing the system prompt for the conversation (optional). |
 | `tools_field`               | string | `null`                                        | Name of the column containing tool/function definitions for function calling.    |
 | `completion_field`          | string | `null`                                        | Name of a column whose messages are appended to `messages_field`. Use it for datasets that store the prompt and the completion in separate columns (for example `prompt: [{role: user, ...}]` and `completion: [{role: assistant, ...}]`). |
+| `reasoning_effort_field`    | string | `"reasoning_effort"`                          | Name of an optional column with the reasoning effort each conversation is rendered at (for example `"low"` or `"max"`). Rows without a value use the model's default effort. A column named here must exist and hold text. Not used for datasets with images. |
 | `message_property_mappings` | dict   | `{"role": "role", "content": "content", ...}` | Mapping of message property names if dataset uses non-standard field names.      |
 
 **Example:**

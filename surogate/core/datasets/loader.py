@@ -11,6 +11,7 @@ from datasets import (
     load_from_disk,
 )
 from datasets import Dataset as HfDataset
+from datasets import Value
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import HFValidationError, RepositoryNotFoundError, RevisionNotFoundError
 
@@ -20,6 +21,7 @@ from surogate.core.datasets.preprocessor.auto import AutoPreprocessor
 from surogate.core.datasets.preprocessor.conversation import ConversationPreprocessor
 from surogate.core.datasets.preprocessor.instruction import InstructionPreprocessor
 from surogate.core.datasets.preprocessor.preference import PreferencePreprocessor
+from surogate.core.datasets.preprocessor.row import RowPreprocessor
 from surogate.core.datasets.preprocessor.text import TextPreprocessor
 from surogate.core.datasets.utils import DATASET_TYPE, sample_dataset
 from surogate.utils.logger import get_logger
@@ -205,6 +207,33 @@ def get_dataset_type(dataset_config: DatasetConfig) -> str:
     return "json"
 
 
+def _settle_reasoning_effort(dataset: DATASET_TYPE, ds_config: DatasetConfig) -> DATASET_TYPE:
+    """The optional per-row effort column, checked before any row is mapped (a preprocessor skips the rows it
+    cannot read). Only conversations are rendered with an effort: other dataset types lose a column of that name."""
+    dataset = RowPreprocessor.get_features_dataset(dataset)
+    chat = ds_config.type == SurogateDatasetType.conversation or (  # auto reads these columns as chat data
+        ds_config.type == SurogateDatasetType.auto
+        and any(c in dataset.features for c in ("messages", "conversation", "conversations"))
+    )
+    if not chat:
+        return dataset.remove_columns("reasoning_effort") if "reasoning_effort" in dataset.features else dataset
+    field = getattr(ds_config, "reasoning_effort_field", None) or "reasoning_effort"
+    named = getattr(ds_config, "reasoning_effort_field_named", False)  # by the user, against the default name
+    if field not in dataset.features:
+        if named:
+            raise ValueError(
+                f"Reasoning-effort field '{field}' is missing from the dataset '{ds_config.path}'. "
+                f"Dataset columns: {list(dataset.features)}."
+            )
+        return dataset
+    if getattr(dataset.features[field], "dtype", None) in ("string", "large_string", "string_view", "null"):
+        return dataset
+    if named:
+        raise ValueError(f"Reasoning-effort field '{field}' of '{ds_config.path}' must hold text (for example \"high\").")
+    logger.warning(f"Column '{field}' of '{ds_config.path}' does not hold text: the reasoning effort is not read from it.")
+    return dataset.remove_columns(field)
+
+
 def pre_process(
     dataset: DATASET_TYPE,
     ds_config: DatasetConfig,
@@ -213,6 +242,7 @@ def pre_process(
     load_from_cache_file: bool = True,
     strict: bool = False,
 ):
+    dataset = _settle_reasoning_effort(dataset, ds_config)
     preprocessor = AutoPreprocessor()
     if ds_config.type == SurogateDatasetType.instruction:
         preprocessor = InstructionPreprocessor(ds_config)
@@ -295,6 +325,14 @@ def concat_datasets(datasets: list[HfDataset]) -> HfDataset | None:
         return None
     if len(datasets) == 1:
         return datasets[0]
+
+    # A column only some datasets have is dropped below. The effort must survive that: a row of a dataset
+    # without it is rendered at the model's default effort (""), not every row of the run.
+    if any("reasoning_effort" in ds.column_names for ds in datasets):
+        datasets = [
+            ds if "reasoning_effort" in ds.column_names else ds.add_column("reasoning_effort", [""] * len(ds), feature=Value("string"))
+            for ds in datasets
+        ]
 
     # Essential columns that should be kept for training
     # These are the columns that preprocessors actually use

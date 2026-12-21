@@ -99,6 +99,19 @@ def test_render_and_default_mask(tok):
     assert _trained(tok, ids, labels) == "[THINK]Greet back.[/THINK]Hello!</s>|Bye.</s>"
 
 
+def test_sft_rows_carry_their_own_effort(tok):
+    """`surogate sft` renders each conversation at the effort in its row, as the engine served it."""
+    from surogate.train.tokenize import _encode_conversations
+
+    turn = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!", "reasoning_content": "Greet."}]
+    rows = _encode_conversations(tok, [turn] * 4, None, ["max", "", "low", "max"])
+    texts = [_text(tok, r["input_ids"]) for r in rows]
+    for text, effort in zip(texts, ["max", "high", "low", "max"]):
+        assert text == (f"<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS][INST]Hi[/INST]"
+                        "[THINK]Greet.[/THINK]Hello!</s>")
+    assert all(_trained(tok, r["input_ids"], r["labels"]) == "[THINK]Greet.[/THINK]Hello!</s>" for r in rows)
+
+
 def test_strategies(tok):
     ids, labels = _encode(tok, CHAT, strategy="last_round")
     assert _trained(tok, ids, labels) == "Bye.</s>"

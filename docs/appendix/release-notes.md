@@ -6,6 +6,16 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 21, 2026: Per-row reasoning effort in SFT
+
+### Training
+
+- **Conversation rows carry their own reasoning effort.** An optional `reasoning_effort` column (`reasoning_effort_field`) renders each conversation at the effort it was collected at. Before, `surogate sft` rendered every row at the model's default, so a NemoChonk-Nano row collected at `low` or `max` was trained behind a `high` prompt.
+  - Rows without a value, and datasets without the column, render as before.
+  - When a run combines several datasets and only some have the column, the other rows use the default effort.
+  - If your dataset already has a column with this name, its values now apply. Cached tokenizations are rebuilt.
+  - See [Datasets](../guides/datasets.md#conversation).
+
 ## December 21, 2026: Packed documents under dispatch-PP
 
 ### Training
