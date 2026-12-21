@@ -57,7 +57,7 @@ parallelism: dispatch_pp     # opt in to model-parallel mode
 offload_master: true         # stream the frozen base from pinned CPU per block (required)
 gpus: 4                       # the round-robin GPU pool
 
-sample_packing: false        # one document per row (see Constraints)
+sample_packing: false        # or true: see "Packed documents" below
 recipe: fp8_hybrid           # or bf16
 
 lora: true                   # frozen base + trained adapters (the supported mode)
@@ -235,6 +235,28 @@ trainer computes the same selection and attends sparsely past it, the same way a
 - **Memory.** The saved selection costs 8 KB per token per MQA layer. A window's sparse backward reserves a bitmask
   of 32 KB per row of the window, sized for a 262,144-position history. Use windows of 1,024 tokens on 32 GB cards.
 
+### Packed documents
+
+With `sample_packing: true`, a row holds several documents back to back, and its position ids restart at each one.
+The SFT trainer hands those position ids to every dispatch-PP call. Each stage then keeps the documents apart, as the
+one-GPU path does:
+
+- Attention is masked per document.
+- The gated delta rule and the causal convolutions of hybrid models restart at every document. That includes
+  NemoChonk-Nano's gated delta product, whose recurrence runs three steps per token.
+- A model with sparse attention as served (QSA or DSA) attends densely within each document. Past the indexer budget
+  that is not the served function, so the layer warns once.
+
+These limits apply:
+
+- **Unchunked rows only.** Under `sequence_chunks > 1`, only attention keeps documents apart. A packed row with
+  supervised tokens after a document start is refused on models with gated-delta-rule or causal-convolution layers,
+  unless `allow_packed_chunked_gdn` is set. Train long rows one document per row.
+- **Mamba2 models** (Nemotron-H) refuse packed rows, as on the one-GPU path, because their scan carries its state
+  across documents.
+- **The native API** (`dispatch_pp_forward_logprobs_multigpu`, `dispatch_pp_train_step_multigpu`) takes the same
+  position ids as an optional `position_ids` argument. Without it, each row is one sequence for every layer, as before.
+
 ### FP8 weight streaming (`recipe: fp8_hybrid`)
 
 Dispatch-PP on the 27B is transfer-bound: streaming the base weights over PCIe takes most of each
@@ -395,8 +417,7 @@ open or a one-step-stale update is pending.
   it also needs `qlora_recompute: false`.
 - One-step-stale updates (native API only) need replicated LoRA (`SUROGATE_DISPATCH_LORA_LOCAL=0`).
 - Chunked sequences need `per_device_train_batch_size: 1` and `lora_dropout: 0`.
-- A row is one sequence for every layer, attention included, in supervised training too: document starts inside a row
-  are not read. Do not pack several documents into a row (`sample_packing: false`).
+- Packed documents (`sample_packing: true`) are kept apart in unchunked rows only. See [Packed documents](#packed-documents).
 
 ## Example
 
@@ -409,7 +430,7 @@ gpus: 4
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 8     # M = gpus*GA = 32 microbatches/step
 
-sample_packing: false               # one document per row: a row is one sequence for every layer
+sample_packing: false               # one document per row (packing works too: see Packed documents)
 sequence_len: 2048
 recipe: fp8_hybrid                  # FP8 weight streaming (half the PCIe bytes)
 

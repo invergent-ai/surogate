@@ -48,7 +48,7 @@ What fits on 32 GB cards:
   `[TOOL_CALLS]name[ARGS]{…}`, and `</s>`. `loss_scale` selects the trained tokens as for other models:
   `thinking_only` and `final_only` split a turn at `[/THINK]`, and train nothing on a turn without a thought. A
   conversation with two assistant messages in a row is dropped, because the renderer merges them.
-- **No packing.** Set `sample_packing: false`. Dispatch-PP does not mask packed conversations from each other.
+- **Packing.** `sample_packing: true` packs several conversations into a row. Each stage keeps them apart (see [Packed documents](dispatch-pp.md#packed-documents)), so a packed row trains as its conversations would alone. Pack short conversations only. Rows split with `sequence_chunks` must hold one conversation each, and a conversation past 2,048 tokens in a packed row trains dense attention.
 
 ## Serve the adapter
 

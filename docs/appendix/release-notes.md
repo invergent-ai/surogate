@@ -6,6 +6,16 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 21, 2026: Packed documents under dispatch-PP
+
+### Training
+
+- **Dispatch-PP keeps packed documents apart.** With `sample_packing: true`, every stage now reads the rows' position ids and keeps each packed document to itself, as the one-GPU path does. Attention is masked per document, and the gated delta rule and the causal convolutions restart at every document. Before, a dispatch-PP row was one sequence for every layer, so a packed document attended to, and carried state from, the ones before it.
+  - This covers unchunked rows. Under `sequence_chunks > 1`, models with gated-delta-rule or causal-convolution layers refuse supervised packed rows, as the one-GPU path does. Mamba2 models refuse packed rows in any case.
+  - The SFT trainer passes the position ids when it packs. The native `dispatch_pp_forward_logprobs_multigpu` and `dispatch_pp_train_step_multigpu` take them as an optional `position_ids` argument.
+  - See [Packed documents](../guides/dispatch-pp.md#packed-documents).
+- **Packed documents on NemoChonk-Nano.** Its gated delta product runs three recurrence steps per token, and the per-document gated delta rule now maps documents onto those steps. Before, a packed row failed with "packed documents cover ... tokens".
+
 ## December 21, 2026: NemoChonk-Nano trains long rows as served
 
 ### Training

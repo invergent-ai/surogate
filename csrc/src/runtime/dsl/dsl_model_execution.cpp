@@ -103,6 +103,27 @@ static const CausalLMExecutionProfile& causal_lm_profile() {
     return profile;
 }
 
+/// dispatch-PP: the packed documents of an unchunked window, read from the staged position ids (a position reset
+/// starts a document), masked from each other for the length of one stage call, as forward() masks them; cleared when
+/// the call ends, also when it throws. Chunked windows carry their document geometry in the chunk metadata instead.
+class DispatchDocMasking {
+public:
+    DispatchDocMasking(IGraphExecutor& executor, const RuntimeOptions& options, const modules::ModelConfig& config,
+                       Tensor inputs, Tensor position_ids, bool chunked)
+        : mExecutor(executor),
+          mActive(!chunked && causal_lm_profile().apply_doc_masking(executor, options, config, inputs, position_ids,
+                                                                    /*micro_step=*/0)) {}
+    ~DispatchDocMasking() {
+        if (mActive) mExecutor.clear_doc_masking();
+    }
+    DispatchDocMasking(const DispatchDocMasking&) = delete;
+    DispatchDocMasking& operator=(const DispatchDocMasking&) = delete;
+
+private:
+    IGraphExecutor& mExecutor;
+    bool mActive;
+};
+
 void DslModel::forward(Tensor inputs, Tensor position_ids, NCCLCommunicator& comm, int micro_step) {
     if (!mExecutor) {
         throw std::logic_error("DslModel::forward called before allocate_run_state()");
@@ -2206,6 +2227,7 @@ void DslModel::dispatch_pp_forward_stage(Tensor inputs,
     if (lo < 0 || hi < lo || hi >= num_layers) {
         throw std::runtime_error("dispatch_pp_forward_stage: invalid block range");
     }
+    const DispatchDocMasking documents(*mExecutor, mOptions, mModelConfig, inputs, position_ids, mSequenceChunkActive);
     // Stage [0..] starts at the embedding; a resumed stage [lo>0..] starts at the
     // first op of block lo and consumes the injected boundary residual.
     const std::size_t op_lo = (lo == 0) ? 0 : fwd->layer_start_indices[static_cast<std::size_t>(lo)];
@@ -2288,6 +2310,8 @@ void DslModel::dispatch_pp_backward_stage(Tensor inputs,
     // fwd_inject -- e.g. the grad-norms parity harness) gets a whole-from-start
     // forward, the original behaviour. The stream-driven schedule is avoided
     // (force_linear) -- its per-rank collectives would deadlock on this single GPU.
+    // Packed documents: the stage's re-forward and its backward both see them.
+    const DispatchDocMasking documents(*mExecutor, mOptions, mModelConfig, inputs, position_ids, mSequenceChunkActive);
     const bool stage_bounded = (lo == 0) || !fwd_inject.empty();
     const std::size_t fwd_op_lo =
         (stage_bounded && lo > 0) ? fwd->layer_start_indices[static_cast<std::size_t>(lo)] : 0;
@@ -2748,6 +2772,7 @@ std::vector<float> DslModel::dispatch_pp_forward_loss_stage(
         throw std::runtime_error("dispatch_pp_forward_loss_stage: invalid block range");
     }
 
+    const DispatchDocMasking documents(*mExecutor, mOptions, mModelConfig, inputs, position_ids, mSequenceChunkActive);
     const bool stage_bounded = (lo == 0) || !fwd_inject.empty();
     const std::size_t fwd_op_lo =
         (stage_bounded && lo > 0) ? fwd->layer_start_indices[static_cast<std::size_t>(lo)] : 0;

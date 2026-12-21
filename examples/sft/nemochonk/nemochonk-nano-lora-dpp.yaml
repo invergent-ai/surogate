@@ -14,7 +14,7 @@ recipe: bf16
 # Past 2,048 tokens the MQA layers attend to the DSA indexer's top 2,048 positions, as served. For longer rows raise
 # sequence_len and add sequence_chunks for windows of 1,024 tokens (e.g. sequence_len: 32768, sequence_chunks: 32).
 sequence_len: 2048
-sample_packing: false        # dispatch-PP does not mask packed documents from each other (docs/guides/dispatch-pp.md)
+sample_packing: true         # conversations packed into rows and kept apart (docs/guides/dispatch-pp.md#packed-documents)
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 1
 max_steps: 200
