@@ -35,6 +35,7 @@ Surogate reads the architecture from the checkpoint's `config.json` and builds t
 | **Llama 3.1 / 3.2** | 3.1: 8B, 70B, 405B; 3.2: 1B, 3B | [Llama](../../examples/sft/llama) |
 | **Gemma 4** | E2B, 12B, 26B-A4B (text) | [LoRA](../../examples/sft/gemma4) |
 | **Nemotron 3 / Cascade 2** | Nano 30B-A3B, Super 120B-A12B, Cascade 2 30B-A3B | [Nemotron](../../examples/sft/nemotron3) |
+| **NemoChonk-Nano** | 95B-A7B Preview (NVFP4 experts) | [LoRA on six 32 GB GPUs](../../examples/sft/nemochonk), [guide](../guides/nemochonk.md) |
 | **GPT-OSS** | 20B, 120B | [GPT-OSS](../../examples/sft/gpt-oss) |
 | **MiniCPM5** | 1B, 2B | [BF16 LoRA](../../examples/sft/minicpm5) |
 | **Spark-X2.5** | 1.7B, 4B | [BF16 LoRA](../../examples/sft/spark) |
