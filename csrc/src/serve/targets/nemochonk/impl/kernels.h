@@ -7,6 +7,8 @@
 // Layouts: a "plane" is column-major [rows, T] with `ld` elements between columns. The wide residual is
 // [S * D, T]: stream s of column t at x + t * ld + s * D.
 
+#include "api/ops/lora.h"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -144,6 +146,28 @@ void experts_up(const Nvfp4Bank& w1, const ExpertPlan& plan, const std::int32_t*
 /// Down projection: y[:, i] = W2_e . h[:, i] (FP32 [N2, P], sorted pair order).
 void experts_down(const Nvfp4Bank& w2, const ExpertPlan& plan, const std::int32_t* ids, std::int32_t k, const void* h,
                   float* y, cudaStream_t stream);
+/// The up projection without its activation, for an adapter round: h[:, i] = bf16(W1_e . z[:, token(order[i])]); the
+/// round adds its delta and then runs clamped_relu2 over h, which equals experts_up when the delta is zero.
+void experts_up_raw(const Nvfp4Bank& w1, const ExpertPlan& plan, const std::int32_t* ids, std::int32_t k, const void* z,
+                    void* h, cudaStream_t stream);
+
+/// The routed experts' adapters of one round: `table` the store's device bank table of the block (2 e: expert e's w1,
+/// 2 e + 1: its w2; alpha / r folded into A), and the round's slot per token (`token_slot` [T]) or one device cell for
+/// the whole round (`uniform_slot`); a negative slot adds nothing.
+inline constexpr std::int32_t kMaxExpertLoraRank = 64;
+struct ExpertLora {
+    const ops::LoraBank* table        = nullptr;
+    const std::int32_t* token_slot    = nullptr;
+    const std::int32_t* uniform_slot  = nullptr;
+    std::int32_t max_rank             = 0;
+};
+/// out[:, i] += B_e (A_e x_i) for every sorted pair i of expert e = ids[order[i]], bank table[2 e + part]: x_i =
+/// x[:, token] when `gather` (w1's input z [K, T]) else x[:, i] (w2's input h [K, P]); `out` [N, P] in sorted pair order,
+/// FP32 (w2's y) or BF16 (w1's raw h, rounded once after the add).
+void experts_lora(const ExpertLora& lora, std::int32_t part, const ExpertPlan& plan, const std::int32_t* ids,
+                  std::int32_t k, const void* x, std::int32_t K, bool gather, void* out, bool fp32_out, std::int32_t N,
+                  cudaStream_t stream);
+
 /// out[:, t] = bf16(sum_slot weights[t, slot] * y[:, position[t * k + slot]]) (BF16 [N2, T]).
 void combine_experts(const float* y, std::int32_t N2, std::int32_t T, std::int32_t k, const float* weights,
                      const ExpertPlan& plan, void* out, cudaStream_t stream);

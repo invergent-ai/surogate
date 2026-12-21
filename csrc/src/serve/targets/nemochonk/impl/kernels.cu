@@ -695,8 +695,9 @@ __device__ __forceinline__ float e2m1(unsigned code) {
 constexpr int kExpertThreads = 256, kExpertRows = 64;
 
 /// One tile of <= kExpertTile pairs of one expert x kExpertRows rows. `gather`: the inputs are token columns of `x`
-/// (pair p reads token p / k); otherwise sorted-pair columns. `up`: write bf16(clamped_relu2) else FP32.
-template <bool Up>
+/// (pair p reads token p / k); otherwise sorted-pair columns. `up`: write bf16(clamped_relu2) else FP32; `Raw` (up
+/// only): write bf16 of the projection, no activation (an adapter round adds its delta before the activation).
+template <bool Up, bool Raw = false>
 __global__ void __launch_bounds__(kExpertThreads)
 experts_kernel(Nvfp4Bank bank, ExpertPlan plan, int k, const __nv_bfloat16* x, float clamp, void* out) {
     extern __shared__ __nv_bfloat16 xs[]; // [kExpertTile][K]
@@ -753,7 +754,9 @@ experts_kernel(Nvfp4Bank bank, ExpertPlan plan, int k, const __nv_bfloat16* x, f
             for (int s = 0; s < count; ++s) {
                 const float val = acc[s] * second;
                 const std::int64_t at = static_cast<std::int64_t>(start + s) * N + row;
-                if constexpr (Up) {
+                if constexpr (Up && Raw) {
+                    static_cast<__nv_bfloat16*>(out)[at] = __float2bfloat16(val);
+                } else if constexpr (Up) {
                     const float y = fmaxf(bfr(clamp * tanhf(bfr(val) / clamp)), 0.0F);
                     static_cast<__nv_bfloat16*>(out)[at] = __float2bfloat16(y * y);
                 } else {
@@ -773,7 +776,7 @@ experts_kernel(Nvfp4Bank bank, ExpertPlan plan, int k, const __nv_bfloat16* x, f
 // at (r % 32) * 16 + (r / 32 % 4) * 4). A CTA owns rows whose words are contiguous there and stages them with
 // coalesced loads: R = 128, one whole block per tile; R = 32, the rows {8m + i + 32s : i < 8, s < 4} of block b
 // (m = by % 4), one 128-byte span per tile. Local row w maps to s = w % 4, i = w / 4 (word order).
-template <int TPR, int QPT, bool Up, int R>
+template <int TPR, int QPT, bool Up, int R, bool Raw = false>
 __global__ void __launch_bounds__(kExpertThreads)
 experts_gemv_kernel(Nvfp4Bank bank, ExpertPlan plan, int k, const __nv_bfloat16* x, float clamp, void* out) {
     constexpr int K = TPR * QPT * 64, kTiles = K / 64, kRowsPerPass = kExpertThreads / TPR;
@@ -879,7 +882,9 @@ experts_gemv_kernel(Nvfp4Bank bank, ExpertPlan plan, int k, const __nv_bfloat16*
             for (int c = 0; c < count; ++c) {
                 const float val = acc[c] * second;
                 const std::int64_t at = static_cast<std::int64_t>(start + c) * N + row;
-                if constexpr (Up) {
+                if constexpr (Up && Raw) {
+                    static_cast<__nv_bfloat16*>(out)[at] = __float2bfloat16(val);
+                } else if constexpr (Up) {
                     const float y = fmaxf(bfr(clamp * tanhf(bfr(val) / clamp)), 0.0F);
                     static_cast<__nv_bfloat16*>(out)[at] = __float2bfloat16(y * y);
                 } else {
@@ -1163,7 +1168,7 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-template <bool Up>
+template <bool Up, bool Raw = false>
 __global__ void __launch_bounds__(256, 2) experts_mma_kernel(Nvfp4Bank bank, ExpertPlan plan, int k,
                                                           const __nv_bfloat16* x, float clamp, void* out) {
     __shared__ __align__(16) __nv_bfloat16 as[kExpertMmaTile][kMmaStride];
@@ -1301,7 +1306,10 @@ __global__ void __launch_bounds__(256, 2) experts_mma_kernel(Nvfp4Bank bank, Exp
                 if (m >= count) { continue; }
                 const std::int64_t at = static_cast<std::int64_t>(start + m) * N + row;
                 const float v0 = acc[mi][ni][2 * hh] * second, v1 = acc[mi][ni][2 * hh + 1] * second;
-                if constexpr (Up) {
+                if constexpr (Up && Raw) {
+                    reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(out) + at)[0] =
+                        __floats2bfloat162_rn(v0, v1);
+                } else if constexpr (Up) {
                     const float y0 = fmaxf(bfr(clamp * tanhf(bfr(v0) / clamp)), 0.0F);
                     const float y1 = fmaxf(bfr(clamp * tanhf(bfr(v1) / clamp)), 0.0F);
                     reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(out) + at)[0] =
@@ -1314,7 +1322,7 @@ __global__ void __launch_bounds__(256, 2) experts_mma_kernel(Nvfp4Bank bank, Exp
     }
 }
 
-template <bool Up>
+template <bool Up, bool Raw = false>
 void launch_experts(const Nvfp4Bank& bank, const ExpertPlan& plan, std::int32_t k, const void* x, float clamp,
                     void* out, cudaStream_t stream) {
     check(bank.columns % 64 == 0 && bank.rows > 0, "an expert bank's K must be a multiple of 64");
@@ -1325,7 +1333,7 @@ void launch_experts(const Nvfp4Bank& bank, const ExpertPlan& plan, std::int32_t 
         const std::int32_t tiles = std::min<std::int32_t>(
             plan.max_tiles, (plan.pairs + kExpertMmaTile - 1) / kExpertMmaTile + std::min(plan.experts, plan.pairs));
         const dim3 g = Up ? dim3(tiles, bank.rows / kMmaRows) : dim3(bank.rows / kMmaRows, tiles);
-        experts_mma_kernel<Up><<<g, 256, 0, stream>>>(bank, plan, k, static_cast<const __nv_bfloat16*>(x), clamp, out);
+        experts_mma_kernel<Up, Raw><<<g, 256, 0, stream>>>(bank, plan, k, static_cast<const __nv_bfloat16*>(x), clamp, out);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1336,7 +1344,7 @@ void launch_experts(const Nvfp4Bank& bank, const ExpertPlan& plan, std::int32_t 
     const std::size_t smem = static_cast<std::size_t>(tile_cap) * bank.columns * 2;
     // per device: a pipeline runs this on every stage's card
     CUDA_CHECK(::sinfer::ops::set_func_attribute_per_device(
-        experts_kernel<Up>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+        experts_kernel<Up, Raw>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     check(smem <= 96 * 1024, "an expert tile's inputs exceed 96 KiB of shared memory");
     // The two NemoChonk shapes run the coalesced GEMV: up [4096 x 768] (4 threads a row, 128 rows a CTA), down
     // [768 x 4096] (32 threads a row, 32 rows a CTA). Anything else takes the generic kernel.
@@ -1347,16 +1355,16 @@ void launch_experts(const Nvfp4Bank& bank, const ExpertPlan& plan, std::int32_t 
     };
     if (std::getenv("SUROGATE_SERVE_NEMO_NAIVE_EXPERTS") == nullptr) {
         if (bank.columns == 768 && bank.rows % 128 == 0) {
-            gemv(experts_gemv_kernel<4, 3, Up, 128>, 128);
+            gemv(experts_gemv_kernel<4, 3, Up, 128, Raw>, 128);
             return;
         }
         if (bank.columns == 4096 && bank.rows % 128 == 0) {
-            gemv(experts_gemv_kernel<32, 2, Up, 32>, 32); // a warp a row: fastest at T = 1, 4, 16 (kbench)
+            gemv(experts_gemv_kernel<32, 2, Up, 32, Raw>, 32); // a warp a row: fastest at T = 1, 4, 16 (kbench)
             return;
         }
     }
     const dim3 grid(plan.max_tiles, (bank.rows + kExpertRows - 1) / kExpertRows);
-    experts_kernel<Up><<<grid, kExpertThreads, smem, stream>>>(bank, plan, k, static_cast<const __nv_bfloat16*>(x),
+    experts_kernel<Up, Raw><<<grid, kExpertThreads, smem, stream>>>(bank, plan, k, static_cast<const __nv_bfloat16*>(x),
                                                                clamp, out);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1370,6 +1378,77 @@ void experts_up(const Nvfp4Bank& w1, const ExpertPlan& plan, const std::int32_t*
 void experts_down(const Nvfp4Bank& w2, const ExpertPlan& plan, const std::int32_t*, std::int32_t k, const void* h,
                   float* y, cudaStream_t stream) {
     launch_experts<false>(w2, plan, k, h, 0.0F, y, stream);
+}
+
+void experts_up_raw(const Nvfp4Bank& w1, const ExpertPlan& plan, const std::int32_t*, std::int32_t k, const void* z,
+                    void* h, cudaStream_t stream) {
+    launch_experts<true, true>(w1, plan, k, z, 0.0F, h, stream);
+}
+
+namespace {
+
+constexpr int kExpertLoraThreads = 256;
+
+/// One sorted pair a CTA: u = A x (a warp a rank row), then out[:, i] += B u. Pairs of one expert are adjacent in the
+/// sorted order, so its A and B stay in L2 across the expert's CTAs.
+template <bool Fp32Out>
+__global__ void __launch_bounds__(kExpertLoraThreads)
+experts_lora_kernel(ExpertLora lora, int part, ExpertPlan plan, const std::int32_t* ids, int k,
+                    const __nv_bfloat16* x, int K, bool gather, void* out, int N) {
+    __shared__ float u[kMaxExpertLoraRank];
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= plan.pairs) { return; }
+    const int p = plan.order[i];
+    const int e = ids[p];
+    const int t = p / k;
+    const int slot = lora.token_slot != nullptr ? lora.token_slot[t] : *lora.uniform_slot;
+    if (slot < 0 || e < 0 || e >= plan.experts) { return; }
+    const ops::LoraBank bank = lora.table[2 * e + part];
+    const int R = bank.rank;
+    if (bank.a == nullptr || bank.b == nullptr || R <= 0) { return; }
+    const auto* A = static_cast<const __nv_bfloat16*>(bank.a) + static_cast<std::int64_t>(slot) * bank.a_stride;
+    const auto* B = static_cast<const __nv_bfloat16*>(bank.b) + static_cast<std::int64_t>(slot) * bank.b_stride;
+    const __nv_bfloat16* xc = x + static_cast<std::int64_t>(gather ? t : i) * K;
+    const int warp = static_cast<int>(threadIdx.x) / 32, lane = static_cast<int>(threadIdx.x) % 32;
+    for (int r = warp; r < R; r += kExpertLoraThreads / 32) {
+        float acc = 0.0F;
+        for (int c = lane; c < K; c += 32) { acc += bf(A[static_cast<std::int64_t>(r) * K + c]) * bf(xc[c]); }
+        for (int o = 16; o > 0; o >>= 1) { acc += __shfl_xor_sync(0xffffffffU, acc, o); }
+        if (lane == 0) { u[r] = acc; }
+    }
+    __syncthreads();
+    for (int n = static_cast<int>(threadIdx.x); n < N; n += kExpertLoraThreads) {
+        float d = 0.0F;
+        for (int r = 0; r < R; ++r) { d += bf(B[static_cast<std::int64_t>(n) * R + r]) * u[r]; }
+        const std::int64_t at = static_cast<std::int64_t>(i) * N + n;
+        if constexpr (Fp32Out) {
+            static_cast<float*>(out)[at] += d;
+        } else {
+            auto* o = static_cast<__nv_bfloat16*>(out);
+            o[at] = __float2bfloat16(bf(o[at]) + d);
+        }
+    }
+}
+
+} // namespace
+
+void experts_lora(const ExpertLora& lora, std::int32_t part, const ExpertPlan& plan, const std::int32_t* ids,
+                  std::int32_t k, const void* x, std::int32_t K, bool gather, void* out, bool fp32_out, std::int32_t N,
+                  cudaStream_t stream) {
+    check(lora.table != nullptr && (lora.token_slot != nullptr || lora.uniform_slot != nullptr),
+          "expert LoRA: a bank table and the round's slots");
+    check(lora.max_rank > 0 && lora.max_rank <= kMaxExpertLoraRank, "expert LoRA: rank 1..64");
+    check(part == 0 || part == 1, "expert LoRA: part 0 (w1) or 1 (w2)");
+    if (plan.pairs <= 0) { return; }
+    const auto* xb = static_cast<const __nv_bfloat16*>(x);
+    if (fp32_out) {
+        experts_lora_kernel<true><<<plan.pairs, kExpertLoraThreads, 0, stream>>>(lora, part, plan, ids, k, xb, K, gather,
+                                                                                 out, N);
+    } else {
+        experts_lora_kernel<false><<<plan.pairs, kExpertLoraThreads, 0, stream>>>(lora, part, plan, ids, k, xb, K,
+                                                                                  gather, out, N);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void combine_experts(const float* y, std::int32_t N2, std::int32_t T, std::int32_t k, const float* weights,

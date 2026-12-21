@@ -447,6 +447,24 @@ blocks on one card, token for token. Images are served on one card only: `--visi
 with `--devices`. Host-memory offload (`--host-moe-layers`, `--gpu-layers` and the `--offload-*`
 flags) is refused for this model.
 
+**Adapters.** `--enable-lora` serves LoRA adapters trained with Surogate on this model (see
+[Fine-tuning NemoChonk-Nano](../guides/nemochonk.md)), on one card or over `--devices`, where each stage
+binds the adapters of its own blocks. The adapter names the release's modules: in the GDP blocks
+`attention.wqkv` (the q, k and v rows), `attention.wo_gate`, `attention.w_decay`, `attention.w_beta` and
+`attention.wo`; in the MQA blocks `attention.wq`, `wk`, `wv` and `wo`; the dense FFNs `ffn.ffn.w1` and
+`w2`; and in the MoE blocks the shared expert (`shared_experts.w1`, `w2`), the latent projections
+(`routed_expert_down_proj`, `routed_expert_up_proj`) and every routed expert (`experts.<e>.w1`, `w2`).
+A routed expert's up-projection delta is added before its clamped ReLU², as in training. The
+router, the DSA indexer, the norms, the embedding, the LM head and the MTP head take no adapter.
+The experts may have their own, smaller rank (`rank_pattern` in `adapter_config.json`, served
+with `--max-expert-lora-rank`); expert ranks above 64 are refused.
+
+```bash
+surogate serve ~/models/nemochonk-nano.sinfer --served-model-name nemochonk-nano --port 8080 \
+  --devices 0,1,2,3 --max-model-len 131072 --enable-lora --max-lora-rank 16 \
+  --lora-modules my-adapter=/path/to/adapter
+```
+
 ## Muse-Glimmer 1.5 in NVFP4
 
 [Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) is the
