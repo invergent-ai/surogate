@@ -116,6 +116,13 @@ void CompiledExecutor::dispatch_rmsnorm_backward(const CompiledOp& op) {
                                  ")");
     }
 
+    // A frozen norm weight (LoRA training, NemoChonk's final norm) has no weight-gradient output: skip the dweight
+    // reduction and hand the kernel a typed null view (an untyped default tensor fails its dtype dispatch).
+    const bool has_dweight = d_weight_buf.Data != nullptr;
+    if (!has_dweight) {
+        d_weight_buf = Tensor::from_pointer(nullptr, mRunState.DeviceId, x.DType, std::vector<long>{C});
+    }
+
     Tensor zero_dresidual = mRunState.temp_alloc(d_out.DType, {total_rows, C}, "rmsnorm_bwd_zero_dres");
     mTemps.push_back(zero_dresidual);
     cudaMemsetAsync(zero_dresidual.Data, 0, zero_dresidual.bytes(), mRunState.MainStream);
@@ -134,7 +141,8 @@ void CompiledExecutor::dispatch_rmsnorm_backward(const CompiledOp& op) {
                      1,
                      C,
                      mRunState.DeviceProp,
-                     mRunState.MainStream);
+                     mRunState.MainStream,
+                     /*skip_weight_grad=*/!has_dweight);
     jev_diagnostic::rms_after(diagnostic,d_x,mRunState.DeviceId,mRunState.MainStream);
     store_tensor(op.outputs[0], d_x);
 }
