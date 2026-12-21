@@ -25,6 +25,21 @@ namespace modules {
 
 struct ModelConfig;  // Forward declaration for per-layer block type awareness
 
+/// A layer's adapter module paths when a model exports its adapters under its release's own module names (NemoChonk:
+/// `layers.<m>.attention.wqkv`, ...), so a serving engine maps them 1:1. An empty path keeps that adapter's PEFT name
+/// (`<tensor_prefix>.<L>.self_attn.q_proj`, ...). Tensor names are `<path>.lora_A.weight` / `<path>.lora_B.weight`.
+struct LoRAModuleNames {
+    std::array<std::string, 4> attention;  ///< q, k, v, o
+    std::array<std::string, 5> linear;     ///< kLinearAttentionLoRANames order: in_proj_qkv, z, a, b, out_proj
+    std::string mlp_up;
+    std::string mlp_down;
+    std::string shared_up;
+    std::string shared_down;
+    std::string experts;      ///< routed experts' prefix; expert e's adapters are <experts>.<e>.<expert_up|expert_down>
+    std::string expert_up;    ///< leaf name of the grouped up adapter (empty: PEFT `up_proj` under the PEFT prefix)
+    std::string expert_down;  ///< leaf name of the grouped down adapter (empty: PEFT `down_proj` under the PEFT prefix)
+};
+
 /**
  * @brief Modular LoRA weights manager
  *
@@ -89,12 +104,36 @@ public:
         /// layers of the stages its GPU runs. Empty = every layer (replicated).
         std::vector<std::uint8_t> layer_local;
 
+        /// Per-layer width the routed experts read (up / gate_up input, expert_in_width) and write (down output,
+        /// expert_out_width), from the layer's expert weights [E, out, in]. The hidden size except in a latent MoE
+        /// (NemoChonk: 768 against a hidden of 3072). Empty or 0 = hidden_size.
+        std::vector<int> expert_in_width;
+        std::vector<int> expert_out_width;
+
+        /// Per-layer export module paths replacing the PEFT layout (a model that names its adapters after its
+        /// release, NemoChonk). Empty = the PEFT layout for every layer.
+        std::vector<LoRAModuleNames> module_names;
+
         [[nodiscard]] int effective_moe_intermediate() const {
             return moe_intermediate_size > 0 ? moe_intermediate_size : intermediate_size;
         }
 
         [[nodiscard]] int effective_grouped_experts() const {
             return num_grouped_experts > 0 ? num_grouped_experts : num_experts;
+        }
+
+        [[nodiscard]] int expert_in(int layer) const {
+            return (layer >= 0 && static_cast<std::size_t>(layer) < expert_in_width.size() &&
+                    expert_in_width[static_cast<std::size_t>(layer)] > 0)
+                       ? expert_in_width[static_cast<std::size_t>(layer)]
+                       : hidden_size;
+        }
+
+        [[nodiscard]] int expert_out(int layer) const {
+            return (layer >= 0 && static_cast<std::size_t>(layer) < expert_out_width.size() &&
+                    expert_out_width[static_cast<std::size_t>(layer)] > 0)
+                       ? expert_out_width[static_cast<std::size_t>(layer)]
+                       : hidden_size;
         }
     };
 
@@ -243,6 +282,12 @@ public:
     /// get_lora_weights / get_lora_gradients -- takes them from here so it agrees with the export.
     [[nodiscard]] std::string layer_prefix(int layer) const;
     [[nodiscard]] std::array<std::string, 4> attention_names(int layer) const;
+    /// The model's own module paths for layer `layer` (Config::module_names), or nullptr: the PEFT layout.
+    [[nodiscard]] const LoRAModuleNames* module_names(int layer) const {
+        return (layer >= 0 && static_cast<std::size_t>(layer) < mConfig.module_names.size())
+                   ? &mConfig.module_names[static_cast<std::size_t>(layer)]
+                   : nullptr;
+    }
 
 private:
     Config mConfig;

@@ -165,6 +165,9 @@ namespace {
         out = layer_m_up;
     } else if (token == "E") {
         out = plan.NumExperts;
+    } else if (token == "Latent") {
+        // A latent MoE's expert width (NemoChonk's expert slots [E, M, Latent]); no other schema uses this token.
+        out = plan.MoeIOWidth;
     } else if (token == "TopK") {
         out = plan.TopK;
     } else if (token == "Hq") {
@@ -535,6 +538,12 @@ BufferPlan BufferPlan::build(const PretrainedConfig& cfg,
     p.MambaProjSize = p.MambaIntermediate + p.MambaConvDim + p.MambaHeads;
     p.MoeM = (runtime_config.moe_intermediate_size > 0) ? runtime_config.moe_intermediate_size : cfg.IntermediateSize;
     p.MoeMUp = static_cast<long>(resolve_mlp_up_factor(cfg)) * p.MoeM;
+    // A latent MoE's experts read / write their latent width (runtime_config.moe_expert_width, from the expert weight
+    // shapes or the config's moe_latent_size); every other model's experts the hidden size.
+    p.MoeIOWidth = (runtime_config.moe_expert_width > 0) ? runtime_config.moe_expert_width : p.C;
+    p.MoeInGraph =
+        !(runtime_config.moe_plan_from_graph && runtime_config.graph_moe_known && !runtime_config.graph_has_moe);
+    p.MoePlanFromGraph = runtime_config.moe_plan_from_graph;
     p.use_qk_norm = runtime_config.use_qk_norm;
 
     p.act_dtype = act_dtype;
@@ -1129,9 +1138,15 @@ qwen3_5_lora_floor(const BufferPlan& plan, const PretrainedConfig& cfg, const Ru
     // stack for large-expert models (Laguna-S: 4.8 GB at E=256, ep=8).
     constexpr long kBytesBF16 = 2;
     const long local_experts = std::max(1L, plan.NumExperts / static_cast<long>(std::max(plan.EPSize, 1)));
-    const long expert_gate_up = local_experts * plan.MoeMUp * plan.C * kBytesBF16;
-    const long expert_down = local_experts * plan.MoeM * plan.C * kBytesBF16;
-    const long permuted_tokens = 2L * plan.B * plan.T * plan.TopK * plan.C * kBytesBF16;
+    // The experts' in / out width: C, or a latent MoE's latent width (MoeIOWidth).
+    const long io_width = plan.MoeIOWidth > 0 ? plan.MoeIOWidth : plan.C;
+    // NemoChonk LoRA (MoePlanFromGraph + lora_only): the frozen NVFP4 experts dequantise into the weight manager's
+    // buffers, not the stack, and have no weight gradient; 512 experts x 4096 x 768 would reserve 6.4 GB of stack for
+    // nothing. Every other model keeps the estimate as it was.
+    const bool experts_off_stack = plan.MoePlanFromGraph && plan.lora_only;
+    const long expert_gate_up = experts_off_stack ? 0L : local_experts * plan.MoeMUp * io_width * kBytesBF16;
+    const long expert_down = experts_off_stack ? 0L : local_experts * plan.MoeM * io_width * kBytesBF16;
+    const long permuted_tokens = 2L * plan.B * plan.T * plan.TopK * io_width * kBytesBF16;
     const long expert_rows = tiled ? std::min(plan.B * plan.T * plan.TopK, plan.C) : plan.B * plan.T * plan.TopK;
     const long moe_bwd_act = (tiled ? 8L : 2L) * expert_rows * plan.MoeMUp * kBytesBF16;
     return expert_gate_up + expert_down + permuted_tokens + moe_bwd_act;

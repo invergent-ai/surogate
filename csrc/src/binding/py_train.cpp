@@ -4307,6 +4307,11 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                 const auto& names_from = dsl_model->lora_weights();
                 const std::string prefix = is_nemotron ? fmt::format("base_model.model.backbone.layers.{}", l)
                                                        : names_from.layer_prefix(l);
+                // A model's own module paths (NemoChonk's release names) where the export uses them.
+                const modules::LoRAModuleNames* own = is_nemotron ? nullptr : names_from.module_names(l);
+                auto own_or = [](const std::string* own_path, std::string peft_path) {
+                    return (own_path && !own_path->empty()) ? *own_path : peft_path;
+                };
 
                 // Attention LoRA (same for dense and MoE)
                 if (is_nemotron) {
@@ -4317,17 +4322,26 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                     add_layer(mixer_prefix + ".o_proj", block.attention.o);
                 } else {
                     const auto attention = names_from.attention_names(l);
-                    add_layer(prefix + ".self_attn." + attention[0], block.attention.q);
-                    add_layer(prefix + ".self_attn." + attention[1], block.attention.k);
-                    add_layer(prefix + ".self_attn." + attention[2], block.attention.v);
-                    add_layer(prefix + ".self_attn." + attention[3], block.attention.o);
+                    add_layer(own_or(own ? &own->attention[0] : nullptr, prefix + ".self_attn." + attention[0]),
+                              block.attention.q);
+                    add_layer(own_or(own ? &own->attention[1] : nullptr, prefix + ".self_attn." + attention[1]),
+                              block.attention.k);
+                    add_layer(own_or(own ? &own->attention[2] : nullptr, prefix + ".self_attn." + attention[2]),
+                              block.attention.v);
+                    add_layer(own_or(own ? &own->attention[3] : nullptr, prefix + ".self_attn." + attention[3]),
+                              block.attention.o);
                 }
                 // Linear-attention (GatedDeltaNet) mixer LoRA.
-                add_layer(prefix + ".linear_attn.in_proj_qkv", block.linear_attn.in_proj_qkv);
-                add_layer(prefix + ".linear_attn.in_proj_z", block.linear_attn.in_proj_z);
-                add_layer(prefix + ".linear_attn.in_proj_a", block.linear_attn.in_proj_a);
-                add_layer(prefix + ".linear_attn.in_proj_b", block.linear_attn.in_proj_b);
-                add_layer(prefix + ".linear_attn.out_proj", block.linear_attn.out_proj);
+                add_layer(own_or(own ? &own->linear[0] : nullptr, prefix + ".linear_attn.in_proj_qkv"),
+                          block.linear_attn.in_proj_qkv);
+                add_layer(own_or(own ? &own->linear[1] : nullptr, prefix + ".linear_attn.in_proj_z"),
+                          block.linear_attn.in_proj_z);
+                add_layer(own_or(own ? &own->linear[2] : nullptr, prefix + ".linear_attn.in_proj_a"),
+                          block.linear_attn.in_proj_a);
+                add_layer(own_or(own ? &own->linear[3] : nullptr, prefix + ".linear_attn.in_proj_b"),
+                          block.linear_attn.in_proj_b);
+                add_layer(own_or(own ? &own->linear[4] : nullptr, prefix + ".linear_attn.out_proj"),
+                          block.linear_attn.out_proj);
 
                 // Dense MLP LoRA (present in dense and hybrid non-MoE blocks).
                 if (is_nemotron) {
@@ -4338,8 +4352,8 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                 } else {
                     add_layer(prefix + ".mlp.gate_proj", block.mlp.gate);
                     add_layer(prefix + ".mlp.gate_up_proj", block.mlp.gate_up);
-                    add_layer(prefix + ".mlp.up_proj", block.mlp.up);
-                    add_layer(prefix + ".mlp.down_proj", block.mlp.down);
+                    add_layer(own_or(own ? &own->mlp_up : nullptr, prefix + ".mlp.up_proj"), block.mlp.up);
+                    add_layer(own_or(own ? &own->mlp_down : nullptr, prefix + ".mlp.down_proj"), block.mlp.down);
                 }
 
                 // MoE LoRA (if this layer is an MoE block).
@@ -4350,10 +4364,18 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                     } else {
                         expert_prefix = fmt::format("{}.mlp.experts", prefix);
                     }
+                    // Own names: the grouped [E, ...] tensors under <experts>.<leaf> (the export's
+                    // <experts>.<e>.<leaf> without the expert index).
+                    const bool own_experts = own && !own->experts.empty();
                     add_grouped_layer(expert_prefix + ".gate_proj", block.moe.grouped.gate);
                     add_grouped_layer(expert_prefix + ".gate_up_proj", block.moe.grouped.gate_up);
-                    add_grouped_layer(expert_prefix + ".up_proj", block.moe.grouped.up);
-                    add_grouped_layer(expert_prefix + ".down_proj", block.moe.grouped.down);
+                    add_grouped_layer(own_experts && !own->expert_up.empty() ? own->experts + "." + own->expert_up
+                                                                             : expert_prefix + ".up_proj",
+                                      block.moe.grouped.up);
+                    add_grouped_layer(own_experts && !own->expert_down.empty()
+                                          ? own->experts + "." + own->expert_down
+                                          : expert_prefix + ".down_proj",
+                                      block.moe.grouped.down);
                 } else {
                     for (int e = 0; e < (int)block.moe.experts.size(); ++e) {
                         auto& expert = block.moe.experts[e];
@@ -4373,8 +4395,10 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                 if (!is_nemotron) {
                     if (block.moe.shared.has_value()) {
                         add_layer(prefix + ".mlp.shared_experts.gate_proj", block.moe.shared->gate);
-                        add_layer(prefix + ".mlp.shared_experts.up_proj", block.moe.shared->up);
-                        add_layer(prefix + ".mlp.shared_experts.down_proj", block.moe.shared->down);
+                        add_layer(own_or(own ? &own->shared_up : nullptr, prefix + ".mlp.shared_experts.up_proj"),
+                                  block.moe.shared->up);
+                        add_layer(own_or(own ? &own->shared_down : nullptr, prefix + ".mlp.shared_experts.down_proj"),
+                                  block.moe.shared->down);
                     }
                     add_layer(prefix + ".mlp.gate", block.router);
                 }
@@ -4432,6 +4456,11 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                 const auto& names_from = dsl_model->lora_weights();
                 const std::string prefix = is_nemotron ? fmt::format("base_model.model.backbone.layers.{}", l)
                                                        : names_from.layer_prefix(l);
+                // A model's own module paths (NemoChonk's release names) where the export uses them.
+                const modules::LoRAModuleNames* own = is_nemotron ? nullptr : names_from.module_names(l);
+                auto own_or = [](const std::string* own_path, std::string peft_path) {
+                    return (own_path && !own_path->empty()) ? *own_path : peft_path;
+                };
 
                 // Attention LoRA
                 if (is_nemotron) {
@@ -4442,17 +4471,26 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                     add_layer(mixer_prefix + ".o_proj", block.attention.o);
                 } else {
                     const auto attention = names_from.attention_names(l);
-                    add_layer(prefix + ".self_attn." + attention[0], block.attention.q);
-                    add_layer(prefix + ".self_attn." + attention[1], block.attention.k);
-                    add_layer(prefix + ".self_attn." + attention[2], block.attention.v);
-                    add_layer(prefix + ".self_attn." + attention[3], block.attention.o);
+                    add_layer(own_or(own ? &own->attention[0] : nullptr, prefix + ".self_attn." + attention[0]),
+                              block.attention.q);
+                    add_layer(own_or(own ? &own->attention[1] : nullptr, prefix + ".self_attn." + attention[1]),
+                              block.attention.k);
+                    add_layer(own_or(own ? &own->attention[2] : nullptr, prefix + ".self_attn." + attention[2]),
+                              block.attention.v);
+                    add_layer(own_or(own ? &own->attention[3] : nullptr, prefix + ".self_attn." + attention[3]),
+                              block.attention.o);
                 }
                 // Linear-attention (GatedDeltaNet) mixer LoRA.
-                add_layer(prefix + ".linear_attn.in_proj_qkv", block.linear_attn.in_proj_qkv);
-                add_layer(prefix + ".linear_attn.in_proj_z", block.linear_attn.in_proj_z);
-                add_layer(prefix + ".linear_attn.in_proj_a", block.linear_attn.in_proj_a);
-                add_layer(prefix + ".linear_attn.in_proj_b", block.linear_attn.in_proj_b);
-                add_layer(prefix + ".linear_attn.out_proj", block.linear_attn.out_proj);
+                add_layer(own_or(own ? &own->linear[0] : nullptr, prefix + ".linear_attn.in_proj_qkv"),
+                          block.linear_attn.in_proj_qkv);
+                add_layer(own_or(own ? &own->linear[1] : nullptr, prefix + ".linear_attn.in_proj_z"),
+                          block.linear_attn.in_proj_z);
+                add_layer(own_or(own ? &own->linear[2] : nullptr, prefix + ".linear_attn.in_proj_a"),
+                          block.linear_attn.in_proj_a);
+                add_layer(own_or(own ? &own->linear[3] : nullptr, prefix + ".linear_attn.in_proj_b"),
+                          block.linear_attn.in_proj_b);
+                add_layer(own_or(own ? &own->linear[4] : nullptr, prefix + ".linear_attn.out_proj"),
+                          block.linear_attn.out_proj);
 
                 // Dense MLP LoRA (present in dense and hybrid non-MoE blocks).
                 if (is_nemotron) {
@@ -4463,8 +4501,8 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                 } else {
                     add_layer(prefix + ".mlp.gate_proj", block.mlp.gate);
                     add_layer(prefix + ".mlp.gate_up_proj", block.mlp.gate_up);
-                    add_layer(prefix + ".mlp.up_proj", block.mlp.up);
-                    add_layer(prefix + ".mlp.down_proj", block.mlp.down);
+                    add_layer(own_or(own ? &own->mlp_up : nullptr, prefix + ".mlp.up_proj"), block.mlp.up);
+                    add_layer(own_or(own ? &own->mlp_down : nullptr, prefix + ".mlp.down_proj"), block.mlp.down);
                 }
 
                 // MoE LoRA (if this layer is an MoE block).
@@ -4475,10 +4513,18 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                     } else {
                         expert_prefix = fmt::format("{}.mlp.experts", prefix);
                     }
+                    // Own names: the grouped [E, ...] tensors under <experts>.<leaf> (the export's
+                    // <experts>.<e>.<leaf> without the expert index).
+                    const bool own_experts = own && !own->experts.empty();
                     add_grouped_layer(expert_prefix + ".gate_proj", block.moe.grouped.gate);
                     add_grouped_layer(expert_prefix + ".gate_up_proj", block.moe.grouped.gate_up);
-                    add_grouped_layer(expert_prefix + ".up_proj", block.moe.grouped.up);
-                    add_grouped_layer(expert_prefix + ".down_proj", block.moe.grouped.down);
+                    add_grouped_layer(own_experts && !own->expert_up.empty() ? own->experts + "." + own->expert_up
+                                                                             : expert_prefix + ".up_proj",
+                                      block.moe.grouped.up);
+                    add_grouped_layer(own_experts && !own->expert_down.empty()
+                                          ? own->experts + "." + own->expert_down
+                                          : expert_prefix + ".down_proj",
+                                      block.moe.grouped.down);
                 } else {
                     for (int e = 0; e < (int)block.moe.experts.size(); ++e) {
                         auto& expert = block.moe.experts[e];
@@ -4498,8 +4544,10 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                 if (!is_nemotron) {
                     if (block.moe.shared.has_value()) {
                         add_layer(prefix + ".mlp.shared_experts.gate_proj", block.moe.shared->gate);
-                        add_layer(prefix + ".mlp.shared_experts.up_proj", block.moe.shared->up);
-                        add_layer(prefix + ".mlp.shared_experts.down_proj", block.moe.shared->down);
+                        add_layer(own_or(own ? &own->shared_up : nullptr, prefix + ".mlp.shared_experts.up_proj"),
+                                  block.moe.shared->up);
+                        add_layer(own_or(own ? &own->shared_down : nullptr, prefix + ".mlp.shared_experts.down_proj"),
+                                  block.moe.shared->down);
                     }
                     add_layer(prefix + ".mlp.gate", block.router);
                 }

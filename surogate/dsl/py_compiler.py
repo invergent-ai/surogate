@@ -793,6 +793,7 @@ def _expand_hybrid_hf_mappings(
     block_types: list,
     block_mappings: dict,
     type_overrides: dict | None = None,
+    layer_placeholders: dict[str, list[int]] | None = None,
 ) -> None:
     """Expand template-based HF mappings for hybrid models with physical layer indices.
 
@@ -803,27 +804,70 @@ def _expand_hybrid_hf_mappings(
     ``type_overrides`` maps a block type to a dict of per-param mappings that
     take precedence over ``block_mappings`` for layers of that type (e.g. Gemma4
     full-attention layers with ``attention_k_eq_v`` fuse q+k only, no v_proj).
+
+    ``layer_placeholders`` (a model's ``_hf_layer_placeholders_``) names further
+    per-block placeholders and their value for each physical layer, e.g.
+    ``{"mixer_layer": [...], "ffn_layer": [...]}`` when a checkpoint stores a
+    block's tensors under sublayer indices other than the block's own (NemoChonk).
+    ``{name}`` in a template becomes ``values[N]`` for ``blocks[N]``; a negative
+    value means the block has no such sublayer and may not be referenced. The
+    unexpanded templates that use such placeholders are dropped from the table.
     """
+    extra = {}
+    for name, values in (layer_placeholders or {}).items():
+        values = list(values)
+        if len(values) != len(block_types):
+            raise DSLError(
+                ErrorCode.E012,
+                f"HF layer placeholder '{{{name}}}' has {len(values)} values for {len(block_types)} layers",
+            )
+        extra["{" + name + "}"] = values
+
+    def _substitute(text: str, phys: int) -> str:
+        text = text.replace("{layer}", str(phys))
+        for token, values in extra.items():
+            if token in text:
+                value = values[phys]
+                if value is None or int(value) < 0:
+                    raise DSLError(
+                        ErrorCode.E012,
+                        f"HF mapping '{text}' uses {token}, which layer {phys} does not have",
+                    )
+                text = text.replace(token, str(int(value)))
+        return text
 
     def _replace_layer(spec, phys: int):
-        """Replace {layer} in a serialized HF mapping spec."""
-        s = str(phys)
+        """Replace {layer} (and the model's extra per-layer placeholders) in a serialized HF mapping spec."""
         if isinstance(spec, str):
-            return spec.replace("{layer}", s)
+            return _substitute(spec, phys)
         if isinstance(spec, dict):
             out = {}
             for k, v in spec.items():
                 if isinstance(v, str):
-                    out[k] = v.replace("{layer}", s)
+                    out[k] = _substitute(v, phys)
                 elif isinstance(v, list):
-                    out[k] = [x.replace("{layer}", s) if isinstance(x, str) else x for x in v]
+                    out[k] = [_substitute(x, phys) if isinstance(x, str) else x for x in v]
                 else:
                     out[k] = v
             return out
         return spec
 
+    def _uses_extra(spec) -> bool:
+        if isinstance(spec, str):
+            return any(token in spec for token in extra)
+        if isinstance(spec, dict):
+            return any(_uses_extra(v) for v in spec.values())
+        if isinstance(spec, list):
+            return any(_uses_extra(v) for v in spec)
+        return False
+
     if not ir.forward_graph:
         return
+
+    if extra:
+        # The per-field templates were copied into the table as-is; with these placeholders they name no tensor.
+        for key in [k for k, v in ir.hf_weight_mapping.items() if "[" not in k and _uses_extra(v)]:
+            del ir.hf_weight_mapping[key]
 
     for param_name in ir.forward_graph.params:
         dot = param_name.find(".")
@@ -1815,6 +1859,7 @@ def compile_model_spec(
                 instance.block_types,
                 spec.python_class._hf_block_mappings_,
                 type_overrides=getattr(instance, "_hf_block_type_mappings_", None),
+                layer_placeholders=getattr(instance, "_hf_layer_placeholders_", None),
             )
 
     # Save/recompute

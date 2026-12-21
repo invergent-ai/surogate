@@ -247,21 +247,25 @@ void ModularLoRAGradsManager::allocate_gradients() {
                 shard.moe.use_grouped = true;
 
                 std::string exp_prefix = prefix + "_moe_grouped";
+                // The experts' input / output widths (the hidden size, or a latent MoE's latent width), as the
+                // weights manager sizes the adapters.
+                const int C_in = mConfig.expert_in(l);
+                const int C_out = mConfig.expert_out(l);
                 if (mConfig.lora_config.applies_to_gate()) {
-                    full.moe.grouped.gate = alloc_grouped_full(C, D_moe, exp_prefix + "_gate");
-                    shard.moe.grouped.gate = alloc_grouped_shard(C, D_moe, exp_prefix + "_gate_shard");
+                    full.moe.grouped.gate = alloc_grouped_full(C_in, D_moe, exp_prefix + "_gate");
+                    shard.moe.grouped.gate = alloc_grouped_shard(C_in, D_moe, exp_prefix + "_gate_shard");
                 }
                 if (mConfig.lora_config.applies_to_gate_up()) {
-                    full.moe.grouped.gate_up = alloc_grouped_full(C, 2 * D_moe, exp_prefix + "_gate_up");
-                    shard.moe.grouped.gate_up = alloc_grouped_shard(C, 2 * D_moe, exp_prefix + "_gate_up_shard");
+                    full.moe.grouped.gate_up = alloc_grouped_full(C_in, 2 * D_moe, exp_prefix + "_gate_up");
+                    shard.moe.grouped.gate_up = alloc_grouped_shard(C_in, 2 * D_moe, exp_prefix + "_gate_up_shard");
                 }
                 if (mConfig.lora_config.applies_to_up()) {
-                    full.moe.grouped.up = alloc_grouped_full(C, D_moe, exp_prefix + "_up");
-                    shard.moe.grouped.up = alloc_grouped_shard(C, D_moe, exp_prefix + "_up_shard");
+                    full.moe.grouped.up = alloc_grouped_full(C_in, D_moe, exp_prefix + "_up");
+                    shard.moe.grouped.up = alloc_grouped_shard(C_in, D_moe, exp_prefix + "_up_shard");
                 }
                 if (mConfig.lora_config.applies_to_down()) {
-                    full.moe.grouped.down = alloc_grouped_full(D_moe, C, exp_prefix + "_down");
-                    shard.moe.grouped.down = alloc_grouped_shard(D_moe, C, exp_prefix + "_down_shard");
+                    full.moe.grouped.down = alloc_grouped_full(D_moe, C_out, exp_prefix + "_down");
+                    shard.moe.grouped.down = alloc_grouped_shard(D_moe, C_out, exp_prefix + "_down_shard");
                 }
             }
 

@@ -711,6 +711,13 @@ public:
     void dispatch_kv_fp4_round_trip(const CompiledOp& op);
     void dispatch_qwen4_ple(const CompiledOp& op);
     void dispatch_qwen4_ple_backward(const CompiledOp& op);
+    /// NemoChonk-Nano wide residual and clamped ReLU² (ops/nemochonk_ops.cpp).
+    void dispatch_nemochonk_wide_read(const CompiledOp& op);
+    void dispatch_nemochonk_wide_read_backward(const CompiledOp& op);
+    void dispatch_nemochonk_wide_write(const CompiledOp& op);
+    void dispatch_nemochonk_wide_write_backward(const CompiledOp& op);
+    void dispatch_nemochonk_clamped_relu2(const CompiledOp& op);
+    void dispatch_nemochonk_clamped_relu2_backward(const CompiledOp& op);
     /// Qwen4 QSA (ops/qwen4_qsa.cpp): the indexer's block selection, and flash_attention's sparse route for windows
     /// whose prefix exceeds the dense budget (flash_attention carries the selection as input 1 and the marker attr
     /// int_params = [top_k, block]).

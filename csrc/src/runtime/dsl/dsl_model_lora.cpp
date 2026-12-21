@@ -70,6 +70,25 @@ void DslModel::export_adapter(const std::string& directory,
             adapter_config["rank_pattern"] = {
                 {R"(experts\.\d+\.(gate_proj|up_proj|down_proj|gate_up_proj))", mLoRAConfig->routed_expert_rank()}};
         }
+        if (!mNemoChonkBlocks.empty()) {
+            // NemoChonk: tensors carry the release's module names (no base_model prefix). target_modules lists their
+            // leaf names (PEFT matches a module whose name ends in one); the routed experts' rank pattern names
+            // experts.<e>.w1 / w2 (not the shared expert's shared_experts.w1 / w2); nemochonk_blocks gives each block's
+            // [mixer sublayer, FFN sublayer] (-1: no FFN), the layout the names were built from.
+            std::set<std::string> targets;
+            mLoRAWeights->iterate_tensors([&](const std::string& name, const TensorShard&) {
+                const auto end = name.find(".lora_");
+                if (end == std::string::npos) return;
+                const std::string module = name.substr(0, end);
+                const auto dot = module.rfind('.');
+                targets.insert(dot == std::string::npos ? module : module.substr(dot + 1));
+            });
+            adapter_config["target_modules"] = targets;
+            if (mLoRAConfig->routed_expert_rank() != mLoRAConfig->rank && mModelConfig.NumExperts > 0) {
+                adapter_config["rank_pattern"] = {{R"(experts\.\d+\.(w1|w2))", mLoRAConfig->routed_expert_rank()}};
+            }
+            adapter_config["nemochonk_blocks"] = mNemoChonkBlocks;
+        }
         if (mModelConfig.ModelTypeName == "glm5_next") {
             std::set<std::string> targets;
             mLoRAWeights->iterate_tensors([&](const std::string& name, const TensorShard&) {

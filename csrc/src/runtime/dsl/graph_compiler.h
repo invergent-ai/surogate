@@ -208,6 +208,13 @@ enum class CompiledOpType : std::uint8_t {
     Qwen4Ple,
     Qwen4PleBackward,
     QsaSelect,
+    // NemoChonk-Nano wide residual and clamped ReLU² (ops/nemochonk_ops.cpp)
+    NemochonkWideRead,
+    NemochonkWideReadBackward,
+    NemochonkWideWrite,
+    NemochonkWideWriteBackward,
+    NemochonkClampedRelu2,
+    NemochonkClampedRelu2Backward,
     // Sentinel
     Unknown
 };
@@ -242,6 +249,11 @@ struct CompiledAttrs {
     float kda_lower_bound = -5.f;
     float clamp_min = -std::numeric_limits<float>::infinity();
     float clamp_max = std::numeric_limits<float>::infinity();
+
+    // NemoChonk-Nano wide residual (attrs "streams", "max_forget") and clamped ReLU² (attr "clamp")
+    int nemochonk_streams = 3;
+    float nemochonk_max_forget = 0.1f;
+    float nemochonk_clamp = 16.0f;
 
     // Common attributes
     float eps = 1e-6f;

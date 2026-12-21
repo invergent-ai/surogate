@@ -33,9 +33,23 @@ struct LayerRoPEConfig {
 
 struct DslRuntimeConfig {
     bool residual_fp32 = false;
+    /// The LM head writes FP32 logits and the loss reads them (config `unemb_logits_in_fp32`, NemoChonk). Off: the
+    /// logits buffer has the activation dtype, as for every other model.
+    bool logits_fp32 = false;
     int num_experts = 0;
     int num_experts_per_tok = 0;
     int moe_intermediate_size = 0;
+    /// The width the routed experts read and write when it is not the hidden size: a latent MoE (NemoChonk: 768
+    /// against a hidden of 3072), from the expert weight shapes [E, M, in] / [E, out, M]. 0 = the hidden size.
+    int moe_expert_width = 0;
+    /// The graph declares routed experts in at least one layer (experts_up / experts_gate_up / experts_down params).
+    /// False for a truncated view whose blocks hold no MoE though its config names experts.
+    bool graph_has_moe = false;
+    /// graph_has_moe was derived from the graph (false: no forward graph was available, keep the config's view).
+    bool graph_moe_known = false;
+    /// The model asks the buffer plan to size MoE temps / slack only when its graph holds routed experts (config
+    /// `moe_plan_from_graph`, NemoChonk: a truncated view may have none). Off: the config's expert count decides.
+    bool moe_plan_from_graph = false;
     bool use_qk_norm = false;
     bool norm_topk_prob = false;
     bool use_shared_expert = false;

@@ -4593,6 +4593,40 @@ NB_MODULE(_surogate, m) {
                  });
     }
 
+    // NemoChonk-Nano wide residual and clamped ReLU² kernels (kernels/nemochonk_ops.cu) over raw device addresses
+    // (tensor.data_ptr()), BF16 tensors and BF16 logits, for the op tests (tests/dsl/test_nemochonk_ops_reference.py).
+    {
+        using P = std::uintptr_t;
+        using BF = nv_bfloat16;
+        const auto bf = [](P p) { return reinterpret_cast<BF*>(p); };
+        const auto cs = [](P p) { return reinterpret_cast<cudaStream_t>(p); };
+        m.def("_nemochonk_wide_read", [bf, cs](P y, P x, P read_logit, long N, int D, int streams, P stream) {
+            nemochonk_wide_read(bf(y), bf(x), bf(read_logit), N, D, streams, cs(stream));
+        });
+        m.def("_nemochonk_wide_read_backward",
+              [bf, cs](P dx, P dy, P read_logit, long N, int D, int streams, P stream) {
+                  nemochonk_wide_read_backward(bf(dx), bf(dy), bf(read_logit), N, D, streams, cs(stream));
+              });
+        m.def("_nemochonk_wide_write",
+              [bf, cs](P out, P x, P u, P write_logit, P retention_logit, float max_forget, long N, int D, int streams,
+                       P stream) {
+                  nemochonk_wide_write(bf(out), bf(x), bf(u), bf(write_logit), bf(retention_logit), max_forget, N, D,
+                                       streams, cs(stream));
+              });
+        m.def("_nemochonk_wide_write_backward",
+              [bf, cs](P dx, P du, P dout, P write_logit, P retention_logit, float max_forget, long N, int D,
+                       int streams, P stream) {
+                  nemochonk_wide_write_backward(bf(dx), bf(du), bf(dout), bf(write_logit), bf(retention_logit),
+                                                max_forget, N, D, streams, cs(stream));
+              });
+        m.def("_nemochonk_clamped_relu2", [bf, cs](P y, P x, long n, float clamp, P stream) {
+            nemochonk_clamped_relu2(bf(y), bf(x), n, clamp, cs(stream));
+        });
+        m.def("_nemochonk_clamped_relu2_backward", [bf, cs](P dx, P x, P dy, long n, float clamp, P stream) {
+            nemochonk_clamped_relu2_backward(bf(dx), bf(x), bf(dy), n, clamp, cs(stream));
+        });
+    }
+
     nb::class_<KimiDeltaRuleKernels>(m, "_KdaKernels")
         .def(nb::init<>())
         .def("load", &KimiDeltaRuleKernels::load)

@@ -466,6 +466,7 @@ target_sources(surogate-common PRIVATE
     src/runtime/ops/kv_fp4_round_trip.cpp
     src/runtime/ops/qwen4_ple.cpp
     src/runtime/ops/qwen4_qsa.cpp
+    src/runtime/ops/nemochonk_ops.cpp
     src/runtime/ops/mask_scatter.cpp
     src/runtime/ops/deepstack_inject.cpp
     src/runtime/ops/gelu.cpp
@@ -594,6 +595,9 @@ target_sources(surogate-common PRIVATE
     src/kernels/moe_nvfp4_act_quant.cu
     src/kernels/qwen4_ple.cu
     src/kernels/qwen4_qsa.cu
+    # NemoChonk-Nano: the engine's arithmetic (serve/targets/nemochonk/impl/kernels.cu). Built with the default
+    # floating-point flags on purpose, as the engine's file is (no -fmad=false): see the file's header.
+    src/kernels/nemochonk_ops.cu
     src/kernels/mrope.cu
     src/kernels/mask_scatter.cu
     src/kernels/rmsnorm.cu

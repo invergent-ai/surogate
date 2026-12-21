@@ -394,10 +394,114 @@ DslConfigView parse_dsl_config(const Module& module) {
     return view;
 }
 
+/// One NemoChonk block of the release (surogate/dsl/models/nemochonk.py, the serving converter's blocks_of): the
+/// sublayer index of its mixer, the FFN kind ("none" / "dense" / "moe") and the sublayer index its FFN tensors sit
+/// under (a dense FFN: its own `-`; a latent MoE: the mixer's; -1 without an FFN).
+struct NemoChonkBlockLayout {
+    int mixer_layer = -1;
+    std::string ffn = "none";
+    int ffn_layer = -1;
+};
+
+/// The first `num_layers` blocks, from the config lists block_mixer_layers / block_ffns / block_ffn_layers (the
+/// training view writes them), else from hybrid_layer_pattern. Throws when neither describes `num_layers` blocks.
+std::vector<NemoChonkBlockLayout> nemochonk_block_layout(const AttrMap& cfg, int num_layers) {
+    auto int_list = [&](const char* key) -> std::optional<std::vector<long>> {
+        const auto* value = internal::find_key(&cfg, key);
+        const auto* list = value ? internal::as_list(*value) : nullptr;
+        if (!list) return std::nullopt;
+        std::vector<long> out;
+        for (const auto& item : *list) {
+            const auto v = internal::as_int(item);
+            out.push_back(v ? *v : -1);  // null (no FFN) -> -1
+        }
+        return out;
+    };
+    std::vector<NemoChonkBlockLayout> blocks;
+    const auto mixer_layers = int_list("block_mixer_layers");
+    const auto ffn_layers = int_list("block_ffn_layers");
+    const auto ffns = get_string_list_attr(cfg, "block_ffns");
+    if (mixer_layers && ffn_layers && ffns) {
+        if (mixer_layers->size() != ffn_layers->size() || mixer_layers->size() != ffns->size()) {
+            throw std::invalid_argument("nemochonk: block_mixer_layers, block_ffns and block_ffn_layers differ in length");
+        }
+        for (std::size_t i = 0; i < mixer_layers->size(); ++i) {
+            const std::string ffn = (*ffns)[i].empty() ? std::string("none") : (*ffns)[i];
+            blocks.push_back({static_cast<int>((*mixer_layers)[i]), ffn, static_cast<int>((*ffn_layers)[i])});
+        }
+    } else if (const auto pattern = get_string_attr(cfg, "hybrid_layer_pattern")) {
+        for (std::size_t i = 0; i < pattern->size(); ++i) {
+            const char c = (*pattern)[i];
+            if (c == 'M' || c == '*') {
+                blocks.push_back({static_cast<int>(i), "none", -1});
+            } else if ((c == '-' || c == 'E') && !blocks.empty() && blocks.back().ffn == "none") {
+                blocks.back().ffn = c == '-' ? "dense" : "moe";
+                blocks.back().ffn_layer = c == '-' ? static_cast<int>(i) : blocks.back().mixer_layer;
+            } else {
+                throw std::invalid_argument(
+                    fmt::format("nemochonk: hybrid_layer_pattern has '{}' at {} outside a release block", c, i));
+            }
+        }
+    }
+    if (static_cast<int>(blocks.size()) < num_layers) {
+        throw std::invalid_argument(fmt::format(
+            "nemochonk: the config describes {} blocks (block_mixer_layers / block_ffns / block_ffn_layers or "
+            "hybrid_layer_pattern), the model has {}",
+            blocks.size(), num_layers));
+    }
+    blocks.resize(static_cast<std::size_t>(std::max(num_layers, 0)));
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const auto& b = blocks[i];
+        const bool ok = b.mixer_layer >= 0 &&
+                        ((b.ffn == "none" && b.ffn_layer < 0) || (b.ffn == "moe" && b.ffn_layer == b.mixer_layer) ||
+                         (b.ffn == "dense" && b.ffn_layer > b.mixer_layer));
+        if (!ok) {
+            throw std::invalid_argument(fmt::format("nemochonk: block {} (mixer at {}, {} FFN at {}) is not a release block",
+                                                    i, b.mixer_layer, b.ffn, b.ffn_layer));
+        }
+    }
+    return blocks;
+}
+
+/// NemoChonk's adapters under the release's module names, block by block (m = mixer sublayer, f = FFN sublayer):
+/// GDP lin_qkv / lin_z / lin_a / lin_b / lin_out -> layers.m.attention.{wqkv, wo_gate, w_decay, w_beta, wo} (wqkv:
+/// the fused rows wq | wk | wv); MQA q / k / v / o -> layers.m.attention.{wq, wk, wv, wo}; dense FFN up / down ->
+/// layers.f.ffn.ffn.{w1, w2}; a MoE block's mlp up / down slots hold the latent projections (blocks/nemochonk.py:
+/// mlp_up_weight = routed_expert_down_proj, D -> latent; mlp_down_weight = routed_expert_up_proj, latent -> D) ->
+/// layers.m.routed_expert_down_proj / layers.m.routed_expert_up_proj; shared up / down -> layers.m.shared_experts.{w1,
+/// w2}; routed experts up / down -> layers.m.experts.<e>.{w1, w2}.
+std::vector<modules::LoRAModuleNames> nemochonk_lora_module_names(const std::vector<NemoChonkBlockLayout>& blocks) {
+    std::vector<modules::LoRAModuleNames> names(blocks.size());
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const auto& b = blocks[i];
+        auto& n = names[i];
+        const std::string a = fmt::format("layers.{}.attention", b.mixer_layer);
+        n.attention = {a + ".wq", a + ".wk", a + ".wv", a + ".wo"};
+        n.linear = {a + ".wqkv", a + ".wo_gate", a + ".w_decay", a + ".w_beta", a + ".wo"};
+        if (b.ffn == "dense") {
+            n.mlp_up = fmt::format("layers.{}.ffn.ffn.w1", b.ffn_layer);
+            n.mlp_down = fmt::format("layers.{}.ffn.ffn.w2", b.ffn_layer);
+        } else if (b.ffn == "moe") {
+            const std::string f = fmt::format("layers.{}", b.ffn_layer);
+            n.mlp_up = f + ".routed_expert_down_proj";
+            n.mlp_down = f + ".routed_expert_up_proj";
+            n.shared_up = f + ".shared_experts.w1";
+            n.shared_down = f + ".shared_experts.w2";
+            n.experts = f + ".experts";
+            n.expert_up = "w1";
+            n.expert_down = "w2";
+        }
+    }
+    return names;
+}
+
 DslRuntimeConfig build_runtime_config(const Module& module, const PretrainedConfig& base) {
     DslRuntimeConfig runtime;
     const auto view = parse_dsl_config(module);
     runtime.residual_fp32 = get_bool_attr(module.config, "residual_fp32").value_or(false);
+    // FP32 logits only where the model's config asks for them (NemoChonk's unemb_logits_in_fp32); off elsewhere.
+    runtime.logits_fp32 = get_bool_attr(module.config, "unemb_logits_in_fp32").value_or(false);
+    runtime.moe_plan_from_graph = get_bool_attr(module.config, "moe_plan_from_graph").value_or(false);
 
     runtime.use_qk_norm = view.use_qk_norm.value_or(base.UseQKNorm);
     // If the IR graph uses qkv_qk_norm(_rope), force-enable qk-norm even when
@@ -461,6 +565,7 @@ DslRuntimeConfig build_runtime_config(const Module& module, const PretrainedConf
             std::vector<std::uint8_t> has_dense(static_cast<std::size_t>(num_layers), 0);
             std::vector<std::uint8_t> has_moe(static_cast<std::size_t>(num_layers), 0);
             bool any_marker = false;
+            const long hidden = view.d_model.value_or(base.HiddenSize);
             for (const auto& [name, info] : graph.params) {
                 int layer_idx = -1;
                 std::string field;
@@ -472,12 +577,31 @@ DslRuntimeConfig build_runtime_config(const Module& module, const PretrainedConf
                 } else if (field == "experts_gate_up" || field == "experts_up" || field == "experts_down") {
                     has_moe[static_cast<std::size_t>(layer_idx)] = 1;
                     any_marker = true;
+                    runtime.graph_has_moe = true;
+                    // A latent MoE's experts read / write a width other than the hidden size ([E, M, in] /
+                    // [E, out, M]); a concrete width differing from the hidden size is recorded for the buffer
+                    // plan. Symbolic widths (every other model's "C") stay the hidden size.
+                    if (info.shape.size() == 3) {
+                        const auto& width = info.shape[field == "experts_down" ? 1 : 2];
+                        if (width.kind == DimKind::Concrete && width.value > 0 && width.value != hidden) {
+                            runtime.moe_expert_width = std::max(runtime.moe_expert_width, static_cast<int>(width.value));
+                        }
+                    }
                 }
             }
+            runtime.graph_moe_known = true;
             if (any_marker) {
                 runtime.layer_has_dense_mlp = std::move(has_dense);
                 runtime.layer_has_moe = std::move(has_moe);
             }
+        }
+    }
+    // No expert weight said it (e.g. no forward graph): the config's moe_latent_size, which only a latent-MoE model
+    // declares (NemoChonk maps it; no other model's config mapping carries the key).
+    if (runtime.moe_expert_width == 0) {
+        if (const auto latent = get_long_attr(module.config, "moe_latent_size"); latent && *latent > 0) {
+            const long hidden = view.d_model.value_or(base.HiddenSize);
+            if (*latent != hidden) runtime.moe_expert_width = static_cast<int>(*latent);
         }
     }
 
@@ -1603,6 +1727,19 @@ DslModel::DslModel(const PretrainedConfig& config,
             if (!parse_block_param(name, layer, field) || layer < 0 ||
                 layer >= mModelConfig.NumLayers)
                 continue;
+            // The routed experts' adapter widths from the expert weights [E, out, in]: a latent MoE (NemoChonk)
+            // reads and writes its latent width, not the hidden size. Recorded only for a concrete width other than
+            // the hidden size; every other model's adapters keep the hidden size.
+            if ((field == "experts_up" || field == "experts_gate_up" || field == "experts_down") &&
+                info.shape.size() == 3) {
+                const bool down = field == "experts_down";
+                const auto& width = info.shape[down ? 1 : 2];
+                if (width.kind == DimKind::Concrete && width.value > 0 && width.value != mModelConfig.HiddenSize) {
+                    auto& widths = down ? wm.expert_out_width : wm.expert_in_width;
+                    widths.resize(static_cast<std::size_t>(mModelConfig.NumLayers), 0);
+                    widths[static_cast<std::size_t>(layer)] = static_cast<int>(width.value);
+                }
+            }
             for (const auto& target : info.lora_targets) {
                 if (target.name == "shared_gate") wm.shared_gate_target = true;
                 const int li = modules::linear_target_index(target.name, target.grouped);
@@ -1658,6 +1795,14 @@ DslModel::DslModel(const PretrainedConfig& config,
             }
         }
         wm.layer_local = dispatch_pp_lora_local_layers(mModelConfig.NumLayers, mShardIdx, mNumShards);
+        if (mModelConfig.ModelTypeName == "nemochonk") {
+            // Exported under the release's module names (layers.<sublayer>.attention.wqkv, ...), so the serving
+            // engine maps the adapter 1:1; adapter_config.json records the block -> sublayer layout.
+            const auto blocks = nemochonk_block_layout(mModule->config, mModelConfig.NumLayers);
+            wm.module_names = nemochonk_lora_module_names(blocks);
+            mNemoChonkBlocks.clear();
+            for (const auto& b : blocks) mNemoChonkBlocks.push_back({b.mixer_layer, b.ffn_layer});
+        }
         mLoRAWeights = std::make_unique<modules::ModularLoRAWeightsManager>(wm, *mAllocator);
 
         modules::ModularLoRAGradsManager::Config gm{};
@@ -1691,6 +1836,8 @@ DslModel::DslModel(const PretrainedConfig& config,
             }
         }
         gm.layer_local = wm.layer_local;
+        gm.expert_in_width = wm.expert_in_width;
+        gm.expert_out_width = wm.expert_out_width;
         mLoRAGrads = std::make_unique<modules::ModularLoRAGradsManager>(gm, mAllocator);
         std::vector<std::string> lora_grad_hook_schema_ids(
             static_cast<std::size_t>(std::max(mModelConfig.NumLayers, 0)));
