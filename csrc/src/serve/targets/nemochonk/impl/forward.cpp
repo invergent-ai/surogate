@@ -82,6 +82,10 @@ bool expert_adapters(const load::BlockWeights& b, std::int32_t T, kernels::Exper
     const ops::LoraBank* table  = store.bank_table(b.experts_w1.codes);
     if (table == nullptr) { return false; }
     const ops::LoraBank* host = store.host_bank_table(b.experts_w1.codes);
+    if (host != nullptr && (host[0].k != C::latent || host[0].n != C::expert_hidden || host[1].k != C::expert_hidden ||
+                            host[1].n != C::latent || host[0].rank > kernels::kMaxExpertLoraRank)) {
+        throw std::logic_error("nemochonk expert LoRA: the bank table does not hold (w1, w2) of the experts' shapes");
+    }
     out          = {};
     out.table    = table;
     out.max_rank = host != nullptr ? host[0].rank : store.max_rank();

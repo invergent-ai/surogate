@@ -17,7 +17,7 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
   This works on one card and over `--devices`, where each stage binds the adapters of its own blocks. A routed expert's up-projection delta is added before its clamped ReLU², as in training. Expert adapters may have their own rank (`rank_pattern`, `--max-expert-lora-rank`, up to 64). With no adapter, or a zero one, the experts compute exactly what they did before.
 
-  Against the trainer, the per-token log-prob change each adapter makes agrees for every target group, and four planted export faults are all caught. A fine-tuned adapter loads and serves with the held-out loss the trainer measured. See [NemoChonk-Nano in NVFP4](../inference/serving-models.md#nemochonk-nano-in-nvfp4)
+  Against the trainer, the per-token log-prob change each adapter makes agrees for every target group, and four planted export faults are all caught. A fine-tuned adapter loads and serves with the held-out loss the trainer measured. The expert adapters cost about 266 MiB of GPU memory per adapter slot per unit of expert rank, so set `--max-expert-lora-rank`. See [NemoChonk-Nano in NVFP4](../inference/serving-models.md#nemochonk-nano-in-nvfp4).
 
 ## December 20, 2026: Reply sampling flags in `surogate serve`
 

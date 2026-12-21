@@ -62,8 +62,10 @@ std::int32_t served_depth() {
 /// `layers.<f>.ffn.*` (f = m + 1), an MoE FFN the mixer's (f = m) -- the names the trainer exports adapters under
 /// (csrc/src/runtime/dsl/dsl_model.cpp, nemochonk_lora_module_names).
 struct Sublayers {
-    int mixer = -1;
-    int ffn   = -1;
+    int mixer      = -1;
+    int ffn        = -1;
+    char kind_mixer = 0;   ///< 'M' GDP, '*' MQA
+    char kind_ffn   = 0;   ///< '-' dense, 'E' MoE, 0 none
 };
 std::vector<Sublayers> release_sublayers() {
     constexpr std::string_view kPattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
@@ -71,9 +73,10 @@ std::vector<Sublayers> release_sublayers() {
     for (std::size_t i = 0; i < kPattern.size(); ++i) {
         const char c = kPattern[i];
         if (c == 'M' || c == '*') {
-            out.push_back({static_cast<int>(i), -1});
+            out.push_back({static_cast<int>(i), -1, c, 0});
         } else if (c == '-' || c == 'E') {
-            out.back().ffn = c == '-' ? static_cast<int>(i) : out.back().mixer;
+            out.back().ffn      = c == '-' ? static_cast<int>(i) : out.back().mixer;
+            out.back().kind_ffn = c;
         }
     }
     return out;
@@ -106,8 +109,18 @@ void bind_lora(const detail::LoadedModelData& data, const EngineOptions& options
     }
     for (const load::BlockWeights& b : data.weights.blocks) {
         if (!b.resident) { continue; }
-        const int m = sub.at(static_cast<std::size_t>(b.index)).mixer;
-        const int f = sub.at(static_cast<std::size_t>(b.index)).ffn;
+        const Sublayers& sl = sub.at(static_cast<std::size_t>(b.index));
+        const int m = sl.mixer;
+        const int f = sl.ffn;
+        // The names come from the release pattern: refuse a loaded block whose kind the pattern does not give it.
+        const bool mixer_ok = (sl.kind_mixer == 'M') == (b.kind.mixer == load::Mixer::Gdp);
+        const bool ffn_ok   = sl.kind_ffn == '-' ? b.kind.ffn == load::Ffn::Dense
+                            : sl.kind_ffn == 'E' ? b.kind.ffn == load::Ffn::Moe
+                                                 : b.kind.ffn == load::Ffn::None;
+        if (!mixer_ok || !ffn_ok) {
+            throw std::logic_error("nemochonk LoRA: block " + std::to_string(b.index) +
+                                   " does not match the release pattern the adapter names come from");
+        }
         const std::string a = "attention.";
         if (b.kind.mixer == load::Mixer::Gdp) {
             store.register_module(m, a + "wqkv", {b.gdp_in.qdata, detail::kGdpQkvPort, C::hidden, C::gdp_conv_rows});

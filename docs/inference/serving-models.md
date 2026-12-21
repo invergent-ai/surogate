@@ -449,19 +449,24 @@ flags) is refused for this model.
 
 **Adapters.** `--enable-lora` serves LoRA adapters trained with Surogate on this model (see
 [Fine-tuning NemoChonk-Nano](../guides/nemochonk.md)), on one card or over `--devices`, where each stage
-binds the adapters of its own blocks. The adapter names the release's modules: in the GDP blocks
-`attention.wqkv` (the q, k and v rows), `attention.wo_gate`, `attention.w_decay`, `attention.w_beta` and
+binds the adapters of its own blocks. The modules are named as the trainer exports them, by the release's
+sublayers: in the GDP blocks `attention.wqkv` (one adapter over the fused q, k and v rows; the release stores `wq`,
+`wk` and `wv` apart, and adapters naming those are refused), `attention.wo_gate`, `attention.w_decay`, `attention.w_beta` and
 `attention.wo`; in the MQA blocks `attention.wq`, `wk`, `wv` and `wo`; the dense FFNs `ffn.ffn.w1` and
 `w2`; and in the MoE blocks the shared expert (`shared_experts.w1`, `w2`), the latent projections
 (`routed_expert_down_proj`, `routed_expert_up_proj`) and every routed expert (`experts.<e>.w1`, `w2`).
 A routed expert's up-projection delta is added before its clamped ReLU², as in training. The
 router, the DSA indexer, the norms, the embedding, the LM head and the MTP head take no adapter.
 The experts may have their own, smaller rank (`rank_pattern` in `adapter_config.json`, served
-with `--max-expert-lora-rank`); expert ranks above 64 are refused.
+with `--max-expert-lora-rank`); expert ranks above 64 are refused. The routed experts' adapter storage is large:
+14,336 expert projections per adapter slot cost about 266 MiB of GPU memory (and as much host memory) per unit of
+expert rank, 4.3 GiB at rank 16. Set `--max-expert-lora-rank` to the adapter's expert rank. Adapter rounds run the
+routed experts unfused (the up projection, the deltas and the activation as separate kernels); their speed is not
+tuned yet.
 
 ```bash
 surogate serve ~/models/nemochonk-nano.sinfer --served-model-name nemochonk-nano --port 8080 \
-  --devices 0,1,2,3 --max-model-len 131072 --enable-lora --max-lora-rank 16 \
+  --devices 0,1,2,3 --max-model-len 131072 --enable-lora --max-lora-rank 16 --max-expert-lora-rank 4 \
   --lora-modules my-adapter=/path/to/adapter
 ```
 

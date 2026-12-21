@@ -215,7 +215,7 @@ void run(int T, int tile, bool uniform, std::mt19937& g) {
     std::printf("T=%d tile=%d %s: raw==fused %s, up rel err %.2e, down rel err %.2e, base tokens changed %d\n", T,
                 tile, uniform ? "uniform slot" : "per-token slots", failures ? "?" : "yes", worst_up, worst_down,
                 base_changed);
-    expect(worst_up < 1.6e-2, "up delta matches the host reference within one BF16 rounding");
+    expect(worst_up < 1.6e-2, "up delta matches the host reference (BF16 output, rounded once after the add)");
     expect(worst_down < 2e-3, "down delta matches the host reference (FP32)");
     expect(base_changed == 0, "a base token (slot -1) is left untouched");
 }
