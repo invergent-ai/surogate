@@ -874,6 +874,24 @@ void MultiGPUPyTrainer::dpp_check_packed_documents(const char* where,
                                                    long length,
                                                    int chunks) const {
     if (!positions) return;
+    const auto* dsl_model = mContexts.empty() || !mContexts.front().Model
+                                ? nullptr
+                                : dynamic_cast<const dsl::DslModel*>(mContexts.front().Model.get());
+    if (chunks <= 1 && mOptions.DocMasking && dsl_model && dsl_model->has_document_refusing_ops()) {
+        // An op that refuses packed documents (Qwen4's qwen4_ple) refuses any position reset in an unchunked row, a
+        // padding segment included; it would throw inside a worker. Refuse here, before any work.
+        for (long r = 0; r < rows; ++r) {
+            const std::int32_t* p = positions + r * length;
+            for (long t = 1; t < length; ++t) {
+                if (p[t] == p[t - 1] + 1) continue;
+                throw std::invalid_argument(fmt::format(
+                    "{}: row {} has a document start at token {} (a position reset); this model's per-layer n-gram "
+                    "embeddings (qwen4_ple) do not support packed documents. Train one document per row "
+                    "(sample_packing: false), without position ids.",
+                    where, r, t));
+            }
+        }
+    }
     std::vector<SupervisedRow> packed;
     for (long r = 0; r < rows; ++r) {
         const std::int32_t* row_targets = targets ? targets + r * length : nullptr;
@@ -882,24 +900,7 @@ void MultiGPUPyTrainer::dpp_check_packed_documents(const char* where,
         if (refuses_packed_documents()) refuse_packed_document(where, r, start);
         packed.push_back({positions + r * length, row_targets, nullptr, r});
     }
-    if (packed.empty()) return;
-    if (chunks > 1) {
-        check_packed_chunked_documents(where, packed, length);
-        return;
-    }
-    // Unchunked: an op that refuses packed documents (Qwen4's qwen4_ple) would throw inside a worker; refuse here,
-    // before any work, so the trainer stays usable.
-    const auto* dsl_model = mContexts.empty() || !mContexts.front().Model
-                                ? nullptr
-                                : dynamic_cast<const dsl::DslModel*>(mContexts.front().Model.get());
-    if (mOptions.DocMasking && dsl_model && dsl_model->has_document_refusing_ops()) {
-        throw std::invalid_argument(fmt::format(
-            "{}: row {} packs several documents (a new one starts at token {}) with supervised tokens after that "
-            "start; this model's per-layer n-gram embeddings (qwen4_ple) do not support packed documents. Train one "
-            "document per row (sample_packing: false).",
-            where, packed.front().host_row,
-            supervised_document_start(packed.front().positions, packed.front().targets, nullptr, length)));
-    }
+    if (chunks > 1 && !packed.empty()) check_packed_chunked_documents(where, packed, length);
 }
 
 bool MultiGPUPyTrainer::refuses_packed_documents() const {

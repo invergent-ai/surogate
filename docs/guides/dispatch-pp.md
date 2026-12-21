@@ -249,7 +249,7 @@ one-GPU path does:
 
 These limits apply:
 
-- **Unchunked rows.** Under `sequence_chunks > 1`, only attention keeps documents apart, window by window. A packed row
+- **Sequence chunks.** Under `sequence_chunks > 1`, only attention keeps documents apart, window by window. A packed row
   with supervised tokens after a document start is refused on models with gated-delta-rule or causal-convolution
   layers, unless `allow_packed_chunked_gdn` is set. Train long rows one document per row (`sample_packing: false`).
 - **Mamba2 models** (Nemotron-H) refuse packed rows, as on the one-GPU path, because their scan carries its state
@@ -257,7 +257,7 @@ These limits apply:
 - **Qwen4-35B-A3B** refuses packed rows too: its per-layer n-gram embeddings do not support them.
 - **The native API** (`dispatch_pp_forward_logprobs_multigpu`, `dispatch_pp_train_step_multigpu`) takes the same
   position ids as an optional `position_ids` argument. Without it, each row is one sequence for every layer, as before.
-  The GRPO trainer passes none: it trains one sample per row there (`single_sample_bins`).
+  The GRPO trainer passes none, so set `single_sample_bins: true` for GRPO under dispatch-PP.
 
 ### FP8 weight streaming (`recipe: fp8_hybrid`)
 
