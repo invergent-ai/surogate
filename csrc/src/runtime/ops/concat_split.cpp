@@ -427,7 +427,14 @@ std::vector<Operation> split_backward(const BackwardRuleContext& ctx) {
 
         // Missing branch gradient => explicit zero tensor, shaped like the
         // corresponding forward split output, so concat gets a full partition.
-        const std::string zero_name = "split_zero_grad_" + std::to_string(ctx.op_counter++);
+        // Inside a block it carries the block's gradient prefix (d_blocks[L].*): an op naming no block counts as
+        // global, and dispatch-PP runs a global backward op only before or after the blocks, so a block-interior
+        // zeros op would never run and the concat would miss its input ("tensor not found: split_zero_grad_N").
+        std::string zero_name = "split_zero_grad_" + std::to_string(ctx.op_counter++);
+        const std::string& split_out = fwd.outputs[i];
+        if (split_out.rfind("blocks[", 0) == 0) {
+            zero_name = "d_" + split_out + "_" + zero_name;
+        }
         AttrMap zattrs;
         zattrs["shape_like"] = AttrValue(saved_ref(fwd.outputs[i]));
         ops.push_back(make_operation("split_zero_" + std::to_string(ctx.op_counter++),
