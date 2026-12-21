@@ -235,16 +235,19 @@ KEY_STEP = 32
 KEY_TILE = 16
 
 
-def tile_rows(H: int, HKV: int) -> int:
-    """Rows per forward / dQ / dK-dV program: 2 for Qwen4's 8 heads per KV head, 1 for NemoChonk's 16."""
-    return max(1, MIN_TILE_ROWS // (H // HKV)) if HKV and H % HKV == 0 else 0
+def tile_rows(H: int, HKV: int, block: int = 4) -> int:
+    """Rows per forward / dQ / dK-dV program. QSA (blocks of 4) keeps the 2 rows it was built with, for every head
+    geometry; DSA (block 1) takes as few rows as fill 16 query heads: 1 for NemoChonk's 16 per KV head."""
+    if not HKV or H % HKV:
+        return 0
+    return max(2 if block == 4 else 1, MIN_TILE_ROWS // (H // HKV))
 
 
 def compile_qwen4_qsa(H: int, HKV: int, D: int, output_dir: str | Path, sm: int, block: int = 4) -> dict[str, str]:
     """The sparse attention kernels for H query / HKV key-value heads of D over a selection of `block` positions per
     entry (QSA 4, DSA 1)."""
     pow2 = lambda n: n > 0 and n & (n - 1) == 0  # noqa: E731
-    rows_per_tile = tile_rows(H, HKV)
+    rows_per_tile = tile_rows(H, HKV, block)
     m = (H // HKV) * rows_per_tile if HKV else 0
     if min(H, HKV, D) <= 0 or H % HKV or not pow2(D) or not pow2(H) or not pow2(m) or m < 16:
         raise ValueError(f"Invalid QSA attention geometry H={H} HKV={HKV} D={D} (tiles of {m} query rows)")

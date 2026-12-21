@@ -371,6 +371,51 @@ def _trainer(view: Path, tmp: Path, seq: int):
     return trainer
 
 
+def _dpp_trainer(view: Path, tmp: Path, seq: int, plan: str, monkeypatch, chunks: int = 1, packing: bool = False):
+    """The trainer under dispatch-PP on one GPU: the blocks in stages `plan` (comma-separated block counts), rows of
+    `seq` tokens run as `chunks` windows."""
+    try:
+        import yaml
+
+        from surogate import _surogate
+        from surogate.core.config.loader import load_config
+        from surogate.core.config.sft_config import SFTConfig
+        from surogate.dsl.ir_builder import build_dsl_ir_for_model
+        from surogate.kernels.jit_compile import compile_jit_kernels
+        from surogate.train.dispatch_pp import layers_per_gpu
+        from surogate.utils.hf import get_model_weights_path
+        from surogate.utils.tensor import to_surogate_dtype
+    except ImportError as e:
+        pytest.skip(f"surogate extension not available: {e}")
+    sizes = [int(x) for x in plan.split(",")]
+    los = [sum(sizes[:i]) for i in range(len(sizes))]
+    his = [lo + n - 1 for lo, n in zip(los, sizes)]
+    monkeypatch.setenv("SUROGATE_DISPATCH_STAGE_PLAN", plan)
+    monkeypatch.setenv("SUROGATE_DISPATCH_STAGE_BLOCKS", str(max(sizes)))
+    monkeypatch.setenv("SUROGATE_DISPATCH_LORA_LOCAL", "1")
+    monkeypatch.setenv("SUROGATE_DISPATCH_PREFETCH_BLOCKS", str(layers_per_gpu(los, his, 1) + 2))
+    cfg = {"model": str(view), "gpus": 1, "parallelism": "dispatch_pp", "offload_master": True, "recipe": "bf16",
+           "sequence_len": seq, "sequence_chunks": chunks, "sample_packing": packing,
+           "per_device_train_batch_size": 1, "gradient_accumulation_steps": 1, "lora": True, "lora_rank": RANK,
+           "lora_alpha": ALPHA, "lora_dropout": 0.0, "lora_dtype": "fp32", "lora_target_modules": TARGETS,
+           "recompute": False, "qlora_recompute": False, "fp8_weight_cache": "off", "qlora_offload_experts": False,
+           "router_aux_loss_coef": 0.0, "router_z_loss_coef": 0.0}
+    path = tmp / f"dpp-{chunks}.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    config = load_config(SFTConfig, str(path))
+    config.__post_init__()
+    config.runtime_config.dsl_ir_json = build_dsl_ir_for_model(config.model_dir)
+    manifests = compile_jit_kernels(config.runtime_config.dsl_ir_json)
+    if manifests:
+        config.runtime_config.jit_kernel_manifests = manifests
+    trainer = _surogate.SurogateTrainer(
+        ngpu=1, config=_surogate.PretrainedConfig.from_pretrained(config.model_dir, to_surogate_dtype(config.torch_dtype)),
+        options=config.runtime_config, batch_size=1, seq_len=config.trainer_seq_len, grad_accum=1,
+        memcpy_all_gather=True, memcpy_send_recv=True, lora_config=config.lora_config, qlora_config=config.qlora_config)
+    trainer.import_weights(get_model_weights_path(config.model_dir))
+    return trainer, los, his
+
+
 def _row(n: int, seq: int, seed: int):
     rng = np.random.default_rng(seed)
     ids = [1] + rng.integers(16, PARAMS["vocab_size"], n - 1).tolist()
@@ -487,3 +532,48 @@ def _check_adapter(trainer, mini, tmp_path, ids, inp, tgt, n, base):
           f"{min(mqa)[0] if mqa else float('nan'):.4f}; norm ratio / targets {med / (n - 1):.4f}")
     assert abs(med / (n - 1) - 1) < 0.05, med  # the summed loss over n - 1 targets
     assert max(abs(x / med - 1) for x in ratios) < 0.05, ratios
+
+
+def test_a_chunked_long_row_carries_its_indexer_keys(mini_sharp, tmp_path, monkeypatch):
+    """dispatch-PP, a row of 2,900 tokens in windows of 1,024: the first two windows attend densely (their rows see at
+    most 2,048 positions) and keep their indexer keys; the third selects over all three windows' keys. Its log-probs,
+    loss and gradient norm are those of the whole row, past 2,048 as before it. A train step that restores the chunk
+    state from the log-prob pass's snapshot (the keys included) gives the same gradients, bit for bit, as one that
+    rebuilds it."""
+    from surogate import _surogate
+
+    n, seq = 2900, 3072
+    ids, inp, tgt = _row(n, seq, seed=31)
+    rows = np.concatenate([inp, inp]), np.concatenate([tgt, tgt])
+    opt = _surogate.OptimizerConfig(optimizer="adamw", learning_rate=0.0, weight_decay=0.0, grad_clip=0.0)
+    results = {}
+    for chunks in (1, 3):
+        trainer, los, his = _dpp_trainer(mini_sharp["view"], tmp_path, seq, "2,2", monkeypatch, chunks=chunks)
+        lp = np.asarray(trainer.dispatch_pp_forward_logprobs_multigpu(inp, tgt, los, his, 1))[0, : n - 1]
+        loss = float(trainer.dispatch_pp_train_step_multigpu(*rows, los, his, opt, 0, False, 2))
+        norm = float(trainer.dispatch_pp_last_grad_norm())
+        kept = None
+        if chunks > 1:
+            # The same rows again: the log-prob pass keeps its boundaries and snapshots each row's chunk state, the
+            # train step reuses them (restore) instead of re-running the earlier windows (sweep).
+            trainer.dispatch_pp_forward_logprobs_multigpu(*rows, los, his, 2, keep_boundaries=True)
+            kept_loss = float(trainer.dispatch_pp_train_step_multigpu(*rows, los, his, opt, 1, False, 2, None, True))
+            kept = (kept_loss, float(trainer.dispatch_pp_last_grad_norm()))
+        results[chunks] = (lp, loss, norm, kept)
+        del trainer
+    (lp1, loss1, norm1, _), (lp3, loss3, norm3, kept) = results[1], results[3]
+    late = slice(2048, n - 1)
+    d_all = float(np.mean(np.abs(lp3 - lp1)))
+    d_late = float(np.mean(np.abs(lp3[late] - lp1[late])))
+    with torch.no_grad():
+        want = _ref_logprobs(Reference(mini_sharp["tensors"]), ids).cpu().numpy()
+        dense = _ref_logprobs(Reference(mini_sharp["tensors"], dsa=False), ids).cpu().numpy()
+    d_ref = float(np.mean(np.abs(lp3[late] - want[late])))
+    d_dense = float(np.mean(np.abs(lp3[late] - dense[late])))
+    print(f"chunked vs whole: |d| {d_all:.4f} (late {d_late:.4f}); chunked vs sparse reference late {d_ref:.4f}, "
+          f"vs dense {d_dense:.4f}; loss {loss3:.5f} / {loss1:.5f}, grad norm {norm3:.5f} / {norm1:.5f}; restored "
+          f"{kept}")
+    assert d_all < 0.03 and d_late < 0.03, (d_all, d_late)
+    assert d_dense > 3 * d_ref, (d_dense, d_ref)
+    assert abs(loss3 - loss1) < 2e-3 * abs(loss1) and abs(norm3 - norm1) < 1e-2 * norm1
+    assert kept == (loss3, norm3), (kept, loss3, norm3)

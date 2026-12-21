@@ -3,8 +3,11 @@
 //
 // NemoChonk-Nano's DSA indexer selection for training (runtime/ops/nemochonk_dsa.cpp). The serving engine attends, on
 // the model's MQA layers, only to the 2,048 positions its frozen indexer selects once a query sees more than 2,048
-// positions (serve/targets/nemochonk/impl/dsa.cu). The trainer computes the same selection from the same inputs with
-// the engine's own kernels, copied operation for operation and built with the same (default) nvcc floating-point flags:
+// positions (serve/targets/nemochonk/impl/dsa.cu). The trainer computes the selection with the engine's own kernels,
+// copied operation for operation and built with the same (default) nvcc floating-point flags, so equal queries, head
+// weights and keys give the engine's selection. The projections that feed them are the caller's (cuBLASLt in training,
+// a batch-invariant GEMM in the engine): a query or key can differ in its last BF16 bit, and a near-tied position can
+// then be selected differently.
 //   q_ix  = bf16(LayerNorm(x; q_norm, q_norm_bias)) . wq^T           [4 heads x 128]  (the projection is the caller's)
 //   key   = e4m3(bf16(LayerNorm(x . wk^T; k_norm, k_norm_bias)) / s) with s = amax / 448 rounded up to a power of two
 //   w     = bf16(weights . x)                                          [4], FP32 sums in the engine's thread order
