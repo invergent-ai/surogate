@@ -544,7 +544,8 @@ def test_a_chunked_long_row_carries_its_indexer_keys(mini_sharp, tmp_path, monke
 
     n, seq = 2900, 3072
     ids, inp, tgt = _row(n, seq, seed=31)
-    rows = np.concatenate([inp, inp]), np.concatenate([tgt, tgt])
+    _, inp2, tgt2 = _row(n, seq, seed=32)  # a different row: no chunk state left by one row passes for the other's
+    rows = np.concatenate([inp, inp2]), np.concatenate([tgt, tgt2])
     opt = _surogate.OptimizerConfig(optimizer="adamw", learning_rate=0.0, weight_decay=0.0, grad_clip=0.0)
     results = {}
     for chunks in (1, 3):
