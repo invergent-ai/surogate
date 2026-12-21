@@ -44,14 +44,22 @@ struct Renderer {
               return std::vector<int>(ids.begin(), ids.end());
           }) {}
 
+    /// The first `count` messages. Ending with a user or tool message: the prompt as served. Ending with an assistant
+    /// message: the served prompt continued by that message (mistral_common's continue_final_message: [THINK] ...
+    /// [/THINK], content, [TOOL_CALLS] ...), then the </s> the model writes to end its turn -- the serving
+    /// validator takes no complete final assistant turn, so the end of turn is appended here.
     std::vector<int> render(const PyValue& messages, std::size_t count, const PyValue* tools,
                             const std::optional<std::string>& effort) const {
         PyValue part = PyValue::array();
         part.items.assign(messages.items.begin(), messages.items.begin() + static_cast<std::ptrdiff_t>(count));
+        const PyValue* role = count > 0 ? part.items.back().find("role") : nullptr;
+        const bool assistant_last = role != nullptr && role->is_string() && role->text == "assistant";
         ms::EncodeOptions options;
         options.reasoning_effort = effort;
-        options.add_generation_prompt = true;  // the conversation is complete as written: no continued final message
-        return ms::render_chat(part, tools, options, encode, special);
+        options.add_generation_prompt = !assistant_last;
+        std::vector<int> ids = ms::render_chat(part, tools, options, encode, special);
+        if (assistant_last) ids.push_back(special.eos);
+        return ids;
     }
 };
 
@@ -105,12 +113,7 @@ TrainingEncoded mistral_encode_for_training(const Tokenizer& tok, const std::str
             throw std::invalid_argument("the renderer does not split this conversation at assistant message " +
                                         std::to_string(i));
         }
-        // Consecutive assistant messages merge into one turn: extend the previous span.
-        if (!spans.empty() && spans.back().end == before.size()) {
-            spans.back().end = through.size();
-        } else {
-            spans.push_back({before.size(), through.size()});
-        }
+        spans.push_back({before.size(), through.size()});
     }
 
     TrainingEncoded out;

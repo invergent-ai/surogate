@@ -16,7 +16,10 @@ namespace tokenizer {
 [[nodiscard]] bool is_mistral_v15(const Tokenizer& tok);
 
 /// encode_for_training_json for such a checkpoint. The whole conversation is rendered by the engine's renderer (BOS
-/// first; a final assistant turn ends with </s>; `variables.reasoning_effort` fills [MODEL_SETTINGS], default "high");
+/// first; `variables.reasoning_effort` fills [MODEL_SETTINGS], default "high"); an assistant turn is the served prompt
+/// before it continued by the turn (continue_final_message) and the </s> that ends it. Earlier turns are written as the
+/// engine writes history, so a conversation whose history the renderer writes differently from the turn as trained
+/// (consecutive assistant messages, which merge) throws;
 /// each assistant turn is the difference between the renders of the messages before it and through it, and both must
 /// be prefixes of the whole render, else the conversation throws. Trainable per `strategy`: DEFAULT every assistant
 /// turn, LAST_ROUND the last one, THINKING_ONLY an assistant turn through its [/THINK], FINAL_ONLY after it (all of a
