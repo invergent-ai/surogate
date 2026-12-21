@@ -11,7 +11,7 @@ The release keeps its routed experts in NVFP4 and every other weight in BF16. Tr
 | Dense FFN | `ffn.ffn.w1`, `ffn.ffn.w2` |
 | MoE FFN | `routed_expert_down_proj`, `routed_expert_up_proj` (the latent projections), `shared_experts.w1`, `shared_experts.w2`, and every routed expert's `experts.<e>.w1` / `experts.<e>.w2` |
 
-These parts stay frozen: the router, the DSA indexer, the norms and wide-residual mixing vectors, the embedding, the LM head and the MTP head.
+These parts stay frozen: the router, the DSA indexer, the norms and wide-residual mixing vectors, the embedding, the LM head and the MTP head. The indexer still runs in training, because the MQA layers attend to the positions it selects (see **Sequence length** below).
 
 ## Prepare the release
 
@@ -38,7 +38,7 @@ surogate sft examples/sft/nemochonk/nemochonk-nano-lora-dpp.yaml
 What fits on 32 GB cards:
 
 - **Expert adapter rank.** At rank 16, every routed expert's adapter adds about 80 M parameters per MoE block. On six cards, set `lora_expert_rank: 4` (measured: 28.4 to 28.8 GB per card at 1,024 tokens per row) or 8. The other modules keep `lora_rank`. Rank 16 on the experts needs eight cards, with at most 4 MoE blocks on each.
-- **Sequence length.** The MQA layers train dense attention. The served model attends to the DSA indexer's top 2,048 keys per query. Below 2,048 tokens that is the same function, so keep training rows at 2,048 tokens or less. The trainer warns about this when it builds the model.
+- **Sequence length.** The MQA layers attend as the served model does. Once a query sees more than 2,048 positions, it attends only to the 2,048 that its frozen DSA indexer selects. The trainer computes that selection with the serving engine's indexer kernels, and the attention forward and backward run over the selected positions only. Rows of up to 2,048 tokens run the dense kernels unchanged, because the selection is then every position. For longer rows, set `sequence_len` to cover them and split each row into windows of 1,024 tokens with `sequence_chunks` (see [Long sequences](dispatch-pp.md#long-sequences-chunked-up-to-131k)). The indexer keys of earlier windows are carried with the other chunk state. See [NemoChonk-Nano: DSA sparse attention as served](dispatch-pp.md#nemochonk-nano-dsa-sparse-attention-as-served).
 - **Router losses.** Set `router_aux_loss_coef: 0` and `router_z_loss_coef: 0`. The router is frozen.
 - **Data.** Use chat data (`type: conversation`, see [Datasets](datasets.md#conversation)). The release has no chat
   template. Its prompt is mistral_common's token-level encoding, which the serving engine ports. The trainer renders

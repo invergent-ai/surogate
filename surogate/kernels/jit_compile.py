@@ -76,6 +76,14 @@ def compile_jit_kernels(ir_json: str, *, rollout_parity: bool = False) -> dict[s
         )
         manifests.update(_compile_qwen4_qsa(config))
 
+    if _ir_uses_op(ir, "nemochonk_dsa_select"):
+        config = next(
+            (m["config"] for m in ir.get("modules", []) if isinstance(m, dict) and m.get("config")),
+            ir.get("config", {}),
+        )
+        # NemoChonk-Nano's DSA: the same sparse attention kernels over single selected positions.
+        manifests.update(_compile_qwen4_qsa(config, block=1))
+
     if manifests:
         logger.info("Compiled %d JIT kernels total.", len(manifests))
 
@@ -209,7 +217,9 @@ def _compile_glm_matmul(experts: int) -> dict[str, str]:
     )
 
 
-def _compile_qwen4_qsa(config: dict) -> dict[str, str]:
+def _compile_qwen4_qsa(config: dict, block: int = 4) -> dict[str, str]:
+    """The sparse attention kernels (surogate/kernels/triton/qwen4_qsa.py) for the model's attention heads, over
+    selections of `block` positions per entry: 4 for Qwen4's QSA, 1 for NemoChonk-Nano's DSA."""
     import triton
 
     from surogate.kernels.cache import KernelCache
@@ -227,9 +237,9 @@ def _compile_qwen4_qsa(config: dict) -> dict[str, str]:
     return KernelCache().get_or_compile(
         "qwen4_qsa",
         [root / "triton/qwen4_qsa.py", root / "compiler.py"],
-        geometry | {"triton": triton.__version__},
+        geometry | {"block": block, "triton": triton.__version__},
         sm,
-        lambda output_dir: compile_qwen4_qsa(**geometry, output_dir=output_dir, sm=sm),
+        lambda output_dir: compile_qwen4_qsa(**geometry, output_dir=output_dir, sm=sm, block=block),
     )
 
 

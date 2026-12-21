@@ -169,8 +169,9 @@ inline bool is_capture_unsafe_op_type(CompiledOpType type) {
         case CompiledOpType::EpCombine:
         case CompiledOpType::EpDispatchBackward:
         case CompiledOpType::EpCombineBackward:
-        // Qwen4 QSA: the route reads per-window host state; the indexer projection refuses capture.
-        case CompiledOpType::QsaSelect: return true;
+        // Qwen4 QSA / NemoChonk DSA: the route reads per-window host state; the indexer projection refuses capture.
+        case CompiledOpType::QsaSelect:
+        case CompiledOpType::NemochonkDsaSelect: return true;
         default: return false;
     }
 }
@@ -506,6 +507,7 @@ CompiledOpType op_type_from_string(const std::string& op_type) {
         {"qwen4_ple", CompiledOpType::Qwen4Ple},
         {"qwen4_ple_backward", CompiledOpType::Qwen4PleBackward},
         {"qsa_select", CompiledOpType::QsaSelect},
+        {"nemochonk_dsa_select", CompiledOpType::NemochonkDsaSelect},
         {"nemochonk_wide_read", CompiledOpType::NemochonkWideRead},
         {"nemochonk_wide_read_backward", CompiledOpType::NemochonkWideReadBackward},
         {"nemochonk_wide_write", CompiledOpType::NemochonkWideWrite},
@@ -4337,6 +4339,7 @@ void CompiledGraph::compute_layer_segments(bool decode) {
             const bool document_dynamic = ty == CompiledOpType::MambaConv1d || ty == CompiledOpType::ChunkGatedDeltaRule;
             const bool graph_breaking = decode_dynamic || document_dynamic || ty == CompiledOpType::FlashAttention ||
                                         ty == CompiledOpType::FlashAttentionBackward || ty == CompiledOpType::QsaSelect ||
+                                        ty == CompiledOpType::NemochonkDsaSelect ||
                                         is_capture_unsafe_op_type(ty);
 
             // Check if this op starts an MLP tile group

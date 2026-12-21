@@ -615,9 +615,10 @@ class GraphBuilder:
     ) -> tuple[GraphRef, GraphRef]:
         """FlashAttention. Returns (out, lse).
 
-        ``qsa_mask`` / ``qsa`` = (top_k, block): Qwen4 QSA sparse attention (csrc runtime/ops/qwen4_qsa.cpp). The mask
-        is ``qsa_select``'s block selection; windows whose prefix exceeds ``top_k + block - 1`` positions attend only to
-        the selected blocks, shorter ones run the dense kernels unchanged."""
+        ``qsa_mask`` / ``qsa`` = (top_k, block): sparse attention over an indexer's selection (csrc
+        runtime/ops/qwen4_qsa.cpp). Qwen4 QSA: ``qsa_select``'s block selection, block 4; NemoChonk-Nano DSA:
+        ``nemochonk_dsa_select``'s position selection, block 1. Windows whose prefix exceeds ``top_k + block - 1``
+        positions attend only to the selected blocks, shorter ones run the dense kernels unchanged."""
         out = out_name if out_name else self._fresh_name("attn")
         lse = lse_name if lse_name else self._fresh_name("lse")
         attrs = {"causal": causal}

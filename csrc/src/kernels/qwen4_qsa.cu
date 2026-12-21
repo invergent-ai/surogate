@@ -14,7 +14,9 @@
 //   score      = sum over heads of relu(query . block key), FP32 in the engine's 8-lane order;
 //   selection  = the `budget` highest-scoring complete blocks (ties: lowest block first) and the open tail block;
 //                every block when the complete blocks fit the budget.
-// The rest of this file is bookkeeping for the attention kernels (tile unions, key-tile row lists).
+// The rest of this file is bookkeeping for the attention kernels (tile unions, key-tile row lists). It counts in mask
+// bits, whatever a bit covers, and so also serves NemoChonk-Nano's DSA selection (one position per bit,
+// kernels/nemochonk_dsa.cu).
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -667,10 +669,13 @@ void qwen4_qsa_unit_offset_gain(float* gain, const nv_bfloat16* zero_centred, in
     CUDA_CHECK(cudaGetLastError());
 }
 
-int qwen4_qsa_mask_words(int keys) {
-    const int blocks = (keys + kBlock - 1) / kBlock;
+int sparse_attention_mask_words(int keys, int block) {
+    require(block > 0, "the mask's block must be positive");
+    const int blocks = (keys + block - 1) / block;
     return (blocks + kWarp - 1) / kWarp;
 }
+
+int qwen4_qsa_mask_words(int keys) { return sparse_attention_mask_words(keys, kBlock); }
 
 std::size_t qwen4_qsa_select_scratch_floats(int rows, int keys) {
     const std::size_t blocks = static_cast<std::size_t>((keys + kBlock - 1) / kBlock);

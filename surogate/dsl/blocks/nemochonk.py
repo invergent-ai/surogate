@@ -59,6 +59,15 @@ _MQA_REMAP: dict[str, str] = {
     "mixer_lse": "lse",
     "mixer_att_out_flat": "att_out_flat",
     "mixer_att_out": "att_out",
+    # The frozen DSA indexer (NemotronAttention._trace_dsa_select).
+    "mixer_indexer_wq_weight": "indexer_wq_weight",
+    "mixer_indexer_wk_weight": "indexer_wk_weight",
+    "mixer_indexer_weights_weight": "indexer_weights_weight",
+    "mixer_indexer_q_norm_weight": "indexer_q_norm_weight",
+    "mixer_indexer_q_norm_bias": "indexer_q_norm_bias",
+    "mixer_indexer_k_norm_weight": "indexer_k_norm_weight",
+    "mixer_indexer_k_norm_bias": "indexer_k_norm_bias",
+    "mixer_dsa_selection": "dsa_selection",
 }
 
 #: Latent MoE (NemoChonkLatentMoE under the attribute ``moe``) -> the runtime's MoE names.
@@ -157,6 +166,7 @@ class _NemoChonkBlock(nn.Block):
         routed_scaling_factor: float = 3.16,
         relu2_clamp: float = 16.0,
         ep_size: int = 1,
+        dsa_indexer: dict | None = None,
     ):
         super().__init__()
         mixer, ffn = type(self).MIXER, type(self).FFN
@@ -189,7 +199,8 @@ class _NemoChonkBlock(nn.Block):
                 eps=eps,
             )
         elif mixer == "mqa":
-            # NoPE MQA with the fused [wq; wk; wv] projection; scale head_size^-0.5 (the kernel default).
+            # NoPE MQA with the fused [wq; wk; wv] projection; scale head_size^-0.5 (the kernel default). With
+            # dsa_indexer, past top_k positions it attends to the frozen DSA indexer's selection, as served.
             self.mixer = NemotronAttention(
                 d_model,
                 num_query_heads=num_query_heads,
@@ -198,6 +209,7 @@ class _NemoChonkBlock(nn.Block):
                 max_seq=max_seq,
                 attention_bias=False,
                 use_rope=False,
+                dsa_indexer=dsa_indexer,
             )
         else:
             raise ValueError(f"NemoChonk block: unknown mixer {mixer!r}")

@@ -4597,6 +4597,36 @@ NB_MODULE(_surogate, m) {
                  });
     }
 
+    // NemoChonk-Nano's DSA indexer kernels (kernels/nemochonk_dsa.cu) over raw device addresses, for the op tests
+    // (tests/train/test_nemochonk_dsa.py).
+    {
+        using P = std::uintptr_t;
+        using BF = nv_bfloat16;
+        const auto bf = [](P p) { return reinterpret_cast<BF*>(p); };
+        const auto cs = [](P p) { return reinterpret_cast<cudaStream_t>(p); };
+        m.def("_nemochonk_dsa_layernorm", [bf, cs](P out, P x, P w, P b, int D, long T, float eps, P stream) {
+            nemochonk_dsa_layernorm(bf(out), bf(x), bf(w), bf(b), D, T, eps, cs(stream));
+        });
+        m.def("_nemochonk_dsa_head_weights", [bf, cs](P out, P x, P W, int D, long T, P stream) {
+            nemochonk_dsa_head_weights(bf(out), bf(x), bf(W), D, T, cs(stream));
+        });
+        m.def("_nemochonk_dsa_append_keys", [bf, cs](P keys, P raw, P norm, P bias, float eps, long T, P stream) {
+            nemochonk_dsa_append_keys(reinterpret_cast<std::uint8_t*>(keys), bf(raw), bf(norm), bf(bias), eps, T,
+                                      cs(stream));
+        });
+        m.def("_nemochonk_dsa_select",
+              [bf, cs](P lists, int width, P queries, P weights, P keys, int rows, int p0, int kv_len, P stream) {
+                  auto s = cs(stream);
+                  const std::size_t bytes = nemochonk_dsa_select_workspace_bytes(rows, kv_len);
+                  void* ws = nullptr;
+                  CUDA_CHECK(cudaMallocAsync(&ws, bytes, s));
+                  nemochonk_dsa_select(reinterpret_cast<int*>(lists), width, bf(queries), bf(weights),
+                                       reinterpret_cast<const std::uint8_t*>(keys), rows, p0, kv_len,
+                                       static_cast<std::byte*>(ws), bytes, s);
+                  CUDA_CHECK(cudaFreeAsync(ws, s));
+              });
+    }
+
     // NemoChonk-Nano wide residual and clamped ReLU² kernels (kernels/nemochonk_ops.cu) over raw device addresses
     // (tensor.data_ptr()), BF16 tensors and BF16 logits, for the op tests (tests/dsl/test_nemochonk_ops_reference.py).
     {
