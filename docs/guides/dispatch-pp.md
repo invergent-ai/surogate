@@ -57,7 +57,7 @@ parallelism: dispatch_pp     # opt in to model-parallel mode
 offload_master: true         # stream the frozen base from pinned CPU per block (required)
 gpus: 4                       # the round-robin GPU pool
 
-sample_packing: false        # one document per row (see Constraints)
+sample_packing: false        # or true: see "Packed documents" below
 recipe: fp8_hybrid           # or bf16
 
 lora: true                   # frozen base + trained adapters (the supported mode)
@@ -128,7 +128,7 @@ every stage and pass. Models with Mamba2 layers (Nemotron-H) are refused: their 
 sequence_len: 131072
 sequence_chunks: 32           # 32 windows of 4,096 tokens
 per_device_train_batch_size: 1
-single_sample_bins: true      # GRPO: one sample per row (chunked attention has no packed-doc isolation)
+single_sample_bins: true      # GRPO: one sample per row (the GRPO trainer passes no position ids)
 lora_dropout: 0.0
 ```
 
@@ -206,8 +206,8 @@ so by default the trainer computes the same selection and attends sparsely past 
   the row's length, or each window's length, must be a multiple of 4. A chunked row carries the block keys of its earlier windows, in the chunk-state
   snapshots too. The indexer weights (`self_attn.indexer.*`) are frozen.
 - **Other layouts attend densely past 2,051 positions**, as without QSA, with one warning per layout: micro-batches
-  of several rows, packed documents (a padding segment counts as one: outside dispatch-PP, the window holding a
-  padded sample's end), rows of more than 262,144 positions, other window lengths, in-process decoding and
+  of several rows, packed documents (a padding segment counts as one: the window holding a padded sample's end, or
+  a dispatch-PP row given position ids), rows of more than 262,144 positions, other window lengths, in-process decoding and
   rollout-parity forwards. An indexer or attention geometry the training kernels do not cover trains dense with a
   warning.
 - **`SUROGATE_TRAIN_QSA`.** `0` builds the dense graph, for on / off comparisons; `1` turns each of those dense
@@ -234,6 +234,30 @@ trainer computes the same selection and attends sparsely past it, the same way a
   densely with one warning each, or fail under `SUROGATE_TRAIN_DSA=1`.
 - **Memory.** The saved selection costs 8 KB per token per MQA layer. A window's sparse backward reserves a bitmask
   of 32 KB per row of the window, sized for a 262,144-position history. Use windows of 1,024 tokens on 32 GB cards.
+
+### Packed documents
+
+With `sample_packing: true`, a row holds several documents back to back, and its position ids restart at each one.
+The SFT trainer hands those position ids to every dispatch-PP call. Each stage then keeps the documents apart, as the
+one-GPU path does:
+
+- Attention is masked per document.
+- The gated delta rule and the causal convolutions of hybrid models restart at every document. That includes
+  NemoChonk-Nano's gated delta product, whose recurrence runs three steps per token.
+- A model with sparse attention as served (QSA or DSA) attends densely within each document. Past the indexer budget
+  that is not the served function, so the layer warns once.
+
+These limits apply:
+
+- **Sequence chunks.** Under `sequence_chunks > 1`, only attention keeps documents apart, window by window. A packed row
+  with supervised tokens after a document start is refused on models with gated-delta-rule or causal-convolution
+  layers, unless `allow_packed_chunked_gdn` is set. Train long rows one document per row (`sample_packing: false`).
+- **Mamba2 models** (Nemotron-H) refuse packed rows, as on the one-GPU path, because their scan carries its state
+  across documents.
+- **Qwen4-35B-A3B** refuses packed rows too: its per-layer n-gram embeddings do not support them.
+- **The native API** (`dispatch_pp_forward_logprobs_multigpu`, `dispatch_pp_train_step_multigpu`) takes the same
+  position ids as an optional `position_ids` argument. Without it, each row is one sequence for every layer, as before.
+  The GRPO trainer passes none, so set `single_sample_bins: true` for GRPO under dispatch-PP.
 
 ### FP8 weight streaming (`recipe: fp8_hybrid`)
 
@@ -395,8 +419,8 @@ open or a one-step-stale update is pending.
   it also needs `qlora_recompute: false`.
 - One-step-stale updates (native API only) need replicated LoRA (`SUROGATE_DISPATCH_LORA_LOCAL=0`).
 - Chunked sequences need `per_device_train_batch_size: 1` and `lora_dropout: 0`.
-- A row is one sequence for every layer, attention included, in supervised training too: document starts inside a row
-  are not read. Do not pack several documents into a row (`sample_packing: false`).
+- Packed documents (`sample_packing: true`) are kept apart in every layer in unchunked rows; under sequence chunks only
+  attention keeps them apart. See [Packed documents](#packed-documents).
 
 ## Example
 
@@ -409,7 +433,7 @@ gpus: 4
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 8     # M = gpus*GA = 32 microbatches/step
 
-sample_packing: false               # one document per row: a row is one sequence for every layer
+sample_packing: false               # one document per row (packing works too: see Packed documents)
 sequence_len: 2048
 recipe: fp8_hybrid                  # FP8 weight streaming (half the PCIe bytes)
 

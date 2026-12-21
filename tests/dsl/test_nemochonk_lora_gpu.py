@@ -416,6 +416,22 @@ def _dpp_trainer(view: Path, tmp: Path, seq: int, plan: str, monkeypatch, chunks
     return trainer, los, his
 
 
+def _packed(docs: list[list[int]], seq: int):
+    """One row packing `docs` back to back (each from position 0), padded with a last document of token 0."""
+    inp = np.zeros((1, seq), dtype=np.int32)
+    tgt = np.full((1, seq), -100, dtype=np.int32)
+    pos = np.zeros((1, seq), dtype=np.int32)
+    at = 0
+    for ids in docs:
+        n = len(ids)
+        inp[0, at:at + n] = ids
+        tgt[0, at:at + n - 1] = ids[1:]
+        pos[0, at:at + n] = np.arange(n)
+        at += n
+    pos[0, at:] = np.arange(seq - at)
+    return inp, tgt, pos
+
+
 def _row(n: int, seq: int, seed: int):
     rng = np.random.default_rng(seed)
     ids = [1] + rng.integers(16, PARAMS["vocab_size"], n - 1).tolist()
@@ -578,3 +594,78 @@ def test_a_chunked_long_row_carries_its_indexer_keys(mini_sharp, tmp_path, monke
     assert d_dense > 3 * d_ref, (d_dense, d_ref)
     assert abs(loss3 - loss1) < 2e-3 * abs(loss1) and abs(norm3 - norm1) < 1e-2 * norm1
     assert kept == (loss3, norm3), (kept, loss3, norm3)
+
+
+def test_packed_documents_are_scored_apart(mini, tmp_path):
+    """A row packing two documents, its position ids resetting at the second: each document's log-probs are those of
+    the document alone -- attention, the gated delta product's recurrence (three steps per token) and the short
+    convolutions all restart at the reset."""
+    seq = 256
+    a, _, _ = _row(120, seq, seed=21)
+    b, _, _ = _row(100, seq, seed=22)
+    trainer = _trainer(mini["view"], tmp_path, seq)
+    inp, tgt, pos = _packed([a, b], seq)
+    packed = np.asarray(trainer.compute_logprobs(inp, tgt, False, pos, None))[0]
+    alone = []
+    for ids in (a, b):
+        i, t, p = _packed([ids], seq)
+        alone.append(np.asarray(trainer.compute_logprobs(i, t, False, p, None))[0, : len(ids) - 1])
+    d_a = float(np.mean(np.abs(packed[: len(a) - 1] - alone[0])))
+    d_b = float(np.mean(np.abs(packed[len(a): len(a) + len(b) - 1] - alone[1])))
+    print(f"packed vs alone: document a {d_a:.5f}, document b {d_b:.5f}")
+    assert d_a < 2e-3 and d_b < 2e-3, (d_a, d_b)
+
+
+def test_dispatch_pp_keeps_packed_documents_apart(mini, tmp_path, monkeypatch):
+    """dispatch-PP with the rows' position ids: a packed row scores and trains as its documents would alone. Without
+    them the second document reads the first (the row is one sequence), far from its own log-probs."""
+    seq = 256
+    a, _, _ = _row(120, seq, seed=21)
+    b, _, _ = _row(100, seq, seed=22)
+    trainer, los, his = _dpp_trainer(mini["view"], tmp_path, seq, "2,2", monkeypatch, packing=True)
+    inp, tgt, pos = _packed([a, b], seq)
+    sep_inp, sep_tgt, sep_pos = (np.concatenate(x) for x in zip(_packed([a], seq), _packed([b], seq)))
+
+    def lp(x, y, p, rows):
+        return np.asarray(trainer.dispatch_pp_forward_logprobs_multigpu(x, y, los, his, rows, position_ids=p))
+
+    packed = lp(inp, tgt, pos, 1)[0]
+    unmasked = lp(inp, tgt, None, 1)[0]
+    alone = lp(sep_inp, sep_tgt, sep_pos, 2)
+    span_b = slice(len(a), len(a) + len(b) - 1)
+    d_a = float(np.mean(np.abs(packed[: len(a) - 1] - alone[0, : len(a) - 1])))
+    d_b = float(np.mean(np.abs(packed[span_b] - alone[1, : len(b) - 1])))
+    d_unmasked = float(np.mean(np.abs(unmasked[span_b] - alone[1, : len(b) - 1])))
+    print(f"dispatch-PP packed vs alone: a {d_a:.5f}, b {d_b:.5f}; without position ids b {d_unmasked:.4f}")
+    assert d_a < 2e-3 and d_b < 2e-3, (d_a, d_b)
+    assert d_unmasked > 50 * max(d_b, 1e-4), d_unmasked
+
+    # A train step over the packed row: the loss of its documents' tokens (learning rate 0: nothing moves).
+    from surogate import _surogate
+
+    opt = _surogate.OptimizerConfig(optimizer="adamw", learning_rate=0.0, weight_decay=0.0, grad_clip=0.0)
+    loss_packed = float(trainer.dispatch_pp_train_step_multigpu(inp, tgt, los, his, opt, 0, False, 1, position_ids=pos))
+    norm_packed = float(trainer.dispatch_pp_last_grad_norm())
+    loss_alone = float(trainer.dispatch_pp_train_step_multigpu(sep_inp, sep_tgt, los, his, opt, 1, False, 2,
+                                                               position_ids=sep_pos))
+    norm_alone = float(trainer.dispatch_pp_last_grad_norm())
+    print(f"train step: loss packed {loss_packed:.5f} alone {loss_alone:.5f}; grad norm {norm_packed:.5f} / "
+          f"{norm_alone:.5f}")
+    assert abs(loss_packed - loss_alone) < 2e-3 * abs(loss_alone), (loss_packed, loss_alone)
+    assert abs(norm_packed - norm_alone) < 1e-2 * norm_alone, (norm_packed, norm_alone)
+
+
+def test_dispatch_pp_refuses_packed_rows_in_windows(mini, tmp_path, monkeypatch):
+    """Under sequence chunks only attention keeps packed documents apart: the gated delta product and the convolutions
+    would carry one document's state into the next. A packed row with supervised tokens after a document start is
+    refused before any work, and the trainer stays usable for rows of one document."""
+    seq = 512
+    a, _, _ = _row(120, seq, seed=21)
+    b, _, _ = _row(100, seq, seed=22)
+    trainer, los, his = _dpp_trainer(mini["view"], tmp_path, seq, "2,2", monkeypatch, chunks=2, packing=True)
+    inp, tgt, pos = _packed([a, b], seq)
+    with pytest.raises(ValueError, match="packs several documents"):
+        trainer.dispatch_pp_forward_logprobs_multigpu(inp, tgt, los, his, 1, position_ids=pos)
+    one, one_t, one_p = _packed([a], seq)  # one document and its padding segment: not refused
+    lp = np.asarray(trainer.dispatch_pp_forward_logprobs_multigpu(one, one_t, los, his, 1, position_ids=one_p))
+    assert np.isfinite(lp[0, : len(a) - 1]).all() and (lp[0, : len(a) - 1] < 0).all()

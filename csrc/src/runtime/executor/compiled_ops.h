@@ -703,6 +703,12 @@ public:
     void dispatch_mamba_out_proj(const CompiledOp& op, const modules::ForwardHook* hook);
     // Qwen3.5 gated delta rule forward dispatch
     void dispatch_gated_delta_rule_common(const CompiledOp& op, const char* op_name);
+    /// Recurrence steps per token of a gated delta rule whose time axis is `op_T` long: 1, or N when the op runs N
+    /// steps per token (NemoChonk's gated delta product: op_T = N x the executor's T), so packed documents map onto
+    /// the op's sequence (ops/gated_delta_rule.cpp).
+    [[nodiscard]] long recurrence_steps_per_token(long op_T) const {
+        return (mT > 0 && op_T > mT && op_T % mT == 0) ? op_T / mT : 1;
+    }
     void dispatch_chunk_gated_delta_rule(const CompiledOp& op);
     void dispatch_chunk_gated_delta_rule_backward(const CompiledOp& op);
     void dispatch_glm5(const CompiledOp& op);

@@ -126,13 +126,16 @@ bool stream_capturing(cudaStream_t stream) {
 
 /// The documents of a [B, T] batch from the executor's host cu_seqlens: every token in exactly
 /// one document, none crossing a row. Empty trailing slots (pad-to-max layouts) are skipped.
-std::vector<GdnDocument> gdn_documents(const std::int32_t* cu_seqlens, int num_docs, long B, long T,
+/// `steps` > 1: the op runs `steps` recurrence steps per token (NemoChonk's gated delta product feeds
+/// its N Householder steps as a sequence N times the token count, the steps of token t at
+/// [t * N, t * N + N)), so a document's span in the op's sequence is its token span times `steps`.
+std::vector<GdnDocument> gdn_documents(const std::int32_t* cu_seqlens, int num_docs, long B, long T, long steps,
                                        const char* op_name) {
     std::vector<GdnDocument> docs;
     long expect = 0, chunk = 0;
     for (int d = 0; d < num_docs; ++d) {
-        const long start = cu_seqlens[d];
-        const long end = cu_seqlens[d + 1];
+        const long start = cu_seqlens[d] * steps;
+        const long end = cu_seqlens[d + 1] * steps;
         if (end == start) continue;
         if (start != expect || end < start || end > B * T || start / T != (end - 1) / T) {
             throw std::runtime_error(std::string(op_name) + ": packed documents must tile the [B, T] batch row by row "
@@ -362,7 +365,7 @@ void CompiledExecutor::dispatch_gated_delta_rule_common(const CompiledOp& op, co
     if (documents && !whole_row_reason) {
         // Packed documents: one pipeline per document (see GdnDocument). The final state of a row
         // is its last document's.
-        const auto docs = gdn_documents(mCuSeqlensCpu, mNumDocs, B, T, op_name);
+        const auto docs = gdn_documents(mCuSeqlensCpu, mNumDocs, B, T, recurrence_steps_per_token(T), op_name);
         const long slots = docs.back().chunk + cdiv(static_cast<int>(docs.back().length), BT);
         Tensor g_cum = mRunState.temp_alloc(ETensorDType::FP32, {B, T, H}, "gated_delta_rule_g_cum");
         mTemps.push_back(g_cum);
@@ -819,7 +822,8 @@ void CompiledExecutor::dispatch_chunk_gated_delta_rule_backward(const CompiledOp
     } else if (per_document) {
         // Packed documents: the forward's per-document pipelines recomputed, then each document's
         // backward on its own (see GdnDocument). No gradient crosses a document boundary.
-        const auto docs = gdn_documents(mCuSeqlensCpu, mNumDocs, B, T, "chunk_gated_delta_rule_backward");
+        const auto docs = gdn_documents(mCuSeqlensCpu, mNumDocs, B, T, recurrence_steps_per_token(T),
+                                        "chunk_gated_delta_rule_backward");
         const long slots = docs.back().chunk + cdiv(static_cast<int>(docs.back().length), BT);
         long max_length = 0;
         for (const GdnDocument& doc : docs) max_length = std::max(max_length, doc.length);

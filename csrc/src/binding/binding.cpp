@@ -1735,10 +1735,18 @@ NB_MODULE(_surogate, m) {
                std::vector<int> his,
                int num_microbatches,
                bool keep_boundaries,
-               bool base_model) {
+               bool base_model,
+               nb::object position_ids_obj) {
+                TokenArray positions;  // held for the whole call
+                const std::int32_t* positions_ptr = nullptr;
                 dpp_dp_checked(trainer, [&] {
                     CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
                     CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                    if (!position_ids_obj.is_none()) {
+                        positions = nb::cast<TokenArray>(position_ids_obj);
+                        CHECK_SHAPE(positions, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                        positions_ptr = positions.data();
+                    }
                 });
                 auto lp = trainer->dispatch_pp_forward_logprobs_multigpu(inputs.data(),
                                                                         targets.data(),
@@ -1746,7 +1754,8 @@ NB_MODULE(_surogate, m) {
                                                                         his,
                                                                         num_microbatches,
                                                                         keep_boundaries,
-                                                                        base_model);
+                                                                        base_model,
+                                                                        positions_ptr);
                 const std::size_t n = lp.size();
                 float* data = new float[n];
                 std::copy(lp.begin(), lp.end(), data);
@@ -1763,12 +1772,15 @@ NB_MODULE(_surogate, m) {
             nb::arg("num_microbatches") = 1,
             nb::arg("keep_boundaries") = false,
             nb::arg("base_model") = false,
+            nb::arg("position_ids") = nb::none(),
             "dispatch-PP staged forward through the loss stage; returns per-token logprobs "
             "[num_microbatches*batch_size, seq]. Pair with dispatch_pp_train_step_multigpu(custom_dloss=...) "
             "to run GRPO-style objectives under dispatch-PP. keep_boundaries=True keeps every stage's "
             "output for the next train step over the same rows (reuse_forward=True skips its forward). "
             "base_model=True returns the base model's logprobs instead (the LoRA delta off, same kernels), "
-            "leaving a policy pass's kept boundaries alone.")
+            "leaving a policy pass's kept boundaries alone. position_ids (optional, the shape of inputs): rows of "
+            "packed documents, where a position reset starts a document; unchunked rows keep them apart in every "
+            "layer (sequence_chunks > 1 refuses supervised packed rows on models with recurrent layers).")
         .def(
             "dispatch_pp_train_step_multigpu",
             [](MultiGPUPyTrainer* trainer,
@@ -1783,10 +1795,13 @@ NB_MODULE(_surogate, m) {
                nb::object custom_dloss_obj,
                bool reuse_forward,
                bool zero_grads,
-               bool apply_update) {
+               bool apply_update,
+               nb::object position_ids_obj) {
                 // inputs/targets carry num_microbatches microbatches of [batch_size, seq] each.
                 const float* custom_dloss_ptr = nullptr;
                 nb::ndarray<float, nb::ndim<2>, nb::c_contig> custom_dloss;  // held for the whole call
+                TokenArray positions;
+                const std::int32_t* positions_ptr = nullptr;
                 dpp_dp_checked(trainer, [&] {
                     CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
                     CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
@@ -1794,6 +1809,11 @@ NB_MODULE(_surogate, m) {
                         custom_dloss = nb::cast<nb::ndarray<float, nb::ndim<2>, nb::c_contig>>(custom_dloss_obj);
                         CHECK_SHAPE(custom_dloss, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
                         custom_dloss_ptr = custom_dloss.data();
+                    }
+                    if (!position_ids_obj.is_none()) {
+                        positions = nb::cast<TokenArray>(position_ids_obj);
+                        CHECK_SHAPE(positions, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                        positions_ptr = positions.data();
                     }
                 });
                 return trainer->dispatch_pp_train_step_multigpu(inputs.data(),
@@ -1807,7 +1827,8 @@ NB_MODULE(_surogate, m) {
                                                                 custom_dloss_ptr,
                                                                 reuse_forward,
                                                                 zero_grads,
-                                                                apply_update);
+                                                                apply_update,
+                                                                positions_ptr);
             },
             nb::arg("inputs"),
             nb::arg("targets"),
@@ -1821,13 +1842,15 @@ NB_MODULE(_surogate, m) {
             nb::arg("reuse_forward") = false,
             nb::arg("zero_grads") = true,
             nb::arg("apply_update") = true,
+            nb::arg("position_ids") = nb::none(),
             "Debug-only dispatch-PP: one full multi-GPU training step (round-robin backward dispatch + "
             "cross-GPU grad handoff -> collect grads -> optimizer on the master -> broadcast weights to "
             "all GPUs); returns the (raw) step loss. stale=true defers the optimizer update by one step "
             "(RoundPipe one-step staleness); call dispatch_pp_flush_pending at the end. One optimizer step "
             "can span several calls (gradient accumulation): zero_grads=False adds to the gradients the "
             "previous calls left, apply_update=False leaves them for the next call; the call that applies "
-            "normalizes over the valid tokens of all of them.")
+            "normalizes over the valid tokens of all of them. position_ids: as for "
+            "dispatch_pp_forward_logprobs_multigpu.")
         .def(
             "dispatch_pp_flush_pending",
             [](MultiGPUPyTrainer* trainer, const optimizers::OptimizerConfig& opt_config) {

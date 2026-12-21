@@ -39,6 +39,8 @@ What fits on 32 GB cards:
 
 - **Expert adapter rank.** At rank 16, every routed expert's adapter adds about 80 M parameters per MoE block. On six cards, set `lora_expert_rank: 4` (measured: 28.4 to 28.8 GB per card at 1,024 tokens per row) or 8. The other modules keep `lora_rank`. Rank 16 on the experts needs eight cards, with at most 4 MoE blocks on each.
 - **Sequence length.** The MQA layers attend as the served model does. Once a query sees more than 2,048 positions, it attends only to the 2,048 that its frozen DSA indexer selects. The trainer computes that selection with the serving engine's indexer kernels, and the attention forward and backward run over the selected positions only. Rows of up to 2,048 tokens run the dense kernels unchanged, because the selection is then every position. For longer rows, set `sequence_len` to cover them and split each row into windows of 1,024 tokens with `sequence_chunks` (see [Long sequences](dispatch-pp.md#long-sequences-chunked-up-to-131k)). The indexer keys of earlier windows are carried with the other chunk state. See [NemoChonk-Nano: DSA sparse attention as served](dispatch-pp.md#nemochonk-nano-dsa-sparse-attention-as-served).
+
+  Long rows are checked against a reference of the selection and against dense attention, but not yet against the serving engine's log-probs. Until that comparison is published, keep fine-tunes for real use at rows of 2,048 tokens or less.
 - **Router losses.** Set `router_aux_loss_coef: 0` and `router_z_loss_coef: 0`. The router is frozen.
 - **Data.** Use chat data (`type: conversation`, see [Datasets](datasets.md#conversation)). The release has no chat
   template. Its prompt is mistral_common's token-level encoding, which the serving engine ports. The trainer renders
@@ -48,7 +50,7 @@ What fits on 32 GB cards:
   `[TOOL_CALLS]name[ARGS]{…}`, and `</s>`. `loss_scale` selects the trained tokens as for other models:
   `thinking_only` and `final_only` split a turn at `[/THINK]`, and train nothing on a turn without a thought. A
   conversation with two assistant messages in a row is dropped, because the renderer merges them.
-- **No packing.** Set `sample_packing: false`. Dispatch-PP does not mask packed conversations from each other.
+- **Packing.** `sample_packing: true` packs several conversations into a row. Each stage keeps them apart (see [Packed documents](dispatch-pp.md#packed-documents)): a conversation in a packed row trains as it would alone. Packing at tokenization splits a conversation that does not fit the rest of a row, so pack conversations that are short against `sequence_len`. Rows split with `sequence_chunks` must hold one conversation each, and a conversation past 2,048 tokens in a packed row trains dense attention.
 
 ## Serve the adapter
 
