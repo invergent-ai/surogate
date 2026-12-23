@@ -454,23 +454,75 @@ __global__ void __launch_bounds__(kSelectThreads) topk_kernel(const float* score
 
 // ---- sparse attention --------------------------------------------------------------------------------------------
 
-constexpr int kKsRow = kAttnDim + 2; // bf16 per staged key row (+1 word: banks)
-constexpr std::size_t kAttendSmem = kQHeads * kAttnDim * sizeof(float) + kAttnKTile * kKsRow * 2 +
-                                    kAttnKTile * kAttnDim * 2 + kQHeads * kAttnKTile * sizeof(float) +
-                                    kAttnKTile * sizeof(long long);
+constexpr int kKsRow = kAttnDim + 2; // bf16 per staged key / value row (+1 word: banks)
+constexpr int kQsRow = kAttnDim + 2; // floats per staged query head (a warp's two heads read other banks)
+constexpr std::size_t kAttendSmem = kQHeads * kQsRow * sizeof(float) + kAttnKTile * kKsRow * 2 +
+                                    kAttnKTile * kKsRow * 2 + kQHeads * kAttnKTile * sizeof(float) +
+                                    kTopK * sizeof(int);
+
+// One thread's share of a staged key / value tile: row tid / 8, elements [32 (tid % 8), +32) of K and of V (64 bytes
+// each in BF16, 32 in FP8), loaded a tile ahead.
+struct KvSlice {
+    uint4 k[4], v[4];
+};
+
+__device__ __forceinline__ void load_kv_slice(const Cache& cache, int cell, int part, KvSlice& x) {
+    if (cell < 0) { return; }
+    if (cache.fp8) {
+        const auto* kc = reinterpret_cast<const uint4*>(static_cast<const std::uint8_t*>(cache.k) +
+                                                        static_cast<long long>(cell) * kAttnDim + part * 32);
+        const auto* vc = reinterpret_cast<const uint4*>(static_cast<const std::uint8_t*>(cache.v) +
+                                                        static_cast<long long>(cell) * kAttnDim + part * 32);
+        x.k[0] = kc[0]; x.k[1] = kc[1]; x.v[0] = vc[0]; x.v[1] = vc[1];
+    } else {
+        const auto* kc = reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(cache.k) +
+                                                        static_cast<long long>(cell) * kAttnDim + part * 32);
+        const auto* vc = reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(cache.v) +
+                                                        static_cast<long long>(cell) * kAttnDim + part * 32);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { x.k[i] = kc[i]; x.v[i] = vc[i]; }
+    }
+}
+
+// The slice into the staged tile as BF16 (FP8 codes widened pairwise, exact in BF16; a missing key as zeros).
+__device__ __forceinline__ void store_kv_slice(const Cache& cache, int cell, const KvSlice& x, __nv_bfloat162* kd,
+                                               __nv_bfloat162* vd) {
+    if (cell < 0) {
+        const __nv_bfloat162 z = __floats2bfloat162_rn(0.0F, 0.0F);
+        for (int e = 0; e < 16; ++e) { kd[e] = z; vd[e] = z; }
+    } else if (cache.fp8) {
+        const auto* kwords = reinterpret_cast<const std::uint32_t*>(x.k);
+        const auto* vwords = reinterpret_cast<const std::uint32_t*>(x.v);
+#pragma unroll
+        for (int e = 0; e < 16; ++e) {
+            const auto kp = static_cast<__nv_fp8x2_storage_t>((kwords[e / 2] >> (16 * (e % 2))) & 0xFFFFU);
+            const auto vp = static_cast<__nv_fp8x2_storage_t>((vwords[e / 2] >> (16 * (e % 2))) & 0xFFFFU);
+            const float2 kf = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(kp, __NV_E4M3)));
+            const float2 vf = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(vp, __NV_E4M3)));
+            kd[e] = __floats2bfloat162_rn(kf.x, kf.y);
+            vd[e] = __floats2bfloat162_rn(vf.x, vf.y);
+        }
+    } else {
+        const auto* kc = reinterpret_cast<const __nv_bfloat162*>(x.k);
+        const auto* vc = reinterpret_cast<const __nv_bfloat162*>(x.v);
+        for (int e = 0; e < 16; ++e) { kd[e] = kc[e]; vd[e] = vc[e]; }
+    }
+}
 
 // CTA (split, column): thread t owns head t / 16; for the scores keys t%16 and t%16 + 16 of a staged tile, for the
-// output the dim pairs 2(t%16) + 32j.
+// output the dim pairs 2(t%16) + 32j. The CTA resolves its keys' cache cells once, then loads each tile's K / V rows
+// into registers while it computes the tile before (the arithmetic of a tile is unchanged: same staged values, same
+// order).
 __global__ void __launch_bounds__(256) attend_kernel(const __nv_bfloat16* q, const std::int32_t* indices,
                                                      const std::int32_t* counts, Columns columns, Cache cache,
                                                      float scale, int splits, float* partial_o, float* partial_ml,
                                                      __nv_bfloat16* out) {
     extern __shared__ __align__(16) unsigned char smem[];
-    auto* qs    = reinterpret_cast<float*>(smem);                         // [16][256]
-    auto* ks    = reinterpret_cast<__nv_bfloat16*>(qs + kQHeads * kAttnDim); // [32][258]
-    auto* vs    = ks + kAttnKTile * kKsRow;                               // [32][256]
-    auto* ps    = reinterpret_cast<float*>(vs + kAttnKTile * kAttnDim);   // [16][32]
-    auto* cells = reinterpret_cast<long long*>(ps + kQHeads * kAttnKTile); // [32]
+    auto* qs    = reinterpret_cast<float*>(smem);                         // [16][258]
+    auto* ks    = reinterpret_cast<__nv_bfloat16*>(qs + kQHeads * kQsRow); // [32][258]
+    auto* vs    = ks + kAttnKTile * kKsRow;                               // [32][258]
+    auto* ps    = reinterpret_cast<float*>(vs + kAttnKTile * kKsRow);     // [16][32]
+    auto* cells = reinterpret_cast<int*>(ps + kQHeads * kAttnKTile);      // [kTopK]: the keys' cells, from `begin`
     const int split = static_cast<int>(blockIdx.x), col = static_cast<int>(blockIdx.y), tid = threadIdx.x;
     const int h = tid / 16, sub = tid % 16;
     int lane;
@@ -483,53 +535,31 @@ __global__ void __launch_bounds__(256) attend_kernel(const __nv_bfloat16* q, con
     if (begin < end) {
         const int row = columns.table_rows[lane];
         for (int i = tid; i < kQHeads * kAttnDim; i += blockDim.x) {
-            qs[i] = bf(q[static_cast<long long>(col) * kQHeads * kAttnDim + i]) * scale;
+            qs[i / kAttnDim * kQsRow + i % kAttnDim] = bf(q[static_cast<long long>(col) * kQHeads * kAttnDim + i]) * scale;
         }
         const std::int32_t* list = indices + static_cast<long long>(col) * kTopK;
+        for (int i = tid; i < end - begin; i += blockDim.x) {
+            cells[i] = static_cast<int>(cell_of(cache, row, list[begin + i]));
+        }
+        __syncthreads();
+        const int r_load = tid / 8, part = tid % 8; // the 32 elements of tile row r_load this thread stages
+        const auto tile_cell = [&](int kt) { return r_load < min(kAttnKTile, end - kt) ? cells[kt - begin + r_load] : -1; };
+        KvSlice next;
+        load_kv_slice(cache, tile_cell(begin), part, next);
         for (int kt = begin; kt < end; kt += kAttnKTile) {
             const int nk = min(kAttnKTile, end - kt);
-            __syncthreads();
-            if (tid < kAttnKTile) { cells[tid] = tid < nk ? cell_of(cache, row, list[kt + tid]) : -1; }
-            __syncthreads();
-            {
-                const int r = tid / 8, part = tid % 8; // 32 elements of row r
-                const long long cell = cells[r];
-                __nv_bfloat162* kd = reinterpret_cast<__nv_bfloat162*>(ks + r * kKsRow + part * 32);
-                __nv_bfloat162* vd = reinterpret_cast<__nv_bfloat162*>(vs + r * kAttnDim + part * 32);
-                if (cell < 0) {
-                    const __nv_bfloat162 z = __floats2bfloat162_rn(0.0F, 0.0F);
-                    for (int e = 0; e < 16; ++e) { kd[e] = z; vd[e] = z; }
-                } else if (cache.fp8) {
-                    // 32 codes of each row: two 16-byte loads, widened pairwise (exact in BF16)
-                    const auto* kc = reinterpret_cast<const uint4*>(static_cast<const std::uint8_t*>(cache.k) + cell * kAttnDim + part * 32);
-                    const auto* vc = reinterpret_cast<const uint4*>(static_cast<const std::uint8_t*>(cache.v) + cell * kAttnDim + part * 32);
-                    const uint4 kw[2] = {kc[0], kc[1]}, vw[2] = {vc[0], vc[1]};
-                    const auto* kwords = reinterpret_cast<const std::uint32_t*>(kw);
-                    const auto* vwords = reinterpret_cast<const std::uint32_t*>(vw);
-#pragma unroll
-                    for (int e = 0; e < 16; ++e) {
-                        const auto kp = static_cast<__nv_fp8x2_storage_t>((kwords[e / 2] >> (16 * (e % 2))) & 0xFFFFU);
-                        const auto vp = static_cast<__nv_fp8x2_storage_t>((vwords[e / 2] >> (16 * (e % 2))) & 0xFFFFU);
-                        const float2 kf = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(kp, __NV_E4M3)));
-                        const float2 vf = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(vp, __NV_E4M3)));
-                        kd[e] = __floats2bfloat162_rn(kf.x, kf.y);
-                        vd[e] = __floats2bfloat162_rn(vf.x, vf.y);
-                    }
-                } else {
-                    const auto* kc = reinterpret_cast<const __nv_bfloat162*>(static_cast<const __nv_bfloat16*>(cache.k) +
-                                                                             cell * kAttnDim + part * 32);
-                    const auto* vc = reinterpret_cast<const __nv_bfloat162*>(static_cast<const __nv_bfloat16*>(cache.v) +
-                                                                             cell * kAttnDim + part * 32);
-                    for (int e = 0; e < 16; ++e) { kd[e] = kc[e]; vd[e] = vc[e]; }
-                }
-            }
+            __syncthreads(); // the previous tile's readers are done with ks / vs / ps
+            store_kv_slice(cache, tile_cell(kt), next,
+                           reinterpret_cast<__nv_bfloat162*>(ks + r_load * kKsRow + part * 32),
+                           reinterpret_cast<__nv_bfloat162*>(vs + r_load * kKsRow + part * 32));
+            if (kt + kAttnKTile < end) { load_kv_slice(cache, tile_cell(kt + kAttnKTile), part, next); }
             __syncthreads();
             float s[2];
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 const int r = sub + 16 * kk;
                 const auto* kr = reinterpret_cast<const __nv_bfloat162*>(ks + r * kKsRow);
-                const float* qh = qs + h * kAttnDim;
+                const float* qh = qs + h * kQsRow;
                 float dot = 0.0F;
 #pragma unroll 8
                 for (int d2 = 0; d2 < kAttnDim / 2; ++d2) {
@@ -554,7 +584,7 @@ __global__ void __launch_bounds__(256) attend_kernel(const __nv_bfloat16* q, con
             __syncwarp();
             for (int r = 0; r < nk; ++r) {
                 const float p = ps[h * kAttnKTile + r];
-                const auto* vr = reinterpret_cast<const __nv_bfloat162*>(vs + r * kAttnDim);
+                const auto* vr = reinterpret_cast<const __nv_bfloat162*>(vs + r * kKsRow);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const float2 vv = __bfloat1622float2(vr[sub + 16 * j]);

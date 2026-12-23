@@ -54,6 +54,10 @@ struct Variant {
     /// DSA: the KV pool carries a BF16 indexer-key plane (geometry.indexer_head_dim) beside every attention layer's
     /// K/V, the MTP plane's too (dsa.h).
     static constexpr bool has_dsa_indexer = true;
+    /// MTP verification of untruncated sampled rows (temperature, no top-k / top-p: the served default) on the split
+    /// accept routes (family::split_accept_routes): the wide kernel's one CTA per row took ~1-2 ms a round over the
+    /// 262144-token vocabulary.
+    static constexpr bool split_accept_routes = true;
 
     static void run_visits(const ModelView& model, family::VisitRound& round);
     /// The MTP draft head, run whole (family/impl/runtime/visit_round.h MtpVisitCall); the family MTP leaves stay

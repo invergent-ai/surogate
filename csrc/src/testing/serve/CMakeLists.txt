@@ -1200,6 +1200,8 @@ set_tests_properties(sinfer_dflash_readout_test PROPERTIES TIMEOUT 600)
 sinfer_add_test(sinfer_gemma_vision_test SOURCES test_gemma_vision.cpp LIBRARIES sinfer_engine CUDA::cudart)
 
 sinfer_add_op_test(sinfer_muse_vision_ops_test SOURCES test_muse_vision_ops.cpp LIBRARIES sinfer_engine CUDA::cudart)
+sinfer_add_op_test(sinfer_nemochonk_decode_invariance_test SOURCES test_nemochonk_decode_invariance.cpp
+  LIBRARIES sinfer_engine CUDA::cudart)
 
 # The aggregate: `cmake --build <dir> --target serve-tests` builds every registered test,
 # and `ctest` then has a binary for each of them. It collects only the tests registered above
