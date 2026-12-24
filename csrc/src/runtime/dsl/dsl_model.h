@@ -794,6 +794,9 @@ private:
 
     // LoRA state (optional)
     std::optional<modules::ModularLoRAConfig> mLoRAConfig;
+    /// NemoChonk: each block's release sublayer indices [mixer_layer, ffn_layer] (ffn_layer -1: no FFN), the layout
+    /// its adapters are exported under (adapter_config.json "nemochonk_blocks"). Empty for every other model.
+    std::vector<std::vector<int>> mNemoChonkBlocks;
     std::unique_ptr<modules::ModularLoRAWeightsManager> mLoRAWeights;
     std::unique_ptr<modules::ModularLoRAGradsManager> mLoRAGrads;
     std::unique_ptr<modules::LoRARunState> mLoRARunState;

@@ -51,8 +51,12 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
     runtime.geometry        = plan.geometry;
     runtime.weights_arena   = &backing.device_arena();
     runtime.features        = plan.features;
+    // A pipeline stage keeps only what its place needs (load::stage_bind_options); the views of what it does not
+    // keep stay empty, and the family runtime reads them only on the stage that embeds or runs the head.
     runtime.token_embedding = weights.embedding;
-    runtime.final_norm      = Tensor(const_cast<void*>(weights.final_norm), DType::BF16, {C::hidden});
+    if (weights.has_head) {
+        runtime.final_norm = Tensor(const_cast<void*>(weights.final_norm), DType::BF16, {C::hidden});
+    }
     runtime.output_head     = weights.output_head;
     runtime.vision_geometry = plan.vision.vision_geometry;
     if (plan.features.vision) { runtime.vision = family::materialize_gemma_vision(backing, plan.vision); }
@@ -80,7 +84,8 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         proposal.head      = *weights.draft_head;
         proposal.token_ids = Tensor(const_cast<std::int32_t*>(weights.draft_ids), DType::I32, {weights.draft_vocab});
     }
-    if (plan.features.mtp()) {
+    // The MTP head runs where the logits are: the whole model, or the last pipeline stage.
+    if (plan.features.mtp() && weights.has_head) {
         if (!weights.mtp) { throw std::invalid_argument("nemochonk: --spec mtp, but the artifact carries no mtp/* head"); }
         // The head runs as a whole in Variant::mtp_forward_visit; the view's other members stay empty.
         RuntimeModelView::MtpLayer head;
@@ -90,8 +95,15 @@ LoadedModelData::LoadedModelData(BindingPlan plan, artifact::MaterializedArtifac
         head.output     = weights.mtp->block.wo;
         runtime.mtp.emplace(head);
     }
-    std::fprintf(stderr, "nemochonk: %zu blocks bound (%d GDP, %d MQA)\n", weights.blocks.size(), weights.gdp_blocks,
-                 weights.mqa_blocks);
+    if (weights.first_block == 0 && weights.last_block == C::layers && weights.has_head) {
+        std::fprintf(stderr, "nemochonk: %zu blocks bound (%d GDP, %d MQA)\n", weights.blocks.size(),
+                     weights.gdp_blocks, weights.mqa_blocks);
+    } else {
+        std::fprintf(stderr, "nemochonk: blocks [%d, %d) of %d on this device (%d GDP, %d MQA)%s%s%s\n",
+                     weights.first_block, weights.last_block, C::layers, weights.gdp_blocks, weights.mqa_blocks,
+                     weights.has_embedding ? ", embedding" : "", weights.has_head ? ", LM head" : "",
+                     weights.mtp ? ", MTP head" : "");
+    }
 }
 
 } // namespace sinfer::targets::nemochonk::detail

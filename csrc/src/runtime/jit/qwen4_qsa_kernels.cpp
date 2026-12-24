@@ -7,7 +7,7 @@
 namespace {
 constexpr std::array Names = {"qsa_fwd", "qsa_delta", "qsa_dq", "qsa_dkdv"};
 void require(bool ok, const char* message) {
-    if (!ok) throw std::runtime_error(std::string("Qwen4 QSA attention: ") + message);
+    if (!ok) throw std::runtime_error(std::string("sparse attention (QSA / DSA): ") + message);
 }
 }  // namespace
 
@@ -19,7 +19,7 @@ void Qwen4QsaKernels::load(const std::unordered_map<std::string, std::string>& m
 }
 
 int Qwen4QsaKernels::constant(const char* kernel, const char* name) const {
-    require(is_ready(), "kernels not compiled (compile_jit_kernels() with an IR that uses QSA attention)");
+    require(is_ready(), "kernels not compiled (compile_jit_kernels() with an IR that uses QSA or DSA attention)");
     const int value = mKernels.at(kernel).meta().const_int(name, -1);
     require(value > 0, "a kernel manifest lacks its tile constants");
     return value;
@@ -29,10 +29,12 @@ int Qwen4QsaKernels::tile_rows() const { return constant("qsa_fwd", "R"); }
 
 int Qwen4QsaKernels::key_tile() const { return constant("qsa_dkdv", "BKT"); }
 
+int Qwen4QsaKernels::block() const { return constant("qsa_fwd", "BLOCK"); }
+
 void Qwen4QsaKernels::check_geometry(const Args& a) const {
     require(a.heads == constant("qsa_fwd", "H") && a.kv_heads == constant("qsa_fwd", "HKV") &&
-                a.head_dim == constant("qsa_fwd", "D"),
-            "the attention geometry differs from the compiled kernels");
+                a.head_dim == constant("qsa_fwd", "D") && a.block == block() && a.block == constant("qsa_dkdv", "BLOCK"),
+            "the attention geometry (or the selection's block) differs from the compiled kernels");
     require(a.T % tile_rows() == 0, "the window's rows must fill whole tiles");
 }
 

@@ -117,6 +117,7 @@ and error code `generation_cancelled` (an `api_error` on Messages).
 | `max_completion_tokens`, `max_tokens` | `max_completion_tokens` wins; without one, `--default-max-tokens` capped to the rest of the context, or the whole rest when that flag is not given (vLLM on a checkpoint without a generation-config `max_new_tokens`). `/v1/completions` without `max_tokens` (or with `null`) asks for 16, as vLLM does. As in vLLM, a given value larger than the context, or one that does not fit next to the prompt, is HTTP 400 before generation (`--overlong-max-tokens`) |
 | `thinking_token_budget` | Cumulative maximum reasoning tokens for a rendered chat with a single-token thought opener and closer. The model may finish early. |
 | `temperature`, `top_p`, `top_k`, `min_p` | Request values override sampling defaults; `top_k: -1` or `0` disables the request's top-k limit |
+| `reply_temperature`, `reply_top_p`, `reply_top_k`, `reply_min_p` | Sampling of the model's answer, where the engine can tell it from the thought, which keeps the ordinary values. Where the answer starts depends on the model and the prompt. Server defaults: `--reply-temperature` and the like (see [Sampling defaults](cli.md#sampling-defaults)) |
 | `repetition_penalty` | Multiplicative penalty; must be positive; `1` disables it |
 | `presence_penalty`, `frequency_penalty` | Adjust repetition penalties for previously used tokens |
 | `seed` | Sets the sampler seed; an omitted seed uses the server seed or a fresh per-request seed |

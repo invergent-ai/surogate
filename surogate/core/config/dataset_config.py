@@ -155,12 +155,16 @@ class ConversationDatasetConfig(DatasetConfig):
             messages_field + completion_field. Useful for datasets that split prompt
             and completion into separate columns (e.g. prompt=[{role:user,...}],
             completion=[{role:assistant,...}]).
+        reasoning_effort_field (str): Optional column with the reasoning effort each conversation is
+            rendered at ("low", "high", ...). Defaults to "reasoning_effort"; a row without a value
+            is rendered at the model's default effort.
     """
 
     system_field: str | None = None
     messages_field: str | None = None
     completion_field: str | None = None
     tools_field: str | None = None
+    reasoning_effort_field: str | None = None
     message_property_mappings: dict[str, str] | None = None
 
     def __init__(self, cfg: DictDefault):
@@ -169,6 +173,9 @@ class ConversationDatasetConfig(DatasetConfig):
         self.messages_field = cfg["messages_field"] or "messages"
         self.completion_field = cfg["completion_field"]
         self.tools_field = cfg["tools_field"]
+        # The column is only required when the user names it.
+        self.reasoning_effort_field_named = cfg["reasoning_effort_field"] is not None
+        self.reasoning_effort_field = cfg["reasoning_effort_field"] or "reasoning_effort"
         self.message_property_mappings = cfg["message_property_mappings"] or {
             "role": "role",
             "content": "content",
@@ -194,6 +201,12 @@ class ConversationDatasetConfig(DatasetConfig):
         if self.tools_field is not None and self.tools_field not in columns:
             raise ValueError(
                 f"Tools field '{self.tools_field}' is missing from the dataset. Dataset columns: {columns}."
+            )
+
+        if self.reasoning_effort_field_named and self.reasoning_effort_field not in columns:
+            raise ValueError(
+                f"Reasoning-effort field '{self.reasoning_effort_field}' is missing from the dataset. "
+                f"Dataset columns: {columns}."
             )
 
         if self.system_field is not None and self.system_field not in columns:

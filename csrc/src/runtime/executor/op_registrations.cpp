@@ -77,6 +77,9 @@ FWD_WRAP(fwd_silu, dispatch_silu)
 FWD_WRAP(fwd_softplus, dispatch_softplus)
 FWD_WRAP(fwd_gelu, dispatch_gelu)
 FWD_WRAP(fwd_relu2, dispatch_relu2)
+FWD_WRAP(fwd_nemochonk_wide_read, dispatch_nemochonk_wide_read)
+FWD_WRAP(fwd_nemochonk_wide_write, dispatch_nemochonk_wide_write)
+FWD_WRAP(fwd_nemochonk_clamped_relu2, dispatch_nemochonk_clamped_relu2)
 FWD_WRAP(fwd_mul, dispatch_mul)
 FWD_WRAP(fwd_scale, dispatch_scale)
 FWD_WRAP(fwd_mask_scatter, dispatch_mask_scatter)
@@ -125,6 +128,9 @@ BWD_WRAP(bwd_silu, dispatch_silu_backward)
 BWD_WRAP(bwd_softplus, dispatch_softplus_backward)
 BWD_WRAP(bwd_gelu, dispatch_gelu_backward)
 BWD_WRAP(bwd_relu2, dispatch_relu2_backward)
+BWD_WRAP(bwd_nemochonk_wide_read, dispatch_nemochonk_wide_read_backward)
+BWD_WRAP(bwd_nemochonk_wide_write, dispatch_nemochonk_wide_write_backward)
+BWD_WRAP(bwd_nemochonk_clamped_relu2, dispatch_nemochonk_clamped_relu2_backward)
 BWD_WRAP(bwd_mul, dispatch_mul_backward)
 BWD_WRAP(bwd_scale, dispatch_scale_backward)
 BWD_WRAP(bwd_narrow, dispatch_narrow_backward)
@@ -315,6 +321,37 @@ REGISTER_COMPILED_OP_NO_COMM("gelu", Gelu, ::dsl::fwd_gelu, nullptr, Elementwise
 REGISTER_COMPILED_OP_NO_COMM("gelu_backward", GeluBackward, nullptr, ::dsl::bwd_gelu, Elementwise);
 REGISTER_COMPILED_OP_NO_COMM("relu2", Relu2, ::dsl::fwd_relu2, nullptr, Elementwise);
 REGISTER_COMPILED_OP_NO_COMM("relu2_backward", Relu2Backward, nullptr, ::dsl::bwd_relu2, Elementwise);
+// NemoChonk-Nano wide residual and clamped ReLU² (ops/nemochonk_ops.cpp; autodiff rules there).
+REGISTER_COMPILED_OP_NO_COMM("nemochonk_wide_read",
+                             NemochonkWideRead,
+                             ::dsl::fwd_nemochonk_wide_read,
+                             nullptr,
+                             Elementwise);
+REGISTER_COMPILED_OP_NO_COMM("nemochonk_wide_read_backward",
+                             NemochonkWideReadBackward,
+                             nullptr,
+                             ::dsl::bwd_nemochonk_wide_read,
+                             Elementwise);
+REGISTER_COMPILED_OP_NO_COMM("nemochonk_wide_write",
+                             NemochonkWideWrite,
+                             ::dsl::fwd_nemochonk_wide_write,
+                             nullptr,
+                             Elementwise);
+REGISTER_COMPILED_OP_NO_COMM("nemochonk_wide_write_backward",
+                             NemochonkWideWriteBackward,
+                             nullptr,
+                             ::dsl::bwd_nemochonk_wide_write,
+                             Elementwise);
+REGISTER_COMPILED_OP_NO_COMM("nemochonk_clamped_relu2",
+                             NemochonkClampedRelu2,
+                             ::dsl::fwd_nemochonk_clamped_relu2,
+                             nullptr,
+                             Elementwise);
+REGISTER_COMPILED_OP_NO_COMM("nemochonk_clamped_relu2_backward",
+                             NemochonkClampedRelu2Backward,
+                             nullptr,
+                             ::dsl::bwd_nemochonk_clamped_relu2,
+                             Elementwise);
 REGISTER_COMPILED_OP_NO_COMM("mul", Mul, ::dsl::fwd_mul, nullptr, Elementwise);
 REGISTER_COMPILED_OP_NO_COMM("mul_backward", MulBackward, nullptr, ::dsl::bwd_mul, Elementwise);
 REGISTER_COMPILED_OP_NO_COMM("scale", Scale, ::dsl::fwd_scale, nullptr, Elementwise);

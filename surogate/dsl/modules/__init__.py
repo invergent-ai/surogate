@@ -42,6 +42,13 @@ from .moe import (
     NemotronMoEExperts,
     NemotronSharedExpert,
 )
+from .nemochonk import (
+    NemoChonkConnection,
+    NemoChonkDenseFFN,
+    NemoChonkGdpMixer,
+    NemoChonkLatentMoE,
+    NemoChonkSharedExpert,
+)
 from .rmsnorm import FusedResidualRMSNorm, RMSNorm, RMSNormPlus1
 from .vision import VisionTower
 from .short_conv import Lfm2ShortConv
@@ -99,4 +106,10 @@ __all__ = [
     "NemotronMoEExperts",
     "NemotronSharedExpert",
     "DeepseekV4MoEExperts",
+    # NemoChonk-Nano (wide residual connection, gated delta product, latent MoE)
+    "NemoChonkConnection",
+    "NemoChonkGdpMixer",
+    "NemoChonkDenseFFN",
+    "NemoChonkSharedExpert",
+    "NemoChonkLatentMoE",
 ]

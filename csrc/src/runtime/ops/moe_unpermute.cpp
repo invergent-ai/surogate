@@ -23,7 +23,9 @@ void CompiledExecutor::dispatch_moe_unpermute(const CompiledOp& op) {
     const int top_k = op.attrs.top_k;
     const int num_tokens = static_cast<int>(routing_weights.Sizes[0]);
     const int total_tokens = num_tokens * top_k;
-    const int hidden_size = static_cast<int>(mConfig.HiddenSize);
+    // The combine's width is the experts' output width (expert_out [total_tokens, width]): the hidden size, or a
+    // latent MoE's latent width. The hidden size only when expert_out carries no such shape.
+    const int hidden_size = moe_activation_width(expert_out, mConfig.HiddenSize);
 
     // Honor the declared graph output and its liveness allocation. Reusing
     // BlockMLPDown unconditionally overwrites Gemma's parallel dense branch
@@ -84,7 +86,8 @@ void CompiledExecutor::dispatch_moe_unpermute_backward(const CompiledOp& op) {
     const int top_k = op.attrs.top_k;
     const int num_tokens = static_cast<int>(routing_weights.Sizes[0]);
     const int total_tokens = num_tokens * top_k;
-    const int hidden_size = static_cast<int>(mConfig.HiddenSize);
+    // The experts' output width, as in the forward (a latent MoE combines in its latent width).
+    const int hidden_size = moe_activation_width(expert_out, mConfig.HiddenSize);
 
     // Allocate dynamic outputs explicitly to avoid relying on static shapes.
     // d_expert_out shape: [total_tokens, hidden_size]
@@ -212,10 +215,10 @@ namespace {
 
 // ------------------------------------------------------------------------
 // MoE Unpermute: out = moe_unpermute(expert_out, routing_weights, scatter_indices)
-// Input[0]: expert_out [total_tokens, hidden_size]
+// Input[0]: expert_out [total_tokens, width] (width = hidden_size, or a latent MoE's latent width)
 // Input[1]: routing_weights [num_tokens, top_k]
 // Input[2]: scatter_indices [total_tokens]
-// Output: [num_tokens, hidden_size]
+// Output: [num_tokens, width]
 // ------------------------------------------------------------------------
 const int _moe_unpermute_shape_reg = [] {
     OpShapeSignature sig;

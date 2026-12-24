@@ -141,6 +141,26 @@ bool refresh_moe_experts_if_needed(int layer_idx,
                                    DslParamStore& weights,
                                    cudaStream_t stream);
 
+/// One side of a routed-expert weight [E, out, in]: `dim` 1 = the rows each expert writes (the down projection's
+/// output), 2 = the columns it reads (the up / gate_up projection's input). That width is the hidden size, except in a
+/// latent MoE, whose experts read and write the latent width (NemoChonk: z = latent_down(x) is 768 wide, the hidden
+/// 3072). `fallback` (the hidden size) when the tensor carries no [E, out, in] shape.
+inline int moe_expert_weight_width(const Tensor& weights, int dim, long fallback) {
+    if (weights.Rank >= 3 && (dim == 1 || dim == 2) && weights.Sizes[dim] > 0) {
+        return static_cast<int>(weights.Sizes[dim]);
+    }
+    return static_cast<int>(fallback);
+}
+
+/// The row width (last dim) of a routed-expert activation [rows, width]: the hidden size, or a latent MoE's latent
+/// width. `fallback` (the hidden size) for a tensor of rank < 2.
+inline int moe_activation_width(const Tensor& t, long fallback) {
+    if (t.Rank >= 2 && t.Sizes[t.Rank - 1] > 0) {
+        return static_cast<int>(t.Sizes[t.Rank - 1]);
+    }
+    return static_cast<int>(fallback);
+}
+
 /// Derive head_size from a QKV tensor's actual shape for hybrid models
 /// where different block types have different head dimensions.
 /// Falls back to config_hs if the tensor shape is ambiguous.

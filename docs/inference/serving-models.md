@@ -416,6 +416,62 @@ answers on long prompts but decodes about 20% slower than the BF16 cache. On a D
 `SUROGATE_SERVE_W8_PIPELINED=1` makes each decode step about 1 ms shorter, with the same output
 (see [Environment](cli.md#environment)).
 
+**On several GPUs.** The artifact does not fit one 32 GB card such as an RTX 5090. `--devices` splits
+its 40 blocks into one pipeline stage per card, balanced by the weight bytes each stage holds. Each
+stage keeps only its own blocks: the first stage also holds the embedding, and the last the LM head.
+With `--spec mtp`, the last stage also holds the MTP head and a second copy of the embedding, because
+the MTP head embeds the tokens it drafts. Without `--spec mtp`, no stage loads the MTP head (one card
+does not either).
+
+```bash
+surogate serve ~/models/nemochonk-nano.sinfer --served-model-name nemochonk-nano --port 8080 \
+  --devices 0,1,2 --max-model-len 131072 --max-num-seqs 8 --kv-capacity auto \
+  --spec mtp --draft-tokens 3 --enable-auto-tool-choice
+```
+
+Measured on RTX 5090 cards with the text-only W8 artifact (54.7 GiB):
+
+| Cards | Settings (131,072-token context) | KV pool |
+|---|---|---|
+| 4 | `--spec mtp`, 8 sequences | 1,048,576 tokens |
+| 3 | `--spec mtp`, 8 sequences | 1,048,576 tokens |
+| 2 | no MTP, 4 sequences | 524,288 tokens |
+| 2 | `--spec mtp --max-num-batched-tokens 512`, 2 sequences | 215,872 tokens |
+
+With MTP, two cards need `--max-num-batched-tokens 512`: at the default the stage with the head
+is a few hundred MiB short. One user decodes at about 180 tokens/s with MTP and greedy sampling
+(130 to 230, by prompt), and at 125 tokens/s without MTP. With the model card's sampling
+(temperature 1.0) and `reasoning_effort` `max`, MTP decodes at 120 to 170 tokens/s. Four users
+decode at about 400 tokens/s in total on two or three cards. Two, three and four cards, with and
+without MTP, give the same greedy tokens: on chats and on prompts of 5,000 and 14,500 tokens, where
+the sparse attention selects keys. A split of the model's first 14 blocks also matches the same
+blocks on one card, token for token. Images are served on one card only: `--vision` is refused
+with `--devices`. Host-memory offload (`--host-moe-layers`, `--gpu-layers` and the `--offload-*`
+flags) is refused for this model.
+
+**Adapters.** `--enable-lora` serves LoRA adapters trained with Surogate on this model (see
+[Fine-tuning NemoChonk-Nano](../guides/nemochonk.md)), on one card or over `--devices`, where each stage
+binds the adapters of its own blocks. The modules are named as the trainer exports them, by the release's
+sublayers: in the GDP blocks `attention.wqkv` (one adapter over the fused q, k and v rows; the release stores `wq`,
+`wk` and `wv` apart, and adapters naming those are refused), `attention.wo_gate`, `attention.w_decay`, `attention.w_beta` and
+`attention.wo`; in the MQA blocks `attention.wq`, `wk`, `wv` and `wo`; the dense FFNs `ffn.ffn.w1` and
+`w2`; and in the MoE blocks the shared expert (`shared_experts.w1`, `w2`), the latent projections
+(`routed_expert_down_proj`, `routed_expert_up_proj`) and every routed expert (`experts.<e>.w1`, `w2`).
+A routed expert's up-projection delta is added before its clamped ReLU², as in training. The
+router, the DSA indexer, the norms, the embedding, the LM head and the MTP head take no adapter.
+The experts may have their own, smaller rank (`rank_pattern` in `adapter_config.json`, served
+with `--max-expert-lora-rank`); expert ranks above 64 are refused. The routed experts' adapter storage is large:
+14,336 expert projections per adapter slot cost about 266 MiB of GPU memory (and as much host memory) per unit of
+expert rank, 4.3 GiB at rank 16. Set `--max-expert-lora-rank` to the adapter's expert rank. Adapter rounds run the
+routed experts unfused (the up projection, the deltas and the activation as separate kernels); their speed is not
+tuned yet.
+
+```bash
+surogate serve ~/models/nemochonk-nano.sinfer --served-model-name nemochonk-nano --port 8080 \
+  --devices 0,1,2,3 --max-model-len 131072 --enable-lora --max-lora-rank 16 --max-expert-lora-rank 4 \
+  --lora-modules my-adapter=/path/to/adapter
+```
+
 ## Muse-Glimmer 1.5 in NVFP4
 
 [Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) is the

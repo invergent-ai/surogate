@@ -37,6 +37,7 @@
 #include "utilities/dtype.h"
 #include "tokenizer/tok_profile.h"
 #include "tokenizer/tokenizer.h"
+#include "tokenizer/mistral_training.h"
 #include "runtime/attention/mem_eff/mem_eff_dispatch.h"
 #include "kernels/glm5.h"
 #include "runtime/jit/kimi_delta_rule_kernels.h"
@@ -1734,10 +1735,18 @@ NB_MODULE(_surogate, m) {
                std::vector<int> his,
                int num_microbatches,
                bool keep_boundaries,
-               bool base_model) {
+               bool base_model,
+               nb::object position_ids_obj) {
+                TokenArray positions;  // held for the whole call
+                const std::int32_t* positions_ptr = nullptr;
                 dpp_dp_checked(trainer, [&] {
                     CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
                     CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                    if (!position_ids_obj.is_none()) {
+                        positions = nb::cast<TokenArray>(position_ids_obj);
+                        CHECK_SHAPE(positions, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                        positions_ptr = positions.data();
+                    }
                 });
                 auto lp = trainer->dispatch_pp_forward_logprobs_multigpu(inputs.data(),
                                                                         targets.data(),
@@ -1745,7 +1754,8 @@ NB_MODULE(_surogate, m) {
                                                                         his,
                                                                         num_microbatches,
                                                                         keep_boundaries,
-                                                                        base_model);
+                                                                        base_model,
+                                                                        positions_ptr);
                 const std::size_t n = lp.size();
                 float* data = new float[n];
                 std::copy(lp.begin(), lp.end(), data);
@@ -1762,12 +1772,15 @@ NB_MODULE(_surogate, m) {
             nb::arg("num_microbatches") = 1,
             nb::arg("keep_boundaries") = false,
             nb::arg("base_model") = false,
+            nb::arg("position_ids") = nb::none(),
             "dispatch-PP staged forward through the loss stage; returns per-token logprobs "
             "[num_microbatches*batch_size, seq]. Pair with dispatch_pp_train_step_multigpu(custom_dloss=...) "
             "to run GRPO-style objectives under dispatch-PP. keep_boundaries=True keeps every stage's "
             "output for the next train step over the same rows (reuse_forward=True skips its forward). "
             "base_model=True returns the base model's logprobs instead (the LoRA delta off, same kernels), "
-            "leaving a policy pass's kept boundaries alone.")
+            "leaving a policy pass's kept boundaries alone. position_ids (optional, the shape of inputs): rows of "
+            "packed documents, where a position reset starts a document; unchunked rows keep them apart in every "
+            "layer (sequence_chunks > 1 refuses supervised packed rows on models with recurrent layers).")
         .def(
             "dispatch_pp_train_step_multigpu",
             [](MultiGPUPyTrainer* trainer,
@@ -1782,10 +1795,13 @@ NB_MODULE(_surogate, m) {
                nb::object custom_dloss_obj,
                bool reuse_forward,
                bool zero_grads,
-               bool apply_update) {
+               bool apply_update,
+               nb::object position_ids_obj) {
                 // inputs/targets carry num_microbatches microbatches of [batch_size, seq] each.
                 const float* custom_dloss_ptr = nullptr;
                 nb::ndarray<float, nb::ndim<2>, nb::c_contig> custom_dloss;  // held for the whole call
+                TokenArray positions;
+                const std::int32_t* positions_ptr = nullptr;
                 dpp_dp_checked(trainer, [&] {
                     CHECK_SHAPE(inputs, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
                     CHECK_SHAPE(targets, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
@@ -1793,6 +1809,11 @@ NB_MODULE(_surogate, m) {
                         custom_dloss = nb::cast<nb::ndarray<float, nb::ndim<2>, nb::c_contig>>(custom_dloss_obj);
                         CHECK_SHAPE(custom_dloss, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
                         custom_dloss_ptr = custom_dloss.data();
+                    }
+                    if (!position_ids_obj.is_none()) {
+                        positions = nb::cast<TokenArray>(position_ids_obj);
+                        CHECK_SHAPE(positions, num_microbatches * trainer->batch_size(), trainer->step_seq_length());
+                        positions_ptr = positions.data();
                     }
                 });
                 return trainer->dispatch_pp_train_step_multigpu(inputs.data(),
@@ -1806,7 +1827,8 @@ NB_MODULE(_surogate, m) {
                                                                 custom_dloss_ptr,
                                                                 reuse_forward,
                                                                 zero_grads,
-                                                                apply_update);
+                                                                apply_update,
+                                                                positions_ptr);
             },
             nb::arg("inputs"),
             nb::arg("targets"),
@@ -1820,13 +1842,15 @@ NB_MODULE(_surogate, m) {
             nb::arg("reuse_forward") = false,
             nb::arg("zero_grads") = true,
             nb::arg("apply_update") = true,
+            nb::arg("position_ids") = nb::none(),
             "Debug-only dispatch-PP: one full multi-GPU training step (round-robin backward dispatch + "
             "cross-GPU grad handoff -> collect grads -> optimizer on the master -> broadcast weights to "
             "all GPUs); returns the (raw) step loss. stale=true defers the optimizer update by one step "
             "(RoundPipe one-step staleness); call dispatch_pp_flush_pending at the end. One optimizer step "
             "can span several calls (gradient accumulation): zero_grads=False adds to the gradients the "
             "previous calls left, apply_update=False leaves them for the next call; the call that applies "
-            "normalizes over the valid tokens of all of them.")
+            "normalizes over the valid tokens of all of them. position_ids: as for "
+            "dispatch_pp_forward_logprobs_multigpu.")
         .def(
             "dispatch_pp_flush_pending",
             [](MultiGPUPyTrainer* trainer, const optimizers::OptimizerConfig& opt_config) {
@@ -4322,7 +4346,10 @@ NB_MODULE(_surogate, m) {
                 std::vector<tokenizer::TrainingEncoded> results;
                 {
                     nb::gil_scoped_release release;
-                    results = self.encode_for_training_json_batch(batch, strategy, variables);
+                    // Mistral tekken v15 (NemoChonk-Nano) ships no template: the serving engine's own renderer.
+                    results = tokenizer::is_mistral_v15(self)
+                                  ? tokenizer::mistral_encode_for_training_batch(self, batch, strategy, variables)
+                                  : self.encode_for_training_json_batch(batch, strategy, variables);
                 }
                 nb::list out;
                 for (auto& r : results) {
@@ -4591,6 +4618,91 @@ NB_MODULE(_surogate, m) {
                                                   static_cast<std::byte*>(ws), s);
                      CUDA_CHECK(cudaFreeAsync(ws, s));
                  });
+    }
+
+    // NemoChonk-Nano's DSA indexer kernels (kernels/nemochonk_dsa.cu) over raw device addresses, for the op tests
+    // (tests/train/test_nemochonk_dsa.py).
+    {
+        using P = std::uintptr_t;
+        using BF = nv_bfloat16;
+        const auto bf = [](P p) { return reinterpret_cast<BF*>(p); };
+        const auto cs = [](P p) { return reinterpret_cast<cudaStream_t>(p); };
+        m.def("_nemochonk_dsa_layernorm", [bf, cs](P out, P x, P w, P b, int D, long T, float eps, P stream) {
+            nemochonk_dsa_layernorm(bf(out), bf(x), bf(w), bf(b), D, T, eps, cs(stream));
+        });
+        m.def("_nemochonk_dsa_head_weights", [bf, cs](P out, P x, P W, int D, long T, P stream) {
+            nemochonk_dsa_head_weights(bf(out), bf(x), bf(W), D, T, cs(stream));
+        });
+        m.def("_nemochonk_dsa_append_keys", [bf, cs](P keys, P raw, P norm, P bias, float eps, long T, P stream) {
+            nemochonk_dsa_append_keys(reinterpret_cast<std::uint8_t*>(keys), bf(raw), bf(norm), bf(bias), eps, T,
+                                      cs(stream));
+        });
+        m.def("_nemochonk_dsa_select",
+              [bf, cs](P lists, int width, P queries, P weights, P keys, int rows, int p0, int kv_len, P stream) {
+                  auto s = cs(stream);
+                  const std::size_t bytes = nemochonk_dsa_select_workspace_bytes(rows, kv_len);
+                  void* ws = nullptr;
+                  CUDA_CHECK(cudaMallocAsync(&ws, bytes, s));
+                  nemochonk_dsa_select(reinterpret_cast<int*>(lists), width, bf(queries), bf(weights),
+                                       reinterpret_cast<const std::uint8_t*>(keys), rows, p0, kv_len,
+                                       static_cast<std::byte*>(ws), bytes, s);
+                  CUDA_CHECK(cudaFreeAsync(ws, s));
+              });
+    }
+
+    // NemoChonk-Nano wide residual and clamped ReLU² kernels (kernels/nemochonk_ops.cu) over raw device addresses
+    // (tensor.data_ptr()), BF16 tensors and BF16 logits, for the op tests (tests/dsl/test_nemochonk_ops_reference.py).
+    {
+        using P = std::uintptr_t;
+        using BF = nv_bfloat16;
+        const auto bf = [](P p) { return reinterpret_cast<BF*>(p); };
+        const auto cs = [](P p) { return reinterpret_cast<cudaStream_t>(p); };
+        m.def("_nemochonk_wide_read", [bf, cs](P y, P x, P read_logit, long N, int D, int streams, P stream) {
+            nemochonk_wide_read(bf(y), bf(x), bf(read_logit), N, D, streams, cs(stream));
+        });
+        m.def("_nemochonk_wide_read_backward",
+              [bf, cs](P dx, P dy, P read_logit, long N, int D, int streams, P stream) {
+                  nemochonk_wide_read_backward(bf(dx), bf(dy), bf(read_logit), N, D, streams, cs(stream));
+              });
+        m.def("_nemochonk_wide_write",
+              [bf, cs](P out, P x, P u, P write_logit, P retention_logit, float max_forget, long N, int D, int streams,
+                       P stream) {
+                  nemochonk_wide_write(bf(out), bf(x), bf(u), bf(write_logit), bf(retention_logit), max_forget, N, D,
+                                       streams, cs(stream));
+              });
+        m.def("_nemochonk_wide_write_backward",
+              [bf, cs](P dx, P du, P dout, P write_logit, P retention_logit, float max_forget, long N, int D,
+                       int streams, P stream) {
+                  nemochonk_wide_write_backward(bf(dx), bf(du), bf(dout), bf(write_logit), bf(retention_logit),
+                                                max_forget, N, D, streams, cs(stream));
+              });
+        m.def("_nemochonk_clamped_relu2", [bf, cs](P y, P x, long n, float clamp, P stream) {
+            nemochonk_clamped_relu2(bf(y), bf(x), n, clamp, cs(stream));
+        });
+        m.def("_nemochonk_clamped_relu2_backward", [bf, cs](P dx, P x, P dy, long n, float clamp, P stream) {
+            nemochonk_clamped_relu2_backward(bf(dx), bf(x), bf(dy), n, clamp, cs(stream));
+        });
+        // MoE routing kernels at top_k > 8 (NemoChonk routes 10 of 512): FP32 scores / weights, BF16 combine.
+        const auto f32 = [](P p) { return reinterpret_cast<float*>(p); };
+        const auto i32 = [](P p) { return reinterpret_cast<int*>(p); };
+        m.def("_moe_topk_forward_f32",
+              [f32, i32, cs](P indices, P weights, P scores, P bias, int tokens, int experts, int top_k, bool normalize,
+                             P stream) {
+                  moe_topk_forward(i32(indices), f32(weights), f32(scores), bias ? f32(bias) : nullptr, tokens, experts,
+                                   top_k, normalize, false, false, false, 0.0f, cs(stream));
+              });
+        m.def("_moe_topk_backward_f32",
+              [f32, i32, cs](P d_probs, P d_weights, P probs, P indices, int tokens, int experts, int top_k,
+                             bool normalize, P stream) {
+                  moe_topk_backward(f32(d_probs), f32(d_weights), f32(probs), i32(indices), tokens, experts, top_k,
+                                    normalize, false, false, cs(stream));
+              });
+        m.def("_moe_unpermute_and_combine_bf16",
+              [bf, f32, i32, cs](P out, P expert_out, P weights, P scatter, int tokens, int total, int hidden, int top_k,
+                                 P stream) {
+                  moe_unpermute_and_combine(bf(out), bf(expert_out), f32(weights), i32(scatter), tokens, total, hidden,
+                                            top_k, cs(stream));
+              });
     }
 
     nb::class_<KimiDeltaRuleKernels>(m, "_KdaKernels")

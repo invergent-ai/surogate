@@ -76,12 +76,31 @@ public:
         /// weights manager). Empty = every layer.
         std::vector<std::uint8_t> layer_local;
 
+        /// Per-layer routed-expert input / output widths: mirror ModularLoRAWeightsManager::Config (a latent MoE's
+        /// latent width). Empty or 0 = hidden_size.
+        std::vector<int> expert_in_width;
+        std::vector<int> expert_out_width;
+
         [[nodiscard]] int effective_moe_intermediate() const {
             return moe_intermediate_size > 0 ? moe_intermediate_size : intermediate_size;
         }
 
         [[nodiscard]] int effective_grouped_experts() const {
             return num_grouped_experts > 0 ? num_grouped_experts : num_experts;
+        }
+
+        [[nodiscard]] int expert_in(int layer) const {
+            return (layer >= 0 && static_cast<std::size_t>(layer) < expert_in_width.size() &&
+                    expert_in_width[static_cast<std::size_t>(layer)] > 0)
+                       ? expert_in_width[static_cast<std::size_t>(layer)]
+                       : hidden_size;
+        }
+
+        [[nodiscard]] int expert_out(int layer) const {
+            return (layer >= 0 && static_cast<std::size_t>(layer) < expert_out_width.size() &&
+                    expert_out_width[static_cast<std::size_t>(layer)] > 0)
+                       ? expert_out_width[static_cast<std::size_t>(layer)]
+                       : hidden_size;
         }
     };
 

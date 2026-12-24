@@ -288,13 +288,17 @@ public:
     // base_model: the base model's log-probs instead (the LoRA delta off, same kernels),
     // e.g. the reference of a KL anchor; keeps nothing and leaves a policy pass's kept
     // boundaries and chunk states as they are.
+    // position_ids (optional, host, the layout of inputs): rows of packed documents (a position
+    // reset starts one); unchunked rows mask them from each other in every stage. nullptr: each row
+    // is one sequence (positions 0 .. row length - 1). The same for dispatch_pp_train_step_multigpu.
     std::vector<float> dispatch_pp_forward_logprobs_multigpu(const std::int32_t* inputs,
                                                              const std::int32_t* targets,
                                                              const std::vector<int>& los,
                                                              const std::vector<int>& his,
                                                              int num_microbatches = 1,
                                                              bool keep_boundaries = false,
-                                                             bool base_model = false);
+                                                             bool base_model = false,
+                                                             const std::int32_t* position_ids = nullptr);
     // custom_dloss (optional, host [num_microbatches * B * T]): per-token gradient
     // seeds for the loss stage, replacing the built-in cross-entropy. This is how
     // GRPO/DPO-style objectives run under dispatch-PP — the caller computes the
@@ -317,7 +321,8 @@ public:
                                           const float* custom_dloss = nullptr,
                                           bool reuse_forward = false,
                                           bool zero_grads = true,
-                                          bool apply_update = true);
+                                          bool apply_update = true,
+                                          const std::int32_t* position_ids = nullptr);
     // Grad norm computed by the last dispatch_pp optimizer apply (for the loss display).
     float dispatch_pp_last_grad_norm() const {
         return mDispatchPpLastGradNorm;
@@ -679,6 +684,15 @@ private:
                                 const std::uint8_t* loss_mask) const;
     [[nodiscard]] bool refuses_packed_documents() const;
     [[noreturn]] static void refuse_packed_document(const char* where, long row, long start);
+    /// dispatch-PP with position ids ([rows, length], a reset starts a packed document): the refusals above for the
+    /// call's rows. Unchunked rows (chunks 1) need it only for a Mamba2 scan; under sequence chunks the
+    /// gated-delta-rule / causal-conv carries refuse as check_packed_chunked_documents does. Nothing without positions.
+    void dpp_check_packed_documents(const char* where,
+                                    const std::int32_t* positions,
+                                    const std::int32_t* targets,
+                                    long rows,
+                                    long length,
+                                    int chunks) const;
     /// The host rows of [rows, length] arrays the local ranks read in a chunked step (rank i: row block
     /// host_batch_row_for_local_rank(i)); a GRPO loss mask is the one row block every rank uploads. Empty without
     /// position ids.

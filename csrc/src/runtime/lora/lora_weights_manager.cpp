@@ -304,7 +304,10 @@ void ModularLoRAWeightsManager::allocate_block_weights(int layer_idx) {
 void ModularLoRAWeightsManager::allocate_grouped_moe_weights(LoRAGroupedExpertWeights<TensorShard>& master_moe,
                                                              LoRAGroupedExpertWeights<Tensor>& work_moe,
                                                              int layer_idx) {
-    const int C = mConfig.hidden_size;
+    // The experts' input / output widths from the layer's expert weights: the hidden size, or a latent MoE's latent
+    // width (expert_up LoRA [r, in] x [M, r], expert_down LoRA [r, M] x [out, r]).
+    const int C_in = mConfig.expert_in(layer_idx);
+    const int C_out = mConfig.expert_out(layer_idx);
     const int D = mConfig.effective_moe_intermediate();
     const int gate_up_out = 2 * D;
     // EP: only this rank's expert shard gets adapters (kernels accept
@@ -336,16 +339,16 @@ void ModularLoRAWeightsManager::allocate_grouped_moe_weights(LoRAGroupedExpertWe
     };
 
     if (mConfig.lora_config.applies_to_gate()) {
-        allocate_grouped(master_moe.gate, work_moe.gate, C, D, prefix + "_gate");
+        allocate_grouped(master_moe.gate, work_moe.gate, C_in, D, prefix + "_gate");
     }
     if (mConfig.lora_config.applies_to_gate_up()) {
-        allocate_grouped(master_moe.gate_up, work_moe.gate_up, C, gate_up_out, prefix + "_gate_up");
+        allocate_grouped(master_moe.gate_up, work_moe.gate_up, C_in, gate_up_out, prefix + "_gate_up");
     }
     if (mConfig.lora_config.applies_to_up()) {
-        allocate_grouped(master_moe.up, work_moe.up, C, D, prefix + "_up");
+        allocate_grouped(master_moe.up, work_moe.up, C_in, D, prefix + "_up");
     }
     if (mConfig.lora_config.applies_to_down()) {
-        allocate_grouped(master_moe.down, work_moe.down, D, C, prefix + "_down");
+        allocate_grouped(master_moe.down, work_moe.down, D, C_out, prefix + "_down");
     }
 }
 
@@ -353,7 +356,8 @@ void ModularLoRAWeightsManager::allocate_expert_weights(LoRAExpertWeights<Tensor
                                                         LoRAExpertWeights<Tensor>& work_expert,
                                                         int layer_idx,
                                                         int expert_idx) {
-    const int C = mConfig.hidden_size;
+    const int C = mConfig.expert_in(layer_idx);  // the experts' input width (hidden, or a latent MoE's latent)
+    const int C_out = mConfig.expert_out(layer_idx);
     const int D = mConfig.effective_moe_intermediate();
     const int gate_up_out = 2 * D;
     const std::string prefix = fmt::format("lora_layer_{}_expert_{}", layer_idx, expert_idx);
@@ -383,7 +387,7 @@ void ModularLoRAWeightsManager::allocate_expert_weights(LoRAExpertWeights<Tensor
     if (mConfig.lora_config.applies_to_down()) {
         master_expert.down.emplace();
         work_expert.down.emplace();
-        allocate_layer_weights(*master_expert.down, *work_expert.down, /*in=*/D, /*out=*/C, prefix + "_down",
+        allocate_layer_weights(*master_expert.down, *work_expert.down, /*in=*/D, /*out=*/C_out, prefix + "_down",
                                mConfig.lora_config.routed_expert_rank());
     }
 }
@@ -447,20 +451,21 @@ void ModularLoRAWeightsManager::random_init(int seed, NCCLCommunicator& comm) {
         init_layer(b.mlp.up, C, base + 6);
         init_layer(b.mlp.down, D, base + 7);
 
-        // MoE expert LoRA
+        // MoE expert LoRA (fan-in: the experts' input width, the hidden size or a latent MoE's latent width)
+        const int C_expert = mConfig.expert_in(l);
         if (b.moe.use_grouped) {
-            init_grouped(b.moe.grouped.gate, C, base + 8);
-            init_grouped(b.moe.grouped.gate_up, C, base + 9);
-            init_grouped(b.moe.grouped.up, C, base + 10);
+            init_grouped(b.moe.grouped.gate, C_expert, base + 8);
+            init_grouped(b.moe.grouped.gate_up, C_expert, base + 9);
+            init_grouped(b.moe.grouped.up, C_expert, base + 10);
             init_grouped(b.moe.grouped.down, D_moe, base + 11);
         } else {
             for (int e = 0; e < (int)b.moe.experts.size(); ++e) {
                 auto& expert = b.moe.experts[e];
                 // Use separate subsequence space for each expert to avoid correlation
                 unsigned long long expert_base = base + 8ULL + static_cast<unsigned long long>(e) * 5ULL;
-                init_layer(expert.gate, C, expert_base + 0);
-                init_layer(expert.gate_up, C, expert_base + 1);
-                init_layer(expert.up, C, expert_base + 2);
+                init_layer(expert.gate, C_expert, expert_base + 0);
+                init_layer(expert.gate_up, C_expert, expert_base + 1);
+                init_layer(expert.up, C_expert, expert_base + 2);
                 init_layer(expert.down, D_moe, expert_base + 3);
             }
         }
@@ -1153,50 +1158,50 @@ void ModularLoRAWeightsManager::iterate_tensors(const std::function<void(std::st
         const std::string prefix = layer_prefix(l);
         const auto names = attention_names(l);
         auto& block = mMaster.blocks[l];
+        // A model's own module paths (Config::module_names) where it has them; the PEFT layout otherwise.
+        const LoRAModuleNames* own = module_names(l);
+        auto own_or = [](const std::string* own_path, std::string peft_path) {
+            return (own_path && !own_path->empty()) ? *own_path : peft_path;
+        };
 
+        auto emit = [&](const std::string& path, const auto& layer) {
+            callback(path + ".lora_A.weight", layer->A);
+            callback(path + ".lora_B.weight", layer->B);
+        };
         if (block.attention.q.has_value()) {
-            callback(prefix + ".self_attn." + names[0] + ".lora_A.weight", block.attention.q->A);
-            callback(prefix + ".self_attn." + names[0] + ".lora_B.weight", block.attention.q->B);
+            emit(own_or(own ? &own->attention[0] : nullptr, prefix + ".self_attn." + names[0]), block.attention.q);
         }
         if (block.attention.k.has_value()) {
-            callback(prefix + ".self_attn." + names[1] + ".lora_A.weight", block.attention.k->A);
-            callback(prefix + ".self_attn." + names[1] + ".lora_B.weight", block.attention.k->B);
+            emit(own_or(own ? &own->attention[1] : nullptr, prefix + ".self_attn." + names[1]), block.attention.k);
         }
         if (block.attention.v.has_value()) {
-            callback(prefix + ".self_attn." + names[2] + ".lora_A.weight", block.attention.v->A);
-            callback(prefix + ".self_attn." + names[2] + ".lora_B.weight", block.attention.v->B);
+            emit(own_or(own ? &own->attention[2] : nullptr, prefix + ".self_attn." + names[2]), block.attention.v);
         }
         if (block.attention.o.has_value()) {
-            callback(prefix + ".self_attn." + names[3] + ".lora_A.weight", block.attention.o->A);
-            callback(prefix + ".self_attn." + names[3] + ".lora_B.weight", block.attention.o->B);
+            emit(own_or(own ? &own->attention[3] : nullptr, prefix + ".self_attn." + names[3]), block.attention.o);
         }
 
         // Linear-attention mixer LoRA: the HF module names (<layer>.linear_attn.<proj>).
         for (int i = 0; i < 5; ++i) {
             const auto& layer = block.linear_attn.at(i);
             if (!layer.has_value()) continue;
-            const std::string module =
-                prefix + ".linear_attn." + std::string(kLinearAttentionLoRANames[static_cast<std::size_t>(i)]);
-            callback(module + ".lora_A.weight", layer->A);
-            callback(module + ".lora_B.weight", layer->B);
+            emit(own_or(own ? &own->linear[static_cast<std::size_t>(i)] : nullptr,
+                        prefix + ".linear_attn." + std::string(kLinearAttentionLoRANames[static_cast<std::size_t>(i)])),
+                 layer);
         }
 
         // Dense MLP LoRA
         if (block.mlp.gate.has_value()) {
-            callback(prefix + ".mlp.gate_proj.lora_A.weight", block.mlp.gate->A);
-            callback(prefix + ".mlp.gate_proj.lora_B.weight", block.mlp.gate->B);
+            emit(prefix + ".mlp.gate_proj", block.mlp.gate);
         }
         if (block.mlp.gate_up.has_value()) {
-            callback(prefix + ".mlp.gate_up_proj.lora_A.weight", block.mlp.gate_up->A);
-            callback(prefix + ".mlp.gate_up_proj.lora_B.weight", block.mlp.gate_up->B);
+            emit(prefix + ".mlp.gate_up_proj", block.mlp.gate_up);
         }
         if (block.mlp.up.has_value()) {
-            callback(prefix + ".mlp.up_proj.lora_A.weight", block.mlp.up->A);
-            callback(prefix + ".mlp.up_proj.lora_B.weight", block.mlp.up->B);
+            emit(own_or(own ? &own->mlp_up : nullptr, prefix + ".mlp.up_proj"), block.mlp.up);
         }
         if (block.mlp.down.has_value()) {
-            callback(prefix + ".mlp.down_proj.lora_A.weight", block.mlp.down->A);
-            callback(prefix + ".mlp.down_proj.lora_B.weight", block.mlp.down->B);
+            emit(own_or(own ? &own->mlp_down : nullptr, prefix + ".mlp.down_proj"), block.mlp.down);
         }
 
         // MoE expert LoRA
@@ -1214,8 +1219,17 @@ void ModularLoRAWeightsManager::iterate_tensors(const std::function<void(std::st
             const int num_experts = use_gathered ? mConfig.num_experts : mConfig.effective_grouped_experts();
             const int expert_base = use_gathered ? 0 : mConfig.grouped_expert_base;
 
+            // Expert e's module path: <own experts>.<e>.<own leaf> where the model names its adapters, else PEFT's
+            // <prefix>.mlp.experts.<e>.<proj>.
+            auto expert_module = [&](int e, const char* proj_name, const std::string* own_leaf) {
+                if (own && !own->experts.empty() && own_leaf && !own_leaf->empty()) {
+                    return fmt::format("{}.{}.{}", own->experts, e, *own_leaf);
+                }
+                return fmt::format("{}.mlp.experts.{}.{}", prefix, e, proj_name);
+            };
             auto export_grouped_layer = [&](const std::optional<LoRAGroupedLayerWeights<TensorShard>>& layer,
-                                            const char* proj_name) {
+                                            const char* proj_name,
+                                            const std::string* own_leaf = nullptr) {
                 if (!layer.has_value() || !layer->has_value()) return;
                 TensorShard A_src = layer->A;
                 TensorShard B_src = layer->B;
@@ -1230,7 +1244,7 @@ void ModularLoRAWeightsManager::iterate_tensors(const std::function<void(std::st
                     B_src = TensorShard(b_it->second);
                 }
                 for (int e = 0; e < num_experts; ++e) {
-                    std::string expert_prefix = fmt::format("{}.mlp.experts.{}", prefix, expert_base + e);
+                    const std::string module_path = expert_module(expert_base + e, proj_name, own_leaf);
                     // Slice out expert e from dim 0: A[e,:,:] and B[e,:,:]
                     TensorShard A_slice = TensorShard(slice(A_src, 0, e, e + 1));
                     TensorShard B_slice = TensorShard(slice(B_src, 0, e, e + 1));
@@ -1245,36 +1259,38 @@ void ModularLoRAWeightsManager::iterate_tensors(const std::function<void(std::st
                     // Update global shape to match local shape (not sharded)
                     std::copy(A_slice.Sizes.begin(), A_slice.Sizes.end(), A_slice.GlobalShape.begin());
                     std::copy(B_slice.Sizes.begin(), B_slice.Sizes.end(), B_slice.GlobalShape.begin());
-                    callback(expert_prefix + "." + proj_name + ".lora_A.weight", A_slice);
-                    callback(expert_prefix + "." + proj_name + ".lora_B.weight", B_slice);
+                    callback(module_path + ".lora_A.weight", A_slice);
+                    callback(module_path + ".lora_B.weight", B_slice);
                 }
             };
 
             export_grouped_layer(g.gate, "gate_proj");
             export_grouped_layer(g.gate_up, "gate_up_proj");
-            export_grouped_layer(g.up, "up_proj");
-            export_grouped_layer(g.down, "down_proj");
+            export_grouped_layer(g.up, "up_proj", own ? &own->expert_up : nullptr);
+            export_grouped_layer(g.down, "down_proj", own ? &own->expert_down : nullptr);
         } else {
             // MoE expert LoRA (HuggingFace naming convention: .mlp.experts.{e}.{proj})
             for (int e = 0; e < (int)block.moe.experts.size(); ++e) {
                 auto& expert = block.moe.experts[e];
                 std::string expert_prefix = fmt::format("{}.mlp.experts.{}", prefix, e);
+                const bool own_experts = own && !own->experts.empty();
+                const std::string own_prefix = own_experts ? fmt::format("{}.{}", own->experts, e) : std::string();
 
                 if (expert.gate.has_value()) {
-                    callback(expert_prefix + ".gate_proj.lora_A.weight", expert.gate->A);
-                    callback(expert_prefix + ".gate_proj.lora_B.weight", expert.gate->B);
+                    emit(expert_prefix + ".gate_proj", expert.gate);
                 }
                 if (expert.gate_up.has_value()) {
-                    callback(expert_prefix + ".gate_up_proj.lora_A.weight", expert.gate_up->A);
-                    callback(expert_prefix + ".gate_up_proj.lora_B.weight", expert.gate_up->B);
+                    emit(expert_prefix + ".gate_up_proj", expert.gate_up);
                 }
                 if (expert.up.has_value()) {
-                    callback(expert_prefix + ".up_proj.lora_A.weight", expert.up->A);
-                    callback(expert_prefix + ".up_proj.lora_B.weight", expert.up->B);
+                    emit(own_experts && !own->expert_up.empty() ? own_prefix + "." + own->expert_up
+                                                                : expert_prefix + ".up_proj",
+                         expert.up);
                 }
                 if (expert.down.has_value()) {
-                    callback(expert_prefix + ".down_proj.lora_A.weight", expert.down->A);
-                    callback(expert_prefix + ".down_proj.lora_B.weight", expert.down->B);
+                    emit(own_experts && !own->expert_down.empty() ? own_prefix + "." + own->expert_down
+                                                                  : expert_prefix + ".down_proj",
+                         expert.down);
                 }
             }
         }
@@ -1282,16 +1298,13 @@ void ModularLoRAWeightsManager::iterate_tensors(const std::function<void(std::st
         if (block.moe.shared.has_value()) {
             std::string shared_prefix = fmt::format("{}.mlp.shared_experts", prefix);
             if (block.moe.shared->gate.has_value()) {
-                callback(shared_prefix + ".gate_proj.lora_A.weight", block.moe.shared->gate->A);
-                callback(shared_prefix + ".gate_proj.lora_B.weight", block.moe.shared->gate->B);
+                emit(shared_prefix + ".gate_proj", block.moe.shared->gate);
             }
             if (block.moe.shared->up.has_value()) {
-                callback(shared_prefix + ".up_proj.lora_A.weight", block.moe.shared->up->A);
-                callback(shared_prefix + ".up_proj.lora_B.weight", block.moe.shared->up->B);
+                emit(own_or(own ? &own->shared_up : nullptr, shared_prefix + ".up_proj"), block.moe.shared->up);
             }
             if (block.moe.shared->down.has_value()) {
-                callback(shared_prefix + ".down_proj.lora_A.weight", block.moe.shared->down->A);
-                callback(shared_prefix + ".down_proj.lora_B.weight", block.moe.shared->down->B);
+                emit(own_or(own ? &own->shared_down : nullptr, shared_prefix + ".down_proj"), block.moe.shared->down);
             }
         }
 

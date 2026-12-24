@@ -112,6 +112,9 @@ def _kernel_type_from_op(op_name: str) -> KernelType:
         "moe_unpermute": KernelType.MOE_UNPERMUTE,
         "moe_grouped_gemm": KernelType.GROUPED_GEMM,
         "qwen3_5_decay": KernelType.CUSTOM,
+        "nemochonk_wide_read": KernelType.NEMOCHONK_WIDE_READ,
+        "nemochonk_wide_write": KernelType.NEMOCHONK_WIDE_WRITE,
+        "nemochonk_clamped_relu2": KernelType.NEMOCHONK_CLAMPED_RELU2,
         "silu_mul": KernelType.SILU,
     }
     return op_map.get(op_name, KernelType.CUSTOM)

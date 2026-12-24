@@ -246,7 +246,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--system-prompt-append PATH] [--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy] [--decision-temperature T] "
-           "[--decision-attempts N] [--reply-temperature F] [--reply-top-p F] [--reply-top-k N] [--reply-min-p F]\n"
+           "[--decision-attempts N] [--decision-adapter name=path] [--reply-temperature F] [--reply-top-p F] "
+           "[--reply-top-k N] [--reply-min-p F]\n"
            "       --reply-temperature/--reply-top-p/--reply-top-k/--reply-min-p: defaults for the request fields\n"
            "         reply_temperature/... (reply-phase sampler): the answer after the model's thought closes is drawn\n"
            "         with them, the thought with the ordinary values. Not given (and not in the request): off.\n"
@@ -388,7 +389,9 @@ std::string serve_usage_text(const char* argv0) {
            "         T > 1 softens overconfident answers. Fit T on a held-out calibration split.\n"
            "       --decision-attempts N runs a decisions request up to N times (default 3, 1..16)\n"
            "         while its option logits come out non-finite; each attempt recomputes it from\n"
-           "         scratch and logs a warning. 1 returns the error on the first failure.\n";
+           "         scratch and logs a warning. 1 returns the error on the first failure.\n"
+           "       --decision-adapter name=path (repeatable) serves a decision adapter (Inkling-2 System 1.5)\n"
+           "         over the base model: a decisions request whose model is that name goes to it.\n";
 }
 
 ServeOptions parse_serve_options(int argc, char** argv) {

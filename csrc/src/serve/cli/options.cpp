@@ -330,7 +330,11 @@ Options parse_options(int argc, char** argv) {
     if (!options.enable_thinking && options.reasoning_effort) {
         throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
     }
-    if (options.greedy) { options.sampling.temperature = 0.0F; }
+    if (options.greedy) {
+        // As the server does: the answer of a reply-phase sampler is argmax too.
+        options.sampling.temperature = 0.0F;
+        if (options.sampling.has_reply()) { options.sampling.reply_temperature = 0.0F; }
+    }
     return options;
 }
 

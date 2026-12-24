@@ -26,6 +26,14 @@ from .laguna import LagunaDenseBlock, LagunaSparseBlock
 from .llama import LlamaBlock
 from .lfm2 import Lfm2AttentionBlock, Lfm2ConvBlock
 from .lfm2_moe import Lfm2MoeAttentionBlock, Lfm2MoeConvBlock
+from .nemochonk import (
+    NemoChonkGdpBlock,
+    NemoChonkGdpDenseBlock,
+    NemoChonkGdpMoEBlock,
+    NemoChonkMqaBlock,
+    NemoChonkMqaDenseBlock,
+    NemoChonkMqaMoEBlock,
+)
 from .nemotron_h import (
     NemotronHAttentionBlock,
     NemotronHMamba2Block,
@@ -75,6 +83,13 @@ __all__ = [
     "Gemma4FullBlock",
     "Gemma4SlidingMoEBlock",
     "Gemma4FullMoEBlock",
+    # NemoChonk-Nano hybrid blocks (GDP / NoPE MQA x none / dense / latent MoE)
+    "NemoChonkGdpBlock",
+    "NemoChonkGdpDenseBlock",
+    "NemoChonkGdpMoEBlock",
+    "NemoChonkMqaBlock",
+    "NemoChonkMqaDenseBlock",
+    "NemoChonkMqaMoEBlock",
     # NemotronH hybrid blocks
     "NemotronHMamba2Block",
     "NemotronHAttentionBlock",

@@ -867,6 +867,42 @@ void MultiGPUPyTrainer::check_packed_chunked_documents(const char* where,
     }
 }
 
+void MultiGPUPyTrainer::dpp_check_packed_documents(const char* where,
+                                                   const std::int32_t* positions,
+                                                   const std::int32_t* targets,
+                                                   long rows,
+                                                   long length,
+                                                   int chunks) const {
+    if (!positions) return;
+    const auto* dsl_model = mContexts.empty() || !mContexts.front().Model
+                                ? nullptr
+                                : dynamic_cast<const dsl::DslModel*>(mContexts.front().Model.get());
+    if (chunks <= 1 && mOptions.DocMasking && dsl_model && dsl_model->has_document_refusing_ops()) {
+        // An op that refuses packed documents (Qwen4's qwen4_ple) refuses any position reset in an unchunked row, a
+        // padding segment included; it would throw inside a worker. Refuse here, before any work.
+        for (long r = 0; r < rows; ++r) {
+            const std::int32_t* p = positions + r * length;
+            for (long t = 1; t < length; ++t) {
+                if (p[t] == p[t - 1] + 1) continue;
+                throw std::invalid_argument(fmt::format(
+                    "{}: row {} has a document start at token {} (a position reset); this model's per-layer n-gram "
+                    "embeddings (qwen4_ple) do not support packed documents. Train one document per row "
+                    "(sample_packing: false), without position ids.",
+                    where, r, t));
+            }
+        }
+    }
+    std::vector<SupervisedRow> packed;
+    for (long r = 0; r < rows; ++r) {
+        const std::int32_t* row_targets = targets ? targets + r * length : nullptr;
+        const long start = supervised_document_start(positions + r * length, row_targets, nullptr, length);
+        if (start < 0) continue;
+        if (refuses_packed_documents()) refuse_packed_document(where, r, start);
+        packed.push_back({positions + r * length, row_targets, nullptr, r});
+    }
+    if (chunks > 1 && !packed.empty()) check_packed_chunked_documents(where, packed, length);
+}
+
 bool MultiGPUPyTrainer::refuses_packed_documents() const {
     if (!mOptions.DocMasking || mContexts.empty() || !mContexts.front().Model) return false;
     const auto* dsl_model = dynamic_cast<const dsl::DslModel*>(mContexts.front().Model.get());
@@ -3175,7 +3211,8 @@ std::uint64_t dpp_rows_key(const std::int32_t* inputs,
                            const std::vector<int>& los,
                            const std::vector<int>& his,
                            int num_microbatches,
-                           std::uint64_t weight_version) {
+                           std::uint64_t weight_version,
+                           const std::int32_t* positions) {
     std::uint64_t h = 1469598103934665603ull;
     auto mix = [&h](const void* p, std::size_t bytes) {
         const auto* b = static_cast<const unsigned char*>(p);
@@ -3189,6 +3226,10 @@ std::uint64_t dpp_rows_key(const std::int32_t* inputs,
     mix(his.data(), his.size() * sizeof(int));
     mix(&num_microbatches, sizeof(num_microbatches));
     mix(&weight_version, sizeof(weight_version));
+    // The documents of the rows (position ids), when given: the same tokens packed otherwise are other rows.
+    const unsigned char has_positions = positions != nullptr ? 1 : 0;
+    mix(&has_positions, 1);
+    if (positions) mix(positions, num_tokens * sizeof(std::int32_t));
     return h;
 }
 
@@ -3275,11 +3316,13 @@ std::string dpp_boundary_grad_name(const dsl::GraphExecutor* ge, const std::stri
 }
 
 // Stage one window into a GPU's input buffers: B rows of T tokens from `inputs` (and `targets`
-// when given), rows row_tokens apart, absolute positions pos0 .. pos0 + T - 1.
+// when given), rows row_tokens apart, and their position ids: from `positions` (the same layout as
+// `inputs`) when given, where a reset starts a packed document; otherwise pos0 .. pos0 + T - 1.
 template <class Ctx>
 void dpp_stage_window(Ctx& ctx,
                       const std::int32_t* inputs,
                       const std::int32_t* targets,
+                      const std::int32_t* positions,
                       int B,
                       int T,
                       long row_tokens,
@@ -3315,6 +3358,12 @@ void dpp_stage_window(Ctx& ctx,
     for (int p = 0; p < planes; ++p)
         for (int b = 0; b < B; ++b) {
             std::int32_t* row = pb + static_cast<std::size_t>(p * B + b) * T;
+            if (positions != nullptr) {
+                std::memcpy(row,
+                            positions + static_cast<std::size_t>(b) * row_tokens,
+                            static_cast<std::size_t>(T) * sizeof(std::int32_t));
+                continue;
+            }
             for (int t = 0; t < T; ++t)
                 row[t] = static_cast<std::int32_t>(pos0 + t);
         }
@@ -3339,7 +3388,8 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                                                                            const std::vector<int>& his,
                                                                            int num_microbatches,
                                                                            bool keep_boundaries,
-                                                                           bool base_model) {
+                                                                           bool base_model,
+                                                                           const std::int32_t* position_ids) {
     DppDpErrorGuard dp_guard(*this);  // cross-pipeline data parallelism: an error here must not leave peers waiting
     if (los.size() != his.size() || los.empty()) {
         throw std::runtime_error("dispatch_pp_forward_logprobs_multigpu: bad stage ranges");
@@ -3363,6 +3413,7 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
     }
     const long row_tokens = static_cast<long>(T) * C;
     const long mb_stride = static_cast<long>(B) * row_tokens;
+    dpp_check_packed_documents("dispatch_pp_forward_logprobs_multigpu", position_ids, targets, M * B, row_tokens, C);
     const std::vector<int> occupied = dpp_occupied_chunks(targets, M, row_tokens, T, C);
     const std::vector<int>* occ = &occupied;
 
@@ -3439,8 +3490,8 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
         std::vector<std::vector<Boundary>>* fwd_outp = &fwd_out;
         const std::vector<int>* orderp = &fwd_order;
         dispatch_async(
-            [this, inputs, targets, mb_stride, row_tokens, C, units, occ, num_stages, mine, orderp, fwd_outp, &los,
-             &his, readyp, lp_out, am_out, keep_chunk_state](sThreadContext& ctx) {
+            [this, inputs, targets, position_ids, mb_stride, row_tokens, C, units, occ, num_stages, mine, orderp,
+             fwd_outp, &los, &his, readyp, lp_out, am_out, keep_chunk_state](sThreadContext& ctx) {
                 // Idle again when the work item ends, also when it throws (no stale phase in a later stall dump).
                 const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->local_rank()};
                 auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
@@ -3467,7 +3518,8 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                         if (up_out) inj = (*up_out)[static_cast<std::size_t>(u)];  // shares the kept bytes
                         // The loss stage needs targets in the model's target buffer for
                         // cross_entropy_forward to write the per-token losses.
-                        dpp_stage_window(ctx, inputs + window, is_loss ? targets + window : nullptr, B, T, row_tokens,
+                        dpp_stage_window(ctx, inputs + window, is_loss ? targets + window : nullptr,
+                                         position_ids ? position_ids + window : nullptr, B, T, row_tokens,
                                          static_cast<long>(c) * T);
                         dpp_set_chunk(ctx, c, C, T, /*kv_sweep=*/false);
                         if (is_loss) {
@@ -3553,7 +3605,8 @@ std::vector<float> MultiGPUPyTrainer::dispatch_pp_forward_logprobs_multigpu(cons
                                    los,
                                    his,
                                    M,
-                                   mDppWeightVersion);
+                                   mDppWeightVersion,
+                                   position_ids);
     } else if (!base_model) {
         mDppKeptBoundaries.clear();
     }
@@ -3573,7 +3626,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                                                          const float* custom_dloss,
                                                          bool reuse_forward,
                                                          bool zero_grads,
-                                                         bool apply_update) {
+                                                         bool apply_update,
+                                                         const std::int32_t* position_ids) {
     DppDpErrorGuard dp_guard(*this);  // cross-pipeline data parallelism: an error here must not leave peers waiting
     if (!custom_dloss) refuse_value_head("dispatch_pp_train_step_multigpu");
     if (stale && mValueHeadOn) {
@@ -3625,6 +3679,7 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
     }
     const long row_tokens = static_cast<long>(T) * C;
     const long mb_stride = static_cast<long>(B) * row_tokens;  // tokens per microbatch
+    dpp_check_packed_documents("dispatch_pp_train_step_multigpu", position_ids, targets, M * B, row_tokens, C);
     const int units = M * C;
     const std::vector<int> occupied = dpp_occupied_chunks(targets, M, row_tokens, T, C);
     const std::vector<int>* occ = &occupied;
@@ -3676,7 +3731,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                                              los,
                                              his,
                                              M,
-                                             mDppWeightVersion);
+                                             mDppWeightVersion,
+                                             position_ids);
         if (reused) {
             for (int s = 1; s < num_stages; ++s)
                 for (int u = 0; u < units; ++u)
@@ -3709,8 +3765,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
             std::vector<Boundary>* up_out = (s > 0) ? &fwd_out[static_cast<std::size_t>(s - 1)] : nullptr;
             std::vector<Boundary>* sin = &stage_inputs[static_cast<std::size_t>(s)];
             dispatch_async(
-                [this, inputs, mb_stride, row_tokens, M, C, units, occ, s, lo, hi, my_out, up_out, sin, readyp](
-                    sThreadContext& ctx) {
+                [this, inputs, position_ids, mb_stride, row_tokens, M, C, units, occ, s, lo, hi, my_out, up_out, sin,
+                 readyp](sThreadContext& ctx) {
                     // Idle again when the work item ends, also when it throws (no stale phase in a later stall dump).
                     const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->local_rank()};
                     auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
@@ -3729,10 +3785,12 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                             ::surogate::set_worker_phase(ctx.Communicator->local_rank(), ::surogate::WorkerPhase::ForwardUnit, s,
                                                          u, c);
                             (*sin)[static_cast<std::size_t>(u)] = inj;
+                            const std::size_t window =
+                                static_cast<std::size_t>(m) * mb_stride + static_cast<std::size_t>(c) * T;
                             dpp_stage_window(ctx,
-                                             inputs + static_cast<std::size_t>(m) * mb_stride +
-                                                 static_cast<std::size_t>(c) * T,
+                                             inputs + window,
                                              nullptr,
+                                             position_ids ? position_ids + window : nullptr,
                                              B,
                                              T,
                                              row_tokens,
@@ -3824,8 +3882,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
             std::vector<std::vector<Boundary>>* stage_inputsp = &stage_inputs;
             const std::vector<int>* orderp = &bwd_order;
             dispatch_async(
-                [this, inputs, targets, custom_dloss, mb_stride, row_tokens, M, C, units, occ, num_stages, mine, orderp,
-                 grad_outp, stage_inputsp, &los, &his, readyp, lpm, vtpm, reused](sThreadContext& ctx) {
+                [this, inputs, targets, position_ids, custom_dloss, mb_stride, row_tokens, M, C, units, occ, num_stages,
+                 mine, orderp, grad_outp, stage_inputsp, &los, &his, readyp, lpm, vtpm, reused](sThreadContext& ctx) {
                     // Idle again when the work item ends, also when it throws (no stale phase in a later stall dump).
                     const ::surogate::WorkerPhaseIdleGuard idle_on_exit{ctx.Communicator->local_rank()};
                     auto* model = dynamic_cast<dsl::DslModel*>(ctx.Model.get());
@@ -3872,8 +3930,10 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                                 ::surogate::set_worker_phase(worker, ::surogate::WorkerPhase::BackwardReforward, s, u, w);
                                 // Shared bytes: the window's own backward needs them too.
                                 Boundary finj = (*sin)[static_cast<std::size_t>(uw)];
-                                dpp_stage_window(ctx, inputs + row + static_cast<std::size_t>(w) * T, nullptr, B, T,
-                                                 row_tokens, static_cast<long>(w) * T);
+                                const std::size_t sweep = row + static_cast<std::size_t>(w) * T;
+                                dpp_stage_window(ctx, inputs + sweep, nullptr,
+                                                 position_ids ? position_ids + sweep : nullptr, B, T, row_tokens,
+                                                 static_cast<long>(w) * T);
                                 dpp_set_chunk(ctx, w, C, T, /*kv_sweep=*/true);
                                 model->dispatch_pp_forward_stage(ctx.Model->get_input_buffer(),
                                                                  ctx.Model->get_position_ids_buffer(),
@@ -3892,7 +3952,8 @@ float MultiGPUPyTrainer::dispatch_pp_train_step_multigpu(const std::int32_t* inp
                         Boundary ginj;
                         if (up_g) ginj = std::move((*up_g)[static_cast<std::size_t>(u)]);
                         Boundary finj = std::move((*sin)[static_cast<std::size_t>(u)]);
-                        dpp_stage_window(ctx, inputs + window, targets + window, B, T, row_tokens,
+                        dpp_stage_window(ctx, inputs + window, targets + window,
+                                         position_ids ? position_ids + window : nullptr, B, T, row_tokens,
                                          static_cast<long>(c) * T);
                         dpp_set_chunk(ctx, c, C, T, /*kv_sweep=*/false);
                         model->dispatch_pp_backward_stage(ctx.Model->get_input_buffer(),
@@ -4307,6 +4368,11 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                 const auto& names_from = dsl_model->lora_weights();
                 const std::string prefix = is_nemotron ? fmt::format("base_model.model.backbone.layers.{}", l)
                                                        : names_from.layer_prefix(l);
+                // A model's own module paths (NemoChonk's release names) where the export uses them.
+                const modules::LoRAModuleNames* own = is_nemotron ? nullptr : names_from.module_names(l);
+                auto own_or = [](const std::string* own_path, std::string peft_path) {
+                    return (own_path && !own_path->empty()) ? *own_path : peft_path;
+                };
 
                 // Attention LoRA (same for dense and MoE)
                 if (is_nemotron) {
@@ -4317,17 +4383,26 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                     add_layer(mixer_prefix + ".o_proj", block.attention.o);
                 } else {
                     const auto attention = names_from.attention_names(l);
-                    add_layer(prefix + ".self_attn." + attention[0], block.attention.q);
-                    add_layer(prefix + ".self_attn." + attention[1], block.attention.k);
-                    add_layer(prefix + ".self_attn." + attention[2], block.attention.v);
-                    add_layer(prefix + ".self_attn." + attention[3], block.attention.o);
+                    add_layer(own_or(own ? &own->attention[0] : nullptr, prefix + ".self_attn." + attention[0]),
+                              block.attention.q);
+                    add_layer(own_or(own ? &own->attention[1] : nullptr, prefix + ".self_attn." + attention[1]),
+                              block.attention.k);
+                    add_layer(own_or(own ? &own->attention[2] : nullptr, prefix + ".self_attn." + attention[2]),
+                              block.attention.v);
+                    add_layer(own_or(own ? &own->attention[3] : nullptr, prefix + ".self_attn." + attention[3]),
+                              block.attention.o);
                 }
                 // Linear-attention (GatedDeltaNet) mixer LoRA.
-                add_layer(prefix + ".linear_attn.in_proj_qkv", block.linear_attn.in_proj_qkv);
-                add_layer(prefix + ".linear_attn.in_proj_z", block.linear_attn.in_proj_z);
-                add_layer(prefix + ".linear_attn.in_proj_a", block.linear_attn.in_proj_a);
-                add_layer(prefix + ".linear_attn.in_proj_b", block.linear_attn.in_proj_b);
-                add_layer(prefix + ".linear_attn.out_proj", block.linear_attn.out_proj);
+                add_layer(own_or(own ? &own->linear[0] : nullptr, prefix + ".linear_attn.in_proj_qkv"),
+                          block.linear_attn.in_proj_qkv);
+                add_layer(own_or(own ? &own->linear[1] : nullptr, prefix + ".linear_attn.in_proj_z"),
+                          block.linear_attn.in_proj_z);
+                add_layer(own_or(own ? &own->linear[2] : nullptr, prefix + ".linear_attn.in_proj_a"),
+                          block.linear_attn.in_proj_a);
+                add_layer(own_or(own ? &own->linear[3] : nullptr, prefix + ".linear_attn.in_proj_b"),
+                          block.linear_attn.in_proj_b);
+                add_layer(own_or(own ? &own->linear[4] : nullptr, prefix + ".linear_attn.out_proj"),
+                          block.linear_attn.out_proj);
 
                 // Dense MLP LoRA (present in dense and hybrid non-MoE blocks).
                 if (is_nemotron) {
@@ -4338,8 +4413,8 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                 } else {
                     add_layer(prefix + ".mlp.gate_proj", block.mlp.gate);
                     add_layer(prefix + ".mlp.gate_up_proj", block.mlp.gate_up);
-                    add_layer(prefix + ".mlp.up_proj", block.mlp.up);
-                    add_layer(prefix + ".mlp.down_proj", block.mlp.down);
+                    add_layer(own_or(own ? &own->mlp_up : nullptr, prefix + ".mlp.up_proj"), block.mlp.up);
+                    add_layer(own_or(own ? &own->mlp_down : nullptr, prefix + ".mlp.down_proj"), block.mlp.down);
                 }
 
                 // MoE LoRA (if this layer is an MoE block).
@@ -4350,10 +4425,18 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                     } else {
                         expert_prefix = fmt::format("{}.mlp.experts", prefix);
                     }
+                    // Own names: the grouped [E, ...] tensors under <experts>.<leaf> (the export's
+                    // <experts>.<e>.<leaf> without the expert index).
+                    const bool own_experts = own && !own->experts.empty();
                     add_grouped_layer(expert_prefix + ".gate_proj", block.moe.grouped.gate);
                     add_grouped_layer(expert_prefix + ".gate_up_proj", block.moe.grouped.gate_up);
-                    add_grouped_layer(expert_prefix + ".up_proj", block.moe.grouped.up);
-                    add_grouped_layer(expert_prefix + ".down_proj", block.moe.grouped.down);
+                    add_grouped_layer(own_experts && !own->expert_up.empty() ? own->experts + "." + own->expert_up
+                                                                             : expert_prefix + ".up_proj",
+                                      block.moe.grouped.up);
+                    add_grouped_layer(own_experts && !own->expert_down.empty()
+                                          ? own->experts + "." + own->expert_down
+                                          : expert_prefix + ".down_proj",
+                                      block.moe.grouped.down);
                 } else {
                     for (int e = 0; e < (int)block.moe.experts.size(); ++e) {
                         auto& expert = block.moe.experts[e];
@@ -4373,8 +4456,10 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_gradient
                 if (!is_nemotron) {
                     if (block.moe.shared.has_value()) {
                         add_layer(prefix + ".mlp.shared_experts.gate_proj", block.moe.shared->gate);
-                        add_layer(prefix + ".mlp.shared_experts.up_proj", block.moe.shared->up);
-                        add_layer(prefix + ".mlp.shared_experts.down_proj", block.moe.shared->down);
+                        add_layer(own_or(own ? &own->shared_up : nullptr, prefix + ".mlp.shared_experts.up_proj"),
+                                  block.moe.shared->up);
+                        add_layer(own_or(own ? &own->shared_down : nullptr, prefix + ".mlp.shared_experts.down_proj"),
+                                  block.moe.shared->down);
                     }
                     add_layer(prefix + ".mlp.gate", block.router);
                 }
@@ -4432,6 +4517,11 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                 const auto& names_from = dsl_model->lora_weights();
                 const std::string prefix = is_nemotron ? fmt::format("base_model.model.backbone.layers.{}", l)
                                                        : names_from.layer_prefix(l);
+                // A model's own module paths (NemoChonk's release names) where the export uses them.
+                const modules::LoRAModuleNames* own = is_nemotron ? nullptr : names_from.module_names(l);
+                auto own_or = [](const std::string* own_path, std::string peft_path) {
+                    return (own_path && !own_path->empty()) ? *own_path : peft_path;
+                };
 
                 // Attention LoRA
                 if (is_nemotron) {
@@ -4442,17 +4532,26 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                     add_layer(mixer_prefix + ".o_proj", block.attention.o);
                 } else {
                     const auto attention = names_from.attention_names(l);
-                    add_layer(prefix + ".self_attn." + attention[0], block.attention.q);
-                    add_layer(prefix + ".self_attn." + attention[1], block.attention.k);
-                    add_layer(prefix + ".self_attn." + attention[2], block.attention.v);
-                    add_layer(prefix + ".self_attn." + attention[3], block.attention.o);
+                    add_layer(own_or(own ? &own->attention[0] : nullptr, prefix + ".self_attn." + attention[0]),
+                              block.attention.q);
+                    add_layer(own_or(own ? &own->attention[1] : nullptr, prefix + ".self_attn." + attention[1]),
+                              block.attention.k);
+                    add_layer(own_or(own ? &own->attention[2] : nullptr, prefix + ".self_attn." + attention[2]),
+                              block.attention.v);
+                    add_layer(own_or(own ? &own->attention[3] : nullptr, prefix + ".self_attn." + attention[3]),
+                              block.attention.o);
                 }
                 // Linear-attention (GatedDeltaNet) mixer LoRA.
-                add_layer(prefix + ".linear_attn.in_proj_qkv", block.linear_attn.in_proj_qkv);
-                add_layer(prefix + ".linear_attn.in_proj_z", block.linear_attn.in_proj_z);
-                add_layer(prefix + ".linear_attn.in_proj_a", block.linear_attn.in_proj_a);
-                add_layer(prefix + ".linear_attn.in_proj_b", block.linear_attn.in_proj_b);
-                add_layer(prefix + ".linear_attn.out_proj", block.linear_attn.out_proj);
+                add_layer(own_or(own ? &own->linear[0] : nullptr, prefix + ".linear_attn.in_proj_qkv"),
+                          block.linear_attn.in_proj_qkv);
+                add_layer(own_or(own ? &own->linear[1] : nullptr, prefix + ".linear_attn.in_proj_z"),
+                          block.linear_attn.in_proj_z);
+                add_layer(own_or(own ? &own->linear[2] : nullptr, prefix + ".linear_attn.in_proj_a"),
+                          block.linear_attn.in_proj_a);
+                add_layer(own_or(own ? &own->linear[3] : nullptr, prefix + ".linear_attn.in_proj_b"),
+                          block.linear_attn.in_proj_b);
+                add_layer(own_or(own ? &own->linear[4] : nullptr, prefix + ".linear_attn.out_proj"),
+                          block.linear_attn.out_proj);
 
                 // Dense MLP LoRA (present in dense and hybrid non-MoE blocks).
                 if (is_nemotron) {
@@ -4463,8 +4562,8 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                 } else {
                     add_layer(prefix + ".mlp.gate_proj", block.mlp.gate);
                     add_layer(prefix + ".mlp.gate_up_proj", block.mlp.gate_up);
-                    add_layer(prefix + ".mlp.up_proj", block.mlp.up);
-                    add_layer(prefix + ".mlp.down_proj", block.mlp.down);
+                    add_layer(own_or(own ? &own->mlp_up : nullptr, prefix + ".mlp.up_proj"), block.mlp.up);
+                    add_layer(own_or(own ? &own->mlp_down : nullptr, prefix + ".mlp.down_proj"), block.mlp.down);
                 }
 
                 // MoE LoRA (if this layer is an MoE block).
@@ -4475,10 +4574,18 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                     } else {
                         expert_prefix = fmt::format("{}.mlp.experts", prefix);
                     }
+                    // Own names: the grouped [E, ...] tensors under <experts>.<leaf> (the export's
+                    // <experts>.<e>.<leaf> without the expert index).
+                    const bool own_experts = own && !own->experts.empty();
                     add_grouped_layer(expert_prefix + ".gate_proj", block.moe.grouped.gate);
                     add_grouped_layer(expert_prefix + ".gate_up_proj", block.moe.grouped.gate_up);
-                    add_grouped_layer(expert_prefix + ".up_proj", block.moe.grouped.up);
-                    add_grouped_layer(expert_prefix + ".down_proj", block.moe.grouped.down);
+                    add_grouped_layer(own_experts && !own->expert_up.empty() ? own->experts + "." + own->expert_up
+                                                                             : expert_prefix + ".up_proj",
+                                      block.moe.grouped.up);
+                    add_grouped_layer(own_experts && !own->expert_down.empty()
+                                          ? own->experts + "." + own->expert_down
+                                          : expert_prefix + ".down_proj",
+                                      block.moe.grouped.down);
                 } else {
                     for (int e = 0; e < (int)block.moe.experts.size(); ++e) {
                         auto& expert = block.moe.experts[e];
@@ -4498,8 +4605,10 @@ std::vector<std::pair<std::string, Tensor>> MultiGPUPyTrainer::get_lora_weights(
                 if (!is_nemotron) {
                     if (block.moe.shared.has_value()) {
                         add_layer(prefix + ".mlp.shared_experts.gate_proj", block.moe.shared->gate);
-                        add_layer(prefix + ".mlp.shared_experts.up_proj", block.moe.shared->up);
-                        add_layer(prefix + ".mlp.shared_experts.down_proj", block.moe.shared->down);
+                        add_layer(own_or(own ? &own->shared_up : nullptr, prefix + ".mlp.shared_experts.up_proj"),
+                                  block.moe.shared->up);
+                        add_layer(own_or(own ? &own->shared_down : nullptr, prefix + ".mlp.shared_experts.down_proj"),
+                                  block.moe.shared->down);
                     }
                     add_layer(prefix + ".mlp.gate", block.router);
                 }

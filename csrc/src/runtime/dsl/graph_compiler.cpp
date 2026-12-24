@@ -169,8 +169,9 @@ inline bool is_capture_unsafe_op_type(CompiledOpType type) {
         case CompiledOpType::EpCombine:
         case CompiledOpType::EpDispatchBackward:
         case CompiledOpType::EpCombineBackward:
-        // Qwen4 QSA: the route reads per-window host state; the indexer projection refuses capture.
-        case CompiledOpType::QsaSelect: return true;
+        // Qwen4 QSA / NemoChonk DSA: the route reads per-window host state; the indexer projection refuses capture.
+        case CompiledOpType::QsaSelect:
+        case CompiledOpType::NemochonkDsaSelect: return true;
         default: return false;
     }
 }
@@ -506,6 +507,13 @@ CompiledOpType op_type_from_string(const std::string& op_type) {
         {"qwen4_ple", CompiledOpType::Qwen4Ple},
         {"qwen4_ple_backward", CompiledOpType::Qwen4PleBackward},
         {"qsa_select", CompiledOpType::QsaSelect},
+        {"nemochonk_dsa_select", CompiledOpType::NemochonkDsaSelect},
+        {"nemochonk_wide_read", CompiledOpType::NemochonkWideRead},
+        {"nemochonk_wide_read_backward", CompiledOpType::NemochonkWideReadBackward},
+        {"nemochonk_wide_write", CompiledOpType::NemochonkWideWrite},
+        {"nemochonk_wide_write_backward", CompiledOpType::NemochonkWideWriteBackward},
+        {"nemochonk_clamped_relu2", CompiledOpType::NemochonkClampedRelu2},
+        {"nemochonk_clamped_relu2_backward", CompiledOpType::NemochonkClampedRelu2Backward},
         {"qwen3_5_decay", CompiledOpType::Qwen3_5Decay},
         {"repeat_interleave_heads", CompiledOpType::RepeatInterleaveHeads},
         // Qwen3.5 gated delta rule backward operations
@@ -1598,6 +1606,17 @@ GraphCompiler::resolve_attrs(const Operation& op, CompiledOpType type, const Sha
     if (auto* v = find_attr(op.attrs, "max")) attrs.clamp_max = static_cast<float>(attr_double(*v).value());
 
     if (auto* v = find_attr(op.attrs, "fused_gate_up")) attrs.clamp_fused_gate_up = attr_bool(*v).value();
+
+    // NemoChonk-Nano wide residual / clamped ReLU² (ops/nemochonk_ops.cpp).
+    if (auto* v = find_attr(op.attrs, "streams")) {
+        if (auto s = attr_int(*v)) attrs.nemochonk_streams = static_cast<int>(*s);
+    }
+    if (auto* v = find_attr(op.attrs, "max_forget")) {
+        if (auto f = attr_double(*v)) attrs.nemochonk_max_forget = static_cast<float>(*f);
+    }
+    if (auto* v = find_attr(op.attrs, "clamp")) {
+        if (auto c = attr_double(*v)) attrs.nemochonk_clamp = static_cast<float>(*c);
+    }
 
     // Transpose mode for matmul ops
     attrs.transpose = parse_transpose(op.attrs);
@@ -4320,6 +4339,7 @@ void CompiledGraph::compute_layer_segments(bool decode) {
             const bool document_dynamic = ty == CompiledOpType::MambaConv1d || ty == CompiledOpType::ChunkGatedDeltaRule;
             const bool graph_breaking = decode_dynamic || document_dynamic || ty == CompiledOpType::FlashAttention ||
                                         ty == CompiledOpType::FlashAttentionBackward || ty == CompiledOpType::QsaSelect ||
+                                        ty == CompiledOpType::NemochonkDsaSelect ||
                                         is_capture_unsafe_op_type(ty);
 
             // Check if this op starts an MLP tile group
@@ -5093,6 +5113,54 @@ void GraphCompiler::infer_output_shapes(const Operation& op,
             // Output: d_inp (same shape as inp)
             if (input_shapes.size() >= 2 && !input_shapes[1].empty()) {
                 output_shapes.push_back(input_shapes[1]);
+            }
+            break;
+        }
+
+        // NemoChonk-Nano wide residual: x [..., streams*D] (rank 2 or 3), y / u [..., D].
+        case CompiledOpType::NemochonkWideRead:
+        case CompiledOpType::NemochonkWideReadBackward:
+        case CompiledOpType::NemochonkWideWrite:
+        case CompiledOpType::NemochonkWideWriteBackward: {
+            long streams = 3;
+            if (auto* attr = find_attr(op.attrs, "streams")) {
+                if (auto v = attr_int(*attr)) streams = *v;
+            }
+            if (input_shapes.empty() || input_shapes[0].empty() || streams < 1) break;
+            auto narrow = input_shapes[0];  // [..., D]
+            auto wide = input_shapes[0];    // [..., streams*D]
+            if (type == CompiledOpType::NemochonkWideReadBackward) {
+                wide.back() *= streams;
+            } else if (narrow.back() % streams == 0) {
+                narrow.back() /= streams;
+            } else {
+                break;
+            }
+            if (type == CompiledOpType::NemochonkWideRead) {
+                output_shapes.push_back(narrow);  // y
+            } else if (type == CompiledOpType::NemochonkWideReadBackward ||
+                       type == CompiledOpType::NemochonkWideWrite) {
+                output_shapes.push_back(wide);  // d_x / x'
+            } else {
+                output_shapes.push_back(wide);    // d_x
+                output_shapes.push_back(narrow);  // d_u
+            }
+            break;
+        }
+
+        case CompiledOpType::NemochonkClampedRelu2: {
+            if (!input_shapes.empty() && !input_shapes[0].empty()) {
+                output_shapes.push_back(input_shapes[0]);
+            }
+            break;
+        }
+
+        case CompiledOpType::NemochonkClampedRelu2Backward: {
+            // Inputs: d_out, x. Output: d_x (x's shape)
+            if (input_shapes.size() >= 2 && !input_shapes[1].empty()) {
+                output_shapes.push_back(input_shapes[1]);
+            } else if (!input_shapes.empty() && !input_shapes[0].empty()) {
+                output_shapes.push_back(input_shapes[0]);
             }
             break;
         }
@@ -6689,7 +6757,10 @@ CompiledGraph GraphCompiler::compile(const Graph& graph, long B, long T, bool is
                         // routing_weights shape is [B*T, K]
                         num_tokens = compiled.inputs[1].shape[0];
                     }
-                    ref.shape = {num_tokens, C};
+                    // Width: the declared slot's (a latent MoE combines in its latent width, e.g. NemoChonk's
+                    // [B*T, 768] latent_out); the hidden size when the slot declares none.
+                    const long width = (!ref.shape.empty() && ref.shape.back() > 0) ? ref.shape.back() : C;
+                    ref.shape = {num_tokens, width};
                 } else if (compiled.type == CompiledOpType::MoESigmoidBackward ||
                            compiled.type == CompiledOpType::MoESoftmaxBackward) {
                     // inputs: d_out, saved.input
@@ -7053,6 +7124,55 @@ CompiledGraph GraphCompiler::compile(const Graph& graph, long B, long T, bool is
                         const std::size_t src_idx = (i == 1) ? 2 : 3;
                         if (compiled.inputs.size() > src_idx) {
                             ref.shape = compiled.inputs[src_idx].shape;
+                        }
+                    }
+                } else if (compiled.type == CompiledOpType::NemochonkWideRead ||
+                           compiled.type == CompiledOpType::NemochonkWideReadBackward ||
+                           compiled.type == CompiledOpType::NemochonkWideWrite ||
+                           compiled.type == CompiledOpType::NemochonkWideWriteBackward) {
+                    // NemoChonk-Nano wide residual (ops/nemochonk_ops.cpp), input[0] = x / d_out:
+                    //   wide_read            y   [..., D]          from x   [..., streams*D]
+                    //   wide_read_backward   d_x [..., streams*D]  from d_y [..., D]
+                    //   wide_write           x'  [..., streams*D]  like x
+                    //   wide_write_backward  d_x like d_out, d_u [..., D]
+                    // The residual is streams times wider than HiddenSize: the {B,T,C} default below fits
+                    // only the narrow outputs.
+                    if (!compiled.inputs.empty()) {
+                        ref.dtype = compiled.inputs[0].dtype;
+                        long streams = 3;
+                        if (auto* a = find_attr(op.attrs, "streams")) {
+                            if (auto v = attr_int(*a)) streams = *v;
+                        }
+                        const auto& in_shape = compiled.inputs[0].shape;
+                        if (ref.shape.empty() && !in_shape.empty() && streams >= 1) {
+                            auto shape = in_shape;
+                            const bool narrow_out =
+                                compiled.type == CompiledOpType::NemochonkWideRead ||
+                                (compiled.type == CompiledOpType::NemochonkWideWriteBackward && i == 1);
+                            if (compiled.type == CompiledOpType::NemochonkWideReadBackward) {
+                                shape.back() *= streams;
+                                ref.shape = std::move(shape);
+                            } else if (!narrow_out) {
+                                ref.shape = std::move(shape);
+                            } else if (shape.back() % streams == 0) {
+                                shape.back() /= streams;
+                                ref.shape = std::move(shape);
+                            }
+                        }
+                    }
+                    if (!op.outputs[i].empty()) shape_default();  // an unwanted gradient has no name
+                } else if (compiled.type == CompiledOpType::NemochonkClampedRelu2 ||
+                           compiled.type == CompiledOpType::NemochonkClampedRelu2Backward) {
+                    // Element-wise, as relu2: output = x's shape and dtype (backward: d_x like saved x, input[1]).
+                    // An unknown shape stays empty; the dispatch sizes the output at run time (EP rows).
+                    const std::size_t src =
+                        (compiled.type == CompiledOpType::NemochonkClampedRelu2Backward && compiled.inputs.size() > 1)
+                            ? 1
+                            : 0;
+                    if (compiled.inputs.size() > src) {
+                        ref.dtype = compiled.inputs[src].dtype;
+                        if (ref.shape.empty()) {
+                            ref.shape = compiled.inputs[src].shape;
                         }
                     }
                 } else {

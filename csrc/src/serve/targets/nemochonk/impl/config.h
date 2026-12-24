@@ -78,4 +78,11 @@ inline constexpr std::uint32_t kMaximumMtpDraftTokens    = 3; ///< params.json m
 inline constexpr std::uint32_t kMaximumDFlashDraftTokens = 0;
 inline constexpr std::uint32_t kNativeContext            = 1048576;
 
+/// LoRA ports of a GDP block's fused in-projection (gdp_in: wqkv | wo_gate | w_decay | w_beta rows), one bank each; every
+/// other projection takes port 0 of its own weight, MQA's fused wqkv ports 0 / 1 / 2 (wq / wk / wv).
+inline constexpr std::int32_t kGdpQkvPort   = 0;
+inline constexpr std::int32_t kGdpGatePort  = 1;
+inline constexpr std::int32_t kGdpDecayPort = 2;
+inline constexpr std::int32_t kGdpBetaPort  = 3;
+
 } // namespace sinfer::targets::nemochonk::detail

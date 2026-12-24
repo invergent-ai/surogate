@@ -369,6 +369,13 @@ const char* op_type_to_string(CompiledOpType type) {
         case CompiledOpType::Qwen4Ple: return "qwen4_ple";
         case CompiledOpType::Qwen4PleBackward: return "qwen4_ple_backward";
         case CompiledOpType::QsaSelect: return "qsa_select";
+        case CompiledOpType::NemochonkDsaSelect: return "nemochonk_dsa_select";
+        case CompiledOpType::NemochonkWideRead: return "nemochonk_wide_read";
+        case CompiledOpType::NemochonkWideReadBackward: return "nemochonk_wide_read_backward";
+        case CompiledOpType::NemochonkWideWrite: return "nemochonk_wide_write";
+        case CompiledOpType::NemochonkWideWriteBackward: return "nemochonk_wide_write_backward";
+        case CompiledOpType::NemochonkClampedRelu2: return "nemochonk_clamped_relu2";
+        case CompiledOpType::NemochonkClampedRelu2Backward: return "nemochonk_clamped_relu2_backward";
         case CompiledOpType::Clamp: return "clamp";
         case CompiledOpType::ClampBackward: return "clamp_backward";
         case CompiledOpType::Qwen3_5Decay: return "qwen3_5_decay";

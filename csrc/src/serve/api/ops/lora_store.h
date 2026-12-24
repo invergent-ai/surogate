@@ -79,7 +79,7 @@ public:
         // This bank's rank: 0 = the store's max_rank (every target but Inkling's experts). A smaller
         // rank gives the bank (slots, rank) instead of (slots, max_rank), and an adapter module of a
         // larger rank is refused for it. ONLY kernels that read LoraBank::rank may see such a bank: today the
-        // Inkling expert kernels. The attention delta, Qwen's MoE and the generic hooks take store.max_rank()
+        // Inkling and NemoChonk expert kernels. The attention delta, Qwen's MoE and the generic hooks take store.max_rank()
         // as the rank and B's row stride, so their bindings must leave this 0.
         std::int32_t rank = 0;
         [[nodiscard]] std::int32_t checkpoint_out() const noexcept { return source_out ? source_out : out; }

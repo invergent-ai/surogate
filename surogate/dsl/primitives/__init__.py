@@ -32,6 +32,11 @@ from .moe import (
     moe_topk,
     moe_unpermute,
 )
+from .nemochonk import (
+    nemochonk_clamped_relu2,
+    nemochonk_wide_read,
+    nemochonk_wide_write,
+)
 from .normalization import fused_residual_rmsnorm, rmsnorm
 from .qwen3_5 import (
     qwen3_5_decay,
@@ -98,6 +103,10 @@ __all__ = [
     # Qwen3.5 gated delta rule
     "chunk_gated_delta_rule",
     "qwen3_5_decay",
+    # NemoChonk-Nano wide residual and clamped ReLU²
+    "nemochonk_wide_read",
+    "nemochonk_wide_write",
+    "nemochonk_clamped_relu2",
     # Expert Parallelism
     "ep_dispatch",
     "ep_combine",

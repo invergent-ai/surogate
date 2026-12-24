@@ -281,9 +281,8 @@ CompiledExecutor::ChunkAttnState& CompiledExecutor::chunk_attn_state(int layer_i
     return st;
 }
 
-CompiledExecutor::ChunkQsaState& CompiledExecutor::chunk_qsa_state(int layer_idx, int head_dim) {
+CompiledExecutor::ChunkQsaState& CompiledExecutor::chunk_qsa_state(int layer_idx, std::size_t window) {
     auto& st = mChunkQsa[layer_idx];
-    const std::size_t window = static_cast<std::size_t>(mT / 4) * head_dim;
     const std::size_t need = static_cast<std::size_t>(mChunkCount) * window;
     if (st.elems < need) {
         cudaStream_t stream = mRunState.MainStream;

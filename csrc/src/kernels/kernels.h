@@ -1071,6 +1071,45 @@ void qwen4_ple_backward(nv_bfloat16* d_residual, float* d_n, float* d_tail_out, 
 void kv_fp4_round_trip(nv_bfloat16* x, long rows, int row_channels, int region_start, int region_len,
                        cudaStream_t stream);
 
+/// NemoChonk-Nano's wide residual and clamped ReLU² (kernels/nemochonk_ops.cu): the forward arithmetic of the serving
+/// engine's NemoChonk kernels (serve/targets/nemochonk/impl/kernels.cu: the read of read_norm_kernel, write_kernel,
+/// clamped_relu2_kernel), value for value. The residual holds `streams` (1..4) streams of width D per row: x [N,
+/// streams*D] BF16, stream s at columns [s*D, (s+1)*D). Logits are [streams], BF16 (the checkpoint's) or FP32 holding
+/// BF16 values. bf() = BF16 -> FP32, products and sums are rounded one by one (no contraction).
+///
+/// wide_read:  y [N, D] = bf16(sum_s x_s * f_s) in stream order, f_s = sigmoid(read_logit_s).
+/// backward:   dx_s = bf16(dy * f_s). No logit gradient.
+void nemochonk_wide_read(nv_bfloat16* y, const nv_bfloat16* x, const nv_bfloat16* read_logit, long N, int D,
+                         int streams, cudaStream_t stream);
+void nemochonk_wide_read(nv_bfloat16* y, const nv_bfloat16* x, const float* read_logit, long N, int D, int streams,
+                         cudaStream_t stream);
+void nemochonk_wide_read_backward(nv_bfloat16* dx, const nv_bfloat16* dy, const nv_bfloat16* read_logit, long N,
+                                  int D, int streams, cudaStream_t stream);
+void nemochonk_wide_read_backward(nv_bfloat16* dx, const nv_bfloat16* dy, const float* read_logit, long N, int D,
+                                  int streams, cudaStream_t stream);
+/// wide_write: out_s = bf16(x_s * ret_s + u * wr_s), wr_s = 2 sigmoid(write_logit_s),
+///             ret_s = 1 - max_forget * sigmoid(-retention_logit_s); u [N, D]. `out` may be `x` (in place).
+/// backward:   dx_s = bf16(dout_s * ret_s); du = bf16(sum_s dout_s * wr_s) (FP32, stream order). dx or du may be
+///             null (not wanted); dx may be dout. No logit gradients.
+void nemochonk_wide_write(nv_bfloat16* out, const nv_bfloat16* x, const nv_bfloat16* u,
+                          const nv_bfloat16* write_logit, const nv_bfloat16* retention_logit, float max_forget, long N,
+                          int D, int streams, cudaStream_t stream);
+void nemochonk_wide_write(nv_bfloat16* out, const nv_bfloat16* x, const nv_bfloat16* u, const float* write_logit,
+                          const float* retention_logit, float max_forget, long N, int D, int streams,
+                          cudaStream_t stream);
+void nemochonk_wide_write_backward(nv_bfloat16* dx, nv_bfloat16* du, const nv_bfloat16* dout,
+                                   const nv_bfloat16* write_logit, const nv_bfloat16* retention_logit,
+                                   float max_forget, long N, int D, int streams, cudaStream_t stream);
+void nemochonk_wide_write_backward(nv_bfloat16* dx, nv_bfloat16* du, const nv_bfloat16* dout, const float* write_logit,
+                                   const float* retention_logit, float max_forget, long N, int D, int streams,
+                                   cudaStream_t stream);
+/// clamped ReLU², elementwise over n values: y = bf16(r * r), r = max(bf16(clamp * tanh(x / clamp)), 0).
+/// backward: dx = bf16(dy * 2 * max(clamp * tanh(x / clamp), 0) * (1 - tanh(x / clamp)^2)) in FP32 (the unrounded
+/// clamp * tanh). `y` may be `x`, `dx` may be `dy`.
+void nemochonk_clamped_relu2(nv_bfloat16* y, const nv_bfloat16* x, long n, float clamp, cudaStream_t stream);
+void nemochonk_clamped_relu2_backward(nv_bfloat16* dx, const nv_bfloat16* x, const nv_bfloat16* dy, long n,
+                                      float clamp, cudaStream_t stream);
+
 /// Qwen4's QSA indexer selection (kernels/qwen4_qsa.cu): the serving engine's arithmetic (ops/qsa_indexer), operation
 /// for operation. Indexer width 128, blocks of 4 cells. RoPE positions of token t on axis a:
 /// positions[(axes == 3 ? a * axis_stride : 0) + t]; height_pairs / width_pairs are the interleaved MRoPE sections.
@@ -1118,6 +1157,29 @@ void qwen4_qsa_tile_union(int* lists, int list_stride, int* counts, const std::u
 /// row_lists[offsets[t] .. offsets[t] + counts[t]); offsets has key_tiles + 1 entries.
 void qwen4_qsa_key_tile_rows(int* row_lists, int* offsets, int* counts, const std::uint32_t* mask, int mask_stride,
                              int rows, int key_tiles, int tile_blocks, cudaStream_t stream);
+/// Words of a key bitmask row over a `keys`-position history at `block` positions per bit (QSA: 4, DSA: 1).
+int sparse_attention_mask_words(int keys, int block);
+/// NemoChonk-Nano's DSA indexer selection (kernels/nemochonk_dsa.cu): the serving engine's kernels (serve
+/// targets/nemochonk/impl/dsa.cu), operation for operation. Indexer: 4 heads of 128, top 2,048 positions. The keys of
+/// one row sit in a plane of 256-byte cells, cell s = position s (128 e4m3 codes, the FP32 scale at byte 128).
+/// out [T, D] = bf16(LayerNorm(x [T, D]) * w + b), FP32 statistics.
+void nemochonk_dsa_layernorm(nv_bfloat16* out, const nv_bfloat16* x, const nv_bfloat16* w, const nv_bfloat16* b, int D,
+                             long T, float eps, cudaStream_t stream);
+/// out [T, 4] = bf16(x [T, D] . W [4, D]^T) in the engine's thread order.
+void nemochonk_dsa_head_weights(nv_bfloat16* out, const nv_bfloat16* x, const nv_bfloat16* W, int D, long T,
+                                cudaStream_t stream);
+/// Cells [0, T) of `keys` (the caller offsets it to the rows' first position) from the raw keys [T, 128]:
+/// bf16(LayerNorm(raw) * norm + norm_bias), as e4m3 codes under a power-of-two scale from the key's amax.
+void nemochonk_dsa_append_keys(std::uint8_t* keys, const nv_bfloat16* raw_keys, const nv_bfloat16* norm,
+                               const nv_bfloat16* norm_bias, float eps, long T, cudaStream_t stream);
+/// Workspace bytes of nemochonk_dsa_select for `rows` rows over a `kv_len`-position history.
+std::size_t nemochonk_dsa_select_workspace_bytes(int rows, int kv_len);
+/// Each row's 2,048 highest-scoring positions s <= its own (all of them below 2,048), ascending, -1 padded to `width`
+/// (>= 2,048) in lists [rows, width]. Row r sits at position p0 + r; queries [rows, 4, 128] and head weights [rows, 4]
+/// BF16; `keys` holds the cells of positions [0, kv_len) (p0 + rows <= kv_len).
+void nemochonk_dsa_select(int* lists, int width, const nv_bfloat16* queries, const nv_bfloat16* weights,
+                          const std::uint8_t* keys, int rows, int p0, int kv_len, std::byte* workspace,
+                          std::size_t workspace_bytes, cudaStream_t stream);
 /// W4A4 emulation for routed NVFP4 experts (the serving engine's TRT-LLM MoE runner quantizes the expert inputs to
 /// FP4 before its block-scaled GEMMs). `in` holds `rows` expert-sorted rows of K BF16 values (row r belongs to the
 /// expert e with expert_offsets[e] <= r < expert_offsets[e + 1]); each block of 16 is quantized as the runner does

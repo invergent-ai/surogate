@@ -12,6 +12,86 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 - **Faster decoding with several users, the same output.** On a DGX Spark with MTP over 55k-token agent contexts, a decode step takes 46.5 ms instead of 49.4 for one user, 83 instead of 92 for four and 128 instead of 143 for eight: about 7, 10 and 12% more tokens per second. Greedy and seeded replies are unchanged. The LM head reads its weights once for rounds of up to 16 tokens, four users' MTP rounds, instead of once per 8. The gated delta product decode kernel reads and writes its state 16 bytes at a time and loads a round's tokens together, so a four-user commit takes 35 µs instead of 90. The sparse attention loads the next 32 keys while it computes the current ones. MTP verification of sampled rows (temperature with no top-k or top-p, the default) runs in parallel over the vocabulary instead of on one block per row, with the same draws ([#465](https://github.com/invergent-ai/surogate/pull/465))
 - **`SUROGATE_SERVE_W8_PIPELINED=1`** runs NemoChonk-Nano's W8 projections on the pipelined kernel outside Hopper. It writes the same bits; on a DGX Spark each decode step is 0.7 to 1.2 ms shorter, which the numbers above include. See [Environment](../inference/cli.md#environment)
+## December 21, 2026: Per-row reasoning effort in SFT
+
+### Training
+
+- **Conversation rows carry their own reasoning effort.** An optional `reasoning_effort` column (`reasoning_effort_field`) renders each conversation at the effort it was collected at. Before, `surogate sft` rendered every row at the model's default, so a NemoChonk-Nano row collected at `low` or `max` was trained behind a `high` prompt.
+  - Rows without a value, and datasets without the column, render as before.
+  - When a run combines several datasets and only some have the column, the other rows use the default effort.
+  - If your dataset already has a column with this name, its values now apply. Cached tokenizations are rebuilt.
+  - See [Datasets](../guides/datasets.md#conversation).
+
+## December 21, 2026: Packed documents under dispatch-PP
+
+### Training
+
+- **Dispatch-PP keeps packed documents apart.** With `sample_packing: true`, every stage now reads the rows' position ids and keeps each packed document to itself, as the one-GPU path does. Attention is masked per document, and the gated delta rule and the causal convolutions restart at every document. Before, a dispatch-PP row was one sequence for every layer, so a packed document attended to, and carried state from, the ones before it.
+  - Under `sequence_chunks > 1`, attention keeps the documents apart window by window. Models with gated-delta-rule or causal-convolution layers then refuse supervised packed rows, as the one-GPU path does, unless `allow_packed_chunked_gdn` is set. Mamba2 models refuse packed rows in any case, and so does Qwen4 (its per-layer n-gram embeddings), now before any work starts.
+  - The SFT trainer passes the position ids when it packs. The native `dispatch_pp_forward_logprobs_multigpu` and `dispatch_pp_train_step_multigpu` take them as an optional `position_ids` argument.
+  - See [Packed documents](../guides/dispatch-pp.md#packed-documents).
+- **Packed documents on NemoChonk-Nano.** Its gated delta product runs three recurrence steps per token, and the per-document gated delta rule now maps documents onto those steps. Before, a packed row failed with "packed documents cover ... tokens".
+
+## December 21, 2026: NemoChonk-Nano trains long rows as served
+
+### Training
+
+- **DSA sparse attention in training.** Past 2,048 positions, NemoChonk-Nano's MQA layers attend only to the 2,048 positions their frozen DSA indexer selects. The trainer now does the same, so rows longer than 2,048 tokens train the function the engine serves instead of dense attention.
+  - The selection runs the serving engine's indexer kernels: e4m3 queries and keys under power-of-two scales, FP8 tensor-core scores, and the top 2,048 with ties to the lower position.
+  - The attention forward and backward run over the selected positions only, with a deterministic backward. They reuse the QSA training kernels with a block of one position.
+  - Chunked rows (`sequence_chunks`) carry the indexer keys of their earlier windows. On six RTX 5090s, a step of 6 rows of 5,000 to 30,000 tokens in windows of 1,024 takes the same time and memory as dense attention.
+  - `SUROGATE_TRAIN_DSA=0` trains dense attention, and `1` makes every dense fallback an error.
+  - On rows of 5,000 and 30,000 tokens, the trainer's log-probs differ from the serving engine's by 0.07 on average past position 2,048, against 0.09 when the trainer attends densely. The earlier advice to keep fine-tunes at 2,048 tokens per row is lifted for unpacked rows of up to 30,000 tokens.
+  - See [NemoChonk-Nano: DSA sparse attention as served](../guides/dispatch-pp.md#nemochonk-nano-dsa-sparse-attention-as-served).
+
+## December 21, 2026: Fine-tune NemoChonk-Nano
+
+### Training
+
+- **LoRA fine-tuning of NemoChonk-Nano** (NemoChonk-Nano-95B-A7B-Preview-NVFP4A16) from its release, on six 32 GB GPUs with dispatch pipeline parallelism.
+  - Every projection takes an adapter: the GDP and MQA mixers, the dense FFNs, the shared expert, the latent projections, and the 512 NVFP4 routed experts.
+  - `scripts/nemochonk_training_view.py` writes the directory the trainer loads.
+  - Adapters export under the release's module names, which the engine serves.
+  - The trainer's log-probs and LoRA gradients agree with an independent reference.
+  - A training step on six RTX 5090s takes about 4 s for 6 rows of 1,024 tokens.
+  - See [Fine-tuning NemoChonk-Nano](../guides/nemochonk.md).
+- **Mistral chat rendering for training.** Checkpoints that ship no chat template, but spell the Mistral tekken v15 protocol markers as special tokens, now render training conversations with the serving engine's own Mistral renderer. The trained tokens are the served prompt's tokens. That covers system prompts, tools, `[MODEL_SETTINGS]`, `[THINK]` and tool calls.
+- **MoE routing with more than 8 experts per token.** The routing kernels sized their per-token arrays for 8 entries, and the combine summed at most 8 experts. A model routing to more experts read past those arrays and dropped its 9th and later experts. Up to 16 now work, and more are refused.
+  - The combine now sums in FP32 and rounds once. This changes the numerics of top-8 models such as Qwen MoE models slightly: their combined expert output is now closer to an FP32 sum.
+- **Fixes.**
+  - The dequant buffer pool shares buffers of equal size across layouts. An expert stack's up and down weights held two buffers with one slot.
+  - The RMSNorm backward of a frozen weight no longer fails.
+  - A split's zero gradient now runs under dispatch-PP.
+  - SFT evaluation under dispatch-PP scores through the stage pipeline instead of running the whole model on every GPU.
+
+## December 21, 2026: NemoChonk-Nano adapters in the engine
+
+### NemoChonk-Nano
+
+- **Serve LoRA adapters on NemoChonk-Nano.** `--enable-lora` now binds every projection the trainer adapts.
+  - The GDP mixers' fused in-projection (`attention.wqkv`, `wo_gate`, `w_decay`, `w_beta`) and `attention.wo`.
+  - The MQA `wq`, `wk`, `wv`, `wo`.
+  - The dense FFNs, the shared expert, the latent projections, and every routed expert.
+
+  This works on one card and over `--devices`, where each stage binds the adapters of its own blocks. A routed expert's up-projection delta is added before its clamped ReLU², as in training. Expert adapters may have their own rank (`rank_pattern`, `--max-expert-lora-rank`, up to 64). With no adapter, or a zero one, the experts compute exactly what they did before.
+
+  Against the trainer, the per-token log-prob change each adapter makes agrees for every target group, and four planted export faults are all caught. A fine-tuned adapter loads and serves with the held-out loss the trainer measured. The expert adapters cost about 266 MiB of GPU memory per adapter slot per unit of expert rank, so set `--max-expert-lora-rank`. See [NemoChonk-Nano in NVFP4](../inference/serving-models.md#nemochonk-nano-in-nvfp4).
+
+## December 20, 2026: Reply sampling flags in `surogate serve`
+
+### Serving
+
+- **`surogate serve` passes the reply-phase sampling flags through.** `--reply-temperature`, `--reply-top-p`, `--reply-top-k` and `--reply-min-p` were refused as unknown options by `surogate serve` and `surogate serve --generate`, although the engine takes them; only the engine binary started directly accepted them. `--decision-adapter` is passed through as well. The flags and the request fields `reply_temperature` and the like are now documented. See [Sampling defaults](../inference/cli.md#sampling-defaults) ([#455](https://github.com/invergent-ai/surogate/pull/455))
+- **`--greedy` in `--generate` covers the reply temperature.** With a reply-phase sampler, `surogate serve --generate --greedy` drew the answer at the reply temperature; it is now argmax, as on the server ([#455](https://github.com/invergent-ai/surogate/pull/455))
+- **`--decision-adapter` in the server's help.** `surogate-engine --help` now describes the flag, which serves a decision adapter over the base model. See [Decision adapters](../inference/decisions.md#decision-adapters-system-15) ([#455](https://github.com/invergent-ai/surogate/pull/455))
+
+## December 20, 2026: NemoChonk-Nano on several GPUs
+
+### NemoChonk-Nano
+
+- **Serve NemoChonk-Nano over several GPUs.** `--devices` splits its 40 blocks into one pipeline stage per card, balanced by the weight bytes each stage holds. Each stage keeps only its own blocks; the embedding is on the first stage and the LM head on the last. With `--spec mtp`, the last stage also holds the MTP head and a second copy of the embedding, which the MTP head drafts from. On RTX 5090 cards, three or four cards serve 131,072-token contexts to eight sequences with `--spec mtp --draft-tokens 3`. Two cards serve it without MTP, or with MTP at `--max-num-batched-tokens 512`. One user decodes at about 180 tokens/s with MTP and greedy sampling, and four users at about 400 in total. Two, three and four cards give the same greedy tokens, with and without MTP, and a split of the first 14 blocks matches them on one card. Images stay on one card, and host-memory offload flags are refused for this model. See [NemoChonk-Nano in NVFP4](../inference/serving-models.md#nemochonk-nano-in-nvfp4)
+- **No MTP head without MTP.** Started without `--spec mtp`, the engine no longer loads the MTP head, about 1.8 GiB, on one card either. A converted draft head is loaded only when MTP drafts with it
+- **Kernel settings per device.** The sparse-attention and expert kernels set their shared-memory limit on every card they run on, instead of only on the first
 
 ## December 20, 2026: Muse-Glimmer 1.5
 

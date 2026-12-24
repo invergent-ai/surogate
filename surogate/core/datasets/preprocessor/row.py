@@ -268,6 +268,8 @@ class RowPreprocessor:
                 features["rejected_messages"] = messages_feature_with_loss
                 if "tools" in features:
                     features["tools"] = Value(dtype="string")
+                if "reasoning_effort" in features:  # one type everywhere, or combining datasets drops the column
+                    features["reasoning_effort"] = Value(dtype="string")
                 features["positive_messages"] = Sequence(feature=messages_feature)
                 features["negative_messages"] = Sequence(feature=messages_feature)
                 features["images"] = Sequence(feature={"bytes": Value(dtype="binary"), "path": Value(dtype="string")})

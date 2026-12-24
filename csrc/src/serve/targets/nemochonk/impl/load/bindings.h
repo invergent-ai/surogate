@@ -3,6 +3,7 @@
 // NemoChonk-Nano weight bindings: the artifact objects of surogate/serve/convert/nemochonk/convert.py, bound per
 // block, and the device views the forward reads.
 
+#include "targets/nemochonk/impl/config.h"
 #include "targets/nemochonk/impl/kernels.h"
 
 #include "artifact/binder.h"
@@ -35,8 +36,32 @@ struct ExpertBankPlan {
     artifact::ObjectHandle second;
 };
 
+/// What one engine keeps on its device. A whole-model engine keeps every object; a pipeline stage keeps its own blocks
+/// and the globals its place in the pipeline needs. Everything else is validated only (it costs the device nothing).
+struct BindOptions {
+    std::int32_t first_block = 0;                   ///< resident blocks [first_block, last_block)
+    std::int32_t last_block  = detail::TextConfig::layers;
+    std::int32_t stage_last  = detail::TextConfig::layers; ///< the stage's own end (last_block stops at the depth)
+    bool embedding  = true; ///< text/embedding
+    bool head       = true; ///< text/output_head, text/final_norm, text/readout
+    bool mtp        = true; ///< mtp/* (when the artifact carries the head)
+    bool draft_head = true; ///< text/draft_head + its token ids (when the artifact carries them)
+};
+
+/// The placement of the engine that runs blocks [first, last) of the 40 (0 / 0: the whole model, one card).
+///  - The blocks in the range are resident, up to `depth` (the served depth, 40 unless the parity-only
+///    SUROGATE_SERVE_NEMO_DEPTH truncates the model; blocks at or past it are validated only and never run).
+///  - The stage holding the last block holds the LM head, the final norm and the stream read-out, and, under
+///    --spec mtp, the MTP head.
+///  - The embedding is on the first stage, and also on the last one under --spec mtp: the MTP head embeds the
+///    tokens it drafts from.
+/// Throws on a range outside 0..40 or a depth outside 1..40.
+[[nodiscard]] BindOptions stage_bind_options(std::int32_t first, std::int32_t last, bool mtp,
+                                             std::int32_t depth = detail::TextConfig::layers);
+
 struct BlockPlan {
     BlockSchedule kind;
+    bool resident = true;         ///< on this engine's device (a pipeline stage's own block), else validated only
     std::int32_t mixer_index = 0; ///< GDP ordinal (state layer) or attention ordinal (KV plane)
     artifact::ObjectHandle attn_read, attn_write, attn_retention, attn_norm;
     // GDP
@@ -64,8 +89,9 @@ struct MtpPlan {
 };
 
 struct BindingPlan {
+    BindOptions options;
     std::vector<BlockPlan> blocks;
-    std::optional<MtpPlan> mtp; ///< when the artifact carries the head
+    std::optional<MtpPlan> mtp; ///< when the artifact carries the head and this engine keeps it
     /// The shortlist draft head (text/draft_head [draft_vocab, 3072] + its token ids), when the artifact carries it.
     std::optional<artifact::LinearBinding> draft_head;
     artifact::ObjectHandle draft_ids;
@@ -76,10 +102,11 @@ struct BindingPlan {
     family::FrontendResourcePlan frontend;
 };
 
-[[nodiscard]] BindingPlan bind_artifact(artifact::Binder& binder);
+[[nodiscard]] BindingPlan bind_artifact(artifact::Binder& binder, const BindOptions& options = {});
 
 struct BlockWeights {
     BlockSchedule kind;
+    bool resident            = true; ///< false: another stage's block (or past the served depth); its views are empty
     std::int32_t index       = 0;
     std::int32_t mixer_index = 0;
     const void* attn_read      = nullptr;
@@ -123,11 +150,18 @@ struct MtpWeights {
 };
 
 struct Weights {
-    std::vector<BlockWeights> blocks;
-    Weight embedding, output_head;
+    std::vector<BlockWeights> blocks; ///< all 40; only this engine's own are resident
+    /// The resident blocks [first_block, last_block); empty when a stage lies past the served depth.
+    std::int32_t first_block = 0;
+    std::int32_t last_block  = 0;
+    std::int32_t stage_last  = 0; ///< the stage's end: the round's last visit
+
+    bool has_embedding = false;
+    bool has_head      = false;
+    Weight embedding, output_head; ///< empty unless has_embedding / has_head
     const void* final_norm = nullptr;
     const void* readout    = nullptr;
-    std::int32_t gdp_blocks = 0;
+    std::int32_t gdp_blocks = 0; ///< resident blocks of each mixer
     std::int32_t mqa_blocks = 0;
     std::optional<MtpWeights> mtp;
     std::optional<Weight> draft_head;

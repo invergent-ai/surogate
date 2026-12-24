@@ -106,6 +106,9 @@ public:
     // Check if a token ID is a special token.
     bool is_special_token(int32_t id) const;
 
+    // Whether a chat template was loaded (tokenizer_config.json or chat_template.jinja).
+    bool has_chat_template() const;
+
     // Get the string content of a special token by name (e.g. "eos_token").
     std::string special_token(const std::string& name) const;
 
