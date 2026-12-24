@@ -48,6 +48,18 @@ template <class Variant>
     }
 }
 
+/// Whether the speculative accept runs the split routes for untruncated sampled rows (ops::speculative_accept_greedy_
+/// drafts' split_routes; the accept workspace is sized for them): the DSpark drafter's rounds, and every round of a
+/// target that sets `static constexpr bool split_accept_routes = true`. Without them the one-CTA wide kernel draws such
+/// a row column after column over the whole vocabulary (nemochonk: ~1-2 ms a round at 262144 tokens).
+template <class Variant>
+[[nodiscard]] constexpr bool split_accept_routes(const TextGeometry& g) {
+    if constexpr (requires { Variant::split_accept_routes; }) {
+        if constexpr (Variant::split_accept_routes) { return true; }
+    }
+    return dspark_drafter<Variant>(g);
+}
+
 /// The windows of the extra text-pool planes a target appends after its own (0 = whole context), or empty.
 template <class Variant>
 [[nodiscard]] std::vector<std::int32_t> variant_extra_kv_planes(const TextGeometry& g, const StartupFeatures& f) {

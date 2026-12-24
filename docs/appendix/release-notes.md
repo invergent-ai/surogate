@@ -6,6 +6,12 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 23, 2026: NemoChonk decode speed
+
+### NemoChonk-Nano
+
+- **Faster decoding with several users, the same output.** On a DGX Spark with MTP over 55k-token agent contexts, a decode step takes 46.5 ms instead of 49.4 for one user, 83 instead of 92 for four and 128 instead of 143 for eight: about 7, 10 and 12% more tokens per second. Greedy and seeded replies are unchanged. The LM head reads its weights once for rounds of up to 16 tokens, four users' MTP rounds, instead of once per 8. The gated delta product decode kernel reads and writes its state 16 bytes at a time and loads a round's tokens together, so a four-user commit takes 35 µs instead of 90. The sparse attention loads the next 32 keys while it computes the current ones. MTP verification of sampled rows (temperature with no top-k or top-p, the default) runs in parallel over the vocabulary instead of on one block per row, with the same draws ([#465](https://github.com/invergent-ai/surogate/pull/465))
+- **`SUROGATE_SERVE_W8_PIPELINED=1`** runs NemoChonk-Nano's W8 projections on the pipelined kernel outside Hopper. It writes the same bits; on a DGX Spark each decode step is 0.7 to 1.2 ms shorter, which the numbers above include. See [Environment](../inference/cli.md#environment)
 ## December 21, 2026: Per-row reasoning effort in SFT
 
 ### Training

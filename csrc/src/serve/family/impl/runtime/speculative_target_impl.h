@@ -51,9 +51,9 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
         frame.frontiers, frame.anchors, frame.licensed_tokens, frame.licensed_counts,
         frame.accepted_drafts, execution.model.geometry.token_domain, frame.sampling,
         execution.work, execution.device.stream, frame.ids.ne[0] == 1,
-        // the split routes of untruncated sampled rows (exact split / coupled): DSpark targets only; every other
-        // target runs M7's accept launches exactly
-        family::dspark_drafter<Variant>(execution.model.geometry));
+        // the split routes of untruncated sampled rows (exact split / coupled): DSpark targets and the targets that opt
+        // in (family::split_accept_routes); every other target runs M7's accept launches exactly
+        family::split_accept_routes<Variant>(execution.model.geometry));
     ops::speculative_select_accepted_hidden(frame.target_hidden, frame.accepted_drafts,
                                             frame.selected_hidden, execution.device.stream);
     ops::scatter(frame.selected_hidden, frame.lanes, continuation_hidden_store,

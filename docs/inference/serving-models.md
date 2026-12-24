@@ -412,7 +412,9 @@ greedy output as without MTP, and prompts prefill at about 2,300 tokens/s at 11k
 2,000 at 64k. A 130k-token prompt starts answering after about 90 s and then decodes at about 37
 tokens/s (tested up to 130k tokens; the model allows 1,048,576 positions). Past 2,048 tokens the sparse attention reads the indexer's 2,048 keys per query; FP8
 indexer keys are stored in the cache, as the release does. `--kv-cache-dtype fp8` gives the same
-answers on long prompts but decodes about 20% slower than the BF16 cache.
+answers on long prompts but decodes about 20% slower than the BF16 cache. On a DGX Spark,
+`SUROGATE_SERVE_W8_PIPELINED=1` makes each decode step about 1 ms shorter, with the same output
+(see [Environment](cli.md#environment)).
 
 **On several GPUs.** The artifact does not fit one 32 GB card such as an RTX 5090. `--devices` splits
 its 40 blocks into one pipeline stage per card, balanced by the weight bytes each stage holds. Each

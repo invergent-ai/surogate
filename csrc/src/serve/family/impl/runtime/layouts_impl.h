@@ -1089,7 +1089,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         WorkspaceLayoutBuilder mtp_proposal;
         proposal_scratch(mtp_proposal, 1);
         const std::size_t accept = ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-            plan.geometry.token_domain, drafts, drafts, 1, 1);
+            plan.geometry.token_domain, drafts, drafts, 1, 1, family::split_accept_routes<Variant>(plan.geometry));
         out.mtp_round = std::max({accept, finish(mtp_batch), finish(mtp_ar), finish(mtp_proposal)});
         out.ordinary_round = std::max(out.ordinary_round, finish(mtp_align));
 
@@ -1139,7 +1139,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             proposal_scratch(proposal, batch);
             const std::size_t batch_accept =
                 ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                    plan.geometry.token_domain, drafts, drafts, batch, batch);
+                    plan.geometry.token_domain, drafts, drafts, batch, batch,
+                    family::split_accept_routes<Variant>(plan.geometry));
             out.mtp_round = std::max({out.mtp_round, finish(target), finish(alignment), finish(ar),
                                       finish(proposal), batch_accept});
         }
@@ -1227,7 +1228,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     const std::size_t accept =
                         ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
                             plan.geometry.token_domain, window, window, batch, batch,
-                            family::dspark_drafter<Variant>(plan.geometry)); // split routes: DSpark targets only
+                            family::split_accept_routes<Variant>(plan.geometry)); // the accept's split routes
                     const std::size_t proposal =
                         window == 0 ? 0 : dflash_proposal_capacity(round_width, batch);
                     out.dflash_round =

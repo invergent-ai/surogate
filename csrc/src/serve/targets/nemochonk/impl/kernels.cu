@@ -271,90 +271,121 @@ __global__ void gdp_conv_kernel(const __nv_bfloat16* in, std::int64_t ld_in, int
 }
 
 // One CTA per (lane, head); thread t owns value row v = t / 4 and key columns [32 (t % 4), +32) of the head's state.
+// A decode or verify lane has a few columns, so the CTA takes them kGdpChunk at a time in four phases: load every
+// column's q / k / v and compute its decay and betas; L2-normalise the columns' q and k vectors (a warp a vector); run
+// the state recurrence over the columns (no barrier inside: each thread updates only its own 32 state values, the
+// column's outputs land in o_s); then the gated RMSNorm, a warp a column. A column's arithmetic -- each expression, the
+// lanes of every reduction, their shuffle trees -- is that of a token-at-a-time walk, so the outputs and the state do
+// not depend on how many columns a round has (MTP verification compares them with plain decode's). The phases replace
+// three dependent global round trips and four barriers per column with four barriers per chunk.
 constexpr int kGdpThreads = 256;
 constexpr int kDk = 128, kDv = 64, kMaxH = 4;
+constexpr int kGdpChunk = kGdpThreads / 32; // columns per chunk: the norm phase takes a warp a column
 
 __global__ void __launch_bounds__(kGdpThreads)
 gdp_recurrent_kernel(int heads, int householder, const __nv_bfloat16* qkv, const __nv_bfloat16* proj,
                      std::int64_t ld_proj, int gate_row, int decay_row, int beta_row, const __nv_bfloat16* a_log,
                      const __nv_bfloat16* dt_bias, const __nv_bfloat16* o_norm, float eps, float* state,
                      std::int64_t slot_stride, Lanes lanes, __nv_bfloat16* out) {
-    __shared__ float q_s[kDk];
-    __shared__ float k_s[kMaxH][kDk];
-    __shared__ float v_s[kMaxH][kDv];
-    __shared__ float beta_s[kMaxH];
-    __shared__ float decay_s;
-    __shared__ float o_s[kDv];
+    __shared__ float q_s[kGdpChunk][kDk];
+    __shared__ float k_s[kGdpChunk][kMaxH][kDk];
+    __shared__ float v_s[kGdpChunk][kMaxH][kDv];
+    __shared__ float beta_s[kGdpChunk][kMaxH];
+    __shared__ float decay_s[kGdpChunk];
+    __shared__ float o_s[kGdpChunk][kDv];
     const int h = blockIdx.x;
     int first, count, slot;
     lane_of(lanes, blockIdx.y, first, count, slot);
     if (count <= 0 || slot < 0) { return; }
     const int t = threadIdx.x, v = t >> 2, kq = t & 3, warp = t >> 5, lane = t & 31;
+    const int H = householder;
     float* S = state + static_cast<std::int64_t>(slot) * slot_stride + static_cast<std::int64_t>(h) * kDk * kDv +
                static_cast<std::int64_t>(v) * kDk + kq * 32;
+    // 16-byte state accesses (gdp_recurrent checks the alignment): as scalars the compiler cannot prove it, and the
+    // warp's 4-byte accesses at a 128-byte stride cost more than the recurrence itself
     float s[32];
 #pragma unroll
-    for (int i = 0; i < 32; ++i) { s[i] = S[i]; }
-    const int q_rows = heads * kDk, k_rows = heads * householder * kDk;
-    const int qkv_rows = q_rows + k_rows + heads * householder * kDv;
-    const float neg_a = -expf(bf(a_log[h]));
-    const float dt    = bf(dt_bias[h]);
-    for (int i = 0; i < count; ++i) {
-        const std::int64_t col = first + i;
-        const __nv_bfloat16* xc = qkv + col * qkv_rows;
-        const __nv_bfloat16* pc = proj + col * ld_proj;
-        if (t < kDk) { q_s[t] = bf(xc[h * kDk + t]); }
-        for (int j = 0; j < householder; ++j) {
-            if (t < kDk) { k_s[j][t] = bf(xc[q_rows + (h * householder + j) * kDk + t]); }
-            if (t < kDv) { v_s[j][t] = bf(xc[q_rows + k_rows + (h * householder + j) * kDv + t]); }
+    for (int i = 0; i < 8; ++i) {
+        const float4 f = reinterpret_cast<const float4*>(S)[i];
+        s[4 * i] = f.x; s[4 * i + 1] = f.y; s[4 * i + 2] = f.z; s[4 * i + 3] = f.w;
+    }
+    const int q_rows = heads * kDk, k_rows = heads * H * kDk;
+    const int qkv_rows = q_rows + k_rows + heads * H * kDv;
+    for (int c0 = 0; c0 < count; c0 += kGdpChunk) {
+        const int n = min(kGdpChunk, count - c0);
+        // 1. inputs: q, k_j, v_j of every column (BF16 -> FP32), its decay and betas
+        for (int i = t; i < n * kDk; i += kGdpThreads) {
+            const int c = i / kDk, d = i % kDk;
+            q_s[c][d] = bf(qkv[(first + c0 + c) * static_cast<std::int64_t>(qkv_rows) + h * kDk + d]);
         }
-        if (t == 0) {
-            const float x  = bf(pc[decay_row + h]) + dt;
-            const float sp = x > 20.0F ? x : log1pf(expf(x));
-            decay_s = expf(neg_a * sp);
+        for (int i = t; i < n * H * kDk; i += kGdpThreads) {
+            const int c = i / (H * kDk), j = i / kDk % H, d = i % kDk;
+            k_s[c][j][d] = bf(qkv[(first + c0 + c) * static_cast<std::int64_t>(qkv_rows) + q_rows +
+                                  (h * H + j) * kDk + d]);
         }
-        if (t < householder) { beta_s[t] = sigmoidf(bf(pc[beta_row + h * householder + t])); }
+        for (int i = t; i < n * H * kDv; i += kGdpThreads) {
+            const int c = i / (H * kDv), j = i / kDv % H, d = i % kDv;
+            v_s[c][j][d] = bf(qkv[(first + c0 + c) * static_cast<std::int64_t>(qkv_rows) + q_rows + k_rows +
+                                  (h * H + j) * kDv + d]);
+        }
+        if (t < n) {
+            const __nv_bfloat16* pc = proj + (first + c0 + t) * ld_proj;
+            const float neg_a = -expf(bf(a_log[h]));
+            const float x     = bf(pc[decay_row + h]) + bf(dt_bias[h]);
+            const float sp    = x > 20.0F ? x : log1pf(expf(x));
+            decay_s[t] = expf(neg_a * sp);
+        }
+        if (t >= 32 && t < 32 + n * H) {
+            const int c = (t - 32) / H, j = (t - 32) % H;
+            beta_s[c][j] = sigmoidf(bf(proj[(first + c0 + c) * ld_proj + beta_row + h * H + j]));
+        }
         __syncthreads();
-        // L2-normalise q (scaled by 128^-0.5) and each k: warp w takes vector w (0 = q, 1.. = k_{w-1}).
-        if (warp <= householder) {
-            float* vec = warp == 0 ? q_s : k_s[warp - 1];
+        // 2. L2-normalise q (scaled by 128^-0.5) and each k: vector w of a column = q (w = 0) or k_{w-1}
+        for (int i = warp; i < n * (1 + H); i += kGdpThreads / 32) {
+            const int c = i / (1 + H), w = i % (1 + H);
+            float* vec = w == 0 ? q_s[c] : k_s[c][w - 1];
             float sq = 0.0F;
             for (int d = lane; d < kDk; d += 32) { sq += vec[d] * vec[d]; }
             for (int o = 16; o > 0; o >>= 1) { sq += __shfl_xor_sync(0xffffffffU, sq, o); }
-            const float scale = (1.0F / fmaxf(sqrtf(sq), 1e-6F)) * (warp == 0 ? rsqrtf(static_cast<float>(kDk)) : 1.0F);
+            const float scale = (1.0F / fmaxf(sqrtf(sq), 1e-6F)) * (w == 0 ? rsqrtf(static_cast<float>(kDk)) : 1.0F);
             for (int d = lane; d < kDk; d += 32) { vec[d] = vec[d] * scale; }
         }
         __syncthreads();
-        const float g = decay_s;
+        // 3. the recurrence, column by column
+        for (int c = 0; c < n; ++c) {
+            const float g = decay_s[c];
 #pragma unroll
-        for (int e = 0; e < 32; ++e) { s[e] *= g; }
-        for (int j = 0; j < householder; ++j) {
-            const float* kj = k_s[j] + kq * 32;
-            float pred = 0.0F;
+            for (int e = 0; e < 32; ++e) { s[e] *= g; }
+            for (int j = 0; j < H; ++j) {
+                const float* kj = k_s[c][j] + kq * 32;
+                float pred = 0.0F;
 #pragma unroll
-            for (int e = 0; e < 32; ++e) { pred += s[e] * kj[e]; }
-            pred += __shfl_xor_sync(0xffffffffU, pred, 1);
-            pred += __shfl_xor_sync(0xffffffffU, pred, 2);
-            const float delta = (v_s[j][v] - pred) * beta_s[j];
+                for (int e = 0; e < 32; ++e) { pred += s[e] * kj[e]; }
+                pred += __shfl_xor_sync(0xffffffffU, pred, 1);
+                pred += __shfl_xor_sync(0xffffffffU, pred, 2);
+                const float delta = (v_s[c][j][v] - pred) * beta_s[c][j];
 #pragma unroll
-            for (int e = 0; e < 32; ++e) { s[e] += delta * kj[e]; }
+                for (int e = 0; e < 32; ++e) { s[e] += delta * kj[e]; }
+            }
+            float o = 0.0F;
+            const float* qq = q_s[c] + kq * 32;
+#pragma unroll
+            for (int e = 0; e < 32; ++e) { o += s[e] * qq[e]; }
+            o += __shfl_xor_sync(0xffffffffU, o, 1);
+            o += __shfl_xor_sync(0xffffffffU, o, 2);
+            if (kq == 0) { o_s[c][v] = o; }
         }
-        float o = 0.0F;
-        const float* qq = q_s + kq * 32;
-#pragma unroll
-        for (int e = 0; e < 32; ++e) { o += s[e] * qq[e]; }
-        o += __shfl_xor_sync(0xffffffffU, o, 1);
-        o += __shfl_xor_sync(0xffffffffU, o, 2);
-        if (kq == 0) { o_s[v] = o; }
         __syncthreads();
-        // Gated RMSNorm over the head's 64 values (mamba2): bf16(o) * silu(gate), normalised, times o_norm.
-        if (warp == 0) {
+        // 4. gated RMSNorm over the head's 64 values (mamba2): bf16(o) * silu(gate), normalised, times o_norm
+        if (warp < n) {
+            const std::int64_t col  = first + c0 + warp;
+            const __nv_bfloat16* pc = proj + col * ld_proj;
             float y[2];
             float sq = 0.0F;
             for (int r = 0; r < 2; ++r) {
                 const int d   = lane + 32 * r;
                 const float z = bf(pc[gate_row + h * kDv + d]);
-                y[r] = bfr(o_s[d]) * (z / (1.0F + expf(-z)));
+                y[r] = bfr(o_s[warp][d]) * (z / (1.0F + expf(-z)));
                 sq += y[r] * y[r];
             }
             for (int o2 = 16; o2 > 0; o2 >>= 1) { sq += __shfl_xor_sync(0xffffffffU, sq, o2); }
@@ -365,11 +396,13 @@ gdp_recurrent_kernel(int heads, int householder, const __nv_bfloat16* qkv, const
                     __float2bfloat16(__fmul_rn(y[r] * rstd, bf(o_norm[h * kDv + d])));
             }
         }
-        __syncthreads();
+        __syncthreads(); // the next chunk reuses the shared inputs
     }
     if (!lanes.persist) { return; }
 #pragma unroll
-    for (int i = 0; i < 32; ++i) { S[i] = s[i]; }
+    for (int i = 0; i < 8; ++i) {
+        reinterpret_cast<float4*>(S)[i] = make_float4(s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]);
+    }
 }
 
 // ---- GDP prompt path: per-token prep, a row-split scan with prefetched inputs, the gated norm ---------------------
@@ -909,47 +942,66 @@ __global__ void combine_kernel(const float* y, int N2, int k, const float* weigh
 }
 
 // ---- W8 head with FP32 logits -------------------------------------------------------------------------------------
-// Row-split W8G32_F16S: codes [N, K] int8 row-major, scales [N, K/32] binary16. A warp per row; lane j reads 8 codes
-// at k = 256 p + 8 j. Up to kHeadCols columns per weight pass, so a decode or a verify round reads the matrix once.
-constexpr int kHeadCols = 8;
+// Row-split W8G32_F16S: codes [N, K] int8 row-major, scales [N, K/32] binary16. A warp per `Rows` rows; lane j reads 8
+// codes of each at k = 256 p + 8 j. Up to kHeadCols columns per weight pass, so a decode or a verify round of up to 4
+// lanes of 4 reads the 0.8 GB matrix once; a warp's two rows share each column's x load, which halves the L1 traffic
+// of a wide pass. Every (row, column) sum runs in the same order at any Cols / Rows / n -- lane j's 8-wide fmaf chain
+// over its k, then the xor reduction -- so a column's logits do not depend on the round's width (MTP verification
+// compares them with plain decode's). Past 16 columns the 2 x Cols accumulators spill, so wider rounds take equal
+// passes of at most 16.
+constexpr int kHeadCols = 16;
 
-template <int Cols>
-__global__ void __launch_bounds__(256) w8_head_kernel(const __nv_bfloat16* x, std::int64_t ldx, const std::int8_t* codes,
-                                                      const __half* scales, int N, int K, float* out, std::int64_t ldo) {
-    const int lane = threadIdx.x & 31;
-    const int row  = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (row >= N) { return; }
-    const std::int8_t* cr = codes + static_cast<std::int64_t>(row) * K;
-    const __half* sr      = scales + static_cast<std::int64_t>(row) * (K / 32);
-    float acc[Cols];
+template <int Cols, int Rows>
+__global__ void __launch_bounds__(256, 2) w8_head_kernel(const __nv_bfloat16* x, std::int64_t ldx, int n,
+                                                      const std::int8_t* codes, const __half* scales, int N, int K,
+                                                      float* out, std::int64_t ldo) {
+    const int lane  = threadIdx.x & 31;
+    const int first = (blockIdx.x * 8 + (threadIdx.x >> 5)) * Rows;
+    if (first >= N) { return; }
+    float acc[Rows][Cols];
 #pragma unroll
-    for (int c = 0; c < Cols; ++c) { acc[c] = 0.0F; }
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int c = 0; c < Cols; ++c) { acc[r][c] = 0.0F; }
+    }
     for (int k0 = lane * 8; k0 < K; k0 += 256) {
-        const uint2 packed = *reinterpret_cast<const uint2*>(cr + k0);
-        const float sc     = __half2float(sr[k0 >> 5]);
-        float w[8];
+        float w[Rows][8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const std::uint32_t word = i < 4 ? packed.x : packed.y;
-            w[i] = bfr(static_cast<float>(static_cast<std::int8_t>(word >> ((i & 3) * 8))) * sc);
+        for (int r = 0; r < Rows; ++r) {
+            const int row = min(first + r, N - 1); // a missing last row computes row N - 1 again, unwritten
+            const uint2 packed = *reinterpret_cast<const uint2*>(codes + static_cast<std::int64_t>(row) * K + k0);
+            const float sc     = __half2float(scales[static_cast<std::int64_t>(row) * (K / 32) + (k0 >> 5)]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const std::uint32_t word = i < 4 ? packed.x : packed.y;
+                w[r][i] = bfr(static_cast<float>(static_cast<std::int8_t>(word >> ((i & 3) * 8))) * sc);
+            }
         }
 #pragma unroll
         for (int c = 0; c < Cols; ++c) {
-            const uint4 xv = *reinterpret_cast<const uint4*>(x + c * ldx + k0);
+            // columns past n repeat the last one (computed, never written): no branch in the unrolled chains
+            const int cc   = c < n ? c : n - 1;
+            const uint4 xv = *reinterpret_cast<const uint4*>(x + cc * ldx + k0);
             const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&xv);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float2 f = __bfloat1622float2(h[i]);
-                acc[c] = fmaf(w[2 * i], f.x, acc[c]);
-                acc[c] = fmaf(w[2 * i + 1], f.y, acc[c]);
+#pragma unroll
+                for (int r = 0; r < Rows; ++r) {
+                    acc[r][c] = fmaf(w[r][2 * i], f.x, acc[r][c]);
+                    acc[r][c] = fmaf(w[r][2 * i + 1], f.y, acc[r][c]);
+                }
             }
         }
     }
 #pragma unroll
-    for (int c = 0; c < Cols; ++c) {
-        float v = acc[c];
-        for (int o = 16; o > 0; o >>= 1) { v += __shfl_xor_sync(0xffffffffU, v, o); }
-        if (lane == 0) { out[c * ldo + row] = v; }
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int c = 0; c < Cols; ++c) {
+            float v = acc[r][c];
+            for (int o = 16; o > 0; o >>= 1) { v += __shfl_xor_sync(0xffffffffU, v, o); }
+            if (lane == 0 && c < n && first + r < N) { out[c * ldo + first + r] = v; }
+        }
     }
 }
 
@@ -1088,6 +1140,8 @@ void gdp_recurrent(const GdpShape& shape, const void* qkv, const void* proj, std
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    check(reinterpret_cast<std::uintptr_t>(state) % 16 == 0 && slot_stride % 4 == 0,
+          "gdp_recurrent: the state slots must be 16-byte aligned");
     const dim3 grid(shape.heads, lanes.count);
     gdp_recurrent_kernel<<<grid, kGdpThreads, 0, stream>>>(
         shape.heads, shape.householder, static_cast<const __nv_bfloat16*>(qkv),
@@ -1461,20 +1515,24 @@ void combine_experts(const float* y, std::int32_t N2, std::int32_t T, std::int32
 void w8_head_fp32(const void* x, std::int64_t ldx, std::int32_t T, const void* codes, const void* scales,
                   std::int32_t N, std::int32_t K, float* out, std::int64_t ldo, cudaStream_t stream) {
     check(K % 256 == 0, "w8_head_fp32: K must be a multiple of 256");
-    const dim3 grid((N + 7) / 8);
     const auto* xb = static_cast<const __nv_bfloat16*>(x);
     const auto* cb = static_cast<const std::int8_t*>(codes);
     const auto* sb = static_cast<const __half*>(scales);
-    for (std::int32_t c = 0; c < T; c += kHeadCols) {
-        const std::int32_t n = std::min<std::int32_t>(kHeadCols, T - c);
+    const std::int32_t passes = (T + kHeadCols - 1) / kHeadCols;
+    const std::int32_t width  = (T + passes - 1) / passes; // T = 20 -> 10 + 10, not 16 + 4
+    for (std::int32_t c = 0; c < T; c += width) {
+        const int n    = std::min<std::int32_t>(width, T - c);
         const auto* xc = xb + c * ldx;
         float* oc      = out + c * ldo;
-        switch (n) {
-#define NEMO_HEAD(C) \
-    case C: w8_head_kernel<C><<<grid, 256, 0, stream>>>(xc, ldx, cb, sb, N, K, oc, ldo); break;
-        NEMO_HEAD(1) NEMO_HEAD(2) NEMO_HEAD(3) NEMO_HEAD(4) NEMO_HEAD(5) NEMO_HEAD(6) NEMO_HEAD(7)
-        default: w8_head_kernel<8><<<grid, 256, 0, stream>>>(xc, ldx, cb, sb, N, K, oc, ldo); break;
-#undef NEMO_HEAD
+        const int g1 = (N + 7) / 8, g2 = (N + 15) / 16; // a warp per row up to 8 columns, two rows a warp past that
+        if (n <= 4) {
+            w8_head_kernel<4, 1><<<g1, 256, 0, stream>>>(xc, ldx, n, cb, sb, N, K, oc, ldo);
+        } else if (n <= 8) {
+            w8_head_kernel<8, 1><<<g1, 256, 0, stream>>>(xc, ldx, n, cb, sb, N, K, oc, ldo);
+        } else if (n <= 12) {
+            w8_head_kernel<12, 2><<<g2, 256, 0, stream>>>(xc, ldx, n, cb, sb, N, K, oc, ldo);
+        } else {
+            w8_head_kernel<16, 2><<<g2, 256, 0, stream>>>(xc, ldx, n, cb, sb, N, K, oc, ldo);
         }
         CUDA_CHECK(cudaGetLastError());
     }

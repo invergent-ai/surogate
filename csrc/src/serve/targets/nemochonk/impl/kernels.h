@@ -173,7 +173,8 @@ void combine_experts(const float* y, std::int32_t N2, std::int32_t T, std::int32
                      const ExpertPlan& plan, void* out, cudaStream_t stream);
 
 /// FP32 logits from a row-split W8G32_F16S head: out[c * ldo + r] = sum_k bf16(code * scale) * x[c * ldx + k], for
-/// T columns (any T; up to 8 per weight pass). K a multiple of 256.
+/// T columns (any T; up to 16 per weight pass, each column's sums in an order that does not depend on T). K a multiple
+/// of 256.
 void w8_head_fp32(const void* x, std::int64_t ldx, std::int32_t T, const void* codes, const void* scales,
                   std::int32_t N, std::int32_t K, float* out, std::int64_t ldo, cudaStream_t stream);
 
