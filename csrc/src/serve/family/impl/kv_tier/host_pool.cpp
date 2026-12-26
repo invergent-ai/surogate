@@ -174,6 +174,21 @@ void HostKvPool::retire_entry(EntryId id, std::vector<kvtier::ObjectRef>& remove
 }
 
 bool HostKvPool::make_room(std::size_t blocks, std::vector<kvtier::ObjectRef>& removed) {
+    if (free_blocks_.size() >= blocks) { return true; }
+    // Verify enough blocks are actually reclaimable before evicting anything,
+    // so a failing acquire never destroys unleased entries unnecessarily.
+    std::size_t reclaimable = 0;
+    std::unordered_map<ObjectId, std::uint32_t> evictable_holds;
+    for (const auto& [id, entry] : entries_) {
+        if (!entry.alive || entry.leases != 0) { continue; }
+        for (const ObjectId obj : entry.objects) {
+            if (++evictable_holds[obj] == objects_[obj].holds) {
+                reclaimable += objects_[obj].blocks.size();
+            }
+        }
+        if (free_blocks_.size() + reclaimable >= blocks) { break; }
+    }
+    if (free_blocks_.size() + reclaimable < blocks) { return false; }
     while (free_blocks_.size() < blocks) {
         auto victim = entries_.end();
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
@@ -419,10 +434,18 @@ kvtier::Ticket HostKvPool::put(std::span<const kvtier::ObjectRef> objects, std::
             mark_ready(std::span<const ObjectId>(&placement->object, 1));
         }
         const EntryId entry = add_entry(kNoOwner, {placement->object});
-        std::lock_guard lock(mutex_);
-        external_[objects[i].key] = entry;
+        bool drop = false;
+        {
+            std::lock_guard lock(mutex_);
+            if (entries_.contains(entry) && !external_.emplace(objects[i].key, entry).second) {
+                drop = true;
+            }
+        }
+        if (drop) { drop_entry(entry); }
     }
-    return ok ? next_ticket_++ : 0;
+    if (!ok) { return 0; }
+    std::lock_guard lock(mutex_);
+    return next_ticket_++;
 }
 
 kvtier::Ticket HostKvPool::get(std::span<const kvtier::ObjectRef> objects, std::span<const kvtier::Span> spans) {
