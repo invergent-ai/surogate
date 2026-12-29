@@ -102,6 +102,9 @@ public:
 
     [[nodiscard]] std::size_t vocabulary_size() const noexcept { return id_to_token_.size(); }
     [[nodiscard]] bool is_special_token(int id) const noexcept;
+    /// Any added token, special or not (Qwen3.5's `<think>` is not special): text is split at added tokens before
+    /// the model's own merges, so the ids before one do not depend on the text after it.
+    [[nodiscard]] bool is_added_token(int id) const noexcept;
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
     /// The longest token string in the vocabulary, added tokens included, in code points: what

@@ -792,6 +792,50 @@ int test_jinja_capability_probe() {
     return failures;
 }
 
+// Qwen3.5's template opens the reply `<think>` "\n" and re-renders a finished turn `<think>` "\n\n</think>...": the
+// prompt's text is a prefix of the next turn's, but its last id ("\n") is not, since the next turn spells "\n\n" as one
+// token. A turn checkpoint at the prompt's end then never matched and every turn re-read the whole conversation.
+int test_jinja_turn_checkpoint_is_a_token_prefix() {
+    const auto& base = official_tokenizer_dir();
+    FrontendResources artifact;
+    artifact.tokenizer_json         = read_file((base + "/tokenizer.json").c_str());
+    artifact.tokenizer_config_json  = read_file((base + "/tokenizer_config.json").c_str());
+    artifact.generation_config_json = read_file((base + "/generation_config.json").c_str());
+    artifact.chat_template_jinja =
+        "{% for m in messages %}{% if m.role == 'assistant' %}<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        "{{ m.content }}<|im_end|>\n{% else %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}"
+        "{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}";
+    auto config                    = nlohmann::json::parse(artifact.tokenizer_config_json);
+    config["chat_template"]        = artifact.chat_template_jinja;
+    artifact.tokenizer_config_json = config.dump();
+    const Frontend frontend        = FrontendFactory::create_component(artifact, false);
+    const auto message = [](sinfer::ChatRole role, std::string content) {
+        sinfer::ChatMessage m;
+        m.role = role;
+        m.parts.push_back({.kind = sinfer::MessagePartKind::Text, .text = std::move(content)});
+        return m;
+    };
+    sinfer::PromptInput input;
+    input.messages = {message(sinfer::ChatRole::System, "You are a coding agent."),
+                      message(sinfer::ChatRole::User, "What does this do?")};
+    const auto prompt      = frontend.prepare(input);
+    const auto& data       = FrontendFactory::inspect(prompt);
+    auto next_turn         = input;
+    next_turn.messages.push_back(message(sinfer::ChatRole::Assistant, "ok"));
+    next_turn.messages.push_back(message(sinfer::ChatRole::User, "And the second function?"));
+    const auto future      = frontend.prepare(next_turn);
+    const auto& next_data  = FrontendFactory::inspect(future);
+    const auto& boundary   = data.identity.rewrite_checkpoint;
+    // The ids diverge at the prompt's last one; the checkpoint ends just before it, after `<think>`.
+    const auto shared = static_cast<std::size_t>(std::mismatch(data.token_ids.begin(), data.token_ids.end(),
+        next_data.token_ids.begin(), next_data.token_ids.end()).first - data.token_ids.begin());
+    int failures = check(shared + 1 == data.token_ids.size(), "the fixture no longer diverges at the prompt's last id");
+    failures += check(boundary && boundary->kind == sinfer::family::RewriteCheckpointKind::TurnClosure &&
+                          boundary->frontier == shared,
+                      "a Jinja turn checkpoint was not the next turn's token prefix");
+    return failures;
+}
+
 int test_jinja_thinking_retention() {
     int failures = 0;
     for (const std::string gate : {"preserve_thinking", "not clear_thinking", "true", "false"}) {
@@ -2577,6 +2621,7 @@ int main(int argc, char** argv) {
     failures += test_jinja_template_reasoning_effort();
     failures += test_qwen4_tool_arguments_capability();
     failures += test_jinja_thinking_retention();
+    failures += test_jinja_turn_checkpoint_is_a_token_prefix();
     failures += test_closed_thinking_parts();
     failures += test_json_after_reasoning();
     failures += test_text_and_image_prepare(frontend);
