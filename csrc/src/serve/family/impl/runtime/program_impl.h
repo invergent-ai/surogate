@@ -293,9 +293,7 @@ DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGr
     return topology.executable;
 }
 
-template <class Prepare>
-void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device,
-                              Prepare&& prepare) {
+void instantiate_graph_family(DecodeGraphFamily& family, const char* label, DeviceContext& device) {
     if (family.profiles.empty()) {
         throw std::logic_error(std::string(label) + " CUDA Graph family has no profiles");
     }
@@ -334,14 +332,12 @@ void instantiate_graph_family(DecodeGraphFamily& family, const char* label, Devi
         for (std::size_t i = 0; i < family.profiles.size(); ++i) {
             if (family.profiles[i].topology_class == topology.topology_class) {
                 if (!first_profile) {
+                    // Uploaded is all a first launch needs. Each topology also used to run once
+                    // on a representative round here: a full decode round per batch size, 64 of
+                    // them and 12 s of a 32-lane NemoChonk-Nano startup, for state the reset
+                    // after instantiation discards. Replies and first-round times are unchanged.
                     first_profile = i;
                     install_and_upload(topology, i);
-
-                    DecodeGraphProfile& profile = family.profiles[i];
-                    prepare(profile.min_execution_frontier, profile.batch_size);
-                    device.synchronize();
-                    topology.executable.launch(device.stream);
-                    device.synchronize();
                     continue;
                 }
                 install_and_upload(topology, i);
@@ -2901,40 +2897,25 @@ void ProgramImplCore::prepare_graphs() {
     for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
         DecodeGraphFamily& graphs = ordinary_graphs.of(kRoundFlavors[flavor]);
         if (!graphs.profiles.empty()) {
-            instantiate_graph_family(graphs, flavor == 0 ? "ordinary" : "ordinary base",
-                                     device, prepare_representative);
+            instantiate_graph_family(graphs, flavor == 0 ? "ordinary" : "ordinary base", device);
         }
         DecodeGraphFamily& chained = ordinary_chained_graphs.of(kRoundFlavors[flavor]);
         if (!chained.profiles.empty()) {
-            instantiate_graph_family(chained,
-                                     flavor == 0 ? "ordinary chained" : "ordinary chained base",
-                                     device, prepare_representative);
+            instantiate_graph_family(chained, flavor == 0 ? "ordinary chained" : "ordinary chained base",
+                                     device);
         }
     }
     ops::detail::marlin_plane_freeze_scratch();
     if (speculative_backend == SpeculativeBackend::Mtp) {
-        // The narrow round's representative: the same batch, in the narrow ingress shape.
-        const auto prepare_narrow = [&](std::uint32_t frontier, std::uint32_t batch_size) {
-            prepare_representative(frontier, batch_size);
-            for (std::uint32_t row = 0; row < batch_capacity; ++row) {
-                mtp_host_ingress->current_extents[row]      = 0;
-                mtp_host_ingress->target_valid_columns[row] = 1;
-                mtp_host_ingress->target_rope_positions[row] =
-                    checked_i32(frontier, "graph representative narrow rope position");
-            }
-        };
         for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
             instantiate_graph_family(mtp_graphs.of(kRoundFlavors[flavor]),
-                                     flavor == 0 ? "MTP" : "MTP base", device,
-                                     prepare_representative);
+                                     flavor == 0 ? "MTP" : "MTP base", device);
             instantiate_graph_family(mtp_constrained_graphs.of(kRoundFlavors[flavor]),
-                                     flavor == 0 ? "MTP constrained" : "MTP constrained base", device,
-                                     prepare_representative);
+                                     flavor == 0 ? "MTP constrained" : "MTP constrained base", device);
             DecodeGraphFamily& narrow_graphs = mtp_narrow_graphs.of(kRoundFlavors[flavor]);
             if (!narrow_graphs.profiles.empty()) {
                 instantiate_graph_family(narrow_graphs,
-                                         flavor == 0 ? "MTP narrow" : "MTP narrow base", device,
-                                         prepare_narrow);
+                                         flavor == 0 ? "MTP narrow" : "MTP narrow base", device);
             }
         }
     }
@@ -2943,25 +2924,20 @@ void ProgramImplCore::prepare_graphs() {
             bind_dflash_window(window);
             for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
                 instantiate_graph_family(dflash_graphs[window].of(kRoundFlavors[flavor]),
-                                         flavor == 0 ? "DFlash" : "DFlash base", device,
-                                         prepare_representative);
+                                         flavor == 0 ? "DFlash" : "DFlash base", device);
             }
         }
         if (dflash_split.enabled) {
-            // The proposal first: a verify's instantiation launches it once, and it reads the
-            // drafts a proposal left in the frame.
             bind_dflash_window(draft_window);
             for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
                 instantiate_graph_family(dflash_propose_graphs.of(kRoundFlavors[flavor]),
-                                         flavor == 0 ? "DFlash propose" : "DFlash propose base", device,
-                                         prepare_representative);
+                                         flavor == 0 ? "DFlash propose" : "DFlash propose base", device);
             }
             for (std::uint32_t window = 1; window <= draft_window; ++window) {
                 bind_dflash_window(window);
                 for (std::size_t flavor = 0; flavor < round_flavors; ++flavor) {
                     instantiate_graph_family(dflash_verify_graphs[window].of(kRoundFlavors[flavor]),
-                                             flavor == 0 ? "DFlash verify" : "DFlash verify base", device,
-                                             prepare_representative);
+                                             flavor == 0 ? "DFlash verify" : "DFlash verify base", device);
                 }
             }
         }
