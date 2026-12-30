@@ -6,6 +6,12 @@ The full list of changes in every release is on the [GitHub Releases](https://gi
 
 <!-- releases -->
 
+## December 30, 2026: Faster engine startup
+
+### Serving
+
+- **Models start faster, with the same replies.** At startup the engine ran every decode CUDA Graph once, a full decode round for each batch size, and threw the result away. It now only prepares them, which is all a graph needs before its first round. On a DGX Spark, NemoChonk-Nano with 32 lanes loads in 10.8 s instead of 23.1. Inkling-2-Mini with DFlash 2 and adapters takes 12.7 s instead of 19.2, and Qwen4 with 16 lanes 10.8 s instead of 12.1. The more lanes and the larger the model, the more it saves. The first requests after startup take as long as before ([#467](https://github.com/invergent-ai/surogate/pull/467))
+
 ## December 29, 2026: Follow-up turns reuse the conversation on Jinja templates
 
 ### Serving
