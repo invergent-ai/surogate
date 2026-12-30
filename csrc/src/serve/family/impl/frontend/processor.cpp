@@ -631,11 +631,27 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
     }
     const std::vector<int> prefix = tokenizer.encode_reusing_prefix(
         std::string_view(rendered.text).substr(0, rendered.rewrite_checkpoint->offset), scope);
-    const auto shared = static_cast<std::size_t>(std::mismatch(
+    auto shared = static_cast<std::size_t>(std::mismatch(
         prefix.begin(), prefix.end(), encoded.input_ids.begin(), encoded.input_ids.end()).first - prefix.begin());
     if (rendered.rewrite_checkpoint->require_exact_tokens &&
         (prefix.empty() || shared != prefix.size())) {
         throw std::logic_error("rewrite checkpoint is not an exact token prefix");
+    }
+    if (!rendered.rewrite_checkpoint->require_exact_tokens) {
+        // A boundary found by comparing this render's text with a hypothetical next turn's (the artifact's own
+        // Jinja, Frontend::render_chat) can end inside text the next turn tokenizes differently. Qwen3.5's prompt
+        // ends `<think>` "\n", and the next turn re-renders the finished turn as `<think>` "\n\n", one token: the
+        // text matches to the end, the ids only up to the last one, so a checkpoint at the end never matched and
+        // every turn re-read the whole conversation. End it after the last added token before the boundary
+        // instead: text is split there before any merge, so those ids are the same whatever follows. With no
+        // added token in reach, drop the last token.
+        constexpr std::size_t kLookback = 16;
+        std::size_t stable = shared;
+        while (stable > 0 && shared - stable < kLookback && !tokenizer.is_added_token(encoded.input_ids[stable - 1])) {
+            --stable;
+        }
+        shared = stable > 0 && tokenizer.is_added_token(encoded.input_ids[stable - 1]) ? stable
+                                                                                       : (shared > 0 ? shared - 1 : 0);
     }
     if (shared == 0) { return encoded; }
     if (shared > std::numeric_limits<std::uint32_t>::max()) {
