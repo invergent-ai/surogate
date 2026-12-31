@@ -514,6 +514,7 @@ void ProgramImplCore::drop_stale_adapter_prefixes() noexcept {
 }
 
 void ProgramImplCore::drop_shared_prefixes() noexcept {
+    prune_gpu_prefixes();
     if (shared_prefixes.empty()) { shared_prefix_storage.reset(); return; }
     // Pages a running or retained fork still borrows stay with it until it lets them go.
     shared_prefixes.clear();

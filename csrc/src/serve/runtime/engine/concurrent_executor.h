@@ -1061,9 +1061,9 @@ private:
     // ---- --kv-admission ondemand (DESIGN-kv-admission.md) ------------------------------------
 
     /// Gives back one piece of idle KV for a lane that cannot grow: the retained prefix-cache lane
-    /// released longest ago (evicting it drops the shared prefixes, and the host archive too unless
-    /// a host tier keeps the conversation), or,
-    /// with no lane retained, the shared prefixes alone, once per pass.
+    /// released longest ago (spilled to the host tier when enabled; evicting it also drops the
+    /// shared prefixes without touching host snapshots), or, with no lane retained, the shared
+    /// prefixes and expired GPU prefixes alone, once per pass.
     bool release_idle_kv(bool& prefixes_dropped) {
         std::optional<std::uint32_t> oldest;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -1080,7 +1080,11 @@ private:
         }
         if (prefixes_dropped) { return false; }
         prefixes_dropped = true;
-        instance_.program->evict_archived_prefixes();
+        if constexpr (requires(typename Package::Program& p) { p.drop_shared_prefixes(); }) {
+            instance_.program->drop_shared_prefixes();
+        } else {
+            instance_.program->evict_archived_prefixes();
+        }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) { invalidate_lane_plans(lane); }
         return true;
     }
